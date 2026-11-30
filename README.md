@@ -3,14 +3,33 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.0.3-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.0.4-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.3 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.4 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.0.4 更新
+
+- **音频回环自动测试**：新增 `check_audio_all.sh`，依次验证 case_a（group1 片内 mux）与 case_b（group2 直连）
+  - 参考音频 8ch/16k/32bit/12s（`data/SE13_test_files/audio_test/ref/`），随平台自动上传
+  - 判据：零样本 <5% 且样本成员匹配率 ≥0.90；输出 `QA_PASS_AUDIO` / `QA_FAIL_AUDIO`
+  - 脚本自动提权（录音设备 root:audio），单次约 30s
+- **上传增强**：测试文件上传支持子目录递归（`audio_test/ref/`），远端自动建目录授权
+- **凤凰端子检查**：`test_phoenix.sh` 合并 CAN/RS232/RS485 双向校验（约 10s，`QA_PASS_PHOENIX`）；UI 已并入「外设自动检查」，CAN/RS232/RS485 任一勾选只执行一次（去重）
+  - 默认勾选 16 项（CAN/RS232/RS485 合并为 1 个凤凰端子步骤，实际执行 13 步）：烧录OEM、芯片/固件/eMMC、音频/USB/CAN/RS232/RS485/IO、以太网/4G/WiFi、硬盘/上传/清理
+  - 取消默认：设置接口标志、DDR 检查、人工检查项；RS232/RS485/CAN 合并到凤凰端子脚本
+- **OEM 烧录（SE13）**：SN/MAC 号池（CSV 导入、`unused→reserved→used` 状态机、防抢号）+ 选号弹窗（左 SN 右 MAC，已用置灰）
+  - 逐字段调用 `burn_oem.sh` 并回读校验；成功后写 **SN↔MAC 绑定总表**（SQLite，可导出 CSV）
+  - 号池导入两种方式：固定文件名 `sn_pool.csv/mac_pool.csv` 一键导入，或目录内任选 CSV（记忆上次选择，记录文件名+MD5+批次）
+  - DTS_TYPE 下拉 11 项 + 自定义，支持「仅切换 DTS」快速操作
+  - 规则配置 `cfg/oem_rules.yaml`；接口 `/api/v1/oem/*`；新增「OEM 数据」管理页
+- 接口测试模板默认启用音频检查
+
+---
 
 ## v2.0.3 更新
 

@@ -1,5 +1,5 @@
 <template>
-  <div class="ai-chat">
+  <div class="ai-chat light-surface">
     <div class="chat-messages" ref="msgContainer">
       <div v-if="messages.length === 0" class="chat-empty">
         <div class="empty-icon">🤖</div>

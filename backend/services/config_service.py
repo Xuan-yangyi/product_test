@@ -255,6 +255,21 @@ class ConfigService:
             "rtc_cell_check": "请检查 RTC 电池是否正常（测试前请断开端子跳线）",
         }
 
+        # 凤凰端子合并：CAN/RS232/RS485 任一启用 -> 只执行一次 test_phoenix.sh
+        _PHOENIX_TRIGGERS = {"can_check", "rs232_check", "rs485_check"}
+        _case_names = {c["name"] for c in enabled_cases}
+        _need_phoenix = ("phoenix_check" in _case_names) or bool(_case_names & _PHOENIX_TRIGGERS)
+        if _need_phoenix:
+            enabled_cases = [c for c in enabled_cases
+                             if c["name"] not in _PHOENIX_TRIGGERS and c["name"] != "phoenix_check"]
+            _ph = {"name": "phoenix_check", "label": "凤凰端子检查", "enabled": True}
+            _usb_idx = next((i for i, c in enumerate(enabled_cases) if c["name"] == "usb_check"), None)
+            if _usb_idx is not None:
+                enabled_cases.insert(_usb_idx + 1, _ph)
+            else:
+                enabled_cases.append(_ph)
+            logger.info(f"凤凰端子合并执行：CAN/RS232/RS485 由 test_phoenix.sh 统一验证")
+
         # 按执行阶段排序（同阶段内保持配置顺序）：
         # 0 上传 → 1 烧录 → 2 自动测试 → 3 人工确认 → 4 接口标志 → 5 清理
         _MANUAL_CASES = {"led_check", "hdmi_check", "power_key_check", "reset_key_check", "rtc_cell_check"}
@@ -920,21 +935,28 @@ class ConfigService:
                             ssh.exec_cmd(f"chown linaro:linaro {_remote_dir}", timeout=10,
                                         sudo=True, sudo_password="linaro")
 
-                            # 逐个上传文件
+                            # 递归上传（支持 audio_test/ref 等子目录）
                             import os as _os_up2
                             all_ok = True
-                            for fname in _os_up2.listdir(str(local_dir)):
-                                local_path = local_dir / fname
-                                if not local_path.is_file():
-                                    continue
-                                if fname.endswith(".md5"):
-                                    continue
-                                _push_log(f"  上传: {fname}")
-                                remote_path = f"{_remote_dir}/{fname}"
-                                ok = ssh.upload_file(str(local_path), remote_path)
-                                if not ok:
-                                    _push_log(f"  上传失败: {fname}")
-                                    all_ok = False
+                            for root, _dirs, files in _os_up2.walk(str(local_dir)):
+                                rel = _os_up2.path.relpath(root, str(local_dir))
+                                remote_root = _remote_dir if rel == "." else f"{_remote_dir}/{rel}"
+                                if rel != ".":
+                                    ssh.exec_cmd(f"mkdir -p {remote_root}", timeout=10,
+                                                 sudo=True, sudo_password="linaro")
+                                    ssh.exec_cmd(f"chown linaro:linaro {remote_root}", timeout=10,
+                                                 sudo=True, sudo_password="linaro")
+                                for fname in files:
+                                    if fname.endswith(".md5"):
+                                        continue
+                                    local_path = _os_up2.path.join(root, fname)
+                                    shown = f"{rel}/{fname}" if rel != "." else fname
+                                    _push_log(f"  上传: {shown}")
+                                    remote_path = f"{remote_root}/{fname}"
+                                    ok = ssh.upload_file(local_path, remote_path)
+                                    if not ok:
+                                        _push_log(f"  上传失败: {shown}")
+                                        all_ok = False
 
                             if all_ok:
                                 ssh.exec_cmd(f"chmod +x {_remote_dir}/*.sh", timeout=10,
@@ -1502,6 +1524,11 @@ class ConfigService:
             "io_check": "IO检测",
             "rs232_check": "RS232检测",
             "rs485_check": "RS485检测",
+            "phoenix_check": "凤凰端子检查",
+            "chip_type_check": "芯片型号检查",
+            "firmware_version_check": "固件版本检查",
+            "audio_check": "音频检查",
+            "ddr_size_check": "DDR容量检查",
             "led_check": "LED检查",
             "hdmi_check": "HDMI检查",
             "power_key_check": "电源键检查",

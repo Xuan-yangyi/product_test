@@ -111,6 +111,11 @@
         <el-form-item label="写入OEM">
           <el-switch v-model="clusterParams.writeOem" />
         </el-form-item>
+        <el-form-item label="OEM 烧录" v-if="isSE13Line">
+          <el-button size="small" type="warning" @click="openOem" :disabled="selectedDevices.length !== 1">
+            OEM 烧录（选 SN/MAC）
+          </el-button>
+        </el-form-item>
         <el-form-item>
           <el-button type="primary" size="large" @click="startCluster" :loading="starting">
             开始接口测试
@@ -233,6 +238,7 @@
     </el-dialog>
 
     <InteractDialog :request="currentInteraction" @response="onInteractionResponse" />
+    <OemBurnDialog v-model="oemVisible" :device-ip="oemDeviceIp" />
   </div>
 </template>
 
@@ -243,6 +249,7 @@ import { ElMessage } from 'element-plus'
 import { Search, Refresh, Delete } from '@element-plus/icons-vue'
 import LogViewer from '@/components/LogViewer.vue'
 import InteractDialog from '@/components/InteractDialog.vue'
+import OemBurnDialog from '@/components/OemBurnDialog.vue'
 import http from '@/api/http'
 import { configApi } from '@/api/config'
 import { testApi } from '@/api/test'
@@ -290,11 +297,10 @@ const enabledCount = computed(() => testCases.value.filter((c: any) => c.enabled
 const caseGroupDefs: { label: string; names: string[] }[] = [
   { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'burn_sn', 'burn_mac', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
-  { label: '外设自动检查', names: ['phoenix_check', 'audio_check', 'usb_check'] },
+  { label: '外设自动检查', names: ['audio_check', 'usb_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
   { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
   { label: '网络检查', names: ['eth_check', '4g_check', '5g_check', 'wifi_check', 'bluetooth_check'] },
   { label: '存储/文件', names: ['drive_check', 'upload_test_files', 'remove_test_files'] },
-  { label: '凤凰端子IO测试', names: ['rs232_check', 'rs485_check', 'io_check', 'can_check'] },
 ]
 
 const caseGroups = computed(() => {
@@ -315,6 +321,18 @@ let refreshTimer: any = null
 let detailRefreshTimer: any = null
 let interactionTimer: any = null
 const currentInteraction = ref<any>(null)
+const oemVisible = ref(false)
+const oemDeviceIp = ref('')
+const isSE13Line = computed(() => currentLine.value === 'X2')
+
+function openOem() {
+  if (selectedDevices.value.length !== 1) {
+    ElMessage.warning('OEM 烧录请只勾选 1 台设备')
+    return
+  }
+  oemDeviceIp.value = selectedDevices.value[0].ip
+  oemVisible.value = true
+}
 
 function deviceIpOf(testId: string): string {
   for (const c of activeClusters.value) {
@@ -406,7 +424,7 @@ const caseLabelMap: Record<string, string> = {
   burn_oem: '烧录OEM',
   led_check: 'LED检查',
   hdmi_check: 'HDMI检查',
-  phoenix_check: 'Phoenix检查',
+  phoenix_check: '凤凰端子检查',
   power_key_check: '电源键检查',
   reset_key_check: '复位键检查',
   rtc_cell_check: 'RTC电池检查',

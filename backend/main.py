@@ -10,10 +10,11 @@ from .api.captures import router as captures_router
 from .api.cluster_api import router as cluster_router
 from .api.ai_api import router as ai_router
 from .api.camera import router as camera_router
+from .api.oem_api import router as oem_router
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.0.3")
+app = FastAPI(title="Athena2 Product Test", version="2.0.4")
 
 app.add_middleware(
     CORSMiddleware,
@@ -35,6 +36,7 @@ app.include_router(config_router)
 app.include_router(results_router)
 app.include_router(captures_router)
 app.include_router(camera_router)
+app.include_router(oem_router)
 
 @app.on_event("startup")
 async def startup_event():
@@ -50,7 +52,7 @@ async def startup_event():
 
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "version": "2.0.3"}
+    return {"status": "ok", "version": "2.0.4"}
 
 # 挂载前端静态文件
 frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"

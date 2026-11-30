@@ -207,7 +207,7 @@
       width="92%"
       top="4vh"
       destroy-on-close
-      class="ai-report-dialog"
+      class="ai-report-dialog light-surface"
     >
       <div v-loading="reportLoading" class="report-dialog-body">
         <AiReportContent v-if="reportData" :report="reportData" @close="reportDialog = false" />

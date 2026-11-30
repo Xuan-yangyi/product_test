@@ -44,6 +44,12 @@ const router = createRouter({
       meta: { title: '设备管理' },
     },
     {
+      path: '/oem',
+      name: 'oem',
+      component: () => import('@/views/OemPoolView.vue'),
+      meta: { title: 'OEM 数据' },
+    },
+    {
       path: '/config',
       name: 'config',
       component: () => import('@/views/ConfigManageView.vue'),

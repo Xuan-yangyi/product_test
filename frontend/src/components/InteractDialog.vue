@@ -7,7 +7,7 @@
     :show-close="false"
     width="520px"
     top="40vh"
-    class="interact-dialog"
+    class="interact-dialog light-surface"
   >
     <div class="interact-message">
       <el-icon :size="24" color="#e6a23c"><WarningFilled /></el-icon>

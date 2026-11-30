@@ -62,3 +62,6 @@ data/AGING_test_files/se13_aging/*.tgz
 # AI 配置备份（含密钥，禁止入库）
 cfg/ai_config.json.bak
 cfg/ai_config.json.*.bak
+
+# OEM 号池/绑定数据（生产数据，不入库）
+oem_cfg_data/**/*.csv

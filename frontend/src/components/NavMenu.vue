@@ -39,6 +39,10 @@
       <el-icon><Document /></el-icon>
       <span>测试结果</span>
     </el-menu-item>
+    <el-menu-item index="/oem">
+      <el-icon><Files /></el-icon>
+      <span>OEM 数据</span>
+    </el-menu-item>
     <el-menu-item index="/sn-captures">
       <el-icon><Picture /></el-icon>
       <span>SN 抓拍</span>
@@ -57,7 +61,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown } from '@element-plus/icons-vue'
+import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files } from '@element-plus/icons-vue'
 import { useProductLine } from '@/stores/productLine'
 
 const route = useRoute()

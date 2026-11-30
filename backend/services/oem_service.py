@@ -1,0 +1,555 @@
+"""SE13 OEM 烧录服务（按产品线隔离：A2 / SE13 / SM13）
+
+目录规范：oem_cfg_data/<LINE>/{sn_pool.csv, mac_pool.csv, bindings/}
+"""
+import csv
+import hashlib
+import io
+import logging
+import os
+import re
+import sqlite3
+import uuid
+from datetime import datetime, timedelta
+from typing import List, Optional
+
+import yaml
+
+from ..config import Config
+from ..engine.ssh_client import SSHClient
+
+logger = logging.getLogger(__name__)
+
+RULES_PATH = Config.CFG_DIR / "oem_rules.yaml"
+OEM_DIR = Config.ATHENA2_ROOT / "oem_cfg_data"
+LINES = ("A2", "SE13", "SM13")
+POOL_FILES = {"sn": "sn_pool.csv", "mac": "mac_pool.csv"}
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class OemService:
+    # ------------------------------------------------------------------ #
+    def rules(self) -> dict:
+        try:
+            with open(RULES_PATH, "r", encoding="utf-8") as f:
+                return yaml.safe_load(f) or {}
+        except Exception as e:
+            logger.error(f"读取 oem_rules.yaml 失败: {e}")
+            return {}
+
+    def _line_dir(self, line: str):
+        line = line if line in LINES else "SE13"
+        return OEM_DIR / line
+
+    def _safe_csv(self, line: str, filename: str):
+        if not re.fullmatch(r"[A-Za-z0-9._\-\u4e00-\u9fa5]+\.csv", filename or ""):
+            raise ValueError("文件名非法（仅允许字母/数字/._-中文，且以 .csv 结尾）")
+        d = self._line_dir(line).resolve()
+        p = (d / filename).resolve()
+        if p.parent != d:
+            raise ValueError("文件必须在对应产品线目录下")
+        if not p.exists():
+            raise ValueError(f"文件不存在: {p}")
+        return p
+
+    def files_list(self, line: str) -> dict:
+        d = self._line_dir(line)
+        d.mkdir(parents=True, exist_ok=True)
+        files = []
+        for p in sorted(d.glob("*.csv")):
+            st = p.stat()
+            files.append({"name": p.name, "size": st.st_size,
+                          "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")})
+        last = {}
+        con = self._db()
+        try:
+            for k in ("sn", "mac"):
+                r = con.execute("SELECT value FROM oem_settings WHERE key=?",
+                                (f"last_{k}_file:{line}",)).fetchone()
+                last[k] = r["value"] if r else ""
+        finally:
+            con.close()
+        return {"line": line, "dir": str(d), "files": files, "last": last}
+
+    # ------------------------------------------------------------------ #
+    def _db(self):
+        con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=15)
+        con.row_factory = sqlite3.Row
+        return con
+
+    def ensure_tables(self):
+        con = self._db()
+        try:
+            con.executescript("""
+            CREATE TABLE IF NOT EXISTS oem_sn_pool(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                line TEXT NOT NULL DEFAULT 'SE13',
+                sn0 TEXT NOT NULL UNIQUE,
+                sn1 TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'unused',
+                batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,
+                reserve_token TEXT, test_id TEXT, device_ip TEXT
+            );
+            CREATE TABLE IF NOT EXISTS oem_mac_pool(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                line TEXT NOT NULL DEFAULT 'SE13',
+                mac0 TEXT NOT NULL UNIQUE,
+                mac1 TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'unused',
+                batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,
+                reserve_token TEXT, test_id TEXT, device_ip TEXT
+            );
+            CREATE TABLE IF NOT EXISTS oem_bindings(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                line TEXT NOT NULL DEFAULT 'SE13',
+                sn0 TEXT, sn1 TEXT, mac0 TEXT, mac1 TEXT,
+                product_type TEXT, module_type TEXT, dts_type TEXT,
+                hw_version TEXT, product TEXT, chip TEXT, vender TEXT,
+                test_id TEXT, device_ip TEXT, operator TEXT,
+                burned_at TEXT, result TEXT, message TEXT
+            );
+            CREATE TABLE IF NOT EXISTS oem_imports(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                line TEXT, kind TEXT, filename TEXT, md5 TEXT,
+                inserted INTEGER, skipped INTEGER, batch TEXT, created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS oem_settings(
+                key TEXT PRIMARY KEY, value TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_oem_bind_sn ON oem_bindings(sn0);
+            CREATE INDEX IF NOT EXISTS idx_oem_bind_mac ON oem_bindings(mac0);
+            """)
+            # 旧表迁移：补 line 列
+            for table in ("oem_sn_pool", "oem_mac_pool", "oem_bindings"):
+                cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+                if "line" not in cols:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN line TEXT NOT NULL DEFAULT 'SE13'")
+            con.commit()
+        finally:
+            con.close()
+
+    def _cleanup_expired(self, con):
+        ttl = int(self.rules().get("reserve_ttl_seconds", 600))
+        cutoff = (datetime.now() - timedelta(seconds=ttl)).isoformat(timespec="seconds")
+        for table in ("oem_sn_pool", "oem_mac_pool"):
+            con.execute(
+                f"UPDATE {table} SET status='unused', reserve_token=NULL, reserved_at=NULL "
+                "WHERE status='reserved' AND (reserved_at IS NULL OR reserved_at < ?)",
+                (cutoff,),
+            )
+
+    # ------------------------------------------------------------------ #
+    def lines_status(self) -> dict:
+        self.ensure_tables()
+        con = self._db()
+        try:
+            out = {}
+            for line in LINES:
+                d = self._line_dir(line)
+                counts = {r["status"]: r["c"] for r in con.execute(
+                    "SELECT status, COUNT(*) c FROM oem_sn_pool WHERE line=? GROUP BY status", (line,))}
+                out[line] = {
+                    "dir": str(d),
+                    "sn_pool_csv": str(d / POOL_FILES["sn"]),
+                    "mac_pool_csv": str(d / POOL_FILES["mac"]),
+                    "sn_pool_exists": (d / POOL_FILES["sn"]).exists(),
+                    "mac_pool_exists": (d / POOL_FILES["mac"]).exists(),
+                    "sn_counts": counts,
+                }
+            return {"lines": out}
+        finally:
+            con.close()
+
+    # ------------------------------------------------------------------ #
+    def _normalize_mac(self, v: str) -> str:
+        return re.sub(r"[^0-9A-Fa-f]", "", (v or "").strip()).upper()
+
+    def import_csv(self, kind: str, content: bytes, batch: str = "", line: str = "SE13",
+                   source: str = "") -> dict:
+        if kind not in ("sn", "mac"):
+            raise ValueError("kind 必须为 sn 或 mac")
+        line = line if line in LINES else "SE13"
+        md5 = hashlib.md5(content).hexdigest()
+        rules = self.rules()
+        prefix = str(rules.get("mac_prefix", "E0")).upper()
+        text = content.decode("utf-8-sig", errors="ignore")
+        rows = [r for r in csv.reader(io.StringIO(text)) if any((c or "").strip() for c in r)]
+        if not rows:
+            return {"inserted": 0, "errors": [{"line": 0, "reason": "空文件"}], "line": line}
+
+        if rows[0][0].strip().lower() in ("sn0", "mac0"):
+            rows = rows[1:]
+
+        self.ensure_tables()
+        con = self._db()
+        inserted, errors = 0, []
+        seen = set()
+        batch = batch or datetime.now().strftime("B%Y%m%d%H%M%S")
+        try:
+            for i, r in enumerate(rows, start=1):
+                if len(r) < 2:
+                    errors.append({"line": i, "reason": "列数不足（需要 2 列）"})
+                    continue
+                a, b = (r[0] or "").strip(), (r[1] or "").strip()
+                if kind == "sn":
+                    if not a or not b or len(a) > 32 or len(b) > 32 or " " in a or " " in b:
+                        errors.append({"line": i, "reason": "SN 为空/超长/含空格"})
+                        continue
+                    if a.upper() in seen:
+                        errors.append({"line": i, "reason": "文件内重复"})
+                        continue
+                    seen.add(a.upper())
+                    try:
+                        con.execute(
+                            "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
+                            (line, a, b, batch))
+                        inserted += 1
+                    except sqlite3.IntegrityError:
+                        errors.append({"line": i, "reason": "SN 已存在（库内重复）"})
+                else:
+                    m0, m1 = self._normalize_mac(a), self._normalize_mac(b)
+                    if not re.fullmatch(rf"{prefix}[0-9A-F]{{10}}", m0) or \
+                       not re.fullmatch(rf"{prefix}[0-9A-F]{{10}}", m1):
+                        errors.append({"line": i, "reason": f"MAC 需 12 位十六进制且以 {prefix} 开头"})
+                        continue
+                    if m0 in seen:
+                        errors.append({"line": i, "reason": "文件内重复"})
+                        continue
+                    seen.add(m0)
+                    try:
+                        con.execute(
+                            "INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) VALUES(?,?,?,'unused',?)",
+                            (line, m0, m1, batch))
+                        inserted += 1
+                    except sqlite3.IntegrityError:
+                        errors.append({"line": i, "reason": "MAC 已存在（库内重复）"})
+            con.execute(
+                "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (line, kind, source or "", md5, inserted, len(errors), batch, _now()))
+            if source:
+                con.execute("INSERT OR REPLACE INTO oem_settings(key,value) VALUES(?,?)",
+                            (f"last_{kind}_file:{line}", source))
+            con.commit()
+        finally:
+            con.close()
+        return {"inserted": inserted, "skipped": len(errors), "errors": errors[:50],
+                "batch": batch, "line": line, "source": source, "md5": md5}
+
+    def import_file(self, kind: str, line: str, filename: str) -> dict:
+        """从 oem_cfg_data/<line>/<filename> 导入（任选文件）"""
+        path = self._safe_csv(line, filename)
+        with open(path, "rb") as f:
+            content = f.read()
+        res = self.import_csv(kind, content, batch=f"DIR-{line}-{datetime.now():%Y%m%d}",
+                              line=line, source=path.name)
+        res["source"] = str(path)
+        return res
+
+    def import_from_dir(self, kind: str, line: str) -> dict:
+        """固定文件名导入：sn_pool.csv / mac_pool.csv"""
+        return self.import_file(kind, line, POOL_FILES[kind if kind in POOL_FILES else "sn"])
+
+    # ------------------------------------------------------------------ #
+    def list_pool(self, kind: str, q: str = "", status: str = "", page: int = 1,
+                  page_size: int = 20, line: str = "SE13") -> dict:
+        table, col = ("oem_sn_pool", "sn0") if kind == "sn" else ("oem_mac_pool", "mac0")
+        line = line if line in LINES else "SE13"
+        self.ensure_tables()
+        con = self._db()
+        try:
+            self._cleanup_expired(con)
+            con.commit()
+            where, args = ["line = ?"], [line]
+            if q:
+                other = "sn1" if kind == "sn" else "mac1"
+                where.append(f"({col} LIKE ? OR {other} LIKE ?)")
+                args += [f"%{q}%", f"%{q}%"]
+            if status in ("unused", "reserved", "used"):
+                where.append("status = ?")
+                args.append(status)
+            wsql = " WHERE " + " AND ".join(where)
+            total = con.execute(f"SELECT COUNT(*) FROM {table}{wsql}", args).fetchone()[0]
+            counts = {r["status"]: r["c"] for r in con.execute(
+                f"SELECT status, COUNT(*) c FROM {table}{wsql} GROUP BY status", args)}
+            items = [dict(r) for r in con.execute(
+                f"SELECT * FROM {table}{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
+                args + [page_size, (page - 1) * page_size])]
+            return {"total": total, "page": page, "page_size": page_size,
+                    "items": items, "counts": counts, "line": line}
+        finally:
+            con.close()
+
+    def reserve(self, kind: str, ids: List[int]) -> dict:
+        table = "oem_sn_pool" if kind == "sn" else "oem_mac_pool"
+        ids = [int(i) for i in (ids or [])]
+        if not ids:
+            raise ValueError("ids 不能为空")
+        token = uuid.uuid4().hex
+        self.ensure_tables()
+        con = self._db()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            self._cleanup_expired(con)
+            marks = ",".join("?" for _ in ids)
+            cur = con.execute(
+                f"UPDATE {table} SET status='reserved', reserve_token=?, reserved_at=? "
+                f"WHERE status='unused' AND id IN ({marks})",
+                [token, _now()] + ids)
+            if cur.rowcount != len(ids):
+                con.rollback()
+                raise ValueError("部分号已被占用，请刷新后重选")
+            con.commit()
+            return {"token": token, "kind": kind, "ids": ids}
+        finally:
+            con.close()
+
+    def release(self, kind: str, ids: List[int], token: str = "") -> dict:
+        table = "oem_sn_pool" if kind == "sn" else "oem_mac_pool"
+        if not ids:
+            return {"released": 0}
+        self.ensure_tables()
+        con = self._db()
+        try:
+            marks = ",".join("?" for _ in ids)
+            sql = (f"UPDATE {table} SET status='unused', reserve_token=NULL, reserved_at=NULL "
+                   f"WHERE status='reserved' AND id IN ({marks})")
+            args = list(ids)
+            if token:
+                sql += " AND reserve_token=?"
+                args.append(token)
+            cur = con.execute(sql, args)
+            con.commit()
+            return {"released": cur.rowcount}
+        finally:
+            con.close()
+
+    # ------------------------------------------------------------------ #
+    def _ensure_burn_script(self, ssh: SSHClient) -> str:
+        remote = "/tmp/burn_oem.sh"
+        local = Config.DATA_DIR / "SE13_test_files" / "burn_oem.sh"
+        if not local.exists():
+            raise RuntimeError(f"本地缺少烧录脚本: {local}")
+        if not ssh.upload_file(str(local), remote):
+            raise RuntimeError("上传 burn_oem.sh 失败")
+        ssh.exec_cmd(f"chmod +x {remote}", timeout=10)
+        return remote
+
+    def _burn_field(self, ssh: SSHClient, script: str, name: str, value: str) -> dict:
+        stdout, stderr, code = ssh.exec_cmd(
+            f"{script} {name} {value}", timeout=90, sudo=True, sudo_password="linaro")
+        out = (stdout or "") + "\n" + (stderr or "")
+        return {"field": name, "ok": "QA_PASS_OEM" in out, "code": code,
+                "tail": out.strip()[-600:]}
+
+    def burn(self, req: dict) -> dict:
+        device_ip = (req.get("device_ip") or "").strip()
+        if not device_ip:
+            raise ValueError("device_ip 不能为空")
+        rules = self.rules()
+        ptype = str(req.get("product_type") or "")
+        pdef = next((p for p in rules.get("product_types", []) if p.get("code") == ptype), None)
+        if not pdef:
+            raise ValueError(f"未知产品类型: {ptype}")
+        line = pdef.get("line") or "SE13"
+
+        module_type = (req.get("module_type") or pdef.get("module_type") or "").strip()
+        if not module_type:
+            raise ValueError("MODULE_TYPE 不能为空（SM13 请手工填写）")
+        dts_type = (req.get("dts_type") or rules.get("default_dts") or "").strip()
+        if not dts_type:
+            raise ValueError("DTS_TYPE 不能为空")
+
+        sn_ids = [int(i) for i in (req.get("sn_ids") or [])]
+        mac_ids = [int(i) for i in (req.get("mac_ids") or [])]
+        test_id = req.get("test_id") or ""
+        operator = req.get("operator") or ""
+        token = req.get("reserve_token") or ""
+
+        self.ensure_tables()
+        con = self._db()
+        try:
+            self._cleanup_expired(con)
+            con.commit()
+            marks = ",".join("?" for _ in sn_ids)
+            sn_rows = con.execute(
+                f"SELECT * FROM oem_sn_pool WHERE id IN ({marks}) AND line=?", sn_ids + [line]).fetchall()
+            marks = ",".join("?" for _ in mac_ids)
+            mac_rows = con.execute(
+                f"SELECT * FROM oem_mac_pool WHERE id IN ({marks}) AND line=?", mac_ids + [line]).fetchall()
+            if len(sn_rows) != len(sn_ids) or len(mac_rows) != len(mac_ids):
+                raise ValueError(f"所选 SN/MAC 不属于产品线 {line} 或不存在")
+            for r in list(sn_rows) + list(mac_rows):
+                if r["status"] == "used":
+                    raise ValueError("所选号已被使用，请刷新重选")
+                if r["status"] == "reserved" and token and r["reserve_token"] != token:
+                    raise ValueError("占用令牌不匹配，请刷新重选")
+        finally:
+            con.close()
+
+        sn, mac = sn_rows[0], mac_rows[0]
+        fields = [
+            ("PRODUCT", pdef.get("product", "SE13")),
+            ("VENDER", rules.get("fixed", {}).get("vender", "SOPHGO")),
+            ("CHIP", pdef.get("chip", "CV84X6")),
+            ("HW_VERSION", pdef.get("hw_version", "V1.0")),
+            ("PRODUCT_TYPE", ptype),
+            ("MODULE_TYPE", module_type),
+            ("DTS_TYPE", dts_type),
+            ("SN0", sn["sn0"]), ("SN1", sn["sn1"]),
+            ("MAC0", mac["mac0"]), ("MAC1", mac["mac1"]),
+        ]
+
+        results, success, message = [], False, ""
+        ssh = SSHClient()
+        try:
+            if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
+                raise RuntimeError(f"SSH 连接 {device_ip} 失败")
+            script = self._ensure_burn_script(ssh)
+            for name, value in fields:
+                r = self._burn_field(ssh, script, name, str(value))
+                results.append(r)
+                if not r["ok"]:
+                    message = f"烧录 {name} 失败"
+                    break
+            success = all(r["ok"] for r in results) and len(results) == len(fields)
+            if success:
+                message = "全部字段烧录并回读校验通过"
+        except Exception as e:
+            message = str(e)
+            logger.error(f"OEM 烧录异常: {e}")
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+
+        con = self._db()
+        try:
+            if success:
+                now = _now()
+                for r in sn_rows:
+                    con.execute("UPDATE oem_sn_pool SET status='used', used_at=?, reserve_token=NULL, "
+                                "reserved_at=NULL, test_id=?, device_ip=? WHERE id=?",
+                                (now, test_id, device_ip, r["id"]))
+                for r in mac_rows:
+                    con.execute("UPDATE oem_mac_pool SET status='used', used_at=?, reserve_token=NULL, "
+                                "reserved_at=NULL, test_id=?, device_ip=? WHERE id=?",
+                                (now, test_id, device_ip, r["id"]))
+            else:
+                for r in sn_rows:
+                    con.execute("UPDATE oem_sn_pool SET status='unused', reserve_token=NULL, "
+                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
+                for r in mac_rows:
+                    con.execute("UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
+
+            if results:
+                con.execute(
+                    "INSERT INTO oem_bindings(line,sn0,sn1,mac0,mac1,product_type,module_type,dts_type,"
+                    "hw_version,product,chip,vender,test_id,device_ip,operator,burned_at,result,message) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (line, sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"], ptype, module_type, dts_type,
+                     pdef.get("hw_version", "V1.0"), pdef.get("product", "SE13"),
+                     pdef.get("chip", "CV84X6"), rules.get("fixed", {}).get("vender", "SOPHGO"),
+                     test_id, device_ip, operator, _now(), "pass" if success else "fail", message))
+            con.commit()
+        finally:
+            con.close()
+
+        return {"success": success, "message": message, "line": line, "device_ip": device_ip,
+                "sn0": sn["sn0"], "sn1": sn["sn1"], "mac0": mac["mac0"], "mac1": mac["mac1"],
+                "product_type": ptype, "module_type": module_type, "dts_type": dts_type,
+                "fields": results}
+
+    def switch_dts(self, device_ip: str, dts_type: str) -> dict:
+        if not device_ip or not dts_type:
+            raise ValueError("device_ip / dts_type 不能为空")
+        ssh = SSHClient()
+        try:
+            if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
+                raise RuntimeError(f"SSH 连接 {device_ip} 失败")
+            script = self._ensure_burn_script(ssh)
+            r = self._burn_field(ssh, script, "DTS_TYPE", dts_type)
+            return {"success": r["ok"], "dts_type": dts_type, "output": r["tail"]}
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ #
+    def list_bindings(self, q: str = "", start: str = "", end: str = "", line: str = "",
+                      page: int = 1, page_size: int = 20) -> dict:
+        self.ensure_tables()
+        con = self._db()
+        try:
+            where, args = [], []
+            if line:
+                where.append("line = ?")
+                args.append(line)
+            if q:
+                where.append("(sn0 LIKE ? OR sn1 LIKE ? OR mac0 LIKE ? OR mac1 LIKE ?)")
+                args += [f"%{q}%"] * 4
+            if start:
+                where.append("date(burned_at) >= date(?)")
+                args.append(start)
+            if end:
+                where.append("date(burned_at) <= date(?)")
+                args.append(end)
+            wsql = (" WHERE " + " AND ".join(where)) if where else ""
+            total = con.execute(f"SELECT COUNT(*) FROM oem_bindings{wsql}", args).fetchone()[0]
+            items = [dict(r) for r in con.execute(
+                f"SELECT * FROM oem_bindings{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
+                args + [page_size, (page - 1) * page_size])]
+            return {"total": total, "items": items, "page": page, "page_size": page_size}
+        finally:
+            con.close()
+
+    def export_bindings_csv(self, line: str = "") -> tuple:
+        """导出并归档到 oem_cfg_data/<line>/bindings/，返回 (csv_text, archive_path)"""
+        self.ensure_tables()
+        con = self._db()
+        try:
+            if line:
+                rows = con.execute("SELECT * FROM oem_bindings WHERE line=? ORDER BY id", (line,)).fetchall()
+            else:
+                rows = con.execute("SELECT * FROM oem_bindings ORDER BY id").fetchall()
+        finally:
+            con.close()
+        cols = ["id", "line", "sn0", "sn1", "mac0", "mac1", "product_type", "module_type", "dts_type",
+                "hw_version", "product", "chip", "vender", "test_id", "device_ip", "operator",
+                "burned_at", "result", "message"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([r[c] for c in cols])
+        text = buf.getvalue()
+
+        archive = ""
+        try:
+            line_dir = self._line_dir(line) if line else (OEM_DIR / "SE13")
+            bdir = line_dir / "bindings"
+            bdir.mkdir(parents=True, exist_ok=True)
+            tag = line or "ALL"
+            archive = str(bdir / f"bindings_{tag}_{datetime.now():%Y%m%d_%H%M%S}.csv")
+            with open(archive, "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception as e:
+            logger.warning(f"绑定归档失败: {e}")
+        return text, archive
+
+
+_oem_service: Optional[OemService] = None
+
+
+def get_oem_service() -> OemService:
+    global _oem_service
+    if _oem_service is None:
+        _oem_service = OemService()
+        _oem_service.ensure_tables()
+    return _oem_service
