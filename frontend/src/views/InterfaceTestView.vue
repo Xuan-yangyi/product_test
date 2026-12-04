@@ -7,6 +7,9 @@
     <el-card shadow="never" class="section-card">
       <template #header>IP 段扫描</template>
       <el-form :inline="true">
+        <el-form-item label="DHCP">
+          <el-switch v-model="dhcpEnabled" />
+        </el-form-item>
         <el-form-item label="起始 IP">
           <el-input v-model="scanForm.startIp" placeholder="10.80.40.1" style="width: 150px" />
         </el-form-item>
@@ -19,7 +22,10 @@
           </el-button>
         </el-form-item>
       </el-form>
-      <div class="scan-hint">扫描局域网内的设备（通过 ping 检测在线状态）</div>
+      <div class="scan-hint">
+        扫描局域网内的设备（通过 ping 检测在线状态）。
+        {{ dhcpEnabled ? 'DHCP 模式：动态网段 10.80.40.1 ~ 10.80.40.254' : '静态模式（默认）：LAN 口 192.168.150.1 ~ 192.168.150.254' }}
+      </div>
     </el-card>
 
     <!-- 发现的设备 -->
@@ -108,7 +114,7 @@
       <span v-if="!testCases.length" class="loading-cases">加载测试项目中...</span>
 
       <el-form :inline="true" style="margin-top: 16px">
-        <el-form-item label="写入OEM">
+        <el-form-item label="写入OEM" v-if="!isSE13Line">
           <el-switch v-model="clusterParams.writeOem" />
         </el-form-item>
         <el-form-item label="OEM 烧录" v-if="isSE13Line">
@@ -257,7 +263,12 @@ import { useProductLine } from '@/stores/productLine'
 
 const { current: currentLine, defaultTestType } = useProductLine()
 
-const scanForm = reactive({ startIp: '10.80.40.1', endIp: '10.80.40.254' })
+// DHCP 开关：默认关闭 -> 静态 LAN 口网段；开启 -> 动态网段
+const dhcpEnabled = ref(localStorage.getItem('ifaceDhcp') === '1')
+const scanForm = reactive({
+  startIp: dhcpEnabled.value ? '10.80.40.1' : '192.168.150.1',
+  endIp: dhcpEnabled.value ? '10.80.40.254' : '192.168.150.254',
+})
 const scanning = ref(false)
 const starting = ref(false)
 const refreshing = ref(false)
@@ -367,7 +378,24 @@ async function onInteractionResponse(action: string, value?: string) {
   setTimeout(pollInteractions, 500)
 }
 
+function applyScanRange() {
+  if (dhcpEnabled.value) {
+    scanForm.startIp = '10.80.40.1'
+    scanForm.endIp = '10.80.40.254'
+  } else {
+    scanForm.startIp = '192.168.150.1'
+    scanForm.endIp = '192.168.150.254'
+  }
+}
+
+watch(dhcpEnabled, (v) => {
+  localStorage.setItem('ifaceDhcp', v ? '1' : '0')
+  applyScanRange()
+  ElMessage.info(v ? 'DHCP 模式：动态网段 10.80.40.1~.254' : '静态模式：192.168.150.1~.254')
+})
+
 onMounted(async () => {
+  applyScanRange()
   await loadExistingClusters()
   interactionTimer = setInterval(pollInteractions, 2000)
 })

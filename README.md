@@ -3,14 +3,24 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.0.4-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.0.5-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.4 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.5 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.0.5 更新
+
+- **AI 配置**：并入「配置管理」页右侧 Tab，可在 Web 端填写端点 / 模型 / API Key / 引擎偏好，保存后热加载；支持一键「测试连接」；Key 不回显（仅显示尾号）
+- **接口测试 DHCP 开关**：默认关闭（静态 LAN 口 `192.168.150.1~.254`）；开启后使用动态网段 `10.80.40.1~.254`
+- **SE13 配置命名**：通用配置更名为 `SE13 S64-A0-A3-10`
+- **SE13 OEMconfig 模板**：Profile 内置 `OEMconfig.ini` 固定字段模板（PRODUCT_TYPE/MODULE_TYPE/VENDER/DTS_TYPE/HW_VERSION/PRODUCT/CHIP）；SE13 下旧「写入OEM」开关隐藏并在后端跳过，SN/MAC 统一由 OEM 烧录弹窗处理，配置页按 profile 的 test_type 加载对应测试项（不再固定 SE9 用例）
+- 老化测试保持不变（动态网段批量）
+
+---
 
 ## v2.0.4 更新
 

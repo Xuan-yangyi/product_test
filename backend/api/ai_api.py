@@ -113,3 +113,28 @@ async def ai_summary_report(report_id: str):
     if not report:
         raise HTTPException(status_code=404, detail="报告不存在或已过期（30 分钟），请重新生成")
     return report
+
+class AiConfigUpdate(BaseModel):
+    api_endpoint: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    provider: str | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+
+
+@router.put("/config")
+async def update_ai_config(req: AiConfigUpdate):
+    """更新 AI 配置（模型/端点/Key/provider）并热加载"""
+    ai = get_ai_service()
+    try:
+        return ai.update_config(req.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/config/test")
+async def test_ai_config():
+    """测试模型连通性"""
+    ai = get_ai_service()
+    return await ai.test_connection()

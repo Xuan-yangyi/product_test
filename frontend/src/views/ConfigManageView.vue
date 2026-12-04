@@ -7,10 +7,11 @@
       </el-button>
     </div>
 
-    <div class="profile-layout" v-if="profiles.length > 0">
+    <div class="profile-layout">
       <!-- 左侧 Profile 列表 -->
       <el-card shadow="never" class="profile-list-card">
         <template #header>配置列表 ({{ profiles.length }})</template>
+        <el-empty v-if="profiles.length === 0" description="暂无配置，点击「新建配置」创建" :image-size="60" />
         <div
           v-for="p in profiles"
           :key="p.name"
@@ -27,15 +28,25 @@
       </el-card>
 
       <!-- 右侧详情 -->
-      <el-card shadow="never" class="profile-detail-card" v-if="selectedProfile">
+      <el-card shadow="never" class="profile-detail-card">
         <template #header>
           <div class="detail-header">
-            <span>{{ selectedProfile.name }}</span>
-            <el-button type="danger" size="small" plain @click="handleDelete">
+            <span>
+              {{ selectedProfile?.name || '配置详情' }}
+              <el-tag v-if="selectedProfile?.module_type" size="small" type="success" style="margin-left: 8px">
+                {{ selectedProfile.module_type }}
+              </el-tag>
+            </span>
+            <el-button v-if="selectedProfile" type="danger" size="small" plain @click="handleDelete">
               <el-icon><Delete /></el-icon> 删除
             </el-button>
           </div>
         </template>
+
+        <el-tabs v-model="rightTab" class="right-tabs">
+          <el-tab-pane label="配置详情" name="detail">
+            <el-empty v-if="!selectedProfile" description="请选择左侧配置" :image-size="60" />
+            <template v-else>
 
         <!-- OEM 配置 -->
         <div class="oem-section">
@@ -81,11 +92,16 @@
           </div>
           <span v-else class="loading-hint">加载测试项目中...</span>
         </div>
+
+            </template>
+          </el-tab-pane>
+
+          <el-tab-pane label="AI 配置" name="ai">
+            <AiConfigPanel />
+          </el-tab-pane>
+        </el-tabs>
       </el-card>
     </div>
-
-    <!-- 空状态 -->
-    <el-empty v-else description="暂无配置，点击「新建配置」创建" />
 
     <!-- 创建对话框 -->
     <el-dialog v-model="showCreateDialog" title="新建配置" width="500px" destroy-on-close>
@@ -123,6 +139,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Delete, UploadFilled } from '@element-plus/icons-vue'
 import { configApi } from '@/api/config'
 import http from '@/api/http'
+import AiConfigPanel from '@/components/AiConfigPanel.vue'
 
 interface Profile {
   name: string
@@ -144,7 +161,7 @@ const caseLabelMap: Record<string, string> = {
   burn_oem: '烧录OEM',
   led_check: 'LED检查',
   hdmi_check: 'HDMI检查',
-  phoenix_check: 'Phoenix检查',
+  phoenix_check: '凤凰端子检查',
   power_key_check: '电源键检查',
   reset_key_check: '复位键检查',
   rtc_cell_check: 'RTC电池检查',
@@ -160,6 +177,11 @@ const caseLabelMap: Record<string, string> = {
   burn_board_sn: '烧录主板SN',
   burn_device_sn: '烧录设备SN',
   burn_mac: '烧录MAC',
+  burn_sn: '烧录SN',
+  rs232_check: 'RS232检查',
+  rs485_check: 'RS485检查',
+  io_check: 'IO检查',
+  can_check: 'CAN检测',
   set_interface_flag: '设置接口标志',
   remove_test_files: '清理测试文件',
 }
@@ -170,6 +192,7 @@ const selectedProfile = ref<Profile | null>(null)
 const showCreateDialog = ref(false)
 const creating = ref(false)
 const savingOpts = ref(false)
+const rightTab = ref('detail')
 
 const createForm = ref({ name: '' })
 let createFile: File | null = null
@@ -181,9 +204,10 @@ const testEnabledCount = computed(() => Object.values(testOpts).filter(Boolean).
 
 // 测试用例分组定义
 const caseGroupDefs: { label: string; names: string[] }[] = [
-  { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'burn_mac', 'set_interface_flag'] },
+  { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'burn_sn', 'burn_mac', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
-  { label: '外设检查', names: ['led_check', 'hdmi_check', 'phoenix_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check', 'audio_check', 'usb_check'] },
+  { label: '外设自动检查', names: ['audio_check', 'usb_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
+  { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
   { label: '网络检查', names: ['eth_check', '4g_check', '5g_check', 'wifi_check', 'bluetooth_check'] },
   { label: '存储/文件', names: ['drive_check', 'upload_test_files', 'remove_test_files'] },
 ]
@@ -198,7 +222,6 @@ const testCaseGroups = computed(() => {
 
 onMounted(async () => {
   await loadProfiles()
-  await loadTestCaseDefs()
 })
 
 async function loadProfiles() {
@@ -210,9 +233,9 @@ async function loadProfiles() {
   }
 }
 
-async function loadTestCaseDefs() {
+async function loadTestCaseDefs(testType = 'se9_interface_test') {
   try {
-    const res: any = await http.get('/test-types/se9_interface_test/cases')
+    const res: any = await http.get(`/test-types/${testType}/cases`)
     const cases = res.cases || []
     testCaseDefs.value = cases.map((c: any) => ({
       name: c.name,
@@ -226,7 +249,9 @@ async function selectProfile(name: string) {
   try {
     const res: any = await configApi.getProfile(name)
     selectedProfile.value = res
-    // 加载测试选项
+    rightTab.value = 'detail'
+    // 按该配置的 test_type 加载用例（SE13 与 SE9 用例不同）
+    await loadTestCaseDefs(res.test_type || 'se9_interface_test')
     applyTestOpts(res.test_options || {})
   } catch (e) {
     ElMessage.error('加载配置详情失败')
@@ -492,4 +517,8 @@ function formatDate(iso: string): string {
   font-size: 14px;
   margin-top: 8px;
 }
+/* 右侧 Tab：配置详情 / AI 配置 */
+.right-tabs :deep(.el-tabs__item) { color: var(--text-secondary); }
+.right-tabs :deep(.el-tabs__item.is-active) { color: var(--text-primary); font-weight: 600; }
+.right-tabs :deep(.el-tabs__active-bar) { background-color: var(--accent); }
 </style>

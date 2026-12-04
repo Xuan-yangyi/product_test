@@ -22,7 +22,7 @@ const X2_CONFIG: ProductLineConfig = {
   key: "X2",
   label: "SE13 产测",
   testTypes: ["se13_interface_test"],
-  profiles: ["SE13通用接口测试"],
+  profiles: ["SE13 S64-A0-A3-10"],
   agingTestType: "se13_aging_test",
 }
 

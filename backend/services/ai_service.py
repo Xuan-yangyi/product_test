@@ -1,6 +1,7 @@
 """AI 服务 — 日志分析与智能对话"""
 import json
 import logging
+import time
 import httpx
 from pathlib import Path
 from typing import Optional
@@ -325,13 +326,65 @@ class AiService:
         }
 
     def get_config_status(self) -> dict:
-        """获取配置状态（不返回 api_key）"""
+        """获取配置状态（不返回 api_key，仅返回尾号提示）"""
+        key = self.config.get("api_key", "") or ""
         return {
-            "configured": bool(self.config.get("api_key")),
+            "configured": bool(key),
             "endpoint": self.config.get("api_endpoint", ""),
             "model": self.config.get("model", ""),
+            "provider": self.config.get("provider", "auto"),
+            "max_tokens": self.config.get("max_tokens", 4096),
+            "temperature": self.config.get("temperature", 0.7),
+            "has_key": bool(key),
+            "key_hint": (f"...{key[-4:]}" if len(key) >= 4 else ""),
             "auto_analyze_on_complete": self.config.get("auto_analyze_on_complete", True),
             "auto_analyze_on_error": self.config.get("auto_analyze_on_error", True),
+        }
+
+    def update_config(self, data: dict) -> dict:
+        """更新 AI 配置并热加载（api_key 留空表示保持不变）"""
+        cfg = self._load_config() or {}
+        endpoint = (data.get("api_endpoint") or cfg.get("api_endpoint") or "").strip()
+        model = (data.get("model") or cfg.get("model") or "").strip()
+        key = (data.get("api_key") or "").strip() or cfg.get("api_key", "")
+
+        if not endpoint.startswith(("http://", "https://")):
+            raise ValueError("api_endpoint 必须以 http:// 或 https:// 开头")
+        if not model:
+            raise ValueError("model 不能为空")
+        if not key:
+            raise ValueError("api_key 不能为空")
+
+        cfg["api_endpoint"] = endpoint
+        cfg["model"] = model
+        cfg["api_key"] = key
+        for k in ("provider", "max_tokens", "temperature",
+                  "auto_analyze_on_complete", "auto_analyze_on_error"):
+            if data.get(k) not in (None, ""):
+                cfg[k] = data[k]
+
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        try:
+            import os
+            os.chmod(CONFIG_PATH, 0o600)
+        except Exception:
+            pass
+        self.reload_config()
+        return self.get_config_status()
+
+    async def test_connection(self) -> dict:
+        """用一句最小请求验证模型连通性"""
+        start = time.time()
+        result = await self.chat([{"role": "user", "content": "回复两个字：正常"}])
+        ok = not result.get("error")
+        return {
+            "ok": ok,
+            "reply": result.get("reply", ""),
+            "model": result.get("model", ""),
+            "latency_ms": int((time.time() - start) * 1000),
+            "error": result.get("error", ""),
         }
 
 

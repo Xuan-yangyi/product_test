@@ -1,5 +1,5 @@
 {
-  "name": "SE13通用接口测试",
+  "name": "SE13 S64-A0-A3-10",
   "test_type": "se13_interface_test",
   "product_model": "SE13",
   "test_options": {
@@ -38,5 +38,7 @@
     "bluetooth_check": false
   },
   "created_at": "2026-10-23T12:00:00",
-  "updated_at": "2026-11-25T15:45:00"
+  "updated_at": "2026-12-05T00:00:00",
+  "module_type": "S64-A0-A3-10",
+  "product_type": "0x01"
 }

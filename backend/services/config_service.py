@@ -301,6 +301,9 @@ class ConfigService:
 
             # OEM 写入：只有用户明确要求时才执行
             if name == "burn_oem":
+                if str(test_type).startswith("se13"):
+                    logger.info("SE13 使用「OEM 烧录」弹窗（SN/MAC 动态），跳过旧写入OEM流程")
+                    continue
                 if not task.get("params", {}).get("write_oem"):
                     logger.info(f"跳过 OEM 写入（未启用）")
                     continue
@@ -1646,6 +1649,8 @@ class ConfigService:
                         pdata = _json.load(_pf)
                     result["test_type"] = pdata.get("test_type", "")
                     result["product_model"] = pdata.get("product_model", "")
+                    result["module_type"] = pdata.get("module_type", "")
+                    result["product_type"] = pdata.get("product_type", "")
                     result["test_options"] = pdata.get("test_options", {})
                 return result
         raise ValueError(f"Profile '{name}' 不存在")
