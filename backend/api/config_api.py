@@ -50,7 +50,10 @@ async def upload_oem_config(
 
     upload_dir = Config.CFG_DIR / "oem"
     os.makedirs(upload_dir, exist_ok=True)
-    file_path = upload_dir / file.filename
+    safe_name = os.path.basename(file.filename or "")
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="文件名无效")
+    file_path = upload_dir / safe_name
 
     try:
         content = await file.read()

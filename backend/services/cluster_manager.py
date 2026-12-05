@@ -141,16 +141,16 @@ class ClusterManager:
         """获取集群信息"""
         return self._clusters.get(cluster_id)
 
-    def delete_cluster(self, cluster_id: str):
+    async def delete_cluster(self, cluster_id: str):
         """删除集群及其所有子测试"""
         cluster = self._clusters.pop(cluster_id, None)
         if not cluster:
             raise ValueError(f"集群不存在: {cluster_id}")
         for sub in cluster.get("sub_tests", []):
             try:
-                self._test_manager.stop_test(sub["test_id"])
-            except Exception:
-                pass
+                await self._test_manager.stop_test(sub["test_id"])
+            except Exception as e:
+                logger.warning(f"停止子测试失败 {sub.get('test_id')}: {e}")
         logger.info(f"集群已删除: {cluster_id}")
         self._save_to_disk()
 

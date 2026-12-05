@@ -99,10 +99,13 @@ class TestManager:
 
         # 设置 SSH 连接（网络测试，如老化测试）
         if task["device_ip"]:
+            import asyncio as _asyncio
             from ..engine.ssh_client import SSHClient
             ssh_client = SSHClient()
-            # SE9 设备使用 linaro 用户
-            if ssh_client.connect(task["device_ip"], user="linaro", password="linaro", timeout=10):
+            # SE9 设备使用 linaro 用户；放线程池执行，避免阻塞事件循环
+            if await _asyncio.to_thread(
+                ssh_client.connect, task["device_ip"], user="linaro", password="linaro", timeout=10
+            ):
                 logger.info(f"SSH 连接成功: {task['device_ip']}")
                 context["ssh_client"] = ssh_client
                 # SSH 连接建立后立即启动 syslog 监控（独立于测试步骤）
@@ -119,25 +122,39 @@ class TestManager:
             else:
                 raise ValueError(f"无法获取串口 {task['serial_port']}")
 
-        # 采集设备信息（SN、主板SN、芯片类型）
-        self._collect_device_info(test_id, context)
+        # 采集设备信息（SN、主板SN、芯片类型）；串行 SSH 命令，移入线程池
+        import asyncio as _asyncio
+        try:
+            await _asyncio.to_thread(self._collect_device_info, test_id, context)
 
-        # 注册回调
-        self.executor.register_callbacks(test_id, {
-            "on_step_start": self._on_step_start,
-            "on_step_complete": self._on_step_complete,
-            "on_status_change": self._on_status_change,
-            "on_log": self._on_log,
-            "on_interaction_required": self._on_interaction,
-        })
+            # 注册回调
+            self.executor.register_callbacks(test_id, {
+                "on_step_start": self._on_step_start,
+                "on_step_complete": self._on_step_complete,
+                "on_status_change": self._on_status_change,
+                "on_log": self._on_log,
+                "on_interaction_required": self._on_interaction,
+            })
 
-        # 异步执行
-        self._tests[test_id]["status"] = "running"
-        self._tests[test_id]["_context"] = context  # 保存上下文用于清理
-        # 立即持久化到 SQLite，使测试结果页面能看到运行中的测试
-        self.result_service.save_test_result(self._tests[test_id])
-        task = asyncio.create_task(self.executor.run(test_id, steps, context))
-        self._tasks[test_id] = task
+            # 异步执行
+            self._tests[test_id]["status"] = "running"
+            self._tests[test_id]["_context"] = context  # 保存上下文用于清理
+            # 立即持久化到 SQLite，使测试结果页面能看到运行中的测试
+            self.result_service.save_test_result(self._tests[test_id])
+            task = asyncio.create_task(self.executor.run(test_id, steps, context))
+            self._tasks[test_id] = task
+        except BaseException:
+            # 启动阶段失败/取消：释放已占用的串口与 SSH，避免串口锁永久占用
+            current = self._tests.get(test_id) or {}
+            if current.get("serial_port"):
+                self.resource_pool.release_serial(current["serial_port"])
+            ssh_client = context.get("ssh_client")
+            if ssh_client:
+                try:
+                    ssh_client.close()
+                except Exception:
+                    pass
+            raise
 
     def _start_syslog_monitor(self, test_id: str, ssh_client, device_ip: str):
         """SSH 连接建立后立即启动 syslog 后台监控线程

@@ -10,8 +10,15 @@ from ..config import Config
 router = APIRouter(prefix="/api/v1", tags=["results"])
 
 
+_result_service: Optional[ResultService] = None
+
+
 def get_result_service() -> ResultService:
-    return ResultService()
+    """复用单例：每请求新建 ResultService 会重复建 engine + create_all"""
+    global _result_service
+    if _result_service is None:
+        _result_service = ResultService()
+    return _result_service
 
 
 @router.get("/results")

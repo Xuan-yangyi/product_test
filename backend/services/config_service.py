@@ -532,7 +532,7 @@ class ConfigService:
                         _push_log("设置文件权限...")
                         stdout, stderr, code = ssh.exec_cmd(
                             f"chmod -R 755 /data/{_aging_dir}",
-                            timeout=30, sudo=True, sudo_password="linaro"
+                            timeout=120, sudo=True, sudo_password="linaro"
                         )
                         if code != 0:
                             _push_log(f"权限设置失败: {stderr}")
@@ -781,7 +781,13 @@ class ConfigService:
                             if not SSHClient.is_ip_alive(device_ip, timeout=3):
                                 if on_log:
                                     on_log(test_id, "INFO", "aging", f"设备 {device_ip} 离线，等待恢复...")
+                                wait_deadline = time.time() + 30 * 60  # 最多等 30 分钟
                                 while not SSHClient.is_ip_alive(device_ip, timeout=3):
+                                    if time.time() > wait_deadline:
+                                        if on_log:
+                                            on_log(test_id, "ERROR", "aging",
+                                                   f"设备 {device_ip} 离线超过 30 分钟，本轮等待结束，稍后重试")
+                                        return False
                                     time.sleep(10)
                                 if on_log:
                                     on_log(test_id, "INFO", "aging", f"设备 {device_ip} 恢复在线，等待 SSH 就绪...")
@@ -1562,22 +1568,89 @@ class ConfigService:
         _os.makedirs(self.profiles_dir, exist_ok=True)
         index_path = self.profiles_dir / "index.json"
         if not index_path.exists():
-            with open(index_path, "w") as f:
-                __import__("json").dump([], f)
+            # 目录里已有 profile 时留给 _load_profiles_index 重建，避免把列表写成空
+            has_profiles = any(d.is_dir() for d in self.profiles_dir.iterdir())
+            if not has_profiles:
+                with open(index_path, "w") as f:
+                    __import__("json").dump([], f)
 
     def _load_profiles_index(self) -> list:
-        """加载 profile 索引"""
+        """加载 profile 索引；文件损坏时从各 profile 目录重建，避免全部接口 500"""
         self._ensure_profiles_dir()
         import json as _json
-        with open(self.profiles_dir / "index.json", "r") as f:
-            return _json.load(f)
+        index_path = self.profiles_dir / "index.json"
+        try:
+            with open(index_path, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            return data if isinstance(data, list) else []
+        except Exception as e:
+            logger.error(f"读取 profiles/index.json 失败，尝试从目录重建: {e}")
+            rebuilt = []
+            try:
+                for d in sorted(self.profiles_dir.iterdir()):
+                    if not d.is_dir():
+                        continue
+                    has_profile_json = (d / "profile.json").exists()
+                    has_oem = (d / "OEMconfig.ini").exists()
+                    if not (has_profile_json or has_oem):
+                        continue
+                    info = self._read_profile_json(d.name)
+                    product_model = info.get("product_model", "")
+                    if not product_model and has_oem:
+                        import re as _re
+                        content = (d / "OEMconfig.ini").read_text(encoding="utf-8", errors="ignore")
+                        m = _re.search(r"PRODUCT\s*=\s*(\S+)", content)
+                        if m:
+                            product_model = m.group(1)
+                    rebuilt.append({
+                        "name": d.name,
+                        "product_model": product_model,
+                        "created_at": info.get("created_at", ""),
+                        "updated_at": info.get("updated_at", ""),
+                        "test_options": info.get("test_options", {}),
+                    })
+            except Exception as re_err:
+                logger.error(f"重建 profiles 索引失败: {re_err}")
+            return rebuilt
 
     def _save_profiles_index(self, profiles: list):
-        """保存 profile 索引"""
+        """保存 profile 索引（临时文件 + 原子替换）"""
         self._ensure_profiles_dir()
         import json as _json
-        with open(self.profiles_dir / "index.json", "w") as f:
+        import os as _os
+        index_path = self.profiles_dir / "index.json"
+        tmp = index_path.with_name(index_path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             _json.dump(profiles, f, indent=2, ensure_ascii=False)
+        _os.replace(tmp, index_path)
+
+    def _profile_json_path(self, name: str):
+        return self.profiles_dir / name / "profile.json"
+
+    def _read_profile_json(self, name: str) -> dict:
+        """安全读取 profile.json：文件缺失/损坏时返回空 dict，避免接口 500"""
+        path = self._profile_json_path(name)
+        if not path.exists():
+            return {}
+        try:
+            import json as _json
+            with open(path, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning(f"读取 profile.json 失败: {name}: {e}")
+            return {}
+
+    def _write_profile_json(self, name: str, data: dict):
+        """原子写入 profile.json，防止中断留下半截文件"""
+        import json as _json
+        import os as _os
+        path = self._profile_json_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            _json.dump(data, f, indent=2, ensure_ascii=False)
+        _os.replace(tmp, path)
 
     def list_profiles(self) -> list:
         """列出所有 profile"""
@@ -1641,17 +1714,24 @@ class ConfigService:
                     with open(oem_path, "r", encoding="utf-8") as f:
                         oem_content = f.read()
                 result = {**p, "oem_content": oem_content}
-                # 读取 profile.json 获取 test_type 和 test_options
-                profile_json = self.profiles_dir / name / "profile.json"
-                if profile_json.exists():
-                    import json as _json
-                    with open(profile_json, "r", encoding="utf-8") as _pf:
-                        pdata = _json.load(_pf)
+                # profile.json 提供 test_type 等元数据；读取失败不影响接口
+                pdata = self._read_profile_json(name)
+                if pdata:
                     result["test_type"] = pdata.get("test_type", "")
-                    result["product_model"] = pdata.get("product_model", "")
+                    result["product_model"] = pdata.get("product_model", p.get("product_model", ""))
                     result["module_type"] = pdata.get("module_type", "")
                     result["product_type"] = pdata.get("product_type", "")
-                    result["test_options"] = pdata.get("test_options", {})
+
+                # test_options 可能被历史版本写进 index.json 或 profile.json 任一处，
+                # 按 updated_at 取较新的那份，避免旧数据覆盖用户刚保存的配置
+                idx_opts = p.get("test_options") or {}
+                pj_opts = pdata.get("test_options") or {}
+                idx_time = p.get("updated_at", "")
+                pj_time = pdata.get("updated_at", "")
+                if idx_opts and (not pj_opts or idx_time > pj_time):
+                    result["test_options"] = idx_opts
+                else:
+                    result["test_options"] = pj_opts or idx_opts
                 return result
         raise ValueError(f"Profile '{name}' 不存在")
 
@@ -1713,9 +1793,24 @@ class ConfigService:
         profiles = self._load_profiles_index()
         for p in profiles:
             if p["name"] == name:
+                now = datetime.now().isoformat()
                 p["test_options"] = test_options
-                p["updated_at"] = datetime.now().isoformat()
+                p["updated_at"] = now
                 self._save_profiles_index(profiles)
+
+                # 同步写 profile.json：get_profile 以它为元数据来源，
+                # 只写 index.json 会导致刷新后配置回退（v2.0.6 修复）
+                pj_path = self._profile_json_path(name)
+                pdata = self._read_profile_json(name)
+                if pj_path.exists() and not pdata:
+                    # 文件存在但解析失败：跳过同步，避免覆盖掉 test_type 等元数据
+                    logger.warning(f"profile.json 读取失败，跳过同步（index.json 已更新）: {name}")
+                else:
+                    pdata.setdefault("name", name)
+                    pdata["test_options"] = test_options
+                    pdata["updated_at"] = now
+                    self._write_profile_json(name, pdata)
+
                 logger.info(f"更新 Profile 测试选项: {name}, options={len(test_options)}")
                 return p
         raise ValueError(f"Profile '{name}' 不存在")

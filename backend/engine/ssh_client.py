@@ -84,9 +84,14 @@ class SSHClient:
 
         try:
             stdin, stdout, stderr = self._client.exec_command(cmd, timeout=timeout)
-            # 显式设置 channel timeout 以确保 recv_exit_status 超时生效
-            stdout.channel.settimeout(timeout)
-            exit_code = stdout.channel.recv_exit_status()
+            channel = stdout.channel
+            channel.settimeout(timeout)
+            # recv_exit_status 本身没有超时：远端命令不退出会永久占住线程
+            if not channel.status_event.wait(timeout):
+                channel.close()
+                logger.error(f"SSH 命令执行超时({timeout}s) [{self.ip}]: {cmd[:120]}")
+                return "", f"命令执行超时({timeout}s)", -1
+            exit_code = channel.recv_exit_status()
             stdout_str = stdout.read().decode(errors="ignore")
             stderr_str = stderr.read().decode(errors="ignore")
             return stdout_str, stderr_str, exit_code

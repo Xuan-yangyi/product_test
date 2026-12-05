@@ -88,7 +88,7 @@ async def delete_cluster_test(
 ):
     """删除集群测试"""
     try:
-        cm.delete_cluster(cluster_id)
+        await cm.delete_cluster(cluster_id)
         return {"cluster_id": cluster_id, "status": "deleted"}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))

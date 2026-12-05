@@ -3,14 +3,33 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.0.5-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.0.6-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.5 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.6 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.0.6 更新（健壮性专项）
+
+修复:
+- **配置页测试选项刷新后回退**：保存此前只写 `index.json`，读取却优先 `profile.json`；现双写两处并按 `updated_at` 取较新值，`profile.json` 改为原子写入
+- **删除运行中的集群无效**：`delete_cluster` 调用 `stop_test` 未 `await`，协程从未执行，子测试继续跑
+- **串口并发未互斥**：锁在 `open()` 后立即释放；现持有到 `release_serial`，同一串口不会被两个任务同时占用；启动失败/取消时也会释放
+- **SSH 命令卡死不释放线程**：`recv_exit_status` 本身无超时；现等待 `status_event` 超时后关闭 channel
+- **前端未构建完整时后端起不来**：`assets/` 不存在不再 mount `StaticFiles`，服务可正常启动
+- **OEM 烧录空选择 500**：增加 SN/MAC 非空且各 1 个的校验，避免 `IN ()` / `IndexError`
+- **老化 SSH 重连永久等待**：设备离线等待增加 30 分钟上限，避免线程池被占满
+- **结果查询重复建库连接**：`ResultService` 改为单例，避免每请求 `create_all`
+- **上传文件名路径穿越**：OEM 配置上传取 `basename`，避免 `../` 覆盖配置
+- **profiles/index.json 损坏导致全接口 500**：原子写；损坏时从各 profile 目录自动重建
+
+健壮性:
+- `start_test` 的 SSH 连接与设备信息采集移入线程池，避免阻塞 uvicorn 事件循环（多设备启动不再“假死”）
+
+---
 
 ## v2.0.5 更新
 

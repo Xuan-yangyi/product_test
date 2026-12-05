@@ -46,33 +46,38 @@ class ResourcePool:
             logger.error(f"获取串口 {port} 锁超时")
             return None
 
-        try:
-            if not acquired:
-                logger.error(f"获取串口 {port} 锁失败")
-                return None
+        if not acquired:
+            logger.error(f"获取串口 {port} 锁失败")
+            return None
 
+        # 锁必须持有到 release_serial，否则多个任务会同时打开同一个串口
+        try:
             client = SerialClient(port, baudrate)
             if not client.open():
+                self._locks[port].release()
                 return None
-
             self._clients[port] = client
             self._in_use[port] = True
             logger.info(f"串口 {port} 已分配")
             return client
-        finally:
-            self._locks[port].release()
+        except Exception as e:
+            if self._locks[port].locked():
+                self._locks[port].release()
+            logger.error(f"分配串口 {port} 失败: {e}")
+            return None
 
     def release_serial(self, port: str):
-        """释放串口资源"""
-        if port in self._clients:
-            self._clients[port].close()
-            del self._clients[port]
-        self._in_use[port] = False
-        if port in self._locks:
+        """释放串口资源：close() 失败也必须释放锁，否则串口永久不可用"""
+        client = self._clients.pop(port, None)
+        if client:
             try:
-                self._locks[port].release()
-            except RuntimeError:
-                pass  # 锁可能已被释放
+                client.close()
+            except Exception as e:
+                logger.warning(f"关闭串口 {port} 失败（继续释放锁）: {e}")
+        self._in_use[port] = False
+        lock = self._locks.get(port)
+        if lock and lock.locked():
+            lock.release()
         logger.info(f"串口 {port} 已释放")
 
     def get_available_ports(self) -> list:

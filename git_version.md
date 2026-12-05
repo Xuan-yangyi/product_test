@@ -1,0 +1,98 @@
+# 版本记录（git tag）
+
+> 仓库：`product_test`（Athena2 / SE13 算能产测工具）
+> 规则：每个 tag 对应一次可部署的完整版本；本文件按时间倒序记录每个 tag 的改动内容。
+
+| Tag | 主题 | 说明 |
+|-----|------|------|
+| v2.0.6 | 健壮性专项 | 配置持久化修复 + 后端崩溃/卡死风险修复 |
+| v2.0.5 | AI 配置 + DHCP | AI 配置并入配置管理页；接口测试 DHCP 开关；SE13 配置命名/OEMconfig 模板 |
+| v2.0.4 | 音频 + OEM + 凤凰端子 | 音频回环、OEM 号池烧录、凤凰端子合并、主题对比度 |
+| v2.0.3 | AI 汇总 + 人工确认 | 批量 AI 分析、逐项人工确认、接口标志门禁 |
+| v2.0.2 | SE13 产品线 | SE13 支持、动态路径、设备识别、AI 分析 Tab |
+| v2.0.1 | SE9 稳定版 | 测试脚本入 git、profile 模板、test_type 动态切换 |
+
+---
+
+## v2.0.6 — 健壮性专项
+
+### 修复（Bug）
+
+| 问题 | 根因 | 修复 |
+|------|------|------|
+| 配置管理页修改的测试选项刷新后恢复原值 | 保存只写 `cfg/profiles/index.json`，读取却优先 `cfg/profiles/<name>/profile.json` | 保存时双写，读取按 `updated_at` 取较新一份；`profile.json` 原子写入 |
+| 删除运行中的测试集群，子测试仍在跑 | `delete_cluster` 是同步方法，调用 async `stop_test` 未 `await` | 改为 `async def` 并 `await`，API 路由同步修改 |
+| 同一串口可能被两个任务同时使用 | `acquire_serial` 在 `open()` 后 `finally` 里立即释放锁 | 锁持有到 `release_serial`；打开失败/异常、`start_test` 失败/取消时均释放；`close()` 异常不阻断解锁 |
+| 远端命令不退出会永久占用测试线程 | `recv_exit_status()` 自身没有超时 | 等待 `channel.status_event`，超时关闭 channel 并返回 -1 |
+| 前端构建不完整时后端启动失败 | 只要 `dist` 存在就 mount `StaticFiles(dist/assets)` | 仅在 `assets/` 目录存在时 mount，SPA 回退保留 |
+| OEM 烧录空选择触发 500 | 未校验 `sn_ids/mac_ids`，生成 `IN ()` 后 `sn_rows[0]` 越界 | 校验非空且各 1 个 |
+| 设备离线时老化线程永久等待 | `while not is_ip_alive(): sleep(10)` 无上限 | 增加 30 分钟等待上限，超时返回失败 |
+| 结果接口每请求重复建 DB engine | `get_result_service()` 每次 `new ResultService()` | 模块级单例复用 |
+| 上传 OEM 配置可覆盖任意配置 | 直接用 `file.filename` 拼路径 | 取 `os.path.basename` 并校验非空 |
+| `index.json` 损坏后所有 profile 接口 500 | `json.load` 无保护、写入非原子 | 临时文件 + `os.replace`；损坏时从 profile 目录重建 |
+
+### 健壮性改进
+
+- `start_test` 中 SSH 连接、设备信息采集（多条串行 SSH 命令）移入线程池，避免阻塞 uvicorn 事件循环（多设备启动不再出现页面“假死”）。
+
+### 验证
+
+- `PUT /config/profiles/{name}/test-options` → 再次 `GET` 返回新值；`profile.json` 落盘一致；还原后仍一致（RESULT: PASS）。
+- 串口锁并发测试：第二任务等待、释放后可获取、`close()` 抛异常仍解锁（RESULT: PASS）。
+- 重启后端后配置保持；`DELETE /tests/cluster/{不存在}` 返回 404；健康检查正常。
+
+### 已知未处理（后续版本）
+
+- 老化监控 `monitor_aging` / 上传等长步骤只检查步骤间停止标志，步骤内部无法立即中断。
+- 大日志文件（数百 MB）仍为整文件读取，后续改为尾部读取 + 线程池。
+- captures 接口的 `sn` 参数未做路径白名单校验。
+
+---
+
+## v2.0.5 — AI 配置窗口 + 接口测试 DHCP 开关
+
+- **AI 配置**并入「配置管理」页右侧 Tab：端点 / 模型 / API Key / 引擎偏好（auto|claude|api）/ max_tokens / temperature；保存热加载、无需重启；一键测试连接；Key 不回显（仅尾号）。
+- **接口测试 DHCP 开关**：默认关闭 → 静态 LAN 口 `192.168.150.1~.254`；开启 → 动态网段 `10.80.40.1~.254`；切换自动填充起止 IP 并记忆；老化测试不变。
+- **SE13 配置命名**：`SE13 S64-A0-A3-10`；配置页按 profile 的 `test_type` 加载测试项。
+- **SE13 OEMconfig 模板**：内置固定字段模板（PRODUCT_TYPE/MODULE_TYPE/VENDER/DTS_TYPE/HW_VERSION/PRODUCT/CHIP）；SE13 隐藏旧「写入OEM」开关，后端跳过旧流程，SN/MAC 统一走 OEM 烧录弹窗。
+- 手册更新至 v2.4.2，补充「标志位写入时机」（INTERFACE_FLAG 0x80 / AGING_FLAG 0x81）。
+
+---
+
+## v2.0.4 — 音频 + OEM 烧录 + 凤凰端子 + 对比度
+
+- **音频回环**：`check_audio_all.sh` 验证 case_a/case_b，8ch/16k/32bit/12s 参考音频，自动提权，输出 `QA_PASS_AUDIO`/`QA_FAIL_AUDIO`。
+- **OEM 烧录**：SN/MAC 号池（CSV 导入、`unused→reserved→used`、防抢号）、左 SN 右 MAC 选号弹窗、DTS 下拉/自定义/仅切换 DTS、SN↔MAC 绑定总表导出；按产品线隔离 `oem_cfg_data/A2|SE13|SM13`；修复 MAC 大小写与 SE13 SN/DEVICE_SN 键名误判；10.80.40.51 端到端 11 字段 PASS。
+- **凤凰端子**：`test_phoenix.sh` 合并 CAN/RS232/RS485 双向校验，UI 三项任一勾选只执行一次。
+- **主题**：全局 Element 暗色变量 + `light-surface` 浅色面隔离，提升次要文字对比度。
+
+---
+
+## v2.0.3 — AI 汇总分析 + 人工确认 + 接口标志门禁
+
+- 测试结果页 AI 汇总分析：范围支持勾选设备 / 批次 / 当前筛选；按产品线分节；页内弹窗展示，支持打印/导出；报告落盘 30 分钟。
+- 人工检查（LED/HDMI/电源键/复位键/RTC）逐项弹窗确认。
+- 阶段排序：上传 → 烧录 → 自动测试 → 人工确认 → 接口标志 → 清理。
+- 接口标志仅在所有已选项通过后执行，任一失败跳过并记录原因。
+- 详情页 AI 分析 Tab；Claude 优先、API 兜底；`setup_ai.sh` 一键配置。
+- 修复：路由冲突 `/results/clusters` → `/result-batches`；报告内存存储丢失改为磁盘。
+
+---
+
+## v2.0.2 — SE13 产品线支持
+
+- SE13 设备识别（`bm_version` 优先，修复误报 SE9/bm1688）、SSH banner 静默、启动显示实际 IP、IP 扫描超时 30s→120s。
+- 动态测试文件路径 / 数据目录；上传自动注入、清理强制末尾。
+- 19 个 SE13 脚本自动提权；移除 4 个脚本 main 之前误触发的 PASS/FAIL 哨兵。
+- 老化：按产品线区分参数、单实例、完成检测（AGING_PASS_ALL）、温度曲线解析、按 bm_version 选包。
+- 测试结果详情页新增 AI 分析 Tab（系统日志 / 老化日志 / AI 分析）。
+
+---
+
+## v2.0.1 — SE9 接口测试稳定版
+
+- 测试脚本和 OEM 配置纳入 git（约 52MB），排除 data.bin 与老化 tgz。
+- 新增 profile：`SE9通用接口测试`（24 cases）、`BM1688 EVB 通用接口测试`（22 cases），保留 `SE9-16-BP1-18`。
+- 前端由 profile 驱动 `test_type`，选择模板后自动切换测试类型并勾选用例。
+- `config_service.get_profile` 返回 `test_type` / `test_options`。
+- README 增加 release badge、老化包下载说明。

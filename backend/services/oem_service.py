@@ -365,6 +365,10 @@ class OemService:
 
         sn_ids = [int(i) for i in (req.get("sn_ids") or [])]
         mac_ids = [int(i) for i in (req.get("mac_ids") or [])]
+        if not sn_ids or not mac_ids:
+            raise ValueError("SN/MAC 不能为空，请先在号池中选择")
+        if len(sn_ids) != 1 or len(mac_ids) != 1:
+            raise ValueError("每次烧录仅支持 1 个 SN 和 1 个 MAC")
         test_id = req.get("test_id") or ""
         operator = req.get("operator") or ""
         token = req.get("reserve_token") or ""
