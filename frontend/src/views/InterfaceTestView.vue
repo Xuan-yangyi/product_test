@@ -117,11 +117,6 @@
         <el-form-item label="写入OEM" v-if="!isSE13Line">
           <el-switch v-model="clusterParams.writeOem" />
         </el-form-item>
-        <el-form-item label="OEM 烧录" v-if="isSE13Line">
-          <el-button size="small" type="warning" @click="openOem" :disabled="selectedDevices.length !== 1">
-            OEM 烧录（选 SN/MAC）
-          </el-button>
-        </el-form-item>
         <el-form-item>
           <el-button type="primary" size="large" @click="startCluster" :loading="starting">
             开始接口测试
@@ -244,7 +239,7 @@
     </el-dialog>
 
     <InteractDialog :request="currentInteraction" @response="onInteractionResponse" />
-    <OemBurnDialog v-model="oemVisible" :device-ip="oemDeviceIp" />
+    <OemBurnDialog v-model="oemVisible" :device-ip="oemDeviceIp" @done="onOemDone" />
   </div>
 </template>
 
@@ -306,7 +301,7 @@ const enabledCount = computed(() => testCases.value.filter((c: any) => c.enabled
 
 // 测试用例分组定义
 const caseGroupDefs: { label: string; names: string[] }[] = [
-  { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'burn_sn', 'burn_mac', 'set_interface_flag'] },
+  { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
   { label: '外设自动检查', names: ['audio_check', 'usb_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
   { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
@@ -334,6 +329,8 @@ let interactionTimer: any = null
 const currentInteraction = ref<any>(null)
 const oemVisible = ref(false)
 const oemDeviceIp = ref('')
+const pendingStartAfterOem = ref(false)
+let oemDoneHandled = false
 const isSE13Line = computed(() => currentLine.value === 'X2')
 
 function openOem() {
@@ -343,6 +340,26 @@ function openOem() {
   }
   oemDeviceIp.value = selectedDevices.value[0].ip
   oemVisible.value = true
+}
+
+// 用户取消/关闭烧录弹窗时，不启动测试并给出提示
+watch(oemVisible, (visible) => {
+  if (visible) return
+  const wasPending = pendingStartAfterOem.value
+  pendingStartAfterOem.value = false
+  if (wasPending && !oemDoneHandled) {
+    ElMessage.info('已取消 OEM 烧录，测试未启动')
+  }
+  oemDoneHandled = false
+})
+
+// 烧录成功：若本次是从「开始测试」进来的，烧录完成后自动启动
+async function onOemDone() {
+  const shouldStart = pendingStartAfterOem.value
+  oemDoneHandled = true
+  pendingStartAfterOem.value = false
+  oemVisible.value = false
+  if (shouldStart) await doStartCluster()
 }
 
 function deviceIpOf(testId: string): string {
@@ -482,10 +499,12 @@ async function fetchTestCases() {
   try {
     const res: any = await http.get(`/test-types/${currentTestType.value}/cases`)
     const cases = res.cases || []
-    testCases.value = cases.map((c: any) => ({
-      ...c,
-      label: caseLabelMap[c.name] || c.label || c.name,
-    }))
+    testCases.value = cases
+      .filter((c: any) => c.name !== 'burn_sn' && c.name !== 'burn_mac')
+      .map((c: any) => ({
+        ...c,
+        label: caseLabelMap[c.name] || c.label || c.name,
+      }))
   } catch (e) {}
   // 同时加载 profile 列表
   loadProfiles()
@@ -638,6 +657,23 @@ async function startCluster() {
     ElMessage.warning('请先选择设备')
     return
   }
+
+  // SE13：勾选「烧录OEM」时，先选号烧录，成功后再启动测试
+  const burnOemCase = testCases.value.find((c: any) => c.name === 'burn_oem')
+  if (isSE13Line.value && burnOemCase?.enabled) {
+    if (selectedDevices.value.length !== 1) {
+      ElMessage.warning('OEM 烧录一次仅支持 1 台设备；批量测试请取消勾选「烧录OEM」')
+      return
+    }
+    pendingStartAfterOem.value = true
+    openOem()
+    return
+  }
+
+  await doStartCluster()
+}
+
+async function doStartCluster() {
   starting.value = true
   try {
     const devices = selectedDevices.value.map((d: any) => ({

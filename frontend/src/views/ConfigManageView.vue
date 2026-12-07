@@ -204,7 +204,7 @@ const testEnabledCount = computed(() => Object.values(testOpts).filter(Boolean).
 
 // 测试用例分组定义
 const caseGroupDefs: { label: string; names: string[] }[] = [
-  { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'burn_sn', 'burn_mac', 'set_interface_flag'] },
+  { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
   { label: '外设自动检查', names: ['audio_check', 'usb_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
   { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
@@ -237,10 +237,12 @@ async function loadTestCaseDefs(testType = 'se9_interface_test') {
   try {
     const res: any = await http.get(`/test-types/${testType}/cases`)
     const cases = res.cases || []
-    testCaseDefs.value = cases.map((c: any) => ({
-      name: c.name,
-      label: caseLabelMap[c.name] || c.label || c.name,
-    }))
+    testCaseDefs.value = cases
+      .filter((c: any) => c.name !== 'burn_sn' && c.name !== 'burn_mac')
+      .map((c: any) => ({
+        name: c.name,
+        label: caseLabelMap[c.name] || c.label || c.name,
+      }))
   } catch (e) {}
 }
 

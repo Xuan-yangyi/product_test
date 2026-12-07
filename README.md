@@ -3,14 +3,23 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.0.6-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.0.7-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.6 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.7 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.0.7 更新
+
+- **OEM 烧录绑定「烧录OEM」**：「烧录OEM」默认勾选，点击「开始接口测试」时自动弹出 SN/MAC 选号窗口；烧录成功后自动启动测试，取消则测试不启动
+- **单台限制**：OEM 烧录一次仅支持 1 台设备；批量测试请取消勾选「烧录OEM」
+- **移除独立入口**：删除测试参数区单独的「OEM 烧录（选 SN/MAC）」按钮，避免两个入口
+- **移除无效开关**：删除「烧录SN」「烧录MAC」复选框（后端本就跳过，由 `burn_oem.sh` 统一写入）
+
+---
 
 ## v2.0.6 更新（健壮性专项）
 
