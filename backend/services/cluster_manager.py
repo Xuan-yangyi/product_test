@@ -6,6 +6,7 @@
 import asyncio
 import json
 import logging
+import shutil
 import uuid
 import os
 from datetime import datetime
@@ -17,6 +18,27 @@ logger = logging.getLogger(__name__)
 
 # 持久化文件路径
 RUNTIME_DIR = Config.CFG_DIR / "runtime"
+
+# 日志尾部读取上限（与 ai_service 保持一致）
+LOG_TAIL_BYTES = 64 * 1024
+
+
+def _read_tail_lines(path, max_bytes: int = LOG_TAIL_BYTES) -> list:
+    """只读取文件尾部 max_bytes 并按行返回，避免大日志整个读入内存"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read()
+        text = data.decode("utf-8", errors="ignore")
+        lines = text.splitlines()
+        # 从中间截断时首行可能不完整，丢弃
+        if size > max_bytes and lines:
+            lines = lines[1:]
+        return lines
+    except Exception:
+        return []
 
 
 class ClusterManager:
@@ -182,26 +204,27 @@ class ClusterManager:
             # 解析 loop 进度
             loop_progress = 0
             loop_completed = 0
-            total_loop = sub.get("params", {}).get("loop", 0)
+            try:
+                total_loop = int(sub.get("params", {}).get("loop") or 0)
+            except (TypeError, ValueError):
+                total_loop = 0
             if total_loop > 0 and task.get("steps"):
                 # 从 monitor_aging 步骤的日志中解析 loop 进度
                 for step in task.get("steps", []):
                     if step.get("step_name") == "monitor_aging":
                         continue
 
-            # 解析当前温度
+            # 解析当前温度（大日志只读尾部 64KB，避免整文件读入内存）
             current_temp = None
             if task.get("steps"):
                 log_file = Config.LOG_DIR / f"aging_{sub['test_id']}.log"
                 if log_file.exists():
                     try:
-                        with open(log_file) as f:
-                            lines = f.readlines()
-                            for line in reversed(lines):
-                                match = __import__("re").search(r"chip temp: (\d+)", line)
-                                if match:
-                                    current_temp = round(int(match.group(1)) / 1000.0, 1)
-                                    break
+                        for line in reversed(_read_tail_lines(log_file)):
+                            match = __import__("re").search(r"chip temp: (\d+)", line)
+                            if match:
+                                current_temp = round(int(match.group(1)) / 1000.0, 1)
+                                break
                     except Exception:
                         pass
 
@@ -340,8 +363,21 @@ class ClusterManager:
                     })
             file_path = RUNTIME_DIR / "clusters.json"
             if persistable:
-                with open(file_path, "w") as f:
+                # 原子写入：先写临时文件，保留 .bak，再 os.replace 替换
+                tmp_path = Path(str(file_path) + ".tmp")
+                with open(tmp_path, "w") as f:
                     json.dump(persistable, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                if file_path.exists():
+                    try:
+                        shutil.copy2(str(file_path), str(file_path) + ".bak")
+                    except Exception as e:
+                        logger.warning(f"备份 clusters.json 失败: {e}")
+                os.replace(str(tmp_path), str(file_path))
                 logger.debug(f"集群状态已持久化: {len(persistable)} 个集群")
             else:
                 # 无活跃集群时删除文件

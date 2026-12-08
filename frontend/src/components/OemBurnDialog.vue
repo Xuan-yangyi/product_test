@@ -49,7 +49,10 @@
         <el-alert v-if="hasExistingSn" type="warning" :closable="false" show-icon
                   title="该设备已烧录过 SN" style="margin-bottom: 8px">
           <div>SN：{{ existingOem.sn0 || '-' }} / {{ existingOem.sn1 || '-' }}</div>
-          <div>可直接「跳过烧录，直接测试」；如确需重烧，请勾选下方「允许重新烧录」。</div>
+          <div v-if="canSkipBurn" style="margin-top: 4px; color: #67c23a;">
+            该 SN 已在当前号池绑定（{{ existingBound.burned_at || '' }}），复测可直接「跳过烧录，仅做接口测试」。
+          </div>
+          <div v-else>号池中未找到该 SN 的绑定记录；如需复测请先确认号池，或勾选下方「允许重新烧录」。</div>
         </el-alert>
         <el-checkbox v-if="hasExistingSn" v-model="allowReburn" style="margin: 0 0 8px 4px">
           允许重新烧录（该设备已有 SN）
@@ -61,6 +64,12 @@
         <div class="pool-col">
           <div class="pool-head">
             <span class="pool-title">SN 池</span>
+            <el-select v-model="snStatus" size="small" style="width: 100px" @change="loadPool('sn')">
+              <el-option label="未使用" value="unused" />
+              <el-option label="已预留" value="reserved" />
+              <el-option label="已使用" value="used" />
+              <el-option label="全部" value="" />
+            </el-select>
             <el-input v-model="snQuery" size="small" placeholder="搜索 SN" clearable style="width: 150px"
                       @keyup.enter="loadPool('sn')" @clear="loadPool('sn')" />
             <el-button size="small" @click="loadPool('sn')">刷新</el-button>
@@ -83,6 +92,12 @@
         <div class="pool-col">
           <div class="pool-head">
             <span class="pool-title">MAC 池</span>
+            <el-select v-model="macStatus" size="small" style="width: 100px" @change="loadPool('mac')">
+              <el-option label="未使用" value="unused" />
+              <el-option label="已预留" value="reserved" />
+              <el-option label="已使用" value="used" />
+              <el-option label="全部" value="" />
+            </el-select>
             <el-input v-model="macQuery" size="small" placeholder="搜索 MAC" clearable style="width: 150px"
                       @keyup.enter="loadPool('mac')" @clear="loadPool('mac')" />
             <el-button size="small" @click="loadPool('mac')">刷新</el-button>
@@ -110,9 +125,8 @@
 
       <div class="actions">
         <el-button @click="clearSelection">清空选择</el-button>
-        <el-button v-if="hasExistingSn" type="success" plain
-                   :disabled="burning" @click="skipBurn">
-          跳过烧录，直接测试
+        <el-button v-if="canSkipBurn" type="success" plain @click="skipBurn">
+          跳过烧录，仅做接口测试
         </el-button>
         <el-button type="primary" :loading="burning"
                    :disabled="!canBurn" @click="burn">
@@ -170,6 +184,9 @@ const snCounts = ref<any>({})
 const macCounts = ref<any>({})
 const snQuery = ref('')
 const macQuery = ref('')
+// 默认只看未使用：号池按 id 倒序，已用记录会排在最前，容易被误认为“选不了”
+const snStatus = ref('unused')
+const macStatus = ref('unused')
 const selectedSn = ref<any>(null)
 const selectedMac = ref<any>(null)
 
@@ -179,6 +196,38 @@ const result = ref<any>(null)
 const existingOem = ref<any>(null)
 const allowReburn = ref(false)
 const hasExistingSn = computed(() => !!(existingOem.value?.sn0 || existingOem.value?.sn1))
+// 板上已有 SN 且能在当前号池绑定记录里查到 → 允许复测时跳过烧录
+const existingBound = ref<any>(null)
+const canSkipBurn = computed(() => !!existingBound.value)
+
+async function checkExistingBinding() {
+  existingBound.value = null
+  const sn0 = (existingOem.value?.sn0 || '').trim()
+  if (!sn0) return
+  try {
+    const res: any = await http.get('/oem/bindings',
+      { params: { q: sn0, line: line.value, page_size: 5 }, silent: true } as any)
+    const hit = (res.items || []).find((b: any) =>
+      (b.sn0 || '').trim() === sn0 && (b.result || '') !== 'fail')
+    if (hit) existingBound.value = hit
+  } catch (e) {
+    existingBound.value = null
+  }
+}
+
+// 跳过烧录：直接把板上已有 SN/MAC 作为本台结果返回给上层，继续接口测试
+function skipBurn() {
+  if (!existingBound.value) return
+  const b = existingBound.value
+  emit('done', {
+    skipped: true,
+    success: true,
+    device_ip: props.deviceIp,
+    sn0: b.sn0, sn1: b.sn1, mac0: b.mac0, mac1: b.mac1,
+    message: '已跳过烧录（该 SN 已在号池绑定）',
+  })
+  emit('update:modelValue', false)
+}
 
 const canBurn = computed(() =>
   !!props.deviceIp && !!selectedSn.value && !!selectedMac.value &&
@@ -193,6 +242,7 @@ async function onOpen() {
   result.value = null
   existingOem.value = null
   allowReburn.value = false
+  existingBound.value = null
   clearSelection()
   try {
     rules.value = await http.get('/oem/rules')
@@ -211,6 +261,7 @@ async function onOpen() {
       existingOem.value = null
     }
   }
+  await checkExistingBinding()
   loadPool('sn')
   loadPool('mac')
 }
@@ -224,7 +275,8 @@ function onProductTypeChange(code: string, clear = true) {
 async function loadPool(kind: 'sn' | 'mac') {
   try {
     const q = kind === 'sn' ? snQuery.value : macQuery.value
-    const res: any = await http.get(`/oem/pool/${kind}`, { params: { q, page_size: 100, line: line.value } })
+    const status = kind === 'sn' ? snStatus.value : macStatus.value
+    const res: any = await http.get(`/oem/pool/${kind}`, { params: { q, status, page_size: 200, line: line.value } })
     if (kind === 'sn') { snItems.value = res.items || []; snCounts.value = res.counts || {} }
     else { macItems.value = res.items || []; macCounts.value = res.counts || {} }
   } catch (e) {}
@@ -243,18 +295,6 @@ function selectRow(kind: 'sn' | 'mac', row: any) {
 function clearSelection() {
   selectedSn.value = null
   selectedMac.value = null
-}
-
-function skipBurn() {
-  if (!existingOem.value) return
-  emit('done', {
-    skipped: true,
-    sn0: existingOem.value.sn0 || '',
-    sn1: existingOem.value.sn1 || '',
-    mac0: existingOem.value.mac0 || '',
-    mac1: existingOem.value.mac1 || '',
-  })
-  emit('update:modelValue', false)
 }
 
 async function switchDts() {

@@ -108,7 +108,10 @@ class SummaryAnalyzer:
         if where_sql is None:
             return empty
 
-        limit = min(int(params.get("limit") or MAX_LIMIT), MAX_LIMIT)
+        try:
+            limit = max(1, min(int(params.get("limit") or MAX_LIMIT), 10000))
+        except (TypeError, ValueError):
+            limit = MAX_LIMIT
 
         con = sqlite3.connect(str(db), timeout=10)
         con.row_factory = sqlite3.Row

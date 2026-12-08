@@ -17,6 +17,11 @@ class SerialClient:
     - 适配现有 ops 模块的串口发送逻辑
     """
 
+    # 输出缓冲上限：超过后只保留首 4KB + 尾部 252KB，避免内存无限增长
+    MAX_OUTPUT_BYTES = 256 * 1024
+    HEAD_KEEP_BYTES = 4 * 1024
+    TRUNCATE_MARK = b"\n...[output truncated]...\n"
+
     def __init__(self, port: str, baudrate: int = 115200, timeout: float = 3.0):
         self.port = port
         self.baudrate = baudrate
@@ -44,12 +49,49 @@ class SerialClient:
             logger.error(f"打开串口 {self.port} 失败: {e}")
             return False
 
-    def close(self):
-        """关闭串口"""
-        if self._ser and self._ser.is_open:
-            self._ser.close()
-            logger.info(f"串口 {self.port} 已关闭")
+    def close(self) -> bool:
+        """关闭串口（异常时吞掉并把句柄置 None）"""
+        ser = self._ser
         self._ser = None
+        if ser is None:
+            return True
+        try:
+            if ser.is_open:
+                ser.close()
+                logger.info(f"串口 {self.port} 已关闭")
+            return True
+        except (serial.SerialException, OSError) as e:
+            logger.error(f"关闭串口 {self.port} 失败: {e}")
+            return False
+
+    def _append_output(self, buf: bytearray, chunk: bytes) -> None:
+        """追加输出，超过上限时保留首尾并插入截断标记"""
+        buf += chunk
+        if len(buf) > self.MAX_OUTPUT_BYTES:
+            head = bytes(buf[:self.HEAD_KEEP_BYTES])
+            tail = bytes(buf[-(self.MAX_OUTPUT_BYTES - self.HEAD_KEEP_BYTES):])
+            buf[:] = head + self.TRUNCATE_MARK + tail
+
+    def _reset_input(self):
+        """发送命令前清空输入缓冲，避免残留数据干扰"""
+        if self._ser is None:
+            return
+        try:
+            self._ser.reset_input_buffer()
+        except (AttributeError, serial.SerialException, OSError):
+            pass
+
+    def _write_line(self, text: str) -> bool:
+        """写一行命令，异常时置空句柄并返回 False"""
+        if self._ser is None:
+            return False
+        try:
+            self._ser.write(f"{text}\n".encode())
+            return True
+        except (serial.SerialException, OSError) as e:
+            logger.error(f"串口 {self.port} 写入失败: {e}")
+            self._ser = None
+            return False
 
     def send_cmd(self, cmd: str, timeout: float = 30.0, wait_str: str = "/ #") -> str:
         """发送命令并等待响应
@@ -60,26 +102,41 @@ class SerialClient:
             wait_str: 等待的结束标志字符串
 
         Returns:
-            命令输出结果
+            命令输出结果（串口异常时返回已获得的数据）
         """
         if not self.is_open:
             raise RuntimeError(f"串口 {self.port} 未打开")
 
-        self._ser.timeout = timeout
-        self._ser.write(f"{cmd}\n".encode())
+        self._reset_input()
+        try:
+            self._ser.timeout = timeout
+        except (serial.SerialException, OSError) as e:
+            logger.error(f"串口 {self.port} 设置超时失败: {e}")
+            self._ser = None
+            return ""
+        if not self._write_line(cmd):
+            return ""
         time.sleep(0.1)
 
-        output = ""
+        wait_bytes = wait_str.encode()
+        output = bytearray()
         start_time = time.time()
         while time.time() - start_time < timeout:
-            if self._ser.in_waiting:
-                chunk = self._ser.read(self._ser.in_waiting).decode(errors="ignore")
-                output += chunk
-                if wait_str in output:
-                    break
+            if self._ser is None:
+                break
+            try:
+                waiting = self._ser.in_waiting
+                if waiting:
+                    self._append_output(output, self._ser.read(waiting))
+                    if wait_bytes in output:
+                        break
+            except (serial.SerialException, OSError) as e:
+                logger.error(f"串口 {self.port} 读取失败: {e}")
+                self._ser = None
+                break
             time.sleep(0.05)
 
-        return output
+        return output.decode(errors="ignore")
 
     def send_cmd_interactive(self, cmd: str, prompts: dict, timeout: float = 30.0) -> str:
         """发送命令并根据提示自动交互
@@ -89,26 +146,41 @@ class SerialClient:
         if not self.is_open:
             raise RuntimeError(f"串口 {self.port} 未打开")
 
-        self._ser.timeout = timeout
-        self._ser.write(f"{cmd}\n".encode())
+        self._reset_input()
+        try:
+            self._ser.timeout = timeout
+        except (serial.SerialException, OSError) as e:
+            logger.error(f"串口 {self.port} 设置超时失败: {e}")
+            self._ser = None
+            return ""
+        if not self._write_line(cmd):
+            return ""
         time.sleep(0.1)
 
-        output = ""
+        output = bytearray()
         start_time = time.time()
         while time.time() - start_time < timeout:
-            if self._ser.in_waiting:
-                chunk = self._ser.read(self._ser.in_waiting).decode(errors="ignore")
-                output += chunk
-                for prompt, response in prompts.items():
-                    if prompt in output and response not in output:
-                        self._ser.write(f"{response}\n".encode())
-                        time.sleep(0.2)
+            if self._ser is None:
+                break
+            try:
+                waiting = self._ser.in_waiting
+                if waiting:
+                    self._append_output(output, self._ser.read(waiting))
+                    for prompt, response in prompts.items():
+                        if prompt.encode() in output and response.encode() not in output:
+                            if not self._write_line(response):
+                                break
+                            time.sleep(0.2)
+                            break
+                    if b"/ #" in output:
                         break
-                if "/ #" in output:
-                    break
+            except (serial.SerialException, OSError) as e:
+                logger.error(f"串口 {self.port} 读取失败: {e}")
+                self._ser = None
+                break
             time.sleep(0.05)
 
-        return output
+        return output.decode(errors="ignore")
 
     @staticmethod
     def scan_ports() -> list:

@@ -73,6 +73,11 @@ class TestManager:
         if not task:
             raise ValueError(f"测试任务不存在: {test_id}")
 
+        # 幂等守卫：已在运行的任务不允许重复启动
+        existing_task = self._tasks.get(test_id)
+        if existing_task is not None and not existing_task.done():
+            raise ValueError("测试已在运行")
+
         # 保存主事件循环引用（供线程中的日志回调使用）
         import asyncio
         self._loop = asyncio.get_running_loop()
@@ -109,17 +114,45 @@ class TestManager:
                 logger.info(f"SSH 连接成功: {task['device_ip']}")
                 context["ssh_client"] = ssh_client
                 # SSH 连接建立后立即启动 syslog 监控（独立于测试步骤）
-                self._start_syslog_monitor(test_id, ssh_client, task["device_ip"])
+                # 监控内部会建连接/起线程，放线程池避免阻塞事件循环
+                try:
+                    await _asyncio.to_thread(
+                        self._start_syslog_monitor, test_id, ssh_client, task["device_ip"]
+                    )
+                except BaseException:
+                    # 监控启动失败：关闭已建立的 SSH，避免连接泄漏
+                    try:
+                        ssh_client.close()
+                    except Exception:
+                        pass
+                    raise
             else:
                 logger.error(f"SSH 连接失败: {task['device_ip']}")
                 raise ValueError(f"无法连接到设备 {task['device_ip']}")
 
         # 设置串口连接（串口测试）
         if task["serial_port"]:
-            serial_client = await self.resource_pool.acquire_serial(task["serial_port"])
+            try:
+                serial_client = await self.resource_pool.acquire_serial(task["serial_port"])
+            except BaseException:
+                # 串口获取异常：关闭已建立的 SSH，避免连接泄漏
+                _ssh = context.get("ssh_client")
+                if _ssh:
+                    try:
+                        _ssh.close()
+                    except Exception:
+                        pass
+                raise
             if serial_client:
                 context["serial_client"] = serial_client
             else:
+                # 串口获取失败：关闭已建立的 SSH，避免连接泄漏
+                _ssh = context.get("ssh_client")
+                if _ssh:
+                    try:
+                        _ssh.close()
+                    except Exception:
+                        pass
                 raise ValueError(f"无法获取串口 {task['serial_port']}")
 
         # 采集设备信息（SN、主板SN、芯片类型）；串行 SSH 命令，移入线程池
@@ -143,6 +176,10 @@ class TestManager:
             self.result_service.save_test_result(self._tests[test_id])
             task = asyncio.create_task(self.executor.run(test_id, steps, context))
             self._tasks[test_id] = task
+            # 任务结束后统一清理并处理异常，避免 _tasks 泄漏/状态卡在 running
+            task.add_done_callback(
+                lambda t, tid=test_id: self._task_done_callback(tid, t)
+            )
         except BaseException:
             # 启动阶段失败/取消：释放已占用的串口与 SSH，避免串口锁永久占用
             current = self._tests.get(test_id) or {}
@@ -155,6 +192,45 @@ class TestManager:
                 except Exception:
                     pass
             raise
+
+    def _task_done_callback(self, test_id: str, exec_task: asyncio.Task):
+        """任务结束统一清理：移除 _tasks，异常时标记失败并广播"""
+        self._tasks.pop(test_id, None)
+        try:
+            exc = exec_task.exception()
+        except asyncio.CancelledError:
+            # 被取消也算终态，避免内存中一直停留在 running
+            task = self._tests.get(test_id)
+            if task and task.get("status") not in ("completed", "failed", "stopped"):
+                task["status"] = "stopped"
+            return
+        if exc is None:
+            return
+        logger.error(f"测试任务异常退出 [{test_id}]: {exc}")
+        try:
+            self.mark_test_failed(test_id, f"{type(exc).__name__}: {exc}")
+        except Exception as e:
+            logger.error(f"标记测试失败异常 [{test_id}]: {e}")
+        # 广播失败状态（回调为同步函数，调度到事件循环执行）
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._broadcast_task_failure(test_id, str(exc)))
+        except RuntimeError:
+            pass
+
+    async def _broadcast_task_failure(self, test_id: str, message: str):
+        """广播任务异常退出状态，让前端即时看到失败"""
+        try:
+            from ..api.ws import broadcast_to_test
+            await broadcast_to_test(test_id, "status_change", {
+                "old": "running", "new": "failed",
+            })
+            await broadcast_to_test(test_id, "log", {
+                "level": "ERROR", "source": "executor", "message": message,
+                "timestamp": datetime.now().isoformat(),
+            })
+        except Exception as e:
+            logger.warning(f"广播测试失败状态异常 [{test_id}]: {e}")
 
     def _start_syslog_monitor(self, test_id: str, ssh_client, device_ip: str):
         """SSH 连接建立后立即启动 syslog 后台监控线程

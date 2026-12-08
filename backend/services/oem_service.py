@@ -8,7 +8,9 @@ import io
 import logging
 import os
 import re
+import shlex
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import List, Optional
@@ -24,6 +26,10 @@ RULES_PATH = Config.CFG_DIR / "oem_rules.yaml"
 OEM_DIR = Config.ATHENA2_ROOT / "oem_cfg_data"
 LINES = ("A2", "SE13", "SM13")
 POOL_FILES = {"sn": "sn_pool.csv", "mac": "mac_pool.csv"}
+
+# 拼入 shell 的字段名 / 型号值白名单
+_SHELL_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_TYPE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 
 def _now() -> str:
@@ -339,8 +345,15 @@ class OemService:
         return remote
 
     def _burn_field(self, ssh: SSHClient, script: str, name: str, value: str) -> dict:
+        # 字段名必须为字母/数字/下划线；值统一 shell 引用，防止命令注入
+        if not _SHELL_NAME_RE.fullmatch(name or ""):
+            raise ValueError(f"非法字段名: {name!r}（仅允许字母、数字、下划线）")
+        # 型号类字段额外做白名单校验
+        if name in ("MODULE_TYPE", "DTS_TYPE") and not _TYPE_VALUE_RE.fullmatch(str(value or "")):
+            raise ValueError(f"{name} 取值非法: {value!r}（仅允许字母、数字、点、下划线、连字符）")
+        cmd = f"{script} {name} {shlex.quote(str(value))}"
         stdout, stderr, code = ssh.exec_cmd(
-            f"{script} {name} {value}", timeout=90, sudo=True, sudo_password="linaro")
+            cmd, timeout=90, sudo=True, sudo_password="linaro")
         out = (stdout or "") + "\n" + (stderr or "")
         return {"field": name, "ok": "QA_PASS_OEM" in out, "code": code,
                 "tail": out.strip()[-600:]}
@@ -362,6 +375,10 @@ class OemService:
         dts_type = (req.get("dts_type") or rules.get("default_dts") or "").strip()
         if not dts_type:
             raise ValueError("DTS_TYPE 不能为空")
+        if not _TYPE_VALUE_RE.fullmatch(module_type):
+            raise ValueError(f"MODULE_TYPE 取值非法: {module_type!r}（仅允许字母、数字、点、下划线、连字符）")
+        if not _TYPE_VALUE_RE.fullmatch(dts_type):
+            raise ValueError(f"DTS_TYPE 取值非法: {dts_type!r}（仅允许字母、数字、点、下划线、连字符）")
 
         sn_ids = [int(i) for i in (req.get("sn_ids") or [])]
         mac_ids = [int(i) for i in (req.get("mac_ids") or [])]
@@ -473,11 +490,12 @@ class OemService:
                                 "reserved_at=NULL, test_id=?, device_ip=? WHERE id=?",
                                 (now, test_id, device_ip, r["id"]))
             else:
+                # 标号失败：标记为 failed，避免半烧录的号被当作 unused 重复分配
                 for r in sn_rows:
-                    con.execute("UPDATE oem_sn_pool SET status='unused', reserve_token=NULL, "
+                    con.execute("UPDATE oem_sn_pool SET status='failed', reserve_token=NULL, "
                                 "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
                 for r in mac_rows:
-                    con.execute("UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                    con.execute("UPDATE oem_mac_pool SET status='failed', reserve_token=NULL, "
                                 "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
 
             if results:
@@ -541,8 +559,22 @@ class OemService:
         try:
             if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
                 raise RuntimeError(f"SSH 连接 {device_ip} 失败")
+            # 复测常见场景：板上 DTS 已经是目标值，直接跳过写 eMMC，
+            # 避免设备忙时 burn_oem.sh 偶发校验失败。
+            try:
+                current = (self._read_oem_fields(ssh).get("DTS_TYPE") or "").strip()
+            except Exception:
+                current = ""
+            if current and current == dts_type.strip():
+                return {"success": True, "dts_type": dts_type,
+                        "output": f"DTS 已是 {dts_type}，跳过切换"}
+
             script = self._ensure_burn_script(ssh)
             r = self._burn_field(ssh, script, "DTS_TYPE", dts_type)
+            if not r["ok"]:
+                # 偶发失败（eMMC 忙/读回抖动）重试一次
+                time.sleep(1.0)
+                r = self._burn_field(ssh, script, "DTS_TYPE", dts_type)
             return {"success": r["ok"], "dts_type": dts_type, "output": r["tail"]}
         finally:
             try:

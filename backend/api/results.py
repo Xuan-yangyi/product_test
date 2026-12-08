@@ -1,13 +1,49 @@
 """测试结果 API"""
+import csv
 import os
 from fastapi import APIRouter, Depends, Query, HTTPException
 from fastapi.responses import StreamingResponse
-from typing import Optional
+from typing import List, Optional, Tuple
 import io
 from ..services.result_service import ResultService
 from ..config import Config
 
 router = APIRouter(prefix="/api/v1", tags=["results"])
+
+_TAIL_BLOCK = 64 * 1024          # 反向分块读取块大小
+_TAIL_MAX_BYTES = 2 * 1024 * 1024  # 最多从文件尾读 2MB
+_MAX_EXPORT_ROWS = 50000         # CSV 导出最大数据行数
+
+
+def _tail_lines(path, n: int) -> Tuple[List[str], int]:
+    """从文件尾按块反向读取，最多 2MB，返回最后 n 行及读取窗口内的总行数。
+
+    避免 readlines() 把整个日志读进内存（大日志会打爆内存/卡死事件循环）。
+    若窗口未覆盖整个文件，首行可能被截断，丢弃它。
+    """
+    if n <= 0:
+        return [], 0
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        data = b""
+        read_size = 0
+        # 行数够 n 行或已到 2MB/文件头就停
+        while pos > 0 and data.count(b"\n") <= n and read_size < _TAIL_MAX_BYTES:
+            step = min(_TAIL_BLOCK, pos, _TAIL_MAX_BYTES - read_size)
+            if step <= 0:
+                break
+            pos -= step
+            f.seek(pos)
+            data = f.read(step) + data
+            read_size += step
+
+    text = data.decode("utf-8", errors="ignore")
+    lines = text.splitlines()
+    if pos > 0 and lines:
+        lines = lines[1:]  # 头部那块可能从半行开始
+    lines = [line.rstrip() for line in lines]
+    return lines[-n:], len(lines)
 
 
 _result_service: Optional[ResultService] = None
@@ -22,7 +58,7 @@ def get_result_service() -> ResultService:
 
 
 @router.get("/results")
-async def query_results(
+def query_results(
     serial_number: Optional[str] = Query(None),
     test_type: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
@@ -50,7 +86,7 @@ async def query_results(
 
 
 @router.get("/results/{test_id}/logs")
-async def get_test_logs(test_id: str):
+def get_test_logs(test_id: str):
     """获取测试日志（老化日志）"""
     log_dir = Config.LOG_DIR
     # 优先查找老化日志，其次是一般测试日志
@@ -63,20 +99,19 @@ async def get_test_logs(test_id: str):
                 "message": "日志文件尚未生成，请等待老化监控步骤开始"}
 
     try:
-        with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
+        lines, total = _tail_lines(log_file, 500)
         return {
             "test_id": test_id,
             "log_file": str(log_file),
-            "lines": [line.rstrip() for line in lines[-500:]],
-            "total_lines": len(lines),
+            "lines": lines,
+            "total_lines": total,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/results/{test_id}/syslog")
-async def get_test_syslog(test_id: str):
+def get_test_syslog(test_id: str):
     """获取测试系统日志（syslog），自动过滤测试框架噪音"""
     import re
     log_dir = Config.LOG_DIR
@@ -98,9 +133,9 @@ async def get_test_syslog(test_id: str):
                 "message": "系统日志文件尚未生成，请等待 SSH 连接建立后开始采集"}
 
     try:
-        with open(syslog_file, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-        filtered = [line.rstrip() for line in lines if not _NOISE_RE.search(line)]
+        # 先取尾部窗口（最多 2MB / 5000 行），过滤后再截取最后 500 行
+        raw_lines, _ = _tail_lines(syslog_file, 5000)
+        filtered = [line for line in raw_lines if not _NOISE_RE.search(line)]
         return {
             "test_id": test_id,
             "log_file": str(syslog_file),
@@ -112,7 +147,7 @@ async def get_test_syslog(test_id: str):
 
 
 @router.get("/results/statistics")
-async def get_statistics(
+def get_statistics(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     rs: ResultService = Depends(get_result_service),
@@ -127,7 +162,7 @@ async def get_statistics(
 
 
 @router.get("/results/{test_id}")
-async def get_test_result(test_id: str, rs: ResultService = Depends(get_result_service)):
+def get_test_result(test_id: str, rs: ResultService = Depends(get_result_service)):
     """获取单个测试结果详情（含步骤）"""
     detail = rs.get_test_detail(test_id)
     if not detail:
@@ -136,7 +171,7 @@ async def get_test_result(test_id: str, rs: ResultService = Depends(get_result_s
 
 
 @router.get("/results/export/csv")
-async def export_results_csv(
+def export_results_csv(
     test_type: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
@@ -151,6 +186,15 @@ async def export_results_csv(
         "end_date": end_date,
     }
     csv_content = rs.export_csv(filters)
+    # 限制导出行数，避免一次导出把内存/响应撑爆
+    reader = csv.reader(io.StringIO(csv_content))
+    out = io.StringIO()
+    writer = csv.writer(out)
+    for idx, row in enumerate(reader):
+        if idx > _MAX_EXPORT_ROWS:  # 前 _MAX_EXPORT_ROWS 行数据 + 1 行表头
+            break
+        writer.writerow(row)
+    csv_content = out.getvalue()
     return StreamingResponse(
         io.BytesIO(csv_content.encode("utf-8-sig")),
         media_type="text/csv",
@@ -158,7 +202,7 @@ async def export_results_csv(
     )
 
 @router.get("/result-batches")
-async def list_result_batches(
+def list_result_batches(
     limit: int = Query(30, ge=1, le=100),
     days: int = Query(7, ge=1, le=365),
 ):

@@ -1,6 +1,7 @@
 """SE13 OEM 烧录 API（按产品线隔离）"""
 from typing import List
 
+import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
@@ -8,6 +9,24 @@ from pydantic import BaseModel
 from ..services.oem_service import get_oem_service
 
 router = APIRouter(prefix="/api/v1/oem", tags=["oem"])
+
+_MAX_CSV_BYTES = 20 * 1024 * 1024  # CSV 导入上限 20MB
+_READ_CHUNK = 1024 * 1024
+
+
+async def _read_limited(file: UploadFile, max_bytes: int) -> bytes:
+    """分块读取上传内容，累计超过上限立即 413，避免大文件全量入内存。"""
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="文件过大")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class ReserveReq(BaseModel):
@@ -66,9 +85,12 @@ async def oem_import(kind: str, file: UploadFile = File(...),
                      batch: str = Form(""), line: str = Form("SE13")):
     if kind not in ("sn", "mac"):
         raise HTTPException(status_code=400, detail="kind 必须为 sn 或 mac")
-    data = await file.read()
+    data = await _read_limited(file, _MAX_CSV_BYTES)
     try:
-        return get_oem_service().import_csv(kind, data, batch, line)
+        # import_csv 内有同步文件/DB 操作，放线程池避免阻塞事件循环
+        return await anyio.to_thread.run_sync(
+            get_oem_service().import_csv, kind, data, batch, line
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

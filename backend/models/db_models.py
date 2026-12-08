@@ -1,5 +1,5 @@
 """SQLAlchemy 数据库模型 — SQLite 存储"""
-from sqlalchemy import Column, Integer, String, Float, DateTime, Text, JSON, create_engine
+from sqlalchemy import Column, Integer, String, Float, DateTime, Text, JSON, create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker
 from datetime import datetime
 from pathlib import Path
@@ -61,7 +61,24 @@ def create_db_engine():
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "results.db"
     db_url = f"sqlite:///{db_path}"
-    return create_engine(db_url, echo=False, connect_args={"check_same_thread": False})
+    engine = create_engine(
+        db_url,
+        echo=False,
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_conn, _connection_record):
+        """连接建立时设置 WAL / busy_timeout / synchronous，降低并发写锁冲突"""
+        cursor = dbapi_conn.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
+
+    return engine
 
 
 def create_session_factory():

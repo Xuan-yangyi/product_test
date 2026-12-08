@@ -3,14 +3,27 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.0.8-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.1.0-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.8 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.1.0 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.1.0 更新（兼容 SE9 盒子单机部署）
+
+- **单机统一部署**：Web 产测、SN 抓拍、调机预览合并运行在同一台 SE9（BM1688）盒子；浏览器只访问盒子上的产测入口
+- **DTS 配置弹窗**：进入 SE13 接口测试页自动弹窗固定 DTS；手动/自动流程逐台切换；未固定时拦截启动；DTS 已是目标值时跳过写 eMMC
+- **静态连续测试默认化**：关闭 DHCP 即自动进入连续测试（不再需要单独的自动模式开关）；卡片显示「后台连续测试中 / 测试中止」，中止后可一键「恢复连续测试」
+- **静态扫描优化**：静态模式默认只扫描 `.1`；自动扫描单 IP 使用 light 模式（只判活，跳过 SSH 设备信息），轮询间隔 3s
+- **OEM 复测跳过**：板上 SN 已在当前号池绑定时，可「跳过烧录，仅做接口测试」，不占用/不修改号池
+- **号池筛选**：SN/MAC 池默认只显示「未使用」，可切换未使用/已预留/已使用/全部
+- **健壮性专项**：串口锁、SSH 超时与重连、任务生命周期、SQLite WAL、路径穿越、命令注入、日志轮转、健康检查等 20+ 项
+- **配置对齐**：SE13 模板统一为 `SE13 S64-A0-A3-10`（含 `OEMconfig.ini`），同步 `burn_oem.sh` / `test_phoenix.sh`
+
+---
 
 ## v2.0.8 更新
 
@@ -32,7 +45,7 @@
 - **单台限制**：OEM 烧录一次仅支持 1 台设备；批量测试请取消勾选「烧录OEM」
 - **移除独立入口**：删除测试参数区单独的「OEM 烧录（选 SN/MAC）」按钮，避免两个入口
 - **移除无效开关**：删除「烧录SN」「烧录MAC」复选框（后端本就跳过，由 `burn_oem.sh` 统一写入）
-- **DTS 统一配置**（参考 10.80.40.68 逻辑）：接口测试页扫描框右侧新增「DTS 配置」按钮
+- **DTS 统一配置**（参考内部实现逻辑）：接口测试页扫描框右侧新增「DTS 配置」按钮
   - 扫描前固定 DTS（记忆在浏览器），开始测试时逐台切换到本次所有设备
   - 每次进入/刷新接口测试页都会弹出 DTS 配置窗（keep-alive 切回同样触发）；未固定 DTS 时阻止手动/连续测试
   - 配置管理页仍可编辑 Profile 的 DTS_TYPE 作为回退
@@ -64,7 +77,7 @@
 ## v2.0.5 更新
 
 - **AI 配置**：并入「配置管理」页右侧 Tab，可在 Web 端填写端点 / 模型 / API Key / 引擎偏好，保存后热加载；支持一键「测试连接」；Key 不回显（仅显示尾号）
-- **接口测试 DHCP 开关**：默认关闭（静态 LAN 口 `192.168.150.1~.254`）；开启后使用动态网段 `10.80.40.1~.254`
+- **接口测试 DHCP 开关**：默认关闭（静态 LAN 口，默认只扫描网关地址）；开启后使用动态网段
 - **SE13 配置命名**：通用配置更名为 `SE13 S64-A0-A3-10`
 - **SE13 OEMconfig 模板**：Profile 内置 `OEMconfig.ini` 固定字段模板（PRODUCT_TYPE/MODULE_TYPE/VENDER/DTS_TYPE/HW_VERSION/PRODUCT/CHIP）；SE13 下旧「写入OEM」开关隐藏并在后端跳过，SN/MAC 统一由 OEM 烧录弹窗处理，配置页按 profile 的 test_type 加载对应测试项（不再固定 SE9 用例）
 - 老化测试保持不变（动态网段批量）
