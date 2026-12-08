@@ -14,6 +14,10 @@ from ..models.test_case import TestCaseConfig
 
 logger = logging.getLogger(__name__)
 
+# 拼入 shell 的字段名 / 芯片型号白名单，防止命令注入
+_SHELL_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_CHIP_TYPE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
 # 测试类型 → test_case_config.ini section 名称映射
 # ui_config.ini [test_case] 中的 key 是 snaked_lowercase，
 # 但 test_case_config.ini 中的 section 是 PascalCase 混合格式
@@ -317,6 +321,7 @@ class ConfigService:
                     def execute(context):
                         import os as _os4
                         import re as _re4
+                        import shlex as _shlex
                         from ..config import Config as _Config4
 
                         test_id = context.get("test_id", "")
@@ -366,7 +371,12 @@ class ConfigService:
                         _push_log(f"开始 OEM 烧录（profile={profile_name}），共 {len(pairs)} 项")
                         all_ok = True
                         for key, value in pairs:
-                            cmd = f"./burn_oem.sh {key} {value}"
+                            # key 必须为字母/数字/下划线；value 统一 shell 引用，防命令注入
+                            if not _SHELL_KEY_RE.fullmatch(key or ""):
+                                _push_log(f"跳过非法字段名: {key!r}")
+                                all_ok = False
+                                continue
+                            cmd = f"./burn_oem.sh {key} {_shlex.quote(value)}"
                             _push_log(f"执行: {cmd}")
                             try:
                                 stdout, stderr, code = ssh.exec_cmd(
@@ -500,6 +510,26 @@ class ConfigService:
                         # 2. 管道传输 tgz → 远程 tar 解压（不占用设备磁盘空间）
                         total_size = _os.path.getsize(local_tgz)
                         file_size_mb = total_size / 1024**2
+
+                        # 上传前检查远端 /data 可用空间（解压后体积通常大于 tgz）
+                        try:
+                            df_out, _, _ = ssh.exec_cmd("df -k /data", timeout=10)
+                            df_lines = [l for l in df_out.splitlines() if l.strip()]
+                            avail_kb = None
+                            if len(df_lines) >= 2:
+                                parts = df_lines[-1].split()
+                                if len(parts) >= 4:
+                                    avail_kb = int(parts[3])
+                            if avail_kb is not None:
+                                need_kb = int(total_size / 1024 * 2)
+                                if avail_kb < need_kb:
+                                    _push_log(
+                                        f"设备 /data 空间不足: 可用 {avail_kb // 1024} MB，"
+                                        f"预计需要 {need_kb // 1024} MB")
+                                    return False
+                        except Exception as e:
+                            _push_log(f"检查 /data 空间失败（继续上传）: {e}")
+
                         _push_log(f"开始上传老化包 ({file_size_mb:.0f} MB)，通过管道直传解压...")
 
                         def on_progress(sent, total):
@@ -594,11 +624,34 @@ class ConfigService:
                             except Exception:
                                 pass
 
+                        # 参数强校验：类型/范围非法直接拒绝，绝不拼进 shell
+                        if not _CHIP_TYPE_RE.fullmatch(str(chip_type or "")):
+                            _push_syslog(f"chip_type 非法: {chip_type!r}")
+                            return False
+                        if chip_type == "cv84x6":
+                            try:
+                                _aging_time = int(params.get("aging_time", 86400))
+                            except (TypeError, ValueError):
+                                _push_syslog(f"aging_time 非法: {params.get('aging_time')!r}")
+                                return False
+                            if _aging_time <= 0:
+                                _push_syslog(f"aging_time 必须 > 0，当前 {_aging_time}")
+                                return False
+                        else:
+                            try:
+                                loop = int(loop)
+                                reboot = int(reboot)
+                            except (TypeError, ValueError):
+                                _push_syslog(f"loop/reboot 非法: loop={loop!r}, reboot={reboot!r}")
+                                return False
+                            if loop < 1 or reboot < 1:
+                                _push_syslog(f"loop/reboot 必须 >= 1，当前 loop={loop}, reboot={reboot}")
+                                return False
+
                         _push_syslog(f"启动老化测试: loop={loop}, reboot={reboot}, chip_type={chip_type}")
 
                         if chip_type == "cv84x6":
                             # SE13 老化脚本仅支持 --aging_time（不支持 --loop/--reboot）
-                            _aging_time = params.get("aging_time", 86400)
 
                             # 启动前先停掉旧实例，避免并发运行（重启/恢复场景）
                             # 注意：exec_cmd 的 sudo 包装是 echo pw | sudo -S {cmd}，
@@ -971,35 +1024,66 @@ class ConfigService:
                                 ssh.exec_cmd(f"chmod +x {_remote_dir}/*.sh", timeout=10,
                                             sudo=True, sudo_password="linaro")
                                 _push_log("测试文件上传完成，开始 md5sum 校验...")
-                                # 从本地 md5 文件读取期望值
-                                md5_file = local_dir / f"{local_dir.name}.md5"
-                                if md5_file.exists():
-                                    with open(str(md5_file), "r") as _mf:
-                                        expected = {}
-                                        for line in _mf:
-                                            line = line.strip()
-                                            if not line:
-                                                continue
-                                            parts = line.split()
-                                            if len(parts) >= 2:
-                                                expected[parts[1].lstrip("./")] = parts[0]
-
-                                    stdout, _, _ = ssh.exec_cmd(
-                                        f"cd {_remote_dir} && md5sum * 2>/dev/null", timeout=30,
-                                        sudo=True, sudo_password="linaro"
-                                    )
-                                    for line in stdout.split("\n"):
-                                        line = line.strip()
-                                        if not line:
+                                # 本地实际文件 MD5（递归，不含 .md5 清单文件）
+                                local_map = {}
+                                for lroot, _ldirs, lfiles in _os_up2.walk(str(local_dir)):
+                                    for lfname in lfiles:
+                                        if lfname.endswith(".md5"):
                                             continue
-                                        parts = line.split()
-                                        if len(parts) >= 2:
-                                            fname = parts[1]
-                                            actual_md5 = parts[0]
-                                            exp = expected.get(fname, "")
-                                            if exp and actual_md5 != exp:
-                                                _push_log(f"  MD5 不匹配: {fname} (期望={exp[:8]}..., 实际={actual_md5[:8]}...)")
-                                                all_ok = False
+                                        lpath = _os_up2.path.join(lroot, lfname)
+                                        lrel = _os_up2.path.relpath(lpath, str(local_dir)).replace(
+                                            _os_up2.sep, "/")
+                                        _h = _hashlib.md5()
+                                        try:
+                                            with open(lpath, "rb") as _lf:
+                                                for _chunk in iter(lambda: _lf.read(1024 * 1024), b""):
+                                                    _h.update(_chunk)
+                                            local_map[lrel] = _h.hexdigest()
+                                        except Exception as e:
+                                            _push_log(f"  本地 MD5 计算失败: {lrel} ({e})")
+                                            all_ok = False
+
+                                # 远端实际文件 MD5（递归，包含子目录）
+                                # 注意：不能带 sudo——exec_cmd 的 sudo 包装是
+                                # `echo pwd | sudo -S <cmd>`，`cd` 会在子进程里失效，
+                                # find 跑到错误目录导致全部误报“远端缺失”。
+                                stdout, _, _ = ssh.exec_cmd(
+                                    f"cd {_remote_dir} && find . -type f -exec md5sum {{}} + 2>/dev/null",
+                                    timeout=60
+                                )
+                                remote_map = {}
+                                for line in stdout.split("\n"):
+                                    line = line.strip()
+                                    if not line:
+                                        continue
+                                    parts = line.split(None, 1)
+                                    if len(parts) < 2:
+                                        continue
+                                    rrel = parts[1].strip()
+                                    if rrel.startswith("./"):
+                                        rrel = rrel[2:]
+                                    if not rrel or rrel.endswith(".md5"):
+                                        continue
+                                    remote_map[rrel] = parts[0]
+
+                                missing = sorted(set(local_map) - set(remote_map))
+                                extra = sorted(set(remote_map) - set(local_map))
+                                mismatch = sorted(
+                                    f for f in set(local_map) & set(remote_map)
+                                    if local_map[f] != remote_map[f]
+                                )
+                                for fname in missing:
+                                    _push_log(f"  远端缺失: {fname}")
+                                    all_ok = False
+                                for fname in extra:
+                                    _push_log(f"  远端多余: {fname}")
+                                    all_ok = False
+                                for fname in mismatch:
+                                    _push_log(f"  MD5 不匹配: {fname} (期望={local_map[fname][:8]}..., "
+                                              f"实际={remote_map[fname][:8]}...)")
+                                    all_ok = False
+                                if not (missing or extra or mismatch):
+                                    _push_log(f"MD5 校验通过（{len(local_map)} 个文件）")
 
                             if all_ok:
                                 _push_log("测试文件上传完成且校验通过")

@@ -75,8 +75,12 @@ class TestExecutor:
                     await self._notify("on_status_change", test_id, "running", "stopped")
                     return
 
-                # 等待暂停解除
+                # 等待暂停解除（暂停中被 stop 时事件会被 set，从而退出等待）
                 await self._pause_events[test_id].wait()
+                if self._stop_flags.get(test_id):
+                    self._status[test_id]["status"] = "stopped"
+                    await self._notify("on_status_change", test_id, "running", "stopped")
+                    return
 
                 self._status[test_id]["current_step"] = i + 1
                 await self._notify("on_step_start", test_id, i, step.name)
@@ -154,11 +158,26 @@ class TestExecutor:
                 return True  # 跳过但标记为通过
             context["interaction_value"] = interaction_result.get("value")
 
-        return await loop.run_in_executor(
+        future = loop.run_in_executor(
             self._executor,
             step.execute,
             context,
         )
+        # 步骤超时：超时置该步失败，由调用方停止后续（required 步骤会失败退出）
+        timeout = getattr(step, "timeout", None) or 3600
+        try:
+            timeout = float(timeout)
+        except (TypeError, ValueError):
+            timeout = 3600.0
+        if timeout <= 0:
+            timeout = 3600.0
+        try:
+            return await asyncio.wait_for(future, timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.error(f"步骤 [{step.name}] 执行超时 ({timeout}s)")
+            await self._notify("on_log", test_id, "ERROR", step.name,
+                               f"步骤执行超时 ({timeout}s)")
+            return False
 
     async def _request_interaction(self, test_id: str, step_name: str,
                                    message: str, dialog_type: str, timeout: int) -> dict:
@@ -185,16 +204,23 @@ class TestExecutor:
                 future.set_result(response)
 
     def stop(self, test_id: str):
-        """停止测试"""
+        """停止测试（同时唤醒暂停等待，保证暂停中也能退出）"""
         self._stop_flags[test_id] = True
+        pause_event = self._pause_events.get(test_id)
+        if pause_event is not None:
+            pause_event.set()
 
     def pause(self, test_id: str):
         """暂停测试"""
-        self._pause_events[test_id].clear()
+        pause_event = self._pause_events.get(test_id)
+        if pause_event is not None:
+            pause_event.clear()
 
     def resume(self, test_id: str):
         """恢复测试"""
-        self._pause_events[test_id].set()
+        pause_event = self._pause_events.get(test_id)
+        if pause_event is not None:
+            pause_event.set()
 
     def get_status(self, test_id: str) -> Optional[dict]:
         """获取测试状态"""
@@ -211,10 +237,8 @@ class TestExecutor:
             try:
                 await callbacks[callback_name](*args, **kwargs)
             except Exception as e:
+                # 回调异常只记录日志，终态以 run() 为准，不在此处篡改测试状态
                 logger.error(f"回调 {callback_name} 异常: {e}\n{traceback.format_exc()}")
-                test_id = args[0] if args else None
-                if test_id and test_id in self._status:
-                    self._status[test_id]["status"] = "failed"
 
     def shutdown(self):
         """关闭执行器"""

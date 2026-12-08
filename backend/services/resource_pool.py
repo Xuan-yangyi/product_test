@@ -32,10 +32,15 @@ class ResourcePool:
             baudrate: 波特率
 
         Returns:
-            SerialClient 实例，如果获取失败返回 None
+            SerialClient 实例，如果获取失败或端口已被占用返回 None
         """
         if port not in self._locks:
             self._locks[port] = asyncio.Lock()
+
+        # 同一端口已有 client 时不覆盖，直接拒绝（锁由持有者持有到 release）
+        if port in self._clients:
+            logger.warning(f"串口 {port} 已被占用，拒绝重复分配")
+            return None
 
         try:
             acquired = await asyncio.wait_for(
@@ -67,17 +72,29 @@ class ResourcePool:
             return None
 
     def release_serial(self, port: str):
-        """释放串口资源：close() 失败也必须释放锁，否则串口永久不可用"""
-        client = self._clients.pop(port, None)
-        if client:
-            try:
-                client.close()
-            except Exception as e:
-                logger.warning(f"关闭串口 {port} 失败（继续释放锁）: {e}")
+        """释放串口资源
+
+        close() 失败也必须释放锁，否则串口永久不可用；
+        但未持有该端口时不做任何释放，避免误放他人持有的锁。
+        """
+        client = self._clients.get(port)
+        if client is None:
+            logger.warning(f"串口 {port} 未持有，忽略释放请求")
+            return
+
+        try:
+            client.close()
+        except Exception as e:
+            logger.warning(f"关闭串口 {port} 失败（继续释放锁）: {e}")
+        finally:
+            self._clients.pop(port, None)
         self._in_use[port] = False
         lock = self._locks.get(port)
         if lock and lock.locked():
-            lock.release()
+            try:
+                lock.release()
+            except RuntimeError:
+                pass  # 锁可能已被释放
         logger.info(f"串口 {port} 已释放")
 
     def get_available_ports(self) -> list:

@@ -1,4 +1,5 @@
 """SN 抓拍 API — 接收 SE9 上传的 SN+图片，入库并提供查询。"""
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -10,6 +11,33 @@ router = APIRouter(prefix="/api/v1", tags=["captures"])
 
 _ALLOWED_CT = {"image/jpeg", "image/png"}
 _MAX_BYTES = 20 * 1024 * 1024  # 20MB 上限
+_READ_CHUNK = 1024 * 1024      # 分块读取，避免把超大文件全量读进内存
+# SN 只允许字母/数字/下划线/连字符，长度 1-64；防止拼路径时穿越
+_SN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _ensure_within(base: Path, target: Path) -> Path:
+    """target 必须位于 base 之内，否则 400。"""
+    try:
+        target.relative_to(base)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法路径")
+    return target
+
+
+async def _read_limited(image: UploadFile, max_bytes: int) -> bytes:
+    """分块读取上传内容，累计超过上限立即抛 413，不先全量入内存。"""
+    chunks = []
+    total = 0
+    while True:
+        chunk = await image.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="图片过大")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def get_service() -> SnCaptureService:
@@ -43,23 +71,24 @@ async def upload_capture(
     sn = (sn or "").strip()
     if not sn:
         raise HTTPException(status_code=400, detail="sn 不能为空")
+    if not _SN_RE.match(sn):
+        raise HTTPException(status_code=400, detail="sn 仅允许字母/数字/下划线/连字符，长度 1-64")
     side = (side or "front").strip().lower()
     if side not in ("front", "back"):
         side = "front"                               # 未知值兜底为 front, 不 400(容错优先)
     if image.content_type not in _ALLOWED_CT:
         raise HTTPException(status_code=400, detail=f"仅支持图片: {_ALLOWED_CT}")
 
-    data = await image.read()
+    data = await _read_limited(image, _MAX_BYTES)
     if len(data) == 0:
         raise HTTPException(status_code=400, detail="空图片")
-    if len(data) > _MAX_BYTES:
-        raise HTTPException(status_code=400, detail="图片过大")
 
     captured_at = parse_ts(ts)
     stamp = (captured_at or datetime.now()).strftime("%Y%m%d_%H%M%S")
     ext = ".png" if image.content_type == "image/png" else ".jpg"
     rel = Path("sn_captures") / sn / f"{stamp}_{side}{ext}"   # v2.1 带 side, 正反同秒不覆盖
-    abs_path = Config.DATA_DIR / rel
+    data_dir = Config.DATA_DIR.resolve()
+    abs_path = _ensure_within(data_dir, (data_dir / rel).resolve())
     abs_path.parent.mkdir(parents=True, exist_ok=True)
     abs_path.write_bytes(data)
 

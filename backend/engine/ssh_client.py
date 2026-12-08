@@ -22,6 +22,10 @@ class SSHClient:
         self._client: Optional[paramiko.SSHClient] = None
         self._sftp: Optional[paramiko.SFTPClient] = None
         self.ip: str = ""
+        # 最近一次连接参数，用于断线后自动重连
+        self._user: str = ""
+        self._password: str = ""
+        self._port: int = 22
 
     @property
     def is_connected(self) -> bool:
@@ -46,6 +50,10 @@ class SSHClient:
             self._sftp = None
 
         self.ip = ip
+        # 记录连接参数，供 _try_reconnect 复用
+        self._user = user
+        self._password = password
+        self._port = port
         self._client = paramiko.SSHClient()
         self._client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         # 探测场景下抑制 paramiko 内部 transport 的 banner 错误日志
@@ -54,7 +62,10 @@ class SSHClient:
         if quiet:
             _paramiko_transport_logger.setLevel(logging.CRITICAL)
         try:
-            self._client.connect(ip, port=port, username=user, password=password, timeout=timeout)
+            self._client.connect(
+                ip, port=port, username=user, password=password,
+                timeout=timeout, banner_timeout=timeout, auth_timeout=timeout,
+            )
             # 启用 keepalive 防止长时传输断连
             transport = self._client.get_transport()
             if transport:
@@ -70,48 +81,80 @@ class SSHClient:
             if quiet:
                 _paramiko_transport_logger.setLevel(_old_level)
 
+    def _try_reconnect(self) -> bool:
+        """断线后尝试用最近一次连接参数重连（静默）"""
+        if not self.ip or not self._user:
+            return False
+        try:
+            return self.connect(
+                self.ip, user=self._user, password=self._password,
+                port=self._port, timeout=10, quiet=True,
+            )
+        except Exception as e:
+            logger.warning(f"SSH 自动重连 {self.ip} 失败: {e}")
+            return False
+
     def exec_cmd(self, cmd: str, timeout: int = 30, sudo: bool = False, sudo_password: str = "") -> tuple:
         """执行命令
 
         Returns:
             (stdout: str, stderr: str, exit_code: int)
         """
-        if not self.is_connected:
+        if not self.is_connected and not self._try_reconnect():
             raise RuntimeError(f"SSH 未连接到 {self.ip}")
 
         if sudo and sudo_password:
             cmd = f"echo '{sudo_password}' | sudo -S {cmd}"
 
-        try:
-            stdin, stdout, stderr = self._client.exec_command(cmd, timeout=timeout)
-            channel = stdout.channel
-            channel.settimeout(timeout)
-            # recv_exit_status 本身没有超时：远端命令不退出会永久占住线程
-            if not channel.status_event.wait(timeout):
-                channel.close()
-                logger.error(f"SSH 命令执行超时({timeout}s) [{self.ip}]: {cmd[:120]}")
-                return "", f"命令执行超时({timeout}s)", -1
-            exit_code = channel.recv_exit_status()
-            stdout_str = stdout.read().decode(errors="ignore")
-            stderr_str = stderr.read().decode(errors="ignore")
-            return stdout_str, stderr_str, exit_code
-        except Exception as e:
-            logger.error(f"SSH 执行命令失败 [{self.ip}]: {e}")
-            # 尝试关闭 channel 终止远程命令
+        reattempted = False
+        while True:
+            stdout = None
+            channel = None
             try:
-                stdout.channel.close()
-            except Exception:
-                pass
-            return "", str(e), -1
+                stdin, stdout, stderr = self._client.exec_command(cmd, timeout=timeout)
+                channel = stdout.channel
+                channel.settimeout(timeout)
+                # recv_exit_status 本身没有超时：远端命令不退出会永久占住线程
+                if not channel.status_event.wait(timeout):
+                    channel.close()
+                    logger.error(f"SSH 命令执行超时({timeout}s) [{self.ip}]: {cmd[:120]}")
+                    return "", f"命令执行超时({timeout}s)", -1
+                exit_code = channel.recv_exit_status()
+                stdout_str = stdout.read().decode(errors="ignore")
+                stderr_str = stderr.read().decode(errors="ignore")
+                return stdout_str, stderr_str, exit_code
+            except Exception as e:
+                logger.error(f"SSH 执行命令失败 [{self.ip}]: {e}")
+                # 连接已断：重连一次后重试（仅重试一次）
+                if not reattempted and not self.is_connected and self._try_reconnect():
+                    reattempted = True
+                    continue
+                # 尝试关闭 channel 终止远程命令
+                try:
+                    if channel is not None:
+                        channel.close()
+                except Exception:
+                    pass
+                return "", str(e), -1
 
     def open_sftp(self) -> Optional[paramiko.SFTPClient]:
-        """打开 SFTP 通道"""
+        """打开 SFTP 通道（失败返回 None，不向外抛异常）"""
         if not self.is_connected:
             return None
         if self._sftp:
             return self._sftp
-        self._sftp = self._client.open_sftp()
-        return self._sftp
+        try:
+            self._sftp = self._client.open_sftp()
+            return self._sftp
+        except Exception as e:
+            logger.error(f"打开 SFTP 通道失败 [{self.ip}]: {e}")
+            try:
+                if self._sftp is not None:
+                    self._sftp.close()
+            except Exception:
+                pass
+            self._sftp = None
+            return None
 
     def pipe_file_to_cmd(self, local_file: str, remote_cmd: str, timeout: int = 600,
                          on_progress: callable = None) -> tuple:

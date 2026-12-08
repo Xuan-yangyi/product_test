@@ -18,7 +18,9 @@
 若板子侧没起服务，这里会返回 503 并带上提示，不会把 500 抛给浏览器。
 """
 
+import asyncio
 import logging
+import time
 from typing import Optional
 
 import anyio
@@ -43,6 +45,11 @@ _SHORT_TIMEOUT = httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=5.0)
 VALID_CAMS = ("front", "back")
 VALID_RES = ("4k", "1080p", "720p", "360p")
 
+# 长连接保护：连续 30s 收不到新数据视为断流；单次会话最长 2h。
+# 不再用累计字节数截断（那样正常播放也会周期性断开）。
+_STREAM_IDLE_TIMEOUT = 30.0
+_STREAM_MAX_SECONDS = 2 * 3600
+
 
 def _board_get(path: str, params: dict, timeout):
     """向板子发 GET。板子没起服务 / 网络不通时统一转成 503，别把底噪当 500。"""
@@ -58,6 +65,9 @@ def _board_get(path: str, params: dict, timeout):
     except httpx.TimeoutException as e:
         raise HTTPException(status_code=504,
                             detail=f"板子预览服务响应超时（{BOARD_BASE}）") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502,
+                            detail=f"板子预览服务请求失败（{BOARD_BASE}）: {e}") from e
 
 
 @router.get("/stream")
@@ -100,11 +110,18 @@ async def camera_stream(
     except httpx.TimeoutException as e:
         await client.aclose()
         raise HTTPException(status_code=504, detail="板子预览服务连接超时") from e
+    except httpx.HTTPError as e:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"板子预览服务请求失败: {e}") from e
 
     if upstream.status_code != 200:
-        body = await upstream.aread()
-        await upstream.aclose()
-        await client.aclose()
+        try:
+            body = await upstream.aread()
+        except httpx.HTTPError:
+            body = b""
+        finally:
+            await upstream.aclose()
+            await client.aclose()
         raise HTTPException(
             status_code=upstream.status_code,
             detail=f"板子返回 {upstream.status_code}: {body[:200].decode('utf-8', 'replace')}",
@@ -132,14 +149,24 @@ async def camera_stream(
 
         改 async 后，取消能在 await 点立刻投递，finally 才会真的跑。
         """
-        _relay_bytes = 0
-        _RELAY_MAX_BYTES = 60_000_000
+        iterator = upstream.aiter_raw().__aiter__()
+        session_start = time.monotonic()
         try:
-            async for chunk in upstream.aiter_raw():
-                yield chunk
-                _relay_bytes += len(chunk)
-                if _relay_bytes > _RELAY_MAX_BYTES:
+            while True:
+                if time.monotonic() - session_start > _STREAM_MAX_SECONDS:
+                    logger.info("预览流达到最长会话时长，主动结束 cam=%s", cam)
                     break
+                try:
+                    chunk = await asyncio.wait_for(
+                        iterator.__anext__(), timeout=_STREAM_IDLE_TIMEOUT
+                    )
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    logger.warning("预览流空闲超时（%.0fs 无数据）cam=%s",
+                                   _STREAM_IDLE_TIMEOUT, cam)
+                    break
+                yield chunk
         except httpx.HTTPError as e:  # 上游中断不该污染日志栈
             logger.warning("预览流中断 cam=%s: %s", cam, e)
         finally:
@@ -231,6 +258,9 @@ def camera_latest_capture_image():
     except httpx.TimeoutException as e:
         client.close()
         raise HTTPException(status_code=504, detail="板子响应超时") from e
+    except httpx.HTTPError as e:
+        client.close()
+        raise HTTPException(status_code=502, detail=f"板子请求失败: {e}") from e
     try:
         if upstream.status_code != 200:
             raise HTTPException(status_code=upstream.status_code,
@@ -280,3 +310,5 @@ async def webrtc_whep(cam: str, request: Request):
             )
         except httpx.ConnectError as e:
             raise HTTPException(status_code=503, detail="MediaMTX board unreachable") from e
+        except httpx.HTTPError as e:
+            raise HTTPException(status_code=502, detail=f"MediaMTX 请求失败: {e}") from e

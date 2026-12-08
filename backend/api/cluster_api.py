@@ -1,6 +1,6 @@
 """集群老化 API"""
 import logging
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from ..models.schemas import ClusterTestRequest, ClusterDevice
 from ..services.cluster_manager import ClusterManager
 from ..config import Config
@@ -115,8 +115,11 @@ async def list_clusters(
 
 
 @router.get("/tests/{test_id}/temperature")
-async def get_temperature_data(test_id: str):
-    """获取温度数据（从 aging log 解析）"""
+def get_temperature_data(test_id: str):
+    """获取温度数据（从 aging log 解析）
+
+    同步文件解析，用 def 交给 FastAPI 线程池，不阻塞事件循环。
+    """
     from ..services.log_parser import parse_temperature
     return parse_temperature(test_id, Config.LOG_DIR)
 
@@ -131,26 +134,9 @@ async def get_loop_timing(test_id: str):
 MODULE_NAMES = ["cpu", "dpu", "jpu", "tpu", "vpss_convertto", "vpss_csc", "vpu_dec", "vpu_enc"]
 
 
-@router.get("/tests/{test_id}/module-log/{module}")
-async def get_module_log(test_id: str, module: str, tail: int = 200):
-    """读取 SE9 设备上的模块老化日志
-
-    从 /data/soc_aging/result/aging_{module}.log 读取最后 tail 行
-    """
+# 同步 SSH 调用放线程池执行，避免阻塞事件循环
+def _fetch_module_log(device_ip: str, module: str, tail: int) -> dict:
     from ..engine.ssh_client import SSHClient
-
-    # 获取测试的 device_ip
-    tm = get_test_manager()
-    task = tm.get_test(test_id)
-    if not task:
-        return {"lines": [], "message": f"测试任务不存在: {test_id}"}
-
-    device_ip = task.get("device_ip")
-    if not device_ip:
-        return {"lines": [], "message": "测试未关联设备 IP"}
-
-    if module not in MODULE_NAMES:
-        return {"lines": [], "message": f"未知模块: {module}，可用: {MODULE_NAMES}"}
 
     ssh = SSHClient()
     try:
@@ -172,3 +158,26 @@ async def get_module_log(test_id: str, module: str, tail: int = 200):
                 "message": None if lines else "日志文件为空或不存在"}
     finally:
         ssh.close()
+
+
+@router.get("/tests/{test_id}/module-log/{module}")
+def get_module_log(test_id: str, module: str,
+                   tail: int = Query(200, ge=1, le=2000)):
+    """读取 SE9 设备上的模块老化日志
+
+    从 /data/soc_aging/result/aging_{module}.log 读取最后 tail 行
+    """
+    # 获取测试的 device_ip
+    tm = get_test_manager()
+    task = tm.get_test(test_id)
+    if not task:
+        return {"lines": [], "message": f"测试任务不存在: {test_id}"}
+
+    device_ip = task.get("device_ip")
+    if not device_ip:
+        return {"lines": [], "message": "测试未关联设备 IP"}
+
+    if module not in MODULE_NAMES:
+        return {"lines": [], "message": f"未知模块: {module}，可用: {MODULE_NAMES}"}
+
+    return _fetch_module_log(device_ip, module, tail)

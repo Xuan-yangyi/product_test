@@ -3,6 +3,7 @@
 管理测试结果的 SQLite 数据库读写，支持历史数据查询和统计。
 """
 import logging
+import traceback
 from datetime import datetime
 from typing import List, Optional
 from pathlib import Path
@@ -25,10 +26,15 @@ class ResultService:
         except Exception as e:
             logger.warning(f"SQLite 数据库初始化失败: {e}")
 
-    def save_test_result(self, task: dict):
-        """保存/更新测试结果到 SQLite"""
+    def save_test_result(self, task: dict) -> bool:
+        """保存/更新测试结果到 SQLite
+
+        Returns:
+            True 保存成功，False 保存失败（调用方可感知）
+        """
         if not self._session_factory:
-            return
+            logger.error("保存测试结果失败: 数据库未初始化")
+            return False
 
         session = self._session_factory()
         try:
@@ -73,17 +79,24 @@ class ResultService:
 
             session.add(record)
             session.commit()
+            return True
         except Exception as e:
             session.rollback()
-            logger.error(f"保存测试结果失败: {e}")
+            logger.error(f"保存测试结果失败: {e}\n{traceback.format_exc()}")
+            return False
         finally:
             session.close()
 
     def save_step_result(self, test_id: str, step_index: int, step_name: str,
-                         result: str, message: str, duration_ms: int):
-        """保存步骤结果到 SQLite"""
+                         result: str, message: str, duration_ms: int) -> bool:
+        """保存步骤结果到 SQLite
+
+        Returns:
+            True 保存成功，False 保存失败（调用方可感知）
+        """
         if not self._session_factory:
-            return
+            logger.error("保存步骤结果失败: 数据库未初始化")
+            return False
 
         session = self._session_factory()
         try:
@@ -98,9 +111,11 @@ class ResultService:
             )
             session.add(step)
             session.commit()
+            return True
         except Exception as e:
             session.rollback()
-            logger.error(f"保存步骤结果失败: {e}")
+            logger.error(f"保存步骤结果失败: {e}\n{traceback.format_exc()}")
+            return False
         finally:
             session.close()
 

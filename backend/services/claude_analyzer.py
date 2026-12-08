@@ -1,7 +1,9 @@
 """Claude CLI 分析服务 — 调用本地 Claude 进行深度日志分析"""
+import asyncio
 import logging
-import subprocess
 import os
+import signal
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -9,6 +11,18 @@ logger = logging.getLogger(__name__)
 
 # Claude CLI 超时设置（秒），大日志文件可能需要更长时间
 CLAUDE_TIMEOUT = 300
+
+# 并发上限：最多同时运行 2 个 Claude CLI，防止资源被打满
+CLAUDE_MAX_CONCURRENCY = 2
+_claude_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    """延迟创建信号量，避免在无事件循环时绑定"""
+    global _claude_semaphore
+    if _claude_semaphore is None:
+        _claude_semaphore = asyncio.Semaphore(CLAUDE_MAX_CONCURRENCY)
+    return _claude_semaphore
 
 # Claude CLI 可执行文件路径
 CLAUDE_BIN = "/usr/local/bin/claude"
@@ -173,15 +187,48 @@ class ClaudeAnalyzer:
         return "\n".join(cleaned_lines).strip()
 
 
+def _run_subprocess_sync(cmd: list, env: dict = None, cwd: str = None,
+                         timeout: int = 180) -> subprocess.CompletedProcess:
+    """同步运行子进程（在线程池中调用）
+
+    start_new_session=True 让子进程独立成组；超时时 killpg 杀掉整个进程组，
+    避免 claude 派生的子进程残留。
+    """
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=cwd,
+        start_new_session=True,
+    )
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        try:
+            process.communicate(timeout=10)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, process.returncode, out, err)
+
+
 async def _run_subprocess_async(cmd: list, env: dict = None, cwd: str = None,
                                  timeout: int = 180) -> subprocess.CompletedProcess:
-    """异步运行子进程"""
-    import asyncio
+    """异步运行子进程（受并发信号量限制，最多 2 个）"""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
-        None,
-        lambda: subprocess.run(cmd, capture_output=True, env=env, cwd=cwd, timeout=timeout)
-    )
+    async with _get_semaphore():
+        return await loop.run_in_executor(
+            None,
+            lambda: _run_subprocess_sync(cmd, env=env, cwd=cwd, timeout=timeout)
+        )
 
 
 # 全局单例

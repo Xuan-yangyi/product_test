@@ -10,6 +10,26 @@ logger = logging.getLogger(__name__)
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent.parent / "cfg" / "ai_config.json"
 
+# 大日志只读尾部，避免整文件读入内存（与 cluster_manager 一致）
+LOG_TAIL_BYTES = 64 * 1024
+
+
+def _read_log_tail_lines(path, max_bytes: int = LOG_TAIL_BYTES) -> list:
+    """只读取日志尾部 max_bytes 并按行返回"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read()
+        lines = data.decode("utf-8", errors="ignore").splitlines()
+        if size > max_bytes and lines:
+            lines = lines[1:]  # 丢弃被截断的首行
+        return lines
+    except Exception as e:
+        logger.error(f"读取日志尾部失败 {path}: {e}")
+        return []
+
 
 class AiService:
     """AI 分析服务，封装 DeepSeek API 调用"""
@@ -113,23 +133,15 @@ class AiService:
         aging_content = ""
         syslog_content = ""
 
-        # 读取老化日志（最后 300 行，避免 token 超限）
+        # 读取老化日志（尾部读取，取最后 300 行，避免 token 超限）
         if aging_log_path.exists():
-            try:
-                with open(aging_log_path, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()
-                    aging_content = "".join(lines[-300:])
-            except Exception as e:
-                logger.error(f"读取老化日志失败: {e}")
+            lines = _read_log_tail_lines(aging_log_path)
+            aging_content = "".join(line + "\n" for line in lines[-300:])
 
-        # 读取系统日志（最后 200 行）
+        # 读取系统日志（尾部读取，取最后 200 行）
         if syslog_path.exists():
-            try:
-                with open(syslog_path, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()
-                    syslog_content = "".join(lines[-200:])
-            except Exception as e:
-                logger.error(f"读取系统日志失败: {e}")
+            lines = _read_log_tail_lines(syslog_path)
+            syslog_content = "".join(line + "\n" for line in lines[-200:])
 
         log_summary = {
             "aging_log_lines": len(aging_content.split("\n")) if aging_content else 0,
@@ -157,6 +169,7 @@ class AiService:
 
     def _get_test_meta(self, test_id: str) -> tuple:
         """从结果库读取 (test_type, product_model)，供 prompt 使用"""
+        con = None
         try:
             import sqlite3
             from ..config import Config
@@ -166,11 +179,16 @@ class AiService:
                 "SELECT test_type, product_model FROM web_test_records WHERE test_id=?",
                 (test_id,),
             ).fetchone()
-            con.close()
             if row:
                 return (row[0] or "", row[1] or "")
         except Exception:
             pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
         return ("", "")
 
     def _build_test_context(self, test_id: str) -> str:
@@ -192,9 +210,8 @@ class AiService:
 
         if aging_log_path.exists():
             try:
-                with open(aging_log_path, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()
-                context_parts.append(f"老化日志: 已就绪，共 {len(lines)} 行，存放于服务器 {aging_log_path}")
+                lines = _read_log_tail_lines(aging_log_path)
+                context_parts.append(f"老化日志: 已就绪，尾部 {len(lines)} 行，存放于服务器 {aging_log_path}")
                 # 提取日志的时间范围
                 first_ts = ""
                 last_ts = ""
@@ -214,9 +231,8 @@ class AiService:
 
         if syslog_path.exists():
             try:
-                with open(syslog_path, "r", encoding="utf-8", errors="ignore") as f:
-                    syslog_lines = len(f.readlines())
-                context_parts.append(f"系统日志 (syslog): 已就绪，共 {syslog_lines} 行")
+                syslog_lines = len(_read_log_tail_lines(syslog_path))
+                context_parts.append(f"系统日志 (syslog): 已就绪，尾部 {syslog_lines} 行")
             except Exception:
                 context_parts.append(f"系统日志: 存在但读取失败")
         else:
@@ -278,18 +294,10 @@ class AiService:
         log_content = ""
 
         if aging_log_path.exists():
-            try:
-                with open(aging_log_path, "r", encoding="utf-8", errors="ignore") as f:
-                    log_content += f.read()
-            except Exception:
-                pass
+            log_content += "\n".join(_read_log_tail_lines(aging_log_path))
 
         if syslog_path.exists():
-            try:
-                with open(syslog_path, "r", encoding="utf-8", errors="ignore") as f:
-                    log_content += "\n" + f.read()
-            except Exception:
-                pass
+            log_content += "\n" + "\n".join(_read_log_tail_lines(syslog_path))
 
         if not log_content:
             return {"analysis": "暂无日志数据", "errors_found": []}

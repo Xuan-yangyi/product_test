@@ -1,5 +1,5 @@
 """FastAPI 应用入口"""
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
@@ -11,18 +11,39 @@ from .api.cluster_api import router as cluster_router
 from .api.ai_api import router as ai_router
 from .api.camera import router as camera_router
 from .api.oem_api import router as oem_router
+import os as _os
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.0.8")
+app = FastAPI(title="Athena2 Product Test", version="2.1.0")
+
+# 安全加固（默认不改变原有可用性）：
+# - PT_CORS_ORIGINS：逗号分隔的白名单；不设置时仅同源可用（前端与 API 同端口，无需 CORS）
+# - PT_API_TOKEN：设置后 /api/* 需要请求头 X-API-Token；本机回环（SN uploader）豁免
+_CORS_ORIGINS = [o.strip() for o in _os.environ.get("PT_CORS_ORIGINS", "").split(",") if o.strip()]
+_API_TOKEN = _os.environ.get("PT_API_TOKEN", "").strip()
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=bool(_CORS_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+if _API_TOKEN:
+    @app.middleware("http")
+    async def _token_auth(request: Request, call_next):
+        path = request.url.path
+        client = request.client.host if request.client else ""
+        if (request.method != "OPTIONS" and path.startswith("/api/")
+                and path != "/api/health" and client not in _LOCAL_HOSTS):
+            if request.headers.get("x-api-token") != _API_TOKEN:
+                from fastapi.responses import JSONResponse
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        return await call_next(request)
 
 # 注册 API 路由（cluster_router 必须在 test_execution_router 之前，
 # 否则 /tests/cluster 会被 /tests/{test_id} 先匹配）
@@ -63,7 +84,10 @@ if frontend_dist.exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        """SPA 回退：所有非 API 路径返回 index.html"""
+        """SPA 回退：非 API 路径返回 index.html；未匹配的 API 路径返回 404 JSON"""
+        if full_path == "api" or full_path.startswith("api/"):
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
         index_path = frontend_dist / "index.html"
         if index_path.exists():
             from fastapi.responses import FileResponse

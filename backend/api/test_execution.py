@@ -42,7 +42,8 @@ async def start_test(test_id: str, tm: TestManager = Depends(get_test_manager)):
         await tm.start_test(test_id)
         return {"test_id": test_id, "status": "running"}
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        # 任务不存在、重复启动、无法连接设备/串口等业务失败统一 409，不抛 500
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @router.post("/tests/{test_id}/stop")
@@ -95,19 +96,3 @@ async def get_loop_timing(test_id: str):
     from ..services.log_parser import parse_loop_timing
     from ..config import Config
     return parse_loop_timing(test_id, Config.LOG_DIR)
-
-
-@router.get("/tests/{test_id}/temperature")
-async def get_temperature(test_id: str):
-    """获取老化测试温度变化数据"""
-    from ..services.log_parser import parse_temperature
-    from ..config import Config
-    return parse_temperature(test_id, Config.LOG_DIR)
-
-
-@router.get("/tests/{test_id}/module-log/{module}")
-async def get_module_log(test_id: str, module: str):
-    """获取老化测试指定模块的日志"""
-    from ..services.log_parser import filter_module_log
-    from ..config import Config
-    return filter_module_log(test_id, module, Config.LOG_DIR)

@@ -5,6 +5,7 @@
 """
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -15,12 +16,24 @@ TTL_SECONDS = 30 * 60
 
 REPORT_DIR = Config.DATA_DIR / "ai_reports"
 
+# report_id 仅允许十六进制字符和连字符，防止路径穿越
+_REPORT_ID_RE = re.compile(r"^[0-9a-fA-F-]{1,64}$")
+
 _lock = threading.Lock()
 _cache: dict = {}
 
 
 def _path(report_id: str):
-    return REPORT_DIR / f"{report_id}.json"
+    """返回报告文件路径；非法 id 或越界路径返回 None"""
+    if not isinstance(report_id, str) or not _REPORT_ID_RE.fullmatch(report_id):
+        return None
+    try:
+        base = REPORT_DIR.resolve()
+        p = (REPORT_DIR / f"{report_id}.json").resolve()
+        p.relative_to(base)
+        return p
+    except (ValueError, OSError):
+        return None
 
 
 def _cleanup(now: float) -> None:
@@ -47,8 +60,10 @@ def save(payload: dict) -> str:
         _cleanup(time.time())
         try:
             REPORT_DIR.mkdir(parents=True, exist_ok=True)
-            with open(_path(rid), "w", encoding="utf-8") as f:
-                json.dump(record, f, ensure_ascii=False)
+            path = _path(rid)
+            if path is not None:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(record, f, ensure_ascii=False)
         except Exception:
             # 落盘失败不影响主流程（内存里仍可读）
             pass
@@ -57,13 +72,13 @@ def save(payload: dict) -> str:
 
 def get(report_id: str):
     now = time.time()
+    path = _path(report_id)
     with _lock:
         item = _cache.get(report_id)
-        if not item:
-            p = _path(report_id)
+        if not item and path is not None:
             try:
-                if p.exists():
-                    with open(p, "r", encoding="utf-8") as f:
+                if path.exists():
+                    with open(path, "r", encoding="utf-8") as f:
                         item = json.load(f)
                     _cache[report_id] = item
             except Exception:
@@ -75,10 +90,11 @@ def get(report_id: str):
         age = now - float(item.get("created_at", 0))
         if age > TTL_SECONDS:
             _cache.pop(report_id, None)
-            try:
-                _path(report_id).unlink(missing_ok=True)
-            except Exception:
-                pass
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             return None
 
         data = dict(item)

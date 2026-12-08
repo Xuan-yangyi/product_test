@@ -29,8 +29,8 @@ class DeviceManager:
         """
         import re
         info = {"device_type": "", "chip_model": "", "ddr_capacity": "", "module_type": "", "sdk_version": ""}
+        ssh = SSHClient()
         try:
-            ssh = SSHClient()
             # quiet=True: 网段内非板卡主机连接失败属预期，不打 ERROR 日志
             if not ssh.connect(ip, user="linaro", password="linaro", timeout=2, quiet=True):
                 return info
@@ -104,7 +104,6 @@ class DeviceManager:
                         info["module_type"] = val
 
             # 3. bm_version — SDK 版本提取（芯片型号已在上面从 bm_version 解析）
-            ssh.close()
             if sdk_out:
                 # 从 "SophonSDK(BM1688) 2.2" 中提取版本号
                 m = re.search(r'(\d+\.\d+(?:\.\d+)?)', sdk_out)
@@ -115,6 +114,11 @@ class DeviceManager:
 
         except Exception:
             pass
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
         return info
 
     def _fill_device_types(self, devices: List[Dict]):
@@ -175,8 +179,12 @@ class DeviceManager:
 
         return devices
 
-    def batch_scan_ips(self, ips: List[str], timeout: int = 2) -> List[Dict]:
-        """批量扫描 IP 地址，返回在线设备列表并检测设备类型"""
+    def batch_scan_ips(self, ips: List[str], timeout: int = 2, light: bool = False) -> List[Dict]:
+        """批量扫描 IP 地址，返回在线设备列表并检测设备类型
+
+        light=True 时只做 ping + 22 端口判活，不执行 _fill_device_types
+        （静态产线单 IP 自动扫描场景，省掉每轮 10~15s 的 SSH 探测）。
+        """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         def check_ip(ip: str) -> dict | None:
@@ -195,8 +203,8 @@ class DeviceManager:
                 if result:
                     devices.append(result)
 
-        # 并行检测设备类型
-        if devices:
+        # 并行检测设备类型（light 模式跳过，自动扫描时省时间）
+        if devices and not light:
             self._fill_device_types(devices)
 
         return devices

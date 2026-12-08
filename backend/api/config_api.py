@@ -1,6 +1,8 @@
 """配置管理 API"""
 import os
+import re
 import shutil
+from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, UploadFile, HTTPException
 from pydantic import BaseModel
 from ..services.config_service import ConfigService
@@ -8,6 +10,42 @@ from ..models.schemas import CreateProductModelRequest
 from ..config import Config
 
 router = APIRouter(prefix="/api/v1", tags=["config"])
+
+_READ_CHUNK = 1024 * 1024
+_MAX_CONFIG_BYTES = 5 * 1024 * 1024   # 配置文件上限 5MB
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _safe_filename(file: UploadFile) -> str:
+    """取 basename 并做白名单校验；空/非法文件名返回 400。"""
+    name = Path(file.filename or "").name
+    if not name or not _SAFE_NAME_RE.fullmatch(name):
+        raise HTTPException(status_code=400, detail="非法的文件名")
+    return name
+
+
+def _ensure_within(base: Path, target: Path) -> Path:
+    """target 必须位于 base 之内（resolve 后比较），否则 400。"""
+    try:
+        target.relative_to(base)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法路径")
+    return target
+
+
+async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
+    """分块读取上传内容，累计超过上限立即 413，避免把大文件读进内存。"""
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="文件过大")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def get_config_service() -> ConfigService:
@@ -45,21 +83,21 @@ async def upload_oem_config(
     cs: ConfigService = Depends(get_config_service),
 ):
     """上传 OEM 配置文件"""
-    if not file.filename.endswith((".ini", ".cfg", ".conf")):
+    filename = _safe_filename(file)
+    if not filename.endswith((".ini", ".cfg", ".conf")):
         raise HTTPException(status_code=400, detail="仅支持 .ini/.cfg/.conf 文件")
 
-    upload_dir = Config.CFG_DIR / "oem"
+    upload_dir = (Config.CFG_DIR / "oem").resolve()
     os.makedirs(upload_dir, exist_ok=True)
-    safe_name = os.path.basename(file.filename or "")
-    if not safe_name:
-        raise HTTPException(status_code=400, detail="文件名无效")
-    file_path = upload_dir / safe_name
+    file_path = _ensure_within(upload_dir, (upload_dir / filename).resolve())
 
     try:
-        content = await file.read()
+        content = await _read_upload(file, _MAX_CONFIG_BYTES)
         with open(file_path, "wb") as f:
             f.write(content)
-        return {"filename": file.filename, "path": str(file_path), "status": "uploaded"}
+        return {"filename": filename, "path": str(file_path), "status": "uploaded"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -70,21 +108,24 @@ async def validate_oem_config(
     cs: ConfigService = Depends(get_config_service),
 ):
     """校验 OEM 配置文件"""
-    if not file.filename.endswith((".ini", ".cfg", ".conf")):
+    filename = _safe_filename(file)
+    if not filename.endswith((".ini", ".cfg", ".conf")):
         raise HTTPException(status_code=400, detail="仅支持 .ini/.cfg/.conf 文件")
 
-    upload_dir = Config.CFG_DIR / "oem"
+    upload_dir = (Config.CFG_DIR / "oem").resolve()
     os.makedirs(upload_dir, exist_ok=True)
-    tmp_path = upload_dir / f"_tmp_{file.filename}"
+    tmp_path = _ensure_within(upload_dir, (upload_dir / f"_tmp_{filename}").resolve())
 
     try:
-        content = await file.read()
+        content = await _read_upload(file, _MAX_CONFIG_BYTES)
         with open(tmp_path, "wb") as f:
             f.write(content)
 
         result = cs.validate_oem_file(str(tmp_path))
         os.remove(tmp_path)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -126,8 +167,9 @@ async def create_profile(
     cs: ConfigService = Depends(get_config_service),
 ):
     """创建新的配置 profile（名称 + OEMconfig.ini 文件）"""
+    _safe_filename(oem_file)
     try:
-        content = (await oem_file.read()).decode("utf-8")
+        content = (await _read_upload(oem_file, _MAX_CONFIG_BYTES)).decode("utf-8")
         result = cs.create_profile(name, content)
         return result
     except ValueError as e:
@@ -155,8 +197,9 @@ async def update_profile_oem(
     cs: ConfigService = Depends(get_config_service),
 ):
     """更新 profile 的 OEM 配置文件"""
+    _safe_filename(oem_file)
     try:
-        content = (await oem_file.read()).decode("utf-8")
+        content = (await _read_upload(oem_file, _MAX_CONFIG_BYTES)).decode("utf-8")
         return cs.update_profile_oem(name, content)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
