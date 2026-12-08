@@ -44,4 +44,6 @@ export const configApi = {
   // Profile 测试选项
   updateProfileTestOptions: (name: string, testOptions: Record<string, boolean>) =>
     http.put(`/config/profiles/${encodeURIComponent(name)}/test-options`, { test_options: testOptions }),
+  updateProfileDts: (name: string, dtsType: string) =>
+    http.put(`/config/profiles/${encodeURIComponent(name)}/dts`, { dts_type: dtsType }),
 }

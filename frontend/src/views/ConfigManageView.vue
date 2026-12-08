@@ -48,6 +48,26 @@
             <el-empty v-if="!selectedProfile" description="请选择左侧配置" :image-size="60" />
             <template v-else>
 
+        <!-- DTS 配置 -->
+        <div class="oem-section">
+          <div class="section-toolbar">
+            <span class="section-label">DTS_TYPE</span>
+            <el-button size="small" type="primary" :loading="savingDts" :disabled="!selectedProfile"
+                       @click="saveDts">保存 DTS</el-button>
+          </div>
+          <el-form :inline="true" size="small" style="margin-top: 8px">
+            <el-form-item label="DTS">
+              <el-select v-model="profileDts" filterable allow-create clearable style="width: 320px"
+                         placeholder="选择或输入 DTS">
+                <el-option-group v-for="(list, g) in dtsGroups" :key="g" :label="g">
+                  <el-option v-for="d in list" :key="d" :label="d" :value="d" />
+                </el-option-group>
+              </el-select>
+            </el-form-item>
+          </el-form>
+          <div class="dts-hint">保存在该模板的 OEMconfig.ini，供接口测试页 DTS 配置卡片读取</div>
+        </div>
+
         <!-- OEM 配置 -->
         <div class="oem-section">
           <div class="section-toolbar">
@@ -192,6 +212,9 @@ const selectedProfile = ref<Profile | null>(null)
 const showCreateDialog = ref(false)
 const creating = ref(false)
 const savingOpts = ref(false)
+const savingDts = ref(false)
+const profileDts = ref('')
+const dtsGroups = ref<Record<string, string[]>>({})
 const rightTab = ref('detail')
 
 const createForm = ref({ name: '' })
@@ -222,7 +245,30 @@ const testCaseGroups = computed(() => {
 
 onMounted(async () => {
   await loadProfiles()
+  loadDtsOptions()
 })
+
+async function loadDtsOptions() {
+  try {
+    const r: any = await http.get('/oem/rules')
+    dtsGroups.value = r.dts_groups || {}
+  } catch (e) {}
+}
+
+async function saveDts() {
+  if (!selectedProfile.value || !profileDts.value) return
+  savingDts.value = true
+  try {
+    const res: any = await configApi.updateProfileDts(selectedProfile.value.name, profileDts.value)
+    selectedProfile.value.dts_type = profileDts.value
+    selectedProfile.value.oem_content = res.oem_content || selectedProfile.value.oem_content
+    ElMessage.success('DTS 已保存')
+  } catch (e: any) {
+    ElMessage.error('保存 DTS 失败: ' + (e?.detail || e?.message || '未知错误'))
+  } finally {
+    savingDts.value = false
+  }
+}
 
 async function loadProfiles() {
   try {
@@ -255,6 +301,7 @@ async function selectProfile(name: string) {
     // 按该配置的 test_type 加载用例（SE13 与 SE9 用例不同）
     await loadTestCaseDefs(res.test_type || 'se9_interface_test')
     applyTestOpts(res.test_options || {})
+    profileDts.value = res.dts_type || ''
   } catch (e) {
     ElMessage.error('加载配置详情失败')
   }
@@ -432,6 +479,11 @@ function formatDate(iso: string): string {
   justify-content: space-between;
   font-weight: 600;
   color: var(--text-primary);
+}
+.dts-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 4px;
 }
 .oem-section {
   margin-bottom: 4px;

@@ -31,6 +31,7 @@ class BurnReq(BaseModel):
     test_id: str = ""
     operator: str = ""
     reserve_token: str = ""
+    force: bool = False
 
 
 class DtsReq(BaseModel):
@@ -122,6 +123,17 @@ def oem_release(req: ReleaseReq):
 def oem_burn(req: BurnReq):
     try:
         return get_oem_service().burn(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/device-info")
+def oem_device_info(device_ip: str = Query(...)):
+    """读取设备当前 OEM 信息（SN/MAC 等）"""
+    try:
+        return get_oem_service().read_device_oem(device_ip)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

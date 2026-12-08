@@ -3,14 +3,28 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.0.7-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.0.8-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.7 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.0.8 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.0.8 更新
+
+- **静态产线自动测试（非 DHCP）**：关闭 DHCP 后出现「静态产线自动测试」卡片
+  - 选择配置模板后开启「自动模式」：持续扫描静态网段 → 发现 SE13 → 按模板 `DTS_TYPE` 自动切换 → 弹窗选号烧录 OEM → 自动执行接口测试 → 结果窗口确认后继续
+  - 一次只处理一台设备；已测设备离线前不重复测试，支持「重置已测记录」
+  - 烧录弹窗取消、DTS 切换失败、测试启动失败均有明确提示并继续/暂停
+- **配置模板补充说明**：静态扫描区提示「自动测试默认按照配置模板执行」
+- **烧录防重复**：烧录前读取板上已有 SN，非空则默认拦截并提示「该设备已烧录过 SN」；确需重烧需勾选「允许重新烧录」
+- **结果弹窗**：测试完成显示成功/失败（失败原因），提示更换设备，按钮为「已换板，继续扫描」
+- 卡片标题改为「静态产线连续测试」
+- `GET /config/profiles/{name}` 增加 `dts_type`（从 OEMconfig.ini 解析），供自动流程使用
+
+---
 
 ## v2.0.7 更新
 
@@ -18,6 +32,13 @@
 - **单台限制**：OEM 烧录一次仅支持 1 台设备；批量测试请取消勾选「烧录OEM」
 - **移除独立入口**：删除测试参数区单独的「OEM 烧录（选 SN/MAC）」按钮，避免两个入口
 - **移除无效开关**：删除「烧录SN」「烧录MAC」复选框（后端本就跳过，由 `burn_oem.sh` 统一写入）
+- **DTS 统一配置**（参考 10.80.40.68 逻辑）：接口测试页扫描框右侧新增「DTS 配置」按钮
+  - 扫描前固定 DTS（记忆在浏览器），开始测试时逐台切换到本次所有设备
+  - 每次进入/刷新接口测试页都会弹出 DTS 配置窗（keep-alive 切回同样触发）；未固定 DTS 时阻止手动/连续测试
+  - 配置管理页仍可编辑 Profile 的 DTS_TYPE 作为回退
+- **已有 SN 可跳过烧录**：OEM 弹窗检测到板上已有 SN 时，提供「跳过烧录，直接测试」（按配置切 DTS 后直接开测）
+- **配置管理页**：新增 DTS_TYPE 编辑与保存（写入 Profile 的 OEMconfig.ini）
+- **开始按钮右侧**显示当前设备 DTS
 
 ---
 

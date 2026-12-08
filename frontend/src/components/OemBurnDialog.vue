@@ -46,6 +46,14 @@
           PRODUCT <b>{{ currentProduct?.product || 'SE13' }}</b> ·
           CHIP <b>{{ currentProduct?.chip || 'CV84X6' }}</b>
         </div>
+        <el-alert v-if="hasExistingSn" type="warning" :closable="false" show-icon
+                  title="该设备已烧录过 SN" style="margin-bottom: 8px">
+          <div>SN：{{ existingOem.sn0 || '-' }} / {{ existingOem.sn1 || '-' }}</div>
+          <div>可直接「跳过烧录，直接测试」；如确需重烧，请勾选下方「允许重新烧录」。</div>
+        </el-alert>
+        <el-checkbox v-if="hasExistingSn" v-model="allowReburn" style="margin: 0 0 8px 4px">
+          允许重新烧录（该设备已有 SN）
+        </el-checkbox>
       </div>
 
       <!-- 号池：左 SN 右 MAC -->
@@ -102,6 +110,10 @@
 
       <div class="actions">
         <el-button @click="clearSelection">清空选择</el-button>
+        <el-button v-if="hasExistingSn" type="success" plain
+                   :disabled="burning" @click="skipBurn">
+          跳过烧录，直接测试
+        </el-button>
         <el-button type="primary" :loading="burning"
                    :disabled="!canBurn" @click="burn">
           确认绑定并烧录
@@ -134,8 +146,14 @@ import { ref, reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import http from '@/api/http'
 
-const props = defineProps<{ modelValue: boolean; deviceIp: string }>()
-const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'done'): void }>()
+const props = defineProps<{
+  modelValue: boolean
+  deviceIp: string
+  defaultProductType?: string
+  defaultModuleType?: string
+  defaultDtsType?: string
+}>()
+const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'done', payload?: any): void }>()
 
 const rules = ref<any>({})
 const productTypes = computed<any[]>(() => rules.value.product_types || [])
@@ -158,10 +176,14 @@ const selectedMac = ref<any>(null)
 const burning = ref(false)
 const dtsLoading = ref(false)
 const result = ref<any>(null)
+const existingOem = ref<any>(null)
+const allowReburn = ref(false)
+const hasExistingSn = computed(() => !!(existingOem.value?.sn0 || existingOem.value?.sn1))
 
 const canBurn = computed(() =>
   !!props.deviceIp && !!selectedSn.value && !!selectedMac.value &&
-  !!form.module_type && !!form.dts_type && !burning.value)
+  !!form.module_type && !!form.dts_type && !burning.value &&
+  (!hasExistingSn.value || allowReburn.value))
 
 function statusType(s: string) {
   return s === 'unused' ? 'success' : s === 'reserved' ? 'warning' : 'info'
@@ -169,12 +191,26 @@ function statusType(s: string) {
 
 async function onOpen() {
   result.value = null
+  existingOem.value = null
+  allowReburn.value = false
   clearSelection()
   try {
     rules.value = await http.get('/oem/rules')
-    if (!form.dts_type) form.dts_type = rules.value.default_dts || ''
+    if (props.defaultProductType) form.product_type = props.defaultProductType
+    if (props.defaultDtsType) form.dts_type = props.defaultDtsType
+    else if (!form.dts_type) form.dts_type = rules.value.default_dts || ''
     onProductTypeChange(form.product_type, false)
+    if (props.defaultModuleType) form.module_type = props.defaultModuleType
   } catch (e) {}
+  // 烧录前读取板上已有 SN，已有则默认拦截
+  if (props.deviceIp) {
+    try {
+      existingOem.value = await http.get('/oem/device-info',
+        { params: { device_ip: props.deviceIp }, silent: true } as any)
+    } catch (e) {
+      existingOem.value = null
+    }
+  }
   loadPool('sn')
   loadPool('mac')
 }
@@ -209,6 +245,18 @@ function clearSelection() {
   selectedMac.value = null
 }
 
+function skipBurn() {
+  if (!existingOem.value) return
+  emit('done', {
+    skipped: true,
+    sn0: existingOem.value.sn0 || '',
+    sn1: existingOem.value.sn1 || '',
+    mac0: existingOem.value.mac0 || '',
+    mac1: existingOem.value.mac1 || '',
+  })
+  emit('update:modelValue', false)
+}
+
 async function switchDts() {
   if (!props.deviceIp) { ElMessage.warning('请先选择设备'); return }
   dtsLoading.value = true
@@ -241,13 +289,18 @@ async function burn() {
       product_type: form.product_type,
       module_type: form.module_type,
       dts_type: form.dts_type,
+      force: allowReburn.value,
     }, { timeout: 300000 } as any)
     result.value = res
     if (res.success) {
       ElMessage.success('OEM 烧录成功，已写入绑定总表')
       selectedSn.value = null
       selectedMac.value = null
-      emit('done')
+      emit('done', res)
+    } else if (res.code === 'already_burned') {
+      existingOem.value = { sn0: res.existing_sn || '', sn1: res.existing_sn1 || '' }
+      allowReburn.value = false
+      ElMessage.error(res.message || '该设备已烧录过 SN，请确认是否换板或允许重烧')
     } else {
       ElMessage.error('OEM 烧录失败: ' + (res.message || ''))
     }

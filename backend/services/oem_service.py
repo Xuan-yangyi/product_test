@@ -413,6 +413,35 @@ class OemService:
             if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
                 raise RuntimeError(f"SSH 连接 {device_ip} 失败")
             script = self._ensure_burn_script(ssh)
+
+            # 防重复烧录：板上已有 SN 时默认拦截，需前端显式 force
+            if not req.get("force"):
+                existing = self._read_oem_fields(ssh)
+                existing_sn = (existing.get("SN") or "").strip()
+                existing_sn1 = (existing.get("DEVICE_SN") or "").strip()
+                if existing_sn or existing_sn1:
+                    con2 = self._db()
+                    try:
+                        for r in sn_rows:
+                            con2.execute(
+                                "UPDATE oem_sn_pool SET status='unused', reserve_token=NULL, "
+                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
+                        for r in mac_rows:
+                            con2.execute(
+                                "UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
+                        con2.commit()
+                    finally:
+                        con2.close()
+                    return {
+                        "success": False,
+                        "code": "already_burned",
+                        "existing_sn": existing_sn,
+                        "existing_sn1": existing_sn1,
+                        "message": f"该设备已烧录过 SN（{existing_sn or '-'} / {existing_sn1 or '-'}），"
+                                   f"请确认是否换板；如确需重烧，请勾选「允许重新烧录」",
+                    }
+
             for name, value in fields:
                 r = self._burn_field(ssh, script, name, str(value))
                 results.append(r)
@@ -468,6 +497,42 @@ class OemService:
                 "sn0": sn["sn0"], "sn1": sn["sn1"], "mac0": mac["mac0"], "mac1": mac["mac1"],
                 "product_type": ptype, "module_type": module_type, "dts_type": dts_type,
                 "fields": results}
+
+    def _read_oem_fields(self, ssh: SSHClient) -> dict:
+        """读取板上 OEMconfig.ini，返回 {KEY: value}"""
+        import re as _re
+        out, _, _ = ssh.exec_cmd(
+            "/usr/sbin/read_oem.sh >/dev/null 2>&1; cat /factory/OEMconfig.ini",
+            timeout=20, sudo=True, sudo_password="linaro")
+        fields = {}
+        for line in (out or "").splitlines():
+            m = _re.match(r"^\s*(\w+)\s*=\s*(.*)$", line)
+            if m:
+                fields[m.group(1)] = m.group(2).strip()
+        return fields
+
+    def read_device_oem(self, device_ip: str) -> dict:
+        """读取设备当前 OEM 信息（用于烧录前防重复校验）"""
+        if not device_ip:
+            raise ValueError("device_ip 不能为空")
+        ssh = SSHClient()
+        try:
+            if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
+                raise RuntimeError(f"SSH 连接 {device_ip} 失败")
+            f = self._read_oem_fields(ssh)
+            return {
+                "device_ip": device_ip,
+                "sn0": f.get("SN", ""), "sn1": f.get("DEVICE_SN", ""),
+                "mac0": f.get("MAC0", ""), "mac1": f.get("MAC1", ""),
+                "product_type": f.get("PRODUCT_TYPE", ""),
+                "module_type": f.get("MODULE_TYPE", ""),
+                "dts_type": f.get("DTS_TYPE", ""),
+            }
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
 
     def switch_dts(self, device_ip: str, dts_type: str) -> dict:
         if not device_ip or not dts_type:

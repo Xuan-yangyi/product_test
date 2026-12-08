@@ -21,10 +21,42 @@
             <el-icon><Search /></el-icon> 扫描设备
           </el-button>
         </el-form-item>
+        <el-form-item>
+          <el-button @click="openDtsDialog">DTS 配置</el-button>
+          <span class="current-dts">当前DTS：{{ fixedDts || '未配置' }}</span>
+        </el-form-item>
       </el-form>
       <div class="scan-hint">
         扫描局域网内的设备（通过 ping 检测在线状态）。
-        {{ dhcpEnabled ? 'DHCP 模式：动态网段 10.80.40.1 ~ 10.80.40.254' : '静态模式（默认）：LAN 口 192.168.150.1 ~ 192.168.150.254' }}
+        {{ dhcpEnabled ? 'DHCP 模式：动态网段 10.80.40.1 ~ 10.80.40.254' : '静态模式（默认）：LAN 口 192.168.150.1 ~ 192.168.150.254；自动测试默认按照配置模板执行' }}
+      </div>
+    </el-card>
+
+    <!-- 静态产线自动测试（非 DHCP） -->
+    <el-card shadow="never" class="section-card" v-if="!dhcpEnabled && isSE13Line">
+      <template #header>
+        <div class="auto-header">
+          <span>静态产线连续测试</span>
+          <el-switch v-model="autoMode" @change="onAutoToggle" active-text="自动模式" />
+        </div>
+      </template>
+      <el-form :inline="true">
+        <el-form-item label="配置模板">
+          <el-select v-model="selectedProfileName" placeholder="请选择配置模板" style="width: 280px" @change="onProfileSelect">
+            <el-option v-for="p in profiles" :key="p.name" :label="p.name" :value="p.name" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="扫描范围">
+          <el-input v-model="scanForm.startIp" style="width: 140px" /> ~
+          <el-input v-model="scanForm.endIp" style="width: 140px" />
+        </el-form-item>
+        <el-form-item>
+          <el-button size="small" @click="resetAutoTested" :disabled="!autoMode">重置已测记录</el-button>
+        </el-form-item>
+      </el-form>
+      <div class="scan-hint">
+        默认按照配置模板自动化测试：持续扫描 → 自动切换 DTS → 弹窗选号烧录 OEM → 自动执行接口测试 → 结果确认后继续。
+        <br>当前状态：{{ autoState || '未启动' }}（本次已测 {{ autoTestedCount }} 台）
       </div>
     </el-card>
 
@@ -121,6 +153,9 @@
           <el-button type="primary" size="large" @click="startCluster" :loading="starting">
             开始接口测试
           </el-button>
+          <span v-if="isSE13Line" class="current-dts">
+            当前DTS：{{ deviceDts || selectedProfileDts || '未知' }}
+          </span>
           <el-button size="large" @click="stopCluster" v-if="activeClusters.some(c => c.status === 'running')" type="danger">
             停止测试
           </el-button>
@@ -239,13 +274,73 @@
     </el-dialog>
 
     <InteractDialog :request="currentInteraction" @response="onInteractionResponse" />
-    <OemBurnDialog v-model="oemVisible" :device-ip="oemDeviceIp" @done="onOemDone" />
+    <!-- DTS 配置弹窗（参考 10.80.40.68 逻辑：测试前固定） -->
+    <el-dialog v-model="dtsDialogVisible" title="DTS 配置（开始测试前固定）" width="560px"
+               :close-on-click-modal="false" :close-on-press-escape="false">
+      <el-alert type="info" :closable="false" show-icon
+                title="先固定 DTS，后续自动/手动扫描都使用这个 DTS。" style="margin-bottom: 12px" />
+      <el-form label-width="120px">
+        <el-form-item label="DTS_TYPE">
+          <el-select v-model="dtsDialogValue" filterable allow-create clearable
+                     style="width: 100%" placeholder="选择或输入 DTS">
+            <el-option-group v-for="(list, g) in dtsGroups" :key="g" :label="g">
+              <el-option v-for="d in list" :key="d" :label="d" :value="d" />
+            </el-option-group>
+          </el-select>
+        </el-form-item>
+        <el-form-item label="当前设备">
+          <el-tag v-if="selectedDevices.length === 1" type="info">{{ selectedDevices[0].ip }}</el-tag>
+          <span v-else class="text-muted">未选择 / 多台（批量时逐台切换）</span>
+        </el-form-item>
+        <el-form-item label="确定时动作">
+          <el-checkbox v-model="dtsApplyOnConfirm" :disabled="selectedDevices.length !== 1">
+            同时把 DTS 切到已选设备
+          </el-checkbox>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dtsDialogVisible = false">稍后配置</el-button>
+        <el-button type="primary" :loading="dtsApplying" @click="confirmDts">确定</el-button>
+      </template>
+    </el-dialog>
+
+    <OemBurnDialog
+      v-model="oemVisible"
+      :device-ip="oemDeviceIp"
+      :default-product-type="autoMode ? selectedProfileProductType : ''"
+      :default-module-type="autoMode ? selectedProfileModuleType : ''"
+      :default-dts-type="effectiveDts"
+      @done="onOemDone"
+    />
+
+    <!-- 自动测试结果 -->
+    <el-dialog v-model="autoResultVisible" title="测试完成" width="560px"
+               :close-on-click-modal="false" :close-on-press-escape="false" :show-close="false">
+      <div v-if="autoResult">
+        <el-result :icon="autoResult.success ? 'success' : 'error'"
+                   :title="autoResult.success ? '测试通过' : '测试失败'"
+                   :sub-title="autoResult.ip" />
+        <div class="auto-result-info">
+          <div>SN：{{ autoResult.sn0 }} / {{ autoResult.sn1 }}</div>
+          <div>MAC：{{ autoResult.mac0 }} / {{ autoResult.mac1 }}</div>
+          <div v-if="autoResult.failedSteps.length">失败原因：{{ autoResult.failedSteps.join('、') }}</div>
+        </div>
+        <div class="auto-result-hint">
+          {{ autoResult.success ? '测试通过，请更换下一台设备。' : '测试失败，请检查设备或更换后重试。' }}
+          换板完成后点击「已换板，继续扫描」。
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="exitAutoFromResult">退出连续测试</el-button>
+        <el-button type="primary" @click="continueAutoFromResult">已换板，继续扫描</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 defineOptions({ name: 'InterfaceTestView' })
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted, onDeactivated, onActivated } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Search, Refresh, Delete } from '@element-plus/icons-vue'
 import LogViewer from '@/components/LogViewer.vue'
@@ -333,6 +428,39 @@ const pendingStartAfterOem = ref(false)
 let oemDoneHandled = false
 const isSE13Line = computed(() => currentLine.value === 'X2')
 
+// 当前设备 DTS（选中单台 SE13 时读取，用于开始测试旁展示）
+const deviceDts = ref('')
+// 测试前固定的 DTS（参考 10.80.40.68：localStorage 记忆）
+const dtsGroups = ref<Record<string, string[]>>({})
+const dtsDefault = ref('')
+const fixedDts = ref((localStorage.getItem('ifaceFixedDts') || '').trim())
+const dtsFixed = ref(!!fixedDts.value)
+const dtsDialogVisible = ref(false)
+const dtsDialogValue = ref(fixedDts.value)
+const dtsApplyOnConfirm = ref(true)
+const dtsApplying = ref(false)
+let dtsPromptedThisVisit = false
+
+// ===== 静态产线自动模式 =====
+const autoMode = ref(false)
+const autoBusy = ref(false)
+const autoState = ref('')
+const autoTestedCount = ref(0)
+const autoResultVisible = ref(false)
+const autoResult = ref<any>(null)
+const autoBlockedIps = ref<Record<string, boolean>>({})
+const autoMissingIps = ref<Record<string, number>>({})
+const selectedProfileDts = ref('')
+const effectiveDts = computed(() => fixedDts.value || selectedProfileDts.value)
+const selectedProfileProductType = ref('')
+const selectedProfileModuleType = ref('')
+let autoTimer: any = null
+let autoClusterId = ''
+let autoOemInfo: any = null
+let autoOemResolve: ((v: any) => void) | null = null
+let autoResultResolve: (() => void) | null = null
+let autoSession = 0
+
 function openOem() {
   if (selectedDevices.value.length !== 1) {
     ElMessage.warning('OEM 烧录请只勾选 1 台设备')
@@ -347,6 +475,11 @@ watch(oemVisible, (visible) => {
   if (visible) return
   const wasPending = pendingStartAfterOem.value
   pendingStartAfterOem.value = false
+  if (autoOemResolve) {
+    const resolve = autoOemResolve
+    autoOemResolve = null
+    resolve(null)
+  }
   if (wasPending && !oemDoneHandled) {
     ElMessage.info('已取消 OEM 烧录，测试未启动')
   }
@@ -354,12 +487,303 @@ watch(oemVisible, (visible) => {
 })
 
 // 烧录成功：若本次是从「开始测试」进来的，烧录完成后自动启动
-async function onOemDone() {
+async function onOemDone(payload?: any) {
   const shouldStart = pendingStartAfterOem.value
   oemDoneHandled = true
   pendingStartAfterOem.value = false
   oemVisible.value = false
+  if (autoOemResolve) {
+    const resolve = autoOemResolve
+    autoOemResolve = null
+    resolve(payload || null)
+  }
+  refreshDeviceDts()
+  if (shouldStart && payload?.skipped && oemDeviceIp.value && effectiveDts.value) {
+    try {
+      await http.post('/oem/dts', {
+        device_ip: oemDeviceIp.value,
+        dts_type: effectiveDts.value,
+      }, { timeout: 120000 } as any)
+    } catch (e) {}
+  }
   if (shouldStart) await doStartCluster()
+}
+
+function autoActive(session: number) {
+  return autoMode.value && session === autoSession
+}
+
+function onAutoToggle(v: boolean) {
+  if (v) {
+    if (dhcpEnabled.value) {
+      ElMessage.warning('自动模式仅用于非 DHCP（静态）模式')
+      autoMode.value = false
+      return
+    }
+    if (!selectedProfileName.value) {
+      ElMessage.warning('请先选择配置模板，自动测试默认按模板执行')
+      autoMode.value = false
+      return
+    }
+    if (!currentTestType.value.startsWith('se13')) {
+      ElMessage.warning('静态自动模式仅支持 SE13 产品线（DTS/OEM 流程）')
+      autoMode.value = false
+      return
+    }
+    if (!dtsFixed.value) {
+      ElMessage.warning('请先配置并固定 DTS，再开启自动模式')
+      dtsDialogVisible.value = true
+      autoMode.value = false
+      return
+    }
+    autoSession++
+    autoState.value = '准备扫描…'
+    scheduleAuto(500)
+  } else {
+    stopAutoMode('已停止')
+  }
+}
+
+function stopAutoMode(msg = '已停止') {
+  autoSession++
+  autoMode.value = false
+  autoState.value = msg
+  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
+  if (autoOemResolve) { const r = autoOemResolve; autoOemResolve = null; r(null) }
+  oemVisible.value = false
+  if (autoResultResolve) { const r = autoResultResolve; autoResultResolve = null; r() }
+  autoResultVisible.value = false
+  autoBusy.value = false
+}
+
+function scheduleAuto(ms = 8000) {
+  if (!autoMode.value) return
+  if (autoTimer) clearTimeout(autoTimer)
+  autoTimer = setTimeout(() => { autoLoop() }, ms)
+}
+
+async function autoLoop() {
+  if (!autoMode.value || autoBusy.value || autoResultVisible.value) return
+  const session = autoSession
+  autoBusy.value = true
+  try {
+    autoState.value = '扫描中…'
+    const devices = await scanRangeSilent(session)
+    if (!autoActive(session)) return
+
+    // 已测设备连续 3 轮扫描缺失才解除屏蔽（避免单次丢包导致重复烧号）
+    const present = new Set(devices.map((d: any) => d.ip))
+    for (const ip of Object.keys(autoBlockedIps.value)) {
+      if (present.has(ip)) {
+        delete autoMissingIps.value[ip]
+        continue
+      }
+      autoMissingIps.value[ip] = (autoMissingIps.value[ip] || 0) + 1
+      if (autoMissingIps.value[ip] >= 3) {
+        delete autoBlockedIps.value[ip]
+        delete autoMissingIps.value[ip]
+      }
+    }
+
+    const candidates = devices.filter((d: any) =>
+      !autoBlockedIps.value[d.ip] &&
+      (d.device_type === 'SE13' || String(d.chip_model || '').toLowerCase().includes('cv84x6'))
+    )
+    if (!candidates.length) {
+      const unknown = devices.filter((d: any) => !d.device_type)
+      autoState.value = unknown.length
+        ? `发现 ${unknown.length} 台未识别设备（${unknown.map((d: any) => d.ip).join(', ')}），已跳过`
+        : '等待设备接入…'
+      return
+    }
+    await autoRunDevice(candidates[0], session)
+  } catch (e: any) {
+    if (autoActive(session)) {
+      autoState.value = '异常：' + (e?.detail || e?.message || '未知错误')
+    }
+  } finally {
+    autoBusy.value = false
+    if (autoActive(session) && !autoResultVisible.value) scheduleAuto(8000)
+  }
+}
+
+function ipToNum(ip: string): number | null {
+  const parts = String(ip || '').trim().split('.').map(Number)
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null
+  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0
+}
+
+async function scanRangeSilent(session: number): Promise<any[]> {
+  const startNum = ipToNum(scanForm.startIp)
+  const endNum = ipToNum(scanForm.endIp)
+  if (startNum === null || endNum === null) throw new Error('IP 格式无效')
+  if (endNum < startNum) throw new Error('结束 IP 小于起始 IP')
+  const total = endNum - startNum + 1
+  if (total > 65535) throw new Error('IP 范围过大（最多 65535 个）')
+
+  const out: any[] = []
+  const batchSize = 50
+  const batches = Math.ceil(total / batchSize)
+  for (let b = 0; b < batches; b++) {
+    if (!autoActive(session)) break
+    const batchStart = startNum + b * batchSize
+    const batchEnd = Math.min(batchStart + batchSize - 1, endNum)
+    const ips: string[] = []
+    for (let i = batchStart; i <= batchEnd; i++) {
+      ips.push(`${(i >>> 24) & 0xff}.${(i >>> 16) & 0xff}.${(i >>> 8) & 0xff}.${i & 0xff}`)
+    }
+    const res: any = await http.post('/devices/network/scan', { ips },
+      { timeout: 120000, silent: true } as any)
+    out.push(...(res.devices || []))
+  }
+  return out
+}
+
+function openOemForAuto(ip: string): Promise<any> {
+  return new Promise(resolve => {
+    autoOemResolve = resolve
+    oemDeviceIp.value = ip
+    oemVisible.value = true
+  })
+}
+
+async function autoRunDevice(dev: any, session: number) {
+  if (!autoActive(session)) return
+  if (!selectedProfileName.value) {
+    stopAutoMode('未选择配置模板，自动模式停止')
+    return
+  }
+
+  const failAndWait = async (stepMsg: string) => {
+    if (!autoActive(session)) return
+    autoResult.value = {
+      success: false, ip: dev.ip,
+      sn0: autoOemInfo?.sn0 || '-', sn1: autoOemInfo?.sn1 || '-',
+      mac0: autoOemInfo?.mac0 || '-', mac1: autoOemInfo?.mac1 || '-',
+      failedSteps: [stepMsg],
+    }
+    autoResultVisible.value = true
+    await new Promise<void>(resolve => { autoResultResolve = resolve })
+    if (!autoActive(session)) return
+    autoBlockedIps.value[dev.ip] = true
+    autoTestedCount.value++
+    autoResult.value = null
+  }
+
+  autoState.value = `${dev.ip}：切换 DTS…`
+  const flowDts = effectiveDts.value
+  if (flowDts) {
+    try {
+      const r: any = await http.post('/oem/dts',
+        { device_ip: dev.ip, dts_type: flowDts },
+        { timeout: 120000, silent: true } as any)
+      if (!r?.success) throw new Error(r?.output || '切换失败')
+    } catch (e: any) {
+      await failAndWait('DTS 切换失败：' + (e?.detail || e?.message || '未知错误'))
+      return
+    }
+    if (!autoActive(session)) return
+  }
+
+  autoState.value = `${dev.ip}：等待选择 SN/MAC 并烧录 OEM…`
+  autoOemInfo = await openOemForAuto(dev.ip)
+  if (!autoActive(session)) return
+  if (!autoOemInfo) {
+    stopAutoMode('已取消 OEM 烧录，自动模式暂停')
+    ElMessage.info('已取消 OEM 烧录，自动模式暂停')
+    return
+  }
+
+  autoState.value = `${dev.ip}：接口测试中…`
+  selectedDevices.value = [dev]
+  const cid = await doStartCluster()
+  if (!autoActive(session)) return
+  if (!cid) {
+    await failAndWait('测试启动失败（OEM 已烧录）')
+    return
+  }
+  autoClusterId = cid
+  const detail = await waitClusterDone(cid, session)
+  if (!autoActive(session)) return
+
+  autoResult.value = buildAutoResult(detail, dev, autoOemInfo)
+  autoResultVisible.value = true
+  await new Promise<void>(resolve => { autoResultResolve = resolve })
+  if (!autoActive(session)) return
+
+  autoBlockedIps.value[dev.ip] = true
+  autoTestedCount.value++
+  autoClusterId = ''
+  autoOemInfo = null
+  autoResult.value = null
+}
+
+async function waitClusterDone(id: string, session: number): Promise<any> {
+  const deadline = Date.now() + 3 * 3600 * 1000
+  let errors = 0
+  while (Date.now() < deadline) {
+    if (!autoActive(session)) return { status: 'stopped', nodes: [], summary: {} }
+    await new Promise(r => setTimeout(r, 3000))
+    if (!autoActive(session)) return { status: 'stopped', nodes: [], summary: {} }
+    try {
+      const d: any = await http.get(`/tests/cluster/${id}`, { silent: true } as any)
+      errors = 0
+      if (['completed', 'failed', 'stopped'].includes(d.status)) return d
+    } catch (e) {
+      errors++
+      if (errors >= 5) {
+        return { status: 'failed', nodes: [], summary: {}, error_message: '状态查询连续失败' }
+      }
+    }
+  }
+  return { status: 'failed', nodes: [], summary: {}, error_message: '等待超时' }
+}
+
+function buildAutoResult(detail: any, dev: any, oem: any) {
+  const nodes = detail.nodes || []
+  const node = nodes.find((n: any) => n.device_ip === dev.ip) || nodes[0] || {}
+  const failedSteps: string[] = []
+  for (const s of (node.steps || [])) {
+    if (s.result && s.result !== 'pass' && s.result !== 'skip') {
+      failedSteps.push(s.step_label || s.step_name || '')
+    }
+  }
+  if (!failedSteps.length && detail.error_message) failedSteps.push(detail.error_message)
+  if (!failedSteps.length && detail.status !== 'completed') {
+    const statusText: Record<string, string> = {
+      failed: '测试未通过', stopped: '测试已停止', unknown: '状态未知',
+    }
+    failedSteps.push(statusText[detail.status] || '测试未通过')
+  }
+  return {
+    success: detail.status === 'completed' && failedSteps.length === 0,
+    ip: dev.ip,
+    sn0: oem?.sn0 || '-', sn1: oem?.sn1 || '-',
+    mac0: oem?.mac0 || '-', mac1: oem?.mac1 || '-',
+    failedSteps,
+  }
+}
+
+function continueAutoFromResult() {
+  autoResultVisible.value = false
+  const r = autoResultResolve; autoResultResolve = null
+  if (r) r()
+  autoState.value = '结果已确认，继续扫描…'
+}
+
+function exitAutoFromResult() {
+  autoResultVisible.value = false
+  const r = autoResultResolve; autoResultResolve = null
+  if (r) r()
+  stopAutoMode('已退出自动模式')
+}
+
+// 清除已测记录：同一块板留在工位时，可手动重新测试
+function resetAutoTested() {
+  autoBlockedIps.value = {}
+  autoMissingIps.value = {}
+  autoTestedCount.value = 0
+  autoState.value = '已重置，重新扫描…'
 }
 
 function deviceIpOf(testId: string): string {
@@ -407,14 +831,24 @@ function applyScanRange() {
 
 watch(dhcpEnabled, (v) => {
   localStorage.setItem('ifaceDhcp', v ? '1' : '0')
+  if (v && autoMode.value) stopAutoMode('DHCP 模式已开启，自动模式停止')
   applyScanRange()
   ElMessage.info(v ? 'DHCP 模式：动态网段 10.80.40.1~.254' : '静态模式：192.168.150.1~.254')
 })
 
 onMounted(async () => {
   applyScanRange()
+  await loadDtsOptions()
+  await fetchTestCases()
   await loadExistingClusters()
+  promptDtsOnEnter()
   interactionTimer = setInterval(pollInteractions, 2000)
+})
+
+// keep-alive 重新进入页面时也重新确认 DTS
+onActivated(() => {
+  dtsPromptedThisVisit = false
+  promptDtsOnEnter()
 })
 
 // 产品线切换时更新默认 test_type 并重新加载
@@ -428,12 +862,22 @@ watch(currentLine, (line) => {
     selectedProfileName.value = ''
     fetchTestCases()
   }
+  if (line === 'X2') {
+    dtsPromptedThisVisit = false
+    promptDtsOnEnter()
+  }
+})
+
+onDeactivated(() => {
+  dtsPromptedThisVisit = false
+  stopAutoMode('页面已离开')
 })
 
 onUnmounted(() => {
   if (refreshTimer) clearInterval(refreshTimer)
   if (detailRefreshTimer) clearInterval(detailRefreshTimer)
   if (interactionTimer) clearInterval(interactionTimer)
+  stopAutoMode('页面已关闭')
 })
 
 watch(detailVisible, (visible) => {
@@ -457,7 +901,75 @@ watch(selectedDevices, (devices) => {
   if (devices.length > 0 && !testCases.value.length) {
     fetchTestCases()
   }
+  refreshDeviceDts()
 })
+
+async function loadDtsOptions() {
+  try {
+    const r: any = await http.get('/oem/rules', { silent: true } as any)
+    dtsGroups.value = r.dts_groups || {}
+    dtsDefault.value = r.default_dts || ''
+    if (!dtsDialogValue.value) dtsDialogValue.value = dtsDefault.value
+  } catch (e) {}
+}
+
+async function promptDtsOnEnter() {
+  if (!isSE13Line.value || dtsPromptedThisVisit) return
+  dtsPromptedThisVisit = true
+  if (!dtsDialogValue.value) await loadDtsOptions()
+  openDtsDialog()
+}
+
+function openDtsDialog() {
+  dtsDialogValue.value = fixedDts.value || dtsDialogValue.value || dtsDefault.value
+  dtsDialogVisible.value = true
+}
+
+async function confirmDts() {
+  if (!dtsDialogValue.value) {
+    ElMessage.warning('请选择 DTS_TYPE')
+    return
+  }
+  localStorage.setItem('ifaceFixedDts', dtsDialogValue.value)
+  fixedDts.value = dtsDialogValue.value
+  dtsFixed.value = true
+
+  if (dtsApplyOnConfirm.value && selectedDevices.value.length === 1) {
+    dtsApplying.value = true
+    try {
+      const r: any = await http.post('/oem/dts', {
+        device_ip: selectedDevices.value[0].ip,
+        dts_type: dtsDialogValue.value,
+      }, { timeout: 120000 } as any)
+      if (!r?.success) throw new Error(r?.output || '切换失败')
+      deviceDts.value = dtsDialogValue.value
+    } catch (e: any) {
+      ElMessage.error('DTS 切换失败: ' + (e?.detail || e?.message || '未知错误'))
+      dtsApplying.value = false
+      return
+    } finally {
+      dtsApplying.value = false
+    }
+  }
+  dtsDialogVisible.value = false
+  ElMessage.success(`已固定 DTS：${dtsDialogValue.value}`)
+}
+
+async function refreshDeviceDts() {
+  if (!isSE13Line.value || selectedDevices.value.length !== 1) {
+    deviceDts.value = ''
+    return
+  }
+  try {
+    const info: any = await http.get('/oem/device-info', {
+      params: { device_ip: selectedDevices.value[0].ip },
+      silent: true,
+    } as any)
+    deviceDts.value = info?.dts_type || ''
+  } catch (e) {
+    deviceDts.value = ''
+  }
+}
 
 // 测试项目中英文映射
 const caseLabelMap: Record<string, string> = {
@@ -518,9 +1030,24 @@ async function loadProfiles() {
 }
 
 async function onProfileSelect(name: string) {
-  if (!name) return
+  if (!name) {
+    selectedProfileDts.value = ''
+    selectedProfileProductType.value = ''
+    selectedProfileModuleType.value = ''
+    return
+  }
   try {
     const res: any = await configApi.getProfile(name)
+    selectedProfileDts.value = res.dts_type || ''
+    selectedProfileProductType.value = res.product_type || ''
+    selectedProfileModuleType.value = res.module_type || ''
+    if (!testCases.value.length) {
+      await fetchTestCases()
+      if (!testCases.value.length) {
+        ElMessage.error('测试项目加载失败，无法应用配置模板')
+        return
+      }
+    }
     const opts = res.test_options || {}
 
     // 从 profile 中读取 test_type 和 product_model，切换测试类型
@@ -657,6 +1184,17 @@ async function startCluster() {
     ElMessage.warning('请先选择设备')
     return
   }
+  if (autoMode.value) {
+    ElMessage.warning('自动模式运行中，请先关闭「自动模式」再手动开始测试')
+    return
+  }
+
+  // SE13：开始测试前必须已固定 DTS（参考 10.80.40.68 逻辑）
+  if (isSE13Line.value && !dtsFixed.value) {
+    ElMessage.warning('请先配置并固定 DTS')
+    dtsDialogVisible.value = true
+    return
+  }
 
   // SE13：勾选「烧录OEM」时，先选号烧录，成功后再启动测试
   const burnOemCase = testCases.value.find((c: any) => c.name === 'burn_oem')
@@ -675,7 +1213,23 @@ async function startCluster() {
 
 async function doStartCluster() {
   starting.value = true
+  let createdId = ''
   try {
+    // 开始前把固定 DTS 应用到本次所有设备（批量时逐台切换）
+    if (isSE13Line.value && fixedDts.value) {
+      for (const d of selectedDevices.value) {
+        try {
+          const r: any = await http.post('/oem/dts',
+            { device_ip: d.ip, dts_type: fixedDts.value },
+            { timeout: 120000, silent: true } as any)
+          if (!r?.success) throw new Error(r?.output || '切换失败')
+        } catch (e: any) {
+          ElMessage.error(`DTS 切换失败 ${d.ip}: ${e?.detail || e?.message || '未知错误'}`)
+          return ''
+        }
+      }
+    }
+
     const devices = selectedDevices.value.map((d: any) => ({
       ip: d.ip,
       params: {},
@@ -688,6 +1242,7 @@ async function doStartCluster() {
       oem_profile: selectedProfileName.value || null,
     })
 
+    createdId = res.cluster_id
     await http.post(`/tests/cluster/${res.cluster_id}/start`)
 
     const detail: any = await http.get(`/tests/cluster/${res.cluster_id}`)
@@ -704,13 +1259,21 @@ async function doStartCluster() {
     if (!refreshTimer) {
       refreshTimer = setInterval(refreshAllClusters, 5000)
     }
+    return res.cluster_id
   } catch (e: any) {
+    // 创建成功但启动失败：清理残留的 pending 集群，避免后续被判为冲突
+    if (createdId) {
+      try { await http.delete(`/tests/cluster/${createdId}`, { silent: true } as any) } catch (err) {}
+    }
     ElMessage.error('启动失败: ' + (e?.detail || '未知错误'))
+    return ''
+  } finally {
+    starting.value = false
   }
-  starting.value = false
 }
 
 async function stopCluster() {
+  if (autoMode.value) stopAutoMode('测试已停止，自动模式暂停')
   // 停止所有运行中的集群
   for (const cluster of activeClusters.value) {
     if (cluster.status === 'running') {
@@ -1024,4 +1587,25 @@ function statusText(status: string) {
   color: var(--accent);
 }
 .text-muted { color: #999; }
+.current-dts {
+  margin-left: 12px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.auto-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+.auto-result-info {
+  margin-top: 8px;
+  line-height: 1.9;
+  color: var(--text-secondary);
+}
+.auto-result-hint {
+  margin-top: 12px;
+  font-size: 14px;
+  color: var(--text-primary);
+}
 </style>

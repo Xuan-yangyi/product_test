@@ -1732,6 +1732,11 @@ class ConfigService:
                     result["test_options"] = idx_opts
                 else:
                     result["test_options"] = pj_opts or idx_opts
+
+                # 供静态自动模式自动切换 DTS
+                import re as _re_dts
+                _m = _re_dts.search(r"^\s*DTS_TYPE\s*=\s*(\S+)", oem_content or "", _re_dts.M | _re_dts.I)
+                result["dts_type"] = _m.group(1) if _m else ""
                 return result
         raise ValueError(f"Profile '{name}' 不存在")
 
@@ -1780,6 +1785,44 @@ class ConfigService:
             shutil.rmtree(profile_dir, ignore_errors=True)
 
         logger.info(f"删除 Profile: {name}")
+
+    def update_profile_dts(self, name: str, dts_type: str) -> dict:
+        """更新 Profile 的 DTS_TYPE（同步 OEMconfig.ini 与 profile.json）"""
+        import re as _re
+        from datetime import datetime
+
+        dts_type = (dts_type or "").strip()
+        if not dts_type:
+            raise ValueError("DTS_TYPE 不能为空")
+
+        profiles = self._load_profiles_index()
+        for p in profiles:
+            if p["name"] != name:
+                continue
+            profile_dir = self.profiles_dir / name
+            if not profile_dir.exists():
+                raise ValueError(f"Profile 目录不存在: {name}")
+            oem_path = profile_dir / "OEMconfig.ini"
+            content = oem_path.read_text(encoding="utf-8") if oem_path.exists() else "[base]\n"
+            if _re.search(r"^\s*DTS_TYPE\s*=", content, _re.M | _re.I):
+                content = _re.sub(r"^\s*DTS_TYPE\s*=.*$", f"DTS_TYPE = {dts_type}", content,
+                                  count=1, flags=_re.M | _re.I)
+            else:
+                content = content.rstrip() + f"\nDTS_TYPE = {dts_type}\n"
+            oem_path.write_text(content, encoding="utf-8")
+
+            now = datetime.now().isoformat()
+            pdata = self._read_profile_json(name)
+            pdata.setdefault("name", name)
+            pdata["dts_type"] = dts_type
+            pdata["updated_at"] = now
+            self._write_profile_json(name, pdata)
+
+            p["updated_at"] = now
+            self._save_profiles_index(profiles)
+            logger.info(f"更新 Profile DTS: {name} -> {dts_type}")
+            return self.get_profile(name)
+        raise ValueError(f"Profile '{name}' 不存在")
 
     def update_profile_test_options(self, name: str, test_options: dict) -> dict:
         """更新 profile 的测试选项

@@ -177,6 +177,23 @@ async def delete_profile(
         raise HTTPException(status_code=404, detail=str(e))
 
 
+class UpdateDtsRequest(BaseModel):
+    dts_type: str
+
+
+@router.put("/config/profiles/{name}/dts")
+async def update_profile_dts(
+    name: str,
+    req: UpdateDtsRequest,
+    cs: ConfigService = Depends(get_config_service),
+):
+    """更新 profile 的 DTS_TYPE"""
+    try:
+        return cs.update_profile_dts(name, req.dts_type)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 class UpdateTestOptionsRequest(BaseModel):
     test_options: dict
 
