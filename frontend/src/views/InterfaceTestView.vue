@@ -285,7 +285,7 @@
       :device-ip="oemDeviceIp"
       :default-product-type="autoMode ? selectedProfileProductType : ''"
       :default-module-type="autoMode ? selectedProfileModuleType : ''"
-      :default-dts-type="autoMode ? effectiveDts : ''"
+      :default-dts-type="effectiveDts"
       @done="onOemDone"
     />
 

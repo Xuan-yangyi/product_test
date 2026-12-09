@@ -11,11 +11,12 @@ from .api.cluster_api import router as cluster_router
 from .api.ai_api import router as ai_router
 from .api.camera import router as camera_router
 from .api.oem_api import router as oem_router
+from .api.idh_api import router as idh_router
 import os as _os
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.1.0")
+app = FastAPI(title="Athena2 Product Test", version="2.1.1")
 
 # 安全加固（默认不改变原有可用性）：
 # - PT_CORS_ORIGINS：逗号分隔的白名单；不设置时仅同源可用（前端与 API 同端口，无需 CORS）
@@ -58,6 +59,7 @@ app.include_router(results_router)
 app.include_router(captures_router)
 app.include_router(camera_router)
 app.include_router(oem_router)
+app.include_router(idh_router)
 
 @app.on_event("startup")
 async def startup_event():
@@ -73,7 +75,7 @@ async def startup_event():
 
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "version": "2.0.8"}
+    return {"status": "ok", "version": "2.1.1"}
 
 # 挂载前端静态文件
 frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"

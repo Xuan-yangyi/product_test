@@ -3,14 +3,22 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.1.0-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.1.1-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.1.0 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.1.1 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.1.1 更新（对接 IDH 协同平台）
+
+- **工单对接**：左侧新增「IDH 工单」页，填平台地址 + 工单号 + 6 位产测码即可拉取工单生产信息与待测 SN
+- **SN 导入号池**：工单待测 SN 一键导入 OEM 号池（批次 `IDH-{工单号}`），沿用现有选号烧录流程
+- **结果回填**：测试完成后按开关自动回填，也可在页面手动批量回填；失败只记日志，不影响测试
+- **凭证保护**：产测码落盘 0600，不写日志、不回显到前端；进程内限流 25 次/60s 避免触发平台限制
+- **一并修复**：配置管理页 DTS_TYPE 编辑接口补齐到本版本（`PUT /config/profiles/{name}/dts`）
 
 ## v2.1.0 更新（兼容 SE9 盒子单机部署）
 

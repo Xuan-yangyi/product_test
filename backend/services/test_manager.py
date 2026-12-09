@@ -603,6 +603,12 @@ class TestManager:
                 task.setdefault("extra_info", {})["aging_log"] = f"log/aging_{test_id}.log"
                 task.setdefault("extra_info", {})["syslog_log"] = f"log/syslog_{test_id}.log"
             self.result_service.save_test_result(task)
+            # IDH 协同平台自动回填（可选，失败不影响测试主流程）
+            try:
+                from .idh_service import auto_fill_on_complete
+                await asyncio.to_thread(auto_fill_on_complete, task)
+            except Exception as _e:
+                logger.warning(f"IDH 自动回填调度失败: {_e}")
             # 清理 SSH/串口连接
             task = self._tests.get(test_id, {})
             context = task.get("_context", {})
