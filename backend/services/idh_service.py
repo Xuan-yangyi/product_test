@@ -1,0 +1,261 @@
+"""IDH 协同平台对接
+
+对接总管理平台（IDH）的公开产测接口：
+  GET  /public/test/{wo_no}/{test_code}        拉取工单生产信息 + 待测 SN
+  POST /public/test/{wo_no}/{test_code}/sn     回填 SN 测试结果
+
+设计要点：
+- 工单号/产测码保存在平台配置（cfg/idh_config.json），不写入日志、不返回前端明文
+- 拉取的待测 SN 可直接导入本地号池（按工单批次），沿用现有选号烧录流程
+- 测试完成后可按 SN 回填结果；支持手动回填与自动回填开关
+- 限流 30 次/60s：不做高频轮询，全部为「拉取 → 测试 → 批量回填」
+"""
+import json
+import logging
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from typing import List, Optional
+
+from ..config import Config
+
+logger = logging.getLogger(__name__)
+
+CONFIG_PATH = Config.CFG_DIR / "idh_config.json"
+_LOCK = threading.Lock()
+
+# 本进程内的简单节流：每 60 秒最多 25 次（平台上限 30，留余量）
+_RATE_WINDOW = 60.0
+_RATE_MAX = 25
+_call_times: List[float] = []
+
+DEFAULTS = {
+    "enabled": False,
+    "base_url": "",            # 形如 http://10.80.40.x:8080
+    "wo_no": "",
+    "test_code": "",           # 6 位产测码，不回显
+    "auto_fill": True,         # 测试完成后自动回填
+    "timeout": 15,
+    "line": "SE13",            # 导入号池时的产品线
+}
+
+
+def _load() -> dict:
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:
+        data = {}
+    cfg = dict(DEFAULTS)
+    cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
+    return cfg
+
+
+def _save(cfg: dict) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    tmp.replace(CONFIG_PATH)
+    try:
+        CONFIG_PATH.chmod(0o600)
+    except Exception:
+        pass
+
+
+def _throttle() -> None:
+    """按 IP 限流留余量，避免触发平台 429。"""
+    now = time.time()
+    with _LOCK:
+        _call_times[:] = [t for t in _call_times if now - t < _RATE_WINDOW]
+        if len(_call_times) >= _RATE_MAX:
+            wait = _RATE_WINDOW - (now - _call_times[0]) + 0.5
+            raise RuntimeError(f"请求过于频繁，请 {max(1, int(wait))} 秒后再试")
+        _call_times.append(now)
+
+
+def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> dict:
+    if not cfg.get("enabled"):
+        raise ValueError("IDH 对接未启用，请先在「IDH 工单」页打开「启用对接」")
+    base = (cfg.get("base_url") or "").rstrip("/")
+    if not base:
+        raise ValueError("未配置 IDH 平台地址")
+    url = f"{base}{path}"
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    _throttle()
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    timeout = float(cfg.get("timeout") or 15)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        try:
+            err = json.loads(raw)
+        except Exception:
+            err = {"code": e.code, "message": raw[:200]}
+        msg = err.get("message") or f"HTTP {e.code}"
+        raise RuntimeError(f"IDH 返回错误：{msg}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"无法连接 IDH 平台：{e.reason}")
+    try:
+        return json.loads(raw)
+    except Exception:
+        raise RuntimeError("IDH 返回内容无法解析")
+
+
+def public_config() -> dict:
+    """给前端的配置：产测码只返回是否已设置。"""
+    cfg = _load()
+    return {
+        "enabled": cfg["enabled"],
+        "base_url": cfg["base_url"],
+        "wo_no": cfg["wo_no"],
+        "test_code_set": bool(cfg.get("test_code")),
+        "auto_fill": cfg["auto_fill"],
+        "line": cfg["line"],
+    }
+
+
+def update_config(payload: dict) -> dict:
+    cfg = _load()
+    for key in ("enabled", "base_url", "wo_no", "auto_fill", "line"):
+        if key in payload and payload[key] is not None:
+            cfg[key] = payload[key]
+    # 产测码：留空表示保持不变
+    code = (payload.get("test_code") or "").strip()
+    if code:
+        if not code.isdigit() or len(code) != 6:
+            raise ValueError("产测码为 6 位数字")
+        cfg["test_code"] = code
+    cfg["base_url"] = (cfg.get("base_url") or "").strip()
+    _save(cfg)
+    return public_config()
+
+
+def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
+    """拉取工单信息 + 待测 SN 列表。"""
+    cfg = _load()
+    wo_no = (wo_no or cfg.get("wo_no") or "").strip()
+    test_code = (test_code or cfg.get("test_code") or "").strip()
+    if not wo_no:
+        raise ValueError("工单号不能为空")
+    if not test_code:
+        raise ValueError("产测码不能为空")
+    if not test_code.isdigit() or len(test_code) != 6:
+        raise ValueError("产测码为 6 位数字")
+
+    res = _request(cfg, "GET", f"/public/test/{wo_no}/{test_code}")
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "拉取工单失败")
+    data = res.get("data") or {}
+    data["sn_list"] = [str(s).strip() for s in (data.get("sn_list") or []) if str(s).strip()]
+    data["sn_count"] = len(data["sn_list"])
+    return data
+
+
+def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> dict:
+    """回填 SN 测试结果（批量）。"""
+    if not results:
+        raise ValueError("没有可回填的结果")
+    cfg = _load()
+    wo_no = (wo_no or cfg.get("wo_no") or "").strip()
+    test_code = (test_code or cfg.get("test_code") or "").strip()
+    if not wo_no or not test_code:
+        raise ValueError("请先配置工单号与产测码")
+
+    payload = {"results": [
+        {"sn": str(r.get("sn") or "").strip(),
+         "passed": bool(r.get("passed", True)),
+         "result": r.get("result") or {}}
+        for r in results if str(r.get("sn") or "").strip()
+    ]}
+    if not payload["results"]:
+        raise ValueError("结果中缺少有效 SN")
+    res = _request(cfg, "POST", f"/public/test/{wo_no}/{test_code}/sn", payload)
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "回填失败")
+    return {"updated": (res.get("data") or {}).get("updated", len(payload["results"])),
+            "message": res.get("message") or "回填成功"}
+
+
+def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
+    """把工单的待测 SN 导入本地号池。
+
+    号池按 SN0/SN1 成对使用，而工单只下发每台一个 SN，故 SN0=SN1=工单 SN；
+    成对的 MAC 仍由操作员在选号弹窗中从 MAC 号池选择。
+    """
+    from .oem_service import get_oem_service
+
+    data = fetch_work_order(wo_no, test_code)
+    sn_list = data.get("sn_list") or []
+    if not sn_list:
+        return {"inserted": 0, "skipped": 0, "total": 0,
+                "message": "该工单没有待测 SN"}
+
+    cfg = _load()
+    line = cfg.get("line") or "SE13"
+    batch = f"IDH-{(data.get('wo_no') or wo_no)}"
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    inserted, skipped = 0, 0
+    try:
+        for sn in sn_list:
+            try:
+                con.execute(
+                    "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
+                    (line, sn, sn, batch))
+                inserted += 1
+            except Exception:
+                skipped += 1
+        con.execute(
+            "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (line, "sn", f"IDH:{data.get('wo_no') or wo_no}", "", inserted, skipped,
+             batch, datetime.now().isoformat(timespec="seconds")))
+        con.commit()
+    finally:
+        con.close()
+    return {"inserted": inserted, "skipped": skipped, "total": len(sn_list),
+            "batch": batch, "line": line, "wo_no": data.get("wo_no") or wo_no,
+            "message": f"导入 {inserted} 个 SN（重复跳过 {skipped} 个）"}
+
+
+def build_result_payload(test_id: str, sn: str, passed: bool, detail: dict) -> dict:
+    return {"sn": sn, "passed": passed, "result": detail or {}}
+
+
+def auto_fill_on_complete(task: dict) -> Optional[dict]:
+    """测试完成时的自动回填入口（失败只记日志，不影响测试主流程）。"""
+    try:
+        cfg = _load()
+        if not (cfg.get("enabled") and cfg.get("auto_fill")):
+            return None
+        if not (cfg.get("base_url") and cfg.get("wo_no") and cfg.get("test_code")):
+            return None
+        sn = (task.get("serial_number") or task.get("board_sn") or "").strip()
+        if not sn:
+            logger.info("IDH 自动回填跳过：测试记录中无 SN")
+            return None
+        passed = task.get("status") == "completed"
+        detail = {
+            "test_id": task.get("test_id", ""),
+            "product_model": task.get("product_model", ""),
+            "total_steps": task.get("total_steps", 0),
+            "passed": task.get("passed", 0),
+            "failed": task.get("failed", 0),
+            "duration_seconds": task.get("duration_seconds", 0),
+        }
+        res = fill_results([{"sn": sn, "passed": passed, "result": detail}])
+        logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
+        return res
+    except Exception as e:
+        logger.warning(f"IDH 自动回填失败: {e}")
+        return None

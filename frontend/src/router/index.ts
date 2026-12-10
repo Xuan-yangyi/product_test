@@ -50,6 +50,12 @@ const router = createRouter({
       meta: { title: 'OEM 数据' },
     },
     {
+      path: '/idh',
+      name: 'idh',
+      component: () => import('@/views/IdhWorkOrderView.vue'),
+      meta: { title: 'IDH 工单' },
+    },
+    {
       path: '/config',
       name: 'config',
       component: () => import('@/views/ConfigManageView.vue'),

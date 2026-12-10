@@ -51,6 +51,10 @@
       <el-icon><VideoCamera /></el-icon>
       <span>调机预览</span>
     </el-menu-item>
+    <el-menu-item index="/idh">
+      <el-icon><Tickets /></el-icon>
+      <span>IDH 工单</span>
+    </el-menu-item>
     <el-menu-item index="/config">
       <el-icon><Setting /></el-icon>
       <span>配置管理</span>
@@ -61,7 +65,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files } from '@element-plus/icons-vue'
+import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files, Tickets } from '@element-plus/icons-vue'
 import { useProductLine } from '@/stores/productLine'
 
 const route = useRoute()
