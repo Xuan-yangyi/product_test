@@ -83,10 +83,11 @@ const currentLineLabel = computed(() => config.value.label)
 const productLines = [
   { key: 'Athena2' as const, label: 'Athena2 产测' },
   { key: 'X2' as const, label: 'SE13 产测' },
+  { key: 'SM13' as const, label: 'SM13 产测' },
 ]
 
 function handleProductLineSwitch(line: string) {
-  switchTo(line as 'Athena2' | 'X2')
+  switchTo(line as 'Athena2' | 'X2' | 'SM13')
 }
 </script>
 

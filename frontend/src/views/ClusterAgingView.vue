@@ -64,8 +64,8 @@
     <el-card shadow="never" class="section-card" v-if="selectedDevices.length">
       <template #header>老化参数 (已选 {{ selectedDevices.length }} 台设备)</template>
       <el-form :inline="true">
-        <!-- SE13: 按老化时间 -->
-        <template v-if="isSE13">
+        <!-- SE13 / SM13: 按老化时间 -->
+        <template v-if="isCv84x6Line">
           <el-form-item label="老化时间">
             <el-input-number v-model="clusterParams.agingValue" :min="1" :max="99999" />
             <el-select v-model="clusterParams.agingUnit" style="width: 90px; margin-left: 8px">
@@ -230,9 +230,9 @@ const deviceTableRef = ref()
 
 const clusterParams = reactive({ loop: 1, reboot: 0, writeOem: false, agingValue: 24, agingUnit: 'hour' })
 
-// 产品线：X2(SE13) 按老化时间，Athena2(SE9/EVB) 按循环/重启次数
+// 产品线：X2(SE13) / SM13 按老化时间（同为 cv84x6），Athena2(SE9/EVB) 按循环/重启次数
 const { current: currentLine, config: plConfig } = useProductLine()
-const isSE13 = computed(() => currentLine.value === 'X2')
+const isCv84x6Line = computed(() => currentLine.value === 'X2' || currentLine.value === 'SM13')
 
 // 多集群支持
 interface ActiveCluster {
@@ -405,14 +405,15 @@ async function startCluster() {
   starting.value = true
   try {
     const agingTestType = plConfig.value.agingTestType
-    const productModel = isSE13.value ? 'SE13' : 'SE9'
+    // SM13 与 SE13 同芯片但分别统计，产品型号按当前产品线取
+    const productModel = currentLine.value === 'SM13' ? 'SM13' : (isCv84x6Line.value ? 'SE13' : 'SE9')
     const agingSeconds = clusterParams.agingUnit === 'hour'
       ? clusterParams.agingValue * 3600
       : clusterParams.agingValue * 60
 
     const devices = selectedDevices.value.map((d: any) => ({
       ip: d.ip,
-      params: isSE13.value
+      params: isCv84x6Line.value
         ? { aging_time: agingSeconds, chip_model: d.chip_model || 'cv84x6' }
         : { loop: clusterParams.loop, reboot: clusterParams.reboot, chip_model: d.chip_model || 'bm1688' },
     }))

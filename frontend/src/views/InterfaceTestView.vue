@@ -2,7 +2,7 @@
   <div class="cluster-view">
     <div class="page-head">
       <h2 class="page-title">接口测试</h2>
-      <template v-if="isSE13Line">
+      <template v-if="isCv84x6Line">
         <el-button type="primary" plain @click="dtsConfigVisible = true">DTS 配置</el-button>
         <span class="current-dts">当前DTS：{{ fixedDtsType || effectiveDts || '未固定' }}</span>
       </template>
@@ -35,7 +35,7 @@
     </el-card>
 
     <!-- 静态产线自动测试（非 DHCP） -->
-    <el-card shadow="never" class="section-card" v-if="!dhcpEnabled && isSE13Line">
+    <el-card shadow="never" class="section-card" v-if="!dhcpEnabled && isCv84x6Line">
       <template #header>
         <div class="auto-header">
           <span>静态产线连续测试</span>
@@ -152,14 +152,14 @@
       <span v-if="!testCases.length" class="loading-cases">加载测试项目中...</span>
 
       <el-form :inline="true" style="margin-top: 16px">
-        <el-form-item label="写入OEM" v-if="!isSE13Line">
+        <el-form-item label="写入OEM" v-if="!isCv84x6Line">
           <el-switch v-model="clusterParams.writeOem" />
         </el-form-item>
         <el-form-item>
-          <el-button v-if="dhcpEnabled || !isSE13Line" type="primary" size="large" @click="startCluster" :loading="starting">
+          <el-button v-if="dhcpEnabled || !isCv84x6Line" type="primary" size="large" @click="startCluster" :loading="starting">
             开始接口测试
           </el-button>
-          <span v-if="isSE13Line" class="current-dts">
+          <span v-if="isCv84x6Line" class="current-dts">
             当前DTS：{{ deviceDts || effectiveDts || '未固定' }}
           </span>
           <el-button size="large" @click="stopCluster" v-if="activeClusters.some(c => c.status === 'running')" type="danger">
@@ -361,7 +361,18 @@ import { configApi } from '@/api/config'
 import { testApi } from '@/api/test'
 import { useProductLine } from '@/stores/productLine'
 
-const { current: currentLine, defaultTestType } = useProductLine()
+const { current: currentLine, defaultTestType, config: plConfig } = useProductLine()
+
+// 产品线 → 测试记录中的产品型号（SM13 与 SE13 同芯片但需分开统计）
+const PRODUCT_MODEL_BY_LINE: Record<string, string> = {
+  Athena2: 'SE9',
+  X2: 'SE13',
+  SM13: 'SM13',
+}
+function productModelOf(line: string): string {
+  return PRODUCT_MODEL_BY_LINE[line] || 'SE9'
+}
+
 
 // DHCP 开关：默认关闭 -> 静态 LAN 口网段；开启 -> 动态网段
 const dhcpEnabled = ref(localStorage.getItem('ifaceDhcp') === '1')
@@ -397,8 +408,8 @@ const selectedProfileName = ref('')
 
 // 测试类型（隐藏，由 profile 选择驱动）
 const currentTestType = ref(defaultTestType.value || "se9_interface_test")
-// 从当前产品线推导产品型号（页面在 X2 下打开时 watch 不会触发，必须初始化正确）
-const currentProductModel = ref(currentLine.value === "X2" ? "SE13" : "SE9")
+// 从当前产品线推导产品型号（页面在 X2 / SM13 下打开时 watch 不会触发，必须初始化正确）
+const currentProductModel = ref(productModelOf(currentLine.value))
 
 // 测试项目
 const testCases = ref<any[]>([])
@@ -436,7 +447,8 @@ const oemVisible = ref(false)
 const oemDeviceIp = ref('')
 const pendingStartAfterOem = ref(false)
 let oemDoneHandled = false
-const isSE13Line = computed(() => currentLine.value === 'X2')
+// SE13 与 SM13 同为 cv84x6，走同一套流程（DTS 固定、静态连续测试、选号烧录）
+const isCv84x6Line = computed(() => currentLine.value === 'X2' || currentLine.value === 'SM13')
 
 // 当前设备 DTS（选中单台 SE13 时读取，用于开始测试旁展示）
 const deviceDts = ref('')
@@ -455,20 +467,22 @@ const selectedProfileProductType = ref('')
 const selectedProfileModuleType = ref('')
 
 // ===== DTS 配置（开始测试前固定） =====
+// 固定 DTS 按产品线分开存储：SE13 与 SM13 的 DTS 命名不同，不能互相沿用
+const dtsStorageKey = (line: string = currentLine.value) => `ifaceFixedDts_${line}`
 const dtsConfigVisible = ref(false)
-const fixedDtsType = ref((localStorage.getItem('ifaceFixedDts') || '').trim())
+const fixedDtsType = ref((localStorage.getItem(dtsStorageKey()) || '').trim())
 const dtsGroups = ref<Record<string, string[]>>({})
 const dtsDefault = ref('')
 const dtsConfirming = ref(false)
 const dtsSwitchOnConfirm = ref(true)
 // 本次会话是否已确认过 DTS（localStorage 有值即视为已固定）
-const dtsEverConfirmed = ref(!!(localStorage.getItem('ifaceFixedDts') || '').trim())
+const dtsEverConfirmed = ref(!!(localStorage.getItem(dtsStorageKey()) || '').trim())
 // 实际使用的 DTS：固定值优先，其次配置文件模板
 const effectiveDts = computed(() => fixedDtsType.value || selectedProfileDts.value)
 
 // 打开 DTS 弹窗时，若已选单台设备则读取其当前 DTS（参考 OEM 弹窗逻辑）
 watch(dtsConfigVisible, async (visible) => {
-  if (visible && isSE13Line.value && selectedDevices.value.length === 1) {
+  if (visible && isCv84x6Line.value && selectedDevices.value.length === 1) {
     await refreshDeviceDts()
   }
 })
@@ -486,7 +500,7 @@ async function confirmDtsConfig() {  if (!fixedDtsType.value) {
     ElMessage.warning('请选择 DTS_TYPE')
     return
   }
-  localStorage.setItem('ifaceFixedDts', fixedDtsType.value)
+  localStorage.setItem(dtsStorageKey(), fixedDtsType.value)
   dtsEverConfirmed.value = true
   if (dtsSwitchOnConfirm.value && selectedDevices.value.length === 1) {
     dtsConfirming.value = true
@@ -566,8 +580,8 @@ function autoActive(session: number) {
 
 // 静态模式默认自动测试：不再提供「自动模式」开关，条件满足即启动
 function startAutoIfReady() {
-  if (dhcpEnabled.value || !isSE13Line.value || autoMode.value) return
-  if (!currentTestType.value.startsWith('se13')) return
+  if (dhcpEnabled.value || !isCv84x6Line.value || autoMode.value) return
+  if (!currentTestType.value.startsWith('se13') && !currentTestType.value.startsWith('sm13')) return
   if (!selectedProfileName.value) {
     autoState.value = '请先选择配置模板'
     return
@@ -887,14 +901,14 @@ onMounted(async () => {
   await loadExistingClusters()
   await loadDtsRules()
   // SE13 进入接口测试页时先弹窗固定 DTS
-  if (isSE13Line.value && !autoMode.value) dtsConfigVisible.value = true
+  if (isCv84x6Line.value && !autoMode.value) dtsConfigVisible.value = true
   startAutoIfReady()
   interactionTimer = setInterval(pollInteractions, 2000)
 })
 
 // keep-alive 下再次进入页面时 onMounted 不会触发，需在 onActivated 补一次
 onActivated(async () => {
-  if (isSE13Line.value && !autoMode.value) {
+  if (isCv84x6Line.value && !autoMode.value) {
     await loadDtsRules()
     dtsConfigVisible.value = true
   }
@@ -903,17 +917,20 @@ onActivated(async () => {
 
 // 产品线切换时更新默认 test_type 并重新加载
 watch(currentLine, (line) => {
-  const newType = line === 'X2' ? 'se13_interface_test' : 'se9_interface_test'
-  const newModel = line === 'X2' ? 'SE13' : 'SE9'
+  const newType = plConfig.value.testTypes[0] || 'se9_interface_test'
+  const newModel = productModelOf(line)
   currentProductModel.value = newModel   // 始终同步产品型号
+  // 固定 DTS 按产品线隔离，切产品线后重新载入本线的固定值
+  fixedDtsType.value = (localStorage.getItem(dtsStorageKey(line)) || '').trim()
+  dtsEverConfirmed.value = !!fixedDtsType.value
   if (currentTestType.value !== newType) {
     currentTestType.value = newType
     testCases.value = []
     selectedProfileName.value = ''
     fetchTestCases()
   }
-  // 切到 SE13 时先弹窗配置 DTS
-  if (line === 'X2') dtsConfigVisible.value = true
+  // 切到 SE13 / SM13 时先弹窗配置 DTS
+  if (isCv84x6Line.value) dtsConfigVisible.value = true
 })
 
 onDeactivated(() => stopAutoMode('页面已离开'))
@@ -950,7 +967,7 @@ watch(selectedDevices, (devices) => {
 })
 
 async function refreshDeviceDts() {
-  if (!isSE13Line.value || selectedDevices.value.length !== 1) {
+  if (!isCv84x6Line.value || selectedDevices.value.length !== 1) {
     deviceDts.value = ''
     return
   }
@@ -1097,7 +1114,7 @@ async function loadExistingClusters() {
     const res = await http.get('/tests/cluster')
     const clusters = (res as any).clusters || []
     const ifaceClusters = clusters.filter((c: any) =>
-      (c.test_type === currentTestType.value || c.test_type === 'se9_interface_test' || c.test_type === 'evb_interface_test' || c.test_type === 'se13_interface_test') && (c.status === 'running' || c.status === 'interrupted' || c.status === 'completed' || c.status === 'failed')
+      (c.test_type === currentTestType.value || c.test_type === 'se9_interface_test' || c.test_type === 'evb_interface_test' || c.test_type === 'se13_interface_test' || c.test_type === 'sm13_interface_test') && (c.status === 'running' || c.status === 'interrupted' || c.status === 'completed' || c.status === 'failed')
     )
     for (const c of ifaceClusters) {
       const detail: any = await http.get(`/tests/cluster/${c.cluster_id}`)
@@ -1184,7 +1201,7 @@ async function startCluster() {
     return
   }
   // SE13：开始测试前必须固定 DTS
-  if (isSE13Line.value && !dtsEverConfirmed.value) {
+  if (isCv84x6Line.value && !dtsEverConfirmed.value) {
     ElMessage.warning('请先配置并固定 DTS')
     dtsConfigVisible.value = true
     return
@@ -1192,7 +1209,7 @@ async function startCluster() {
 
   // SE13：勾选「烧录OEM」时，先选号烧录，成功后再启动测试
   const burnOemCase = testCases.value.find((c: any) => c.name === 'burn_oem')
-  if (isSE13Line.value && burnOemCase?.enabled) {
+  if (isCv84x6Line.value && burnOemCase?.enabled) {
     if (selectedDevices.value.length !== 1) {
       ElMessage.warning('OEM 烧录一次仅支持 1 台设备；批量测试请取消勾选「烧录OEM」')
       return
@@ -1230,7 +1247,7 @@ async function doStartCluster() {
     } catch (e) { /* 清理失败不阻塞正式创建 */ }
 
     // SE13：固定了 DTS 时，启动前逐台切换，确保每台设备 DTS 一致
-    if (isSE13Line.value && fixedDtsType.value) {
+    if (isCv84x6Line.value && fixedDtsType.value) {
       for (const d of selectedDevices.value) {
         try {
           const r: any = await http.post('/oem/dts',

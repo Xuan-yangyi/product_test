@@ -156,6 +156,7 @@
             <div class="scope-row">
               <span class="scope-label">产品线</span>
               <el-checkbox v-model="pls.SE13">SE13</el-checkbox>
+              <el-checkbox v-model="pls.SM13">SM13</el-checkbox>
               <el-checkbox v-model="pls.Athena2">Athena2（SE9/EVB）</el-checkbox>
             </div>
           </div>
@@ -266,7 +267,7 @@ const aiKind = ref('')
 const aiScope = ref<'selected' | 'filtered' | 'batch'>('selected')
 const aiBatch = ref('')
 const batches = ref<any[]>([])
-const pls = reactive({ SE13: true, Athena2: true })
+const pls = reactive({ SE13: true, SM13: true, Athena2: true })
 const lastReportId = ref('')
 const reportDialog = ref(false)
 const reportData = ref<any>(null)
@@ -326,6 +327,7 @@ async function generateReport(kind: 'interface' | 'aging' | 'all') {
   if (aiLoading.value) return
   const product_lines: string[] = []
   if (pls.SE13) product_lines.push('SE13')
+  if (pls.SM13) product_lines.push('SM13')
   if (pls.Athena2) product_lines.push('Athena2')
   if (!product_lines.length) {
     ElMessage.warning('请至少选择一个产品线')

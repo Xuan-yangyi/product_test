@@ -41,6 +41,8 @@ class TestManager:
         _tt = (test_type or "").lower()
         if _tt.startswith("se13"):
             product_model = "SE13"
+        elif _tt.startswith("sm13"):
+            product_model = "SM13"
         elif _tt.startswith("evb"):
             product_model = "EVB"
         elif _tt.startswith("se9"):
