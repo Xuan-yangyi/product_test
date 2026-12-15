@@ -66,6 +66,15 @@ class TestManager:
         }
 
         self._tests[test_id] = task
+        # 烧录发生在建测试之前（选号弹窗先烧再启动），这里把本次绑定关联到 test_id，
+        # 供结果页按批次筛选与 IDH 回填使用；关联失败不影响测试主流程
+        try:
+            from .oem_service import get_oem_service
+            linked = get_oem_service().link_pending_binding(device_ip, test_id)
+            if linked:
+                logger.info(f"已关联烧录绑定到测试 {test_id}: {device_ip}")
+        except Exception as e:
+            logger.warning(f"关联烧录绑定失败（忽略）: {e}")
         logger.info(f"测试任务已创建: {test_id} ({test_type})")
         return task
 
@@ -605,12 +614,6 @@ class TestManager:
                 task.setdefault("extra_info", {})["aging_log"] = f"log/aging_{test_id}.log"
                 task.setdefault("extra_info", {})["syslog_log"] = f"log/syslog_{test_id}.log"
             self.result_service.save_test_result(task)
-            # IDH 协同平台自动回填（可选，失败不影响测试主流程）
-            try:
-                from .idh_service import auto_fill_on_complete
-                await asyncio.to_thread(auto_fill_on_complete, task)
-            except Exception as _e:
-                logger.warning(f"IDH 自动回填调度失败: {_e}")
             # 清理 SSH/串口连接
             task = self._tests.get(test_id, {})
             context = task.get("_context", {})
@@ -619,6 +622,13 @@ class TestManager:
                 ssh_client.close()
             if task.get("serial_port"):
                 self.resource_pool.release_serial(task["serial_port"])
+            # IDH 协同平台自动回填（可选）：先释放连接再后台执行，
+            # 避免平台不可达时把资源释放拖到超时之后
+            try:
+                from .idh_service import auto_fill_on_complete
+                asyncio.create_task(asyncio.to_thread(auto_fill_on_complete, task))
+            except Exception as _e:
+                logger.warning(f"IDH 自动回填调度失败: {_e}")
 
     async def _on_log(self, test_id, level, source, message):
         from ..api.ws import broadcast_to_test

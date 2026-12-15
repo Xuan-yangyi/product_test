@@ -48,7 +48,7 @@
             <el-option label="reserved" value="reserved" />
             <el-option label="used" value="used" />
           </el-select>
-          <el-select v-model="snBatch" size="small" clearable placeholder="全部批次" style="width: 190px" @change="loadSn">
+          <el-select v-model="snBatch" size="small" clearable placeholder="全部批次" style="width: 190px" @change="snPage = 1; loadSn()">
             <el-option v-for="b in snBatches" :key="b.batch"
                        :label="`${b.batch || '未命名'}（未使用 ${b.unused ?? 0}）`" :value="b.batch" />
           </el-select>
@@ -98,7 +98,7 @@
             <el-option label="reserved" value="reserved" />
             <el-option label="used" value="used" />
           </el-select>
-          <el-select v-model="macBatch" size="small" clearable placeholder="全部批次" style="width: 190px" @change="loadMac">
+          <el-select v-model="macBatch" size="small" clearable placeholder="全部批次" style="width: 190px" @change="macPage = 1; loadMac()">
             <el-option v-for="b in macBatches" :key="b.batch"
                        :label="`${b.batch || '未命名'}（未使用 ${b.unused ?? 0}）`" :value="b.batch" />
           </el-select>
@@ -229,6 +229,9 @@ async function onLineChange() {
   await loadLines()
   await loadFiles()
   snPage.value = 1; macPage.value = 1; bindPage.value = 1
+  // 批次属于具体产品线，切产品线时必须清掉，否则新线查不到数据
+  snBatch.value = ''
+  macBatch.value = ''
   await Promise.all([loadSn(), loadMac(), loadBindings()])
 }
 

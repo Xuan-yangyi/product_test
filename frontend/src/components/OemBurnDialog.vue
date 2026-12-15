@@ -1,7 +1,7 @@
 <template>
   <el-dialog
     :model-value="modelValue"
-    title="OEM 烧录（SE13）"
+    :title="`OEM 烧录（${line}）`"
     width="92%"
     top="4vh"
     :close-on-click-modal="false"
@@ -275,6 +275,9 @@ async function onOpen() {
   allowReburn.value = false
   existingBound.value = null
   clearSelection()
+  // 每次打开都重置批次筛选，避免沿用上一块板/上一条产品线的批次导致号池为空
+  snBatch.value = ''
+  macBatch.value = ''
   try {
     rules.value = await http.get('/oem/rules')
     if (props.defaultProductType) form.product_type = props.defaultProductType

@@ -132,11 +132,26 @@ class OemService:
             for table in ("oem_sn_pool", "oem_mac_pool", "oem_bindings"):
                 cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
                 if "line" not in cols:
-                    con.execute(f"ALTER TABLE {table} ADD COLUMN line TEXT NOT NULL DEFAULT 'SE13'")
+                    try:
+                        con.execute(f"ALTER TABLE {table} ADD COLUMN line TEXT NOT NULL DEFAULT 'SE13'")
+                    except sqlite3.OperationalError as e:
+                        # 并发请求可能已先加过列，忽略重复列错误
+                        if "duplicate column" not in str(e).lower():
+                            raise
             # 旧表迁移：绑定表补 batch 列（旧记录留空）
             bind_cols = [r[1] for r in con.execute("PRAGMA table_info(oem_bindings)")]
             if "batch" not in bind_cols:
-                con.execute("ALTER TABLE oem_bindings ADD COLUMN batch TEXT DEFAULT ''")
+                try:
+                    con.execute("ALTER TABLE oem_bindings ADD COLUMN batch TEXT DEFAULT ''")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        raise
+            # 按批次/测试关联查询的索引（结果页、IDH 回填都会用到）
+            try:
+                con.execute("CREATE INDEX IF NOT EXISTS idx_oem_bind_batch "
+                            "ON oem_bindings(batch, test_id)")
+            except sqlite3.OperationalError:
+                pass
             con.commit()
         finally:
             con.close()
@@ -291,14 +306,14 @@ class OemService:
             items = [dict(r) for r in con.execute(
                 f"SELECT * FROM {table}{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
                 args + [page_size, (page - 1) * page_size])]
-            # 批次汇总：不受 batch 过滤影响，否则选中一个批次后下拉只剩它自己
-            batches = [{"batch": r["batch"] or "", "total": r["c"],
-                        "unused": r["u"]}
+            # 批次汇总：不受 batch 过滤影响，否则选中一个批次后下拉只剩它自己；
+            # 空批次（历史数据）不列出，避免与「全部批次」的取值冲突
+            batches = [{"batch": r["batch"], "total": r["c"], "unused": r["u"]}
                        for r in con.execute(
                            f"SELECT batch, COUNT(*) c, "
                            f"SUM(CASE WHEN status='unused' THEN 1 ELSE 0 END) u "
-                           f"FROM {table} WHERE line=? GROUP BY batch "
-                           f"ORDER BY MAX(id) DESC", (line,))]
+                           f"FROM {table} WHERE line=? AND batch != '' GROUP BY batch "
+                           f"ORDER BY MAX(id) DESC LIMIT 200", (line,))]
             return {"total": total, "page": page, "page_size": page_size,
                     "items": items, "counts": counts, "line": line,
                     "batches": batches}
@@ -350,11 +365,14 @@ class OemService:
             con.close()
 
     # ------------------------------------------------------------------ #
-    def _ensure_burn_script(self, ssh: SSHClient) -> str:
+    def _ensure_burn_script(self, ssh: SSHClient, line: str = "SE13") -> str:
         remote = "/tmp/burn_oem.sh"
-        local = Config.DATA_DIR / "SE13_test_files" / "burn_oem.sh"
-        if not local.exists():
-            raise RuntimeError(f"本地缺少烧录脚本: {local}")
+        # 按产品线取脚本：SM13 目录存在时优先用它，便于后续替换成 SM13 专用脚本
+        candidates = [Config.DATA_DIR / f"{line}_test_files" / "burn_oem.sh",
+                      Config.DATA_DIR / "SE13_test_files" / "burn_oem.sh"]
+        local = next((p for p in candidates if p.exists()), None)
+        if not local:
+            raise RuntimeError(f"本地缺少烧录脚本: {candidates[0]}")
         if not ssh.upload_file(str(local), remote):
             raise RuntimeError("上传 burn_oem.sh 失败")
         ssh.exec_cmd(f"chmod +x {remote}", timeout=10)
@@ -373,6 +391,32 @@ class OemService:
         out = (stdout or "") + "\n" + (stderr or "")
         return {"field": name, "ok": "QA_PASS_OEM" in out, "code": code,
                 "tail": out.strip()[-600:]}
+
+    def link_pending_binding(self, device_ip: str, test_id: str, max_age_hours: int = 4) -> int:
+        """把刚烧录、尚未关联 test_id 的绑定记录挂到本次测试上。
+
+        烧录发生在建测试之前，前端拿不到 test_id，因此在 create_test 时回填。
+        只关联 max_age_hours 内最近一条「烧录成功」的绑定，避免挂错。
+        """
+        if not device_ip or not test_id:
+            return 0
+        from datetime import datetime as _dt, timedelta as _td
+        cutoff = (_dt.now() - _td(hours=max_age_hours)).isoformat(timespec="seconds")
+        self.ensure_tables()
+        con = self._db()
+        try:
+            row = con.execute(
+                "SELECT id FROM oem_bindings WHERE device_ip=? "
+                "AND (test_id IS NULL OR test_id='') "
+                "AND datetime(burned_at) >= datetime(?) "
+                "AND result='pass' ORDER BY id DESC LIMIT 1", (device_ip, cutoff)).fetchone()
+            if not row:
+                return 0
+            con.execute("UPDATE oem_bindings SET test_id=? WHERE id=?", (test_id, row["id"]))
+            con.commit()
+            return 1
+        finally:
+            con.close()
 
     def burn(self, req: dict) -> dict:
         device_ip = (req.get("device_ip") or "").strip()
@@ -445,7 +489,7 @@ class OemService:
         try:
             if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
                 raise RuntimeError(f"SSH 连接 {device_ip} 失败")
-            script = self._ensure_burn_script(ssh)
+            script = self._ensure_burn_script(ssh, line)
 
             # 防重复烧录：板上已有 SN 时默认拦截，需前端显式 force
             if not req.get("force"):
@@ -640,7 +684,7 @@ class OemService:
             con.close()
         cols = ["id", "line", "sn0", "sn1", "mac0", "mac1", "product_type", "module_type", "dts_type",
                 "hw_version", "product", "chip", "vender", "test_id", "device_ip", "operator",
-                "burned_at", "result", "message"]
+                "burned_at", "result", "message", "batch"]
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(cols)

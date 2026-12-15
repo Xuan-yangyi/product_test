@@ -147,26 +147,14 @@ class ResultService:
             if filters.get("end_date"):
                 query = query.filter(TestRecord.created_at <= filters["end_date"])
 
-            # 按 OEM 烧录批次过滤：批次只存在于绑定表，先取出该批次的 test_id 集合
+            # 按 OEM 烧录批次过滤：用子查询避免大批次触发 SQLite 变量上限
             batch = (filters.get("batch") or "").strip()
             if batch:
-                from ..config import Config as _Cfg
-                import sqlite3 as _sq
-                _ids = []
-                _db = _Cfg.DATA_DIR / "results.db"
-                if _db.exists():
-                    _con = _sq.connect(str(_db), timeout=10)
-                    try:
-                        _ids = [r[0] for r in _con.execute(
-                            "SELECT DISTINCT test_id FROM oem_bindings "
-                            "WHERE batch=? AND test_id IS NOT NULL AND test_id != ''", (batch,))]
-                    finally:
-                        _con.close()
-                if not _ids:
-                    return {"total": 0, "page": int(filters.get("page", 1)),
-                            "page_size": int(filters.get("page_size", 20)), "items": [],
-                            "batch": batch}
-                query = query.filter(TestRecord.test_id.in_(_ids))
+                from sqlalchemy import text as _text
+                query = query.filter(_text(
+                    "test_id IN (SELECT test_id FROM oem_bindings "
+                    "WHERE batch = :_batch AND test_id IS NOT NULL AND test_id != '')"
+                )).params(_batch=batch)
 
             total = query.count()
             page = int(filters.get("page", 1))

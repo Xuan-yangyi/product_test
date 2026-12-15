@@ -176,6 +176,8 @@ def get_test_result(test_id: str, rs: ResultService = Depends(get_result_service
 def export_results_csv(
     test_type: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
+    serial_number: Optional[str] = Query(None),
+    batch: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     rs: ResultService = Depends(get_result_service),
@@ -184,6 +186,8 @@ def export_results_csv(
     filters = {
         "test_type": test_type,
         "status": status,
+        "serial_number": serial_number,
+        "batch": batch,
         "start_date": start_date,
         "end_date": end_date,
     }

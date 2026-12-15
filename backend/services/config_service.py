@@ -1202,10 +1202,11 @@ class ConfigService:
                         output = stdout + "\n" + stderr
                         m = _re_ddr.search(r"SIZE\s*:\s*(\d+)\s*(MB|GB)", output, _re_ddr.IGNORECASE)
                         actual_gb = 0
+                        from_meminfo = False
                         if m:
                             actual_gb = int(m.group(1))
                             if m.group(2).upper() == "MB":
-                                actual_gb = actual_gb // 1024
+                                actual_gb = -(-int(m.group(1)) // 1024)
                         # 部分板卡（如 SM13）show_ddr 返回 SIZE:0GB，回退读 /proc/meminfo
                         if actual_gb <= 0:
                             _push_log(f"DDR检查: show_ddr 未给出有效容量（{output.strip()[:120]}），回退读 /proc/meminfo")
@@ -1219,6 +1220,8 @@ class ConfigService:
                                     # MemTotal 是可用内存（DDR 有一部分被 CMA/保留占用），向上取整还原标称容量
                                     mi_kb = int(mi.group(1))
                                     actual_gb = -(-mi_kb // (1024 * 1024))
+                                    from_meminfo = True
+                                    _push_log(f"DDR检查: /proc/meminfo MemTotal = {mi_kb} kB")
                             except Exception as e:
                                 _push_log(f"DDR检查失败: 读取 /proc/meminfo 异常: {e}")
                                 return False
@@ -1246,11 +1249,14 @@ class ConfigService:
                             return False
                         expected_gb = int(m3.group(1))
                         _push_log(f"DDR检查: 期望 DDR = {expected_gb}GB")
-                        if actual_gb == expected_gb:
-                            _push_log(f"DDR检查通过: 实际 {actual_gb}GB == 期望 {expected_gb}GB")
+                        # meminfo 口径少了 CMA/保留内存，允许最多 2GB 的向下偏差
+                        slack = 2 if from_meminfo else 0
+                        if expected_gb - slack <= actual_gb <= expected_gb:
+                            _push_log(f"DDR检查通过: 实际 {actual_gb}GB ≈ 期望 {expected_gb}GB")
                             return True
                         else:
-                            _push_log(f"DDR检查失败: 实际 {actual_gb}GB != 期望 {expected_gb}GB (DTS_TYPE={dts_type})")
+                            _push_log(f"DDR检查失败: 实际 {actual_gb}GB 不在期望 {expected_gb}GB"
+                                      f"{'（允许 -%dGB）' % slack if slack else ''} 范围内 (DTS_TYPE={dts_type})")
                             return False
                     return execute
                 step = TestStep(

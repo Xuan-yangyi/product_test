@@ -53,7 +53,7 @@
             </el-form-item>
             <el-form-item label="批次">
               <el-input v-model="filters.batch" placeholder="IDH-工单号 / LOCAL-*" clearable
-                        style="width: 190px" @keyup.enter="loadResults" @clear="loadResults" />
+                        style="width: 190px" @keyup.enter="search" @clear="search" />
             </el-form-item>
             <el-form-item label="日期范围">
               <el-date-picker
@@ -402,6 +402,8 @@ async function openReport(id: string) {
 // ---------------- 结果列表 ----------------
 async function search() {
   loading.value = true
+  // 查询条件变化时回到第一页，避免在第 N 页查询得到空列表
+  filters.page = 1
   try {
     if (dateRange.value && dateRange.value.length === 2) {
       filters.start_date = dateRange.value[0]
@@ -435,6 +437,8 @@ async function handleExport() {
     const params: any = {}
     if (filters.test_type) params.test_type = filters.test_type
     if (filters.status) params.status = filters.status
+    if (filters.serial_number) params.serial_number = filters.serial_number
+    if (filters.batch) params.batch = filters.batch
     if (filters.start_date) params.start_date = filters.start_date
     if (filters.end_date) params.end_date = filters.end_date
     const blob: any = await testApi.exportCsv(params)

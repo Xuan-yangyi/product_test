@@ -5,8 +5,8 @@ if [ "$(id -u)" -ne 0 ]; then
     printf 'linaro\n' | sudo -S -p '' bash "$0" "$@"
     exit $?
 fi
-# SE13 eMMC 分区检查
-# TODO: 确认 SE13 eMMC 分区表（p5/p6 编号和最小容量）
+# SM13 eMMC 分区检查（初版沿用 SE13 的 p5 判定，阈值 6GB）
+# 实测 SM13 底板：p5=7.9G(root-rw)、p6=46.1G(/data)
 date
 
 size5=$(df -h 2>/dev/null | grep "/dev/mmcblk0p5" | awk '{print $2}')
@@ -17,7 +17,9 @@ if [ -n "$size5" ]; then
         echo "QA_FAIL_EMMC"; exit 1
     fi
 else
-    echo "WARN: /dev/mmcblk0p5 not found, skipping partition check"
+    # 分区不存在不能算通过，否则分区表异常会被静默放过
+    echo "/dev/mmcblk0p5 not found (unexpected partition table)"
+    echo "QA_FAIL_EMMC"; exit 1
 fi
 
 date; echo "QA_PASS_EMMC"

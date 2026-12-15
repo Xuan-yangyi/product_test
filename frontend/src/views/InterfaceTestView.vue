@@ -49,7 +49,7 @@
       <el-form :inline="true">
         <el-form-item label="配置模板">
           <el-select v-model="selectedProfileName" placeholder="请选择配置模板" style="width: 280px" @change="onProfileSelect">
-            <el-option v-for="p in profiles" :key="p.name" :label="p.name" :value="p.name" />
+            <el-option v-for="p in profilesShown" :key="p.name" :label="p.name" :value="p.name" />
           </el-select>
         </el-form-item>
         <el-form-item label="扫描范围">
@@ -110,7 +110,7 @@
       <template #header>接口测试 (已选 {{ selectedDevices.length }} 台设备)</template>
 
       <!-- Profile 选择 -->
-      <div class="profile-select-row" v-if="profiles.length">
+      <div class="profile-select-row" v-if="profilesShown.length">
         <span class="profile-select-label">配置模板：</span>
         <el-select
           v-model="selectedProfileName"
@@ -120,7 +120,7 @@
           style="width: 280px"
         >
           <el-option
-            v-for="p in profiles"
+            v-for="p in profilesShown"
             :key="p.name"
             :label="p.name"
             :value="p.name"
@@ -283,8 +283,8 @@
     <OemBurnDialog
       v-model="oemVisible"
       :device-ip="oemDeviceIp"
-      :default-product-type="autoMode ? selectedProfileProductType : ''"
-      :default-module-type="autoMode ? selectedProfileModuleType : ''"
+      :default-product-type="oemDefaultProductType"
+      :default-module-type="selectedProfileModuleType"
       :default-dts-type="effectiveDts"
       @done="onOemDone"
     />
@@ -299,7 +299,7 @@
         <el-form-item label="DTS_TYPE">
           <el-select v-model="fixedDtsType" filterable allow-create clearable style="width: 100%"
                      placeholder="选择或输入 DTS">
-            <el-option-group v-for="(list, g) in dtsGroups" :key="g" :label="g">
+            <el-option-group v-for="(list, g) in dtsGroupsShown" :key="g" :label="g">
               <el-option v-for="d in list" :key="d" :label="d" :value="d" />
             </el-option-group>
           </el-select>
@@ -404,6 +404,12 @@ const activeClusters = ref<ActiveCluster[]>([])
 
 // Profile 选择
 const profiles = ref<any[]>([])
+// 模板下拉按产品线过滤，避免在 SM13 线选中 SE13 模板把测试类型/型号改串
+const profilesShown = computed(() => {
+  const allowed = plConfig.value.profiles || []
+  if (!allowed.length) return profiles.value
+  return profiles.value.filter((p: any) => allowed.includes(p.name))
+})
 const selectedProfileName = ref('')
 
 // 测试类型（隐藏，由 profile 选择驱动）
@@ -463,20 +469,46 @@ const autoResult = ref<any>(null)
 const autoBlockedIps = ref<Record<string, boolean>>({})
 const autoMissingIps = ref<Record<string, number>>({})
 const selectedProfileDts = ref('')
+// 选号烧录的默认产品类型：按当前产品线取（SM13=0x16，SE13=0x01），
+// 选了模板时以模板为准；不能用 autoMode 门控，否则手动流程会默认成 SE13
+const oemDefaultProductType = computed(() =>
+  selectedProfileProductType.value || (currentLine.value === 'SM13' ? '0x16' : '0x01'))
 const selectedProfileProductType = ref('')
 const selectedProfileModuleType = ref('')
 
 // ===== DTS 配置（开始测试前固定） =====
 // 固定 DTS 按产品线分开存储：SE13 与 SM13 的 DTS 命名不同，不能互相沿用
 const dtsStorageKey = (line: string = currentLine.value) => `ifaceFixedDts_${line}`
+// 兼容旧版本：v2.1.1 之前固定 DTS 存的是全局 key ifaceFixedDts，升级后迁移到 SE13 线
+function readFixedDts(line: string = currentLine.value): string {
+  let v = (localStorage.getItem(dtsStorageKey(line)) || '').trim()
+  if (!v && line === 'X2') {
+    const legacy = (localStorage.getItem('ifaceFixedDts') || '').trim()
+    if (legacy) {
+      try { localStorage.setItem(dtsStorageKey(line), legacy) } catch {}
+      v = legacy
+    }
+  }
+  return v
+}
 const dtsConfigVisible = ref(false)
-const fixedDtsType = ref((localStorage.getItem(dtsStorageKey()) || '').trim())
+const fixedDtsType = ref(readFixedDts())
 const dtsGroups = ref<Record<string, string[]>>({})
 const dtsDefault = ref('')
+// DTS 选项按产品线过滤：SM13 只显示 sm13v1 组，避免误选 SE13 的 DTS
+const dtsGroupsShown = computed<Record<string, string[]>>(() => {
+  const all = dtsGroups.value || {}
+  if (currentLine.value !== 'SM13') return all
+  const out: Record<string, string[]> = {}
+  for (const [k, v] of Object.entries(all)) {
+    if (k.toLowerCase().includes('sm13')) out[k] = v
+  }
+  return Object.keys(out).length ? out : all
+})
 const dtsConfirming = ref(false)
 const dtsSwitchOnConfirm = ref(true)
 // 本次会话是否已确认过 DTS（localStorage 有值即视为已固定）
-const dtsEverConfirmed = ref(!!(localStorage.getItem(dtsStorageKey()) || '').trim())
+const dtsEverConfirmed = ref(!!readFixedDts())
 // 实际使用的 DTS：固定值优先，其次配置文件模板
 const effectiveDts = computed(() => fixedDtsType.value || selectedProfileDts.value)
 
@@ -491,7 +523,10 @@ async function loadDtsRules() {
   try {
     const r: any = await http.get('/oem/rules', { silent: true } as any)
     dtsGroups.value = r?.dts_groups || {}
-    dtsDefault.value = r?.default_dts || ''
+    // 默认 DTS 按产品线取，SM13 不能沿用 SE13 的 DTS 名
+    const lineKey = currentLine.value === 'X2' ? 'SE13' : currentLine.value
+    const byLine = r?.default_dts_by_line || {}
+    dtsDefault.value = byLine[lineKey] || r?.default_dts || ''
     if (!fixedDtsType.value) fixedDtsType.value = dtsDefault.value
   } catch (e) {}
 }
@@ -917,20 +952,29 @@ onActivated(async () => {
 
 // 产品线切换时更新默认 test_type 并重新加载
 watch(currentLine, (line) => {
+  // 自动连续测试是 cv84x6 线专属，切走后先停，避免在不可见时仍在扫描
+  if (autoMode.value) stopAutoMode('产品线已切换，自动测试已停止')
   const newType = plConfig.value.testTypes[0] || 'se9_interface_test'
   const newModel = productModelOf(line)
   currentProductModel.value = newModel   // 始终同步产品型号
+  // 清空上一条产品线的 profile 派生状态，避免 DTS / OEM 产品类型串线
+  selectedProfileName.value = ''
+  selectedProfileDts.value = ''
+  selectedProfileProductType.value = ''
+  selectedProfileModuleType.value = ''
+  deviceDts.value = ''
   // 固定 DTS 按产品线隔离，切产品线后重新载入本线的固定值
   fixedDtsType.value = (localStorage.getItem(dtsStorageKey(line)) || '').trim()
   dtsEverConfirmed.value = !!fixedDtsType.value
   if (currentTestType.value !== newType) {
     currentTestType.value = newType
     testCases.value = []
-    selectedProfileName.value = ''
     fetchTestCases()
   }
-  // 切到 SE13 / SM13 时先弹窗配置 DTS
-  if (isCv84x6Line.value) dtsConfigVisible.value = true
+  // 切到 SE13 / SM13 时先弹窗配置 DTS；默认值按当前线重取
+  if (isCv84x6Line.value) {
+    loadDtsRules().then(() => { dtsConfigVisible.value = true })
+  }
 })
 
 onDeactivated(() => stopAutoMode('页面已离开'))
