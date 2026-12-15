@@ -1,16 +1,27 @@
 # Athena2 Web Product Test
 
-> 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / EVB 等 CVITEK 芯片平台。
+> 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / SM13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.1.1-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.1.2-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.1.1 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.1.2 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.1.2 更新（SM13 产品线 + 生产批次隔离）
+
+- **新增 SM13 产品线**：logo 下拉切换，与 SE13 并列；老化复用 SE13 的 cv84x6 老化包
+- **SM13 接口测试（初版）**：烧录（OEM/SN/MAC）、基础检查（芯片/DDR/固件/eMMC）、以太网、USB
+- **设备识别不区分**：SM13 与 SE13 同为 cv84x6，按当前选中的产品线执行
+- **固定 DTS 按产品线隔离**：SE13 选 `cv84x6_se13v1_*`，SM13 只列 `cv84x6_sm13v1_*`
+- **生产批次隔离**：号池批次筛选与展示，IDH 批次高亮；调试用本地批次，避免误消耗生产 SN
+- **回填只认工单批次**：IDH 自动/手动回填只取本工单批次、烧录成功、已完成/失败的测试
+- **结果页批次维度**：支持按批次筛选、展示与导出
+- **DDR 检查回退**：`show_ddr` 返回 0GB 时读 /proc/meminfo，允许 2GB 预留偏差
 
 ## v2.1.1 更新（对接 IDH 协同平台）
 
