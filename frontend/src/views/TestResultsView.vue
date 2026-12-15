@@ -51,6 +51,10 @@
                 <el-option label="已停止" value="stopped" />
               </el-select>
             </el-form-item>
+            <el-form-item label="批次">
+              <el-input v-model="filters.batch" placeholder="IDH-工单号 / LOCAL-*" clearable
+                        style="width: 190px" @keyup.enter="loadResults" @clear="loadResults" />
+            </el-form-item>
             <el-form-item label="日期范围">
               <el-date-picker
                 v-model="dateRange"
@@ -88,6 +92,14 @@
             <el-table-column prop="test_type" label="测试类型" width="140" />
             <el-table-column prop="product_model" label="产品型号" width="100" />
             <el-table-column prop="serial_number" label="序列号" width="160" />
+            <el-table-column label="批次" width="150" show-overflow-tooltip>
+              <template #default="{ row }">
+                <el-tag v-if="row.batch && row.batch.startsWith('IDH-')" size="small" type="warning">
+                  {{ row.batch }}
+                </el-tag>
+                <span v-else class="text-muted">{{ row.batch || '-' }}</span>
+              </template>
+            </el-table-column>
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
                 <ResultBadge :result="row.status" />
@@ -243,6 +255,7 @@ const filters = reactive({
   serial_number: '',
   test_type: '',
   status: '',
+  batch: '',
   start_date: '',
   end_date: '',
   page: 1,

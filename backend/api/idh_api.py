@@ -96,7 +96,12 @@ def fill(req: FillReq):
 
 
 def _collect_results() -> List[dict]:
-    """从测试结果库收集本工单已测 SN 的结果。"""
+    """收集本工单的测试结果。
+
+    以 OEM 烧录绑定为准：只取本工单批次（IDH-工单号）烧录成功、且带 test_id 的记录，
+    再去测试记录表取对应那次测试。这样即使工程调试在同一个 SN 上跑过，
+    也不会被当作正式结果回填。
+    """
     import sqlite3
     from ..config import Config
     from ..services.oem_service import get_oem_service
@@ -110,21 +115,21 @@ def _collect_results() -> List[dict]:
     con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=10)
     con.row_factory = sqlite3.Row
     try:
-        # 本工单导入的 SN 池
-        sns = [r["sn0"] for r in con.execute(
-            "SELECT sn0 FROM oem_sn_pool WHERE batch=? AND status IN ('used','reserved')", (f"IDH-{wo}",))]
-        if not sns:
+        binds = con.execute(
+            "SELECT sn0, test_id, result, burned_at FROM oem_bindings "
+            "WHERE batch=? AND test_id IS NOT NULL AND test_id != '' "
+            "ORDER BY id", (f"IDH-{wo}",)).fetchall()
+        if not binds:
             return []
         out = []
-        for sn in sns:
+        for b in binds:
             row = con.execute(
-                "SELECT * FROM web_test_records WHERE serial_number=? OR board_sn=? "
-                "ORDER BY id DESC LIMIT 1", (sn, sn)).fetchone()
+                "SELECT * FROM web_test_records WHERE test_id=?", (b["test_id"],)).fetchone()
             if not row:
                 continue
             passed = (row["status"] == "completed")
             out.append({
-                "sn": sn,
+                "sn": b["sn0"],
                 "passed": passed,
                 "result": {
                     "test_id": row["test_id"],
@@ -134,6 +139,8 @@ def _collect_results() -> List[dict]:
                     "passed_steps": row["passed"],
                     "failed_steps": row["failed"],
                     "duration_seconds": row["duration_seconds"],
+                    "batch": f"IDH-{wo}",
+                    "burned_at": b["burned_at"],
                 },
             })
         return out

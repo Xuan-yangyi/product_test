@@ -115,7 +115,7 @@ class OemService:
                 product_type TEXT, module_type TEXT, dts_type TEXT,
                 hw_version TEXT, product TEXT, chip TEXT, vender TEXT,
                 test_id TEXT, device_ip TEXT, operator TEXT,
-                burned_at TEXT, result TEXT, message TEXT
+                burned_at TEXT, result TEXT, message TEXT, batch TEXT DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS oem_imports(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +133,10 @@ class OemService:
                 cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
                 if "line" not in cols:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN line TEXT NOT NULL DEFAULT 'SE13'")
+            # 旧表迁移：绑定表补 batch 列（旧记录留空）
+            bind_cols = [r[1] for r in con.execute("PRAGMA table_info(oem_bindings)")]
+            if "batch" not in bind_cols:
+                con.execute("ALTER TABLE oem_bindings ADD COLUMN batch TEXT DEFAULT ''")
             con.commit()
         finally:
             con.close()
@@ -261,7 +265,7 @@ class OemService:
 
     # ------------------------------------------------------------------ #
     def list_pool(self, kind: str, q: str = "", status: str = "", page: int = 1,
-                  page_size: int = 20, line: str = "SE13") -> dict:
+                  page_size: int = 20, line: str = "SE13", batch: str = "") -> dict:
         table, col = ("oem_sn_pool", "sn0") if kind == "sn" else ("oem_mac_pool", "mac0")
         line = line if line in LINES else "SE13"
         self.ensure_tables()
@@ -277,6 +281,9 @@ class OemService:
             if status in ("unused", "reserved", "used"):
                 where.append("status = ?")
                 args.append(status)
+            if batch:
+                where.append("batch = ?")
+                args.append(batch)
             wsql = " WHERE " + " AND ".join(where)
             total = con.execute(f"SELECT COUNT(*) FROM {table}{wsql}", args).fetchone()[0]
             counts = {r["status"]: r["c"] for r in con.execute(
@@ -284,8 +291,17 @@ class OemService:
             items = [dict(r) for r in con.execute(
                 f"SELECT * FROM {table}{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
                 args + [page_size, (page - 1) * page_size])]
+            # 批次汇总：不受 batch 过滤影响，否则选中一个批次后下拉只剩它自己
+            batches = [{"batch": r["batch"] or "", "total": r["c"],
+                        "unused": r["u"]}
+                       for r in con.execute(
+                           f"SELECT batch, COUNT(*) c, "
+                           f"SUM(CASE WHEN status='unused' THEN 1 ELSE 0 END) u "
+                           f"FROM {table} WHERE line=? GROUP BY batch "
+                           f"ORDER BY MAX(id) DESC", (line,))]
             return {"total": total, "page": page, "page_size": page_size,
-                    "items": items, "counts": counts, "line": line}
+                    "items": items, "counts": counts, "line": line,
+                    "batches": batches}
         finally:
             con.close()
 
@@ -501,12 +517,13 @@ class OemService:
             if results:
                 con.execute(
                     "INSERT INTO oem_bindings(line,sn0,sn1,mac0,mac1,product_type,module_type,dts_type,"
-                    "hw_version,product,chip,vender,test_id,device_ip,operator,burned_at,result,message) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "hw_version,product,chip,vender,test_id,device_ip,operator,burned_at,result,message,batch) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (line, sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"], ptype, module_type, dts_type,
                      pdef.get("hw_version", "V1.0"), pdef.get("product", "SE13"),
                      pdef.get("chip", "CV84X6"), rules.get("fixed", {}).get("vender", "SOPHGO"),
-                     test_id, device_ip, operator, _now(), "pass" if success else "fail", message))
+                     test_id, device_ip, operator, _now(), "pass" if success else "fail", message,
+                     (sn["batch"] or "") if "batch" in sn.keys() else ""))
             con.commit()
         finally:
             con.close()

@@ -66,6 +66,7 @@ def query_results(
     cluster_id: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
+    batch: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     rs: ResultService = Depends(get_result_service),
@@ -79,6 +80,7 @@ def query_results(
         "cluster_id": cluster_id,
         "start_date": start_date,
         "end_date": end_date,
+        "batch": batch,
         "page": page,
         "page_size": page_size,
     }

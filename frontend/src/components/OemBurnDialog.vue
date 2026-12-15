@@ -70,6 +70,12 @@
               <el-option label="已使用" value="used" />
               <el-option label="全部" value="" />
             </el-select>
+            <el-select v-model="snBatch" size="small" style="width: 190px" @change="loadPool('sn')"
+                       placeholder="批次">
+              <el-option label="全部批次" value="" />
+              <el-option v-for="b in snBatches" :key="b.batch"
+                         :label="batchLabel(b)" :value="b.batch" />
+            </el-select>
             <el-input v-model="snQuery" size="small" placeholder="搜索 SN" clearable style="width: 150px"
                       @keyup.enter="loadPool('sn')" @clear="loadPool('sn')" />
             <el-button size="small" @click="loadPool('sn')">刷新</el-button>
@@ -86,6 +92,12 @@
                 <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
               </template>
             </el-table-column>
+            <el-table-column label="批次" width="150" show-overflow-tooltip>
+              <template #default="{ row }">
+                <el-tag v-if="isIdhBatch(row.batch)" size="small" type="warning">{{ row.batch }}</el-tag>
+                <span v-else class="text-muted">{{ row.batch || '-' }}</span>
+              </template>
+            </el-table-column>
           </el-table>
         </div>
 
@@ -97,6 +109,12 @@
               <el-option label="已预留" value="reserved" />
               <el-option label="已使用" value="used" />
               <el-option label="全部" value="" />
+            </el-select>
+            <el-select v-model="macBatch" size="small" style="width: 190px" @change="loadPool('mac')"
+                       placeholder="批次">
+              <el-option label="全部批次" value="" />
+              <el-option v-for="b in macBatches" :key="b.batch"
+                         :label="batchLabel(b)" :value="b.batch" />
             </el-select>
             <el-input v-model="macQuery" size="small" placeholder="搜索 MAC" clearable style="width: 150px"
                       @keyup.enter="loadPool('mac')" @clear="loadPool('mac')" />
@@ -110,6 +128,12 @@
             <el-table-column label="状态" width="90">
               <template #default="{ row }">
                 <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="批次" width="150" show-overflow-tooltip>
+              <template #default="{ row }">
+                <el-tag v-if="isIdhBatch(row.batch)" size="small" type="warning">{{ row.batch }}</el-tag>
+                <span v-else class="text-muted">{{ row.batch || '-' }}</span>
               </template>
             </el-table-column>
           </el-table>
@@ -187,6 +211,13 @@ const macQuery = ref('')
 // 默认只看未使用：号池按 id 倒序，已用记录会排在最前，容易被误认为“选不了”
 const snStatus = ref('unused')
 const macStatus = ref('unused')
+// 批次筛选：生产时选 IDH-工单号 批次，调试用本地批次（LOCAL-*/B*/DIR-*）
+const snBatch = ref('')
+const macBatch = ref('')
+const snBatches = ref<any[]>([])
+const macBatches = ref<any[]>([])
+const isIdhBatch = (b: string) => !!b && b.startsWith('IDH-')
+const batchLabel = (b: any) => `${b.batch || '未命名'}（未使用 ${b.unused ?? 0}）`
 const selectedSn = ref<any>(null)
 const selectedMac = ref<any>(null)
 
@@ -276,9 +307,17 @@ async function loadPool(kind: 'sn' | 'mac') {
   try {
     const q = kind === 'sn' ? snQuery.value : macQuery.value
     const status = kind === 'sn' ? snStatus.value : macStatus.value
-    const res: any = await http.get(`/oem/pool/${kind}`, { params: { q, status, page_size: 200, line: line.value } })
-    if (kind === 'sn') { snItems.value = res.items || []; snCounts.value = res.counts || {} }
-    else { macItems.value = res.items || []; macCounts.value = res.counts || {} }
+    const batch = kind === 'sn' ? snBatch.value : macBatch.value
+    const res: any = await http.get(`/oem/pool/${kind}`, { params: { q, status, batch, page_size: 200, line: line.value } })
+    if (kind === 'sn') {
+      snItems.value = res.items || []
+      snCounts.value = res.counts || {}
+      snBatches.value = res.batches || []
+    } else {
+      macItems.value = res.items || []
+      macCounts.value = res.counts || {}
+      macBatches.value = res.batches || []
+    }
   } catch (e) {}
 }
 

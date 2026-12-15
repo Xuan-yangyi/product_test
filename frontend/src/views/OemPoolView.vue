@@ -48,6 +48,10 @@
             <el-option label="reserved" value="reserved" />
             <el-option label="used" value="used" />
           </el-select>
+          <el-select v-model="snBatch" size="small" clearable placeholder="全部批次" style="width: 190px" @change="loadSn">
+            <el-option v-for="b in snBatches" :key="b.batch"
+                       :label="`${b.batch || '未命名'}（未使用 ${b.unused ?? 0}）`" :value="b.batch" />
+          </el-select>
           <el-button size="small" @click="loadSn">刷新</el-button>
         </div>
         <el-table :data="snItems" size="small" height="360">
@@ -93,6 +97,10 @@
             <el-option label="unused" value="unused" />
             <el-option label="reserved" value="reserved" />
             <el-option label="used" value="used" />
+          </el-select>
+          <el-select v-model="macBatch" size="small" clearable placeholder="全部批次" style="width: 190px" @change="loadMac">
+            <el-option v-for="b in macBatches" :key="b.batch"
+                       :label="`${b.batch || '未命名'}（未使用 ${b.unused ?? 0}）`" :value="b.batch" />
           </el-select>
           <el-button size="small" @click="loadMac">刷新</el-button>
         </div>
@@ -166,6 +174,10 @@ const snQuery = ref('')
 const macQuery = ref('')
 const snStatus = ref('')
 const macStatus = ref('')
+const snBatch = ref('')
+const macBatch = ref('')
+const snBatches = ref<any[]>([])
+const macBatches = ref<any[]>([])
 const snPage = ref(1)
 const macPage = ref(1)
 const snTotal = ref(0)
@@ -223,22 +235,26 @@ async function onLineChange() {
 async function loadSn() {
   try {
     const res: any = await http.get('/oem/pool/sn', {
-      params: { q: snQuery.value, status: snStatus.value, page: snPage.value, page_size: 20, line: activeLine.value },
+      params: { q: snQuery.value, status: snStatus.value, batch: snBatch.value,
+                page: snPage.value, page_size: 20, line: activeLine.value },
     })
     snItems.value = res.items || []
     snTotal.value = res.total || 0
     snCounts.value = res.counts || {}
+    snBatches.value = res.batches || []
   } catch (e) {}
 }
 
 async function loadMac() {
   try {
     const res: any = await http.get('/oem/pool/mac', {
-      params: { q: macQuery.value, status: macStatus.value, page: macPage.value, page_size: 20, line: activeLine.value },
+      params: { q: macQuery.value, status: macStatus.value, batch: macBatch.value,
+                page: macPage.value, page_size: 20, line: activeLine.value },
     })
     macItems.value = res.items || []
     macTotal.value = res.total || 0
     macCounts.value = res.counts || {}
+    macBatches.value = res.batches || []
   } catch (e) {}
 }
 
