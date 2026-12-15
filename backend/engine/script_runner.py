@@ -21,6 +21,8 @@ TEST_TYPE_TO_CFG_SUBDIR = {
     "evb_aging_test": "EVB_cfg",
     "se13_interface_test": "SE13_cfg",
     "se13_aging_test": "SE13_cfg",
+    "sm13_interface_test": "SM13_cfg",
+    "sm13_aging_test": "SM13_cfg",
 }
 # case_name (test_case_config.ini key) → section_name (script_cmd_cfg.ini [section])
 # 旧 PyQt5 代码在 _run() 中手动映射，Web 端需要此表统一转换
@@ -33,6 +35,8 @@ TEST_TYPE_TO_DATA_SUBDIR = {
     "evb_aging_test": "EVB_test_files",
     "se13_interface_test": "SE13_test_files",
     "se13_aging_test": "SE13_test_files",
+    "sm13_interface_test": "SM13_test_files",
+    "sm13_aging_test": "SM13_test_files",
 }
 
 CASE_TO_SECTION = {

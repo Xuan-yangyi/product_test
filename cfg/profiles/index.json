@@ -53,5 +53,45 @@
       "5g_check": false,
       "bluetooth_check": false
     }
+  },
+  {
+    "name": "SM13 通用接口测试",
+    "created_at": "2026-12-10T15:10:06",
+    "updated_at": "2026-12-10T15:10:06",
+    "test_options": {
+      "chip_type_check": true,
+      "ddr_size_check": true,
+      "firmware_version_check": true,
+      "upload_test_files": true,
+      "burn_oem": true,
+      "led_check": false,
+      "hdmi_check": false,
+      "power_key_check": false,
+      "reset_key_check": false,
+      "rtc_cell_check": false,
+      "audio_check": false,
+      "usb_check": true,
+      "drive_check": false,
+      "eth_check": true,
+      "emmc_check": true,
+      "burn_sn": true,
+      "burn_mac": true,
+      "set_interface_flag": true,
+      "remove_test_files": true,
+      "4g_check": false,
+      "wifi_check": false,
+      "rs232_check": false,
+      "rs485_check": false,
+      "io_check": false,
+      "can_check": false,
+      "ssd_check": false,
+      "hdmi_resolution_check": false,
+      "usb_flash_check": false,
+      "memory_storage_check": false,
+      "hw_status_check": false,
+      "phoenix_check": false,
+      "5g_check": false,
+      "bluetooth_check": false
+    }
   }
 ]

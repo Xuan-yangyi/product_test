@@ -12,6 +12,7 @@
 """
 import json
 import logging
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -40,6 +41,12 @@ DEFAULTS = {
     "timeout": 15,
     "line": "SE13",            # 导入号池时的产品线
 }
+
+
+def _quote(v: str) -> str:
+    """URL 路径片段转义，避免工单号含空格/斜杠时路径错误。"""
+    from urllib.parse import quote
+    return quote(str(v or ""), safe="")
 
 
 def _load() -> dict:
@@ -128,6 +135,8 @@ def update_config(payload: dict) -> dict:
     for key in ("enabled", "base_url", "wo_no", "auto_fill", "line"):
         if key in payload and payload[key] is not None:
             cfg[key] = payload[key]
+    if cfg.get("line") not in ("A2", "SE13", "SM13"):
+        raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
     # 产测码：留空表示保持不变
     code = (payload.get("test_code") or "").strip()
     if code:
@@ -151,7 +160,7 @@ def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
     if not test_code.isdigit() or len(test_code) != 6:
         raise ValueError("产测码为 6 位数字")
 
-    res = _request(cfg, "GET", f"/public/test/{wo_no}/{test_code}")
+    res = _request(cfg, "GET", f"/public/test/{_quote(wo_no)}/{_quote(test_code)}")
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "拉取工单失败")
     data = res.get("data") or {}
@@ -178,7 +187,7 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> d
     ]}
     if not payload["results"]:
         raise ValueError("结果中缺少有效 SN")
-    res = _request(cfg, "POST", f"/public/test/{wo_no}/{test_code}/sn", payload)
+    res = _request(cfg, "POST", f"/public/test/{_quote(wo_no)}/{_quote(test_code)}/sn", payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "回填失败")
     return {"updated": (res.get("data") or {}).get("updated", len(payload["results"])),
@@ -213,7 +222,8 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
                     "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
                     (line, sn, sn, batch))
                 inserted += 1
-            except Exception:
+            except sqlite3.IntegrityError:
+                # 唯一约束冲突 = 该 SN 已导入过，按重复跳过
                 skipped += 1
         con.execute(
             "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
@@ -232,19 +242,50 @@ def build_result_payload(test_id: str, sn: str, passed: bool, detail: dict) -> d
     return {"sn": sn, "passed": passed, "result": detail or {}}
 
 
+def _sn_in_work_order(sn: str, cfg: dict) -> bool:
+    """判断 SN 是否属于当前工单批次且烧录成功（用于自动回填前置校验）。"""
+    import sqlite3
+    wo = (cfg.get("wo_no") or "").strip()
+    if not wo:
+        return False
+    db = Config.DATA_DIR / "results.db"
+    if not db.exists():
+        return False
+    con = sqlite3.connect(str(db), timeout=10)
+    try:
+        row = con.execute(
+            "SELECT 1 FROM oem_bindings WHERE batch=? AND sn0=? AND result='pass' LIMIT 1",
+            (f"IDH-{wo}", sn)).fetchone()
+        return bool(row)
+    except Exception:
+        return False
+    finally:
+        con.close()
+
+
 def auto_fill_on_complete(task: dict) -> Optional[dict]:
-    """测试完成时的自动回填入口（失败只记日志，不影响测试主流程）。"""
+    """测试完成时的自动回填入口（失败只记日志，不影响测试主流程）。
+
+    只回填「本工单批次烧录成功」的 SN，避免工程调试的测试被当作正式结果上报。
+    """
     try:
         cfg = _load()
         if not (cfg.get("enabled") and cfg.get("auto_fill")):
             return None
         if not (cfg.get("base_url") and cfg.get("wo_no") and cfg.get("test_code")):
             return None
+        status = task.get("status")
+        if status not in ("completed", "failed"):
+            logger.info(f"IDH 自动回填跳过：测试状态为 {status}")
+            return None
         sn = (task.get("serial_number") or task.get("board_sn") or "").strip()
         if not sn:
             logger.info("IDH 自动回填跳过：测试记录中无 SN")
             return None
-        passed = task.get("status") == "completed"
+        if not _sn_in_work_order(sn, cfg):
+            logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {cfg.get('wo_no')} 的烧录批次")
+            return None
+        passed = (status == "completed")
         detail = {
             "test_id": task.get("test_id", ""),
             "product_model": task.get("product_model", ""),

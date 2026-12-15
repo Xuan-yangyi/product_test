@@ -27,6 +27,7 @@ data/*
 !data/SE9_test_files/
 !data/EVB_test_files/
 !data/SE13_test_files/
+!data/SM13_test_files/
 !data/OEM_config_files/
 !data/AGING_test_files/
 

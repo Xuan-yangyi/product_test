@@ -147,17 +147,46 @@ class ResultService:
             if filters.get("end_date"):
                 query = query.filter(TestRecord.created_at <= filters["end_date"])
 
+            # 按 OEM 烧录批次过滤：用子查询避免大批次触发 SQLite 变量上限
+            batch = (filters.get("batch") or "").strip()
+            if batch:
+                from sqlalchemy import text as _text
+                query = query.filter(_text(
+                    "test_id IN (SELECT test_id FROM oem_bindings "
+                    "WHERE batch = :_batch AND test_id IS NOT NULL AND test_id != '')"
+                )).params(_batch=batch)
+
             total = query.count()
             page = int(filters.get("page", 1))
             page_size = int(filters.get("page_size", 20))
             items = query.order_by(TestRecord.created_at.desc()) \
                 .offset((page - 1) * page_size).limit(page_size).all()
 
+            rows = [_record_to_dict(r) for r in items]
+            # 附上烧录批次，便于把调试记录与正式生产记录分开看
+            if rows:
+                from ..config import Config as _Cfg2
+                import sqlite3 as _sq2
+                _db2 = _Cfg2.DATA_DIR / "results.db"
+                _map = {}
+                if _db2.exists():
+                    _marks = ",".join("?" for _ in rows)
+                    _con2 = _sq2.connect(str(_db2), timeout=10)
+                    try:
+                        for r in _con2.execute(
+                                f"SELECT test_id, batch FROM oem_bindings "
+                                f"WHERE test_id IN ({_marks})", [r["test_id"] for r in rows]):
+                            _map[r[0]] = r[1] or ""
+                    finally:
+                        _con2.close()
+                for r in rows:
+                    r["batch"] = _map.get(r["test_id"], "")
+
             return {
                 "total": total,
                 "page": page,
                 "page_size": page_size,
-                "items": [_record_to_dict(r) for r in items],
+                "items": rows,
             }
         finally:
             session.close()

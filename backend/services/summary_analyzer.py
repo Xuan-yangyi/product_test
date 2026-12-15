@@ -27,6 +27,7 @@ KIND_LABEL = {"interface": "整机接口测试", "aging": "老化测试", "all":
 # 产品线 → product_model 取值
 PRODUCT_LINE_MODELS = {
     "SE13": ["SE13"],
+    "SM13": ["SM13"],
     "Athena2": ["SE9", "EVB"],
 }
 

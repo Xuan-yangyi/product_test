@@ -51,6 +51,10 @@
                 <el-option label="已停止" value="stopped" />
               </el-select>
             </el-form-item>
+            <el-form-item label="批次">
+              <el-input v-model="filters.batch" placeholder="IDH-工单号 / LOCAL-*" clearable
+                        style="width: 190px" @keyup.enter="search" @clear="search" />
+            </el-form-item>
             <el-form-item label="日期范围">
               <el-date-picker
                 v-model="dateRange"
@@ -88,6 +92,14 @@
             <el-table-column prop="test_type" label="测试类型" width="140" />
             <el-table-column prop="product_model" label="产品型号" width="100" />
             <el-table-column prop="serial_number" label="序列号" width="160" />
+            <el-table-column label="批次" width="150" show-overflow-tooltip>
+              <template #default="{ row }">
+                <el-tag v-if="row.batch && row.batch.startsWith('IDH-')" size="small" type="warning">
+                  {{ row.batch }}
+                </el-tag>
+                <span v-else class="text-muted">{{ row.batch || '-' }}</span>
+              </template>
+            </el-table-column>
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
                 <ResultBadge :result="row.status" />
@@ -156,6 +168,7 @@
             <div class="scope-row">
               <span class="scope-label">产品线</span>
               <el-checkbox v-model="pls.SE13">SE13</el-checkbox>
+              <el-checkbox v-model="pls.SM13">SM13</el-checkbox>
               <el-checkbox v-model="pls.Athena2">Athena2（SE9/EVB）</el-checkbox>
             </div>
           </div>
@@ -242,6 +255,7 @@ const filters = reactive({
   serial_number: '',
   test_type: '',
   status: '',
+  batch: '',
   start_date: '',
   end_date: '',
   page: 1,
@@ -266,7 +280,7 @@ const aiKind = ref('')
 const aiScope = ref<'selected' | 'filtered' | 'batch'>('selected')
 const aiBatch = ref('')
 const batches = ref<any[]>([])
-const pls = reactive({ SE13: true, Athena2: true })
+const pls = reactive({ SE13: true, SM13: true, Athena2: true })
 const lastReportId = ref('')
 const reportDialog = ref(false)
 const reportData = ref<any>(null)
@@ -326,6 +340,7 @@ async function generateReport(kind: 'interface' | 'aging' | 'all') {
   if (aiLoading.value) return
   const product_lines: string[] = []
   if (pls.SE13) product_lines.push('SE13')
+  if (pls.SM13) product_lines.push('SM13')
   if (pls.Athena2) product_lines.push('Athena2')
   if (!product_lines.length) {
     ElMessage.warning('请至少选择一个产品线')
@@ -387,6 +402,8 @@ async function openReport(id: string) {
 // ---------------- 结果列表 ----------------
 async function search() {
   loading.value = true
+  // 查询条件变化时回到第一页，避免在第 N 页查询得到空列表
+  filters.page = 1
   try {
     if (dateRange.value && dateRange.value.length === 2) {
       filters.start_date = dateRange.value[0]
@@ -420,6 +437,8 @@ async function handleExport() {
     const params: any = {}
     if (filters.test_type) params.test_type = filters.test_type
     if (filters.status) params.status = filters.status
+    if (filters.serial_number) params.serial_number = filters.serial_number
+    if (filters.batch) params.batch = filters.batch
     if (filters.start_date) params.start_date = filters.start_date
     if (filters.end_date) params.end_date = filters.end_date
     const blob: any = await testApi.exportCsv(params)

@@ -28,6 +28,8 @@ TEST_TYPE_TO_SECTION = {
     "se9_aging_test": "SoC_aging_test",
     "evb_aging_test": "SoC_aging_test",
     "se13_aging_test": "SE13_aging_test",
+    "sm13_interface_test": "SM13_interface_test",
+    "sm13_aging_test": "SM13_aging_test",
 }
 
 # 测试类型 → 脚本子目录映射
@@ -39,6 +41,8 @@ TEST_TYPE_TO_CFG_SUBDIR = {
     "evb_aging_test": "EVB_cfg",
     "se13_interface_test": "SE13_cfg",
     "se13_aging_test": "SE13_cfg",
+    "sm13_interface_test": "SM13_cfg",
+    "sm13_aging_test": "SM13_cfg",
 }
 
 
@@ -305,8 +309,8 @@ class ConfigService:
 
             # OEM 写入：只有用户明确要求时才执行
             if name == "burn_oem":
-                if str(test_type).startswith("se13"):
-                    logger.info("SE13 使用「OEM 烧录」弹窗（SN/MAC 动态），跳过旧写入OEM流程")
+                if str(test_type).startswith(("se13", "sm13")):
+                    logger.info("SE13/SM13 使用「OEM 烧录」弹窗（SN/MAC 动态），跳过旧写入OEM流程")
                     continue
                 if not task.get("params", {}).get("write_oem"):
                     logger.info(f"跳过 OEM 写入（未启用）")
@@ -973,6 +977,8 @@ class ConfigService:
                             "evb_aging_test": "EVB_test_files",
                             "se13_interface_test": "SE13_test_files",
                             "se13_aging_test": "SE13_test_files",
+                            "sm13_interface_test": "SM13_test_files",
+                            "sm13_aging_test": "SM13_test_files",
                         }.get(context.get("test_type", ""), "SE9_test_files")
                         if not local_dir.exists():
                             _push_log(f"上传测试文件失败: 本地目录不存在 {local_dir}")
@@ -991,6 +997,8 @@ class ConfigService:
                                 "evb_aging_test": "/data/EVB_test_files",
                                 "se13_interface_test": "/data/SE13_test_files",
                                 "se13_aging_test": "/data/SE13_test_files",
+                                "sm13_interface_test": "/data/SM13_test_files",
+                                "sm13_aging_test": "/data/SM13_test_files",
                             }.get(_test_type, "/data/SE9_test_files")
                             ssh.exec_cmd(f"mkdir -p {_remote_dir}", timeout=10,
                                         sudo=True, sudo_password="linaro")
@@ -1139,6 +1147,8 @@ class ConfigService:
                                 "evb_aging_test": "/data/EVB_test_files",
                                 "se13_interface_test": "/data/SE13_test_files",
                                 "se13_aging_test": "/data/SE13_test_files",
+                                "sm13_interface_test": "/data/SM13_test_files",
+                                "sm13_aging_test": "/data/SM13_test_files",
                             }.get(_test_type_rm, "/data/SE9_test_files")
                             ssh.exec_cmd(f"rm -rf {_remote_dir_rm}", timeout=10,
                                         sudo=True, sudo_password="linaro")
@@ -1191,12 +1201,33 @@ class ConfigService:
                             return False
                         output = stdout + "\n" + stderr
                         m = _re_ddr.search(r"SIZE\s*:\s*(\d+)\s*(MB|GB)", output, _re_ddr.IGNORECASE)
-                        if not m:
-                            _push_log(f"DDR检查失败: show_ddr 输出中未找到 SIZE 字段, output={output[:200]}")
+                        actual_gb = 0
+                        from_meminfo = False
+                        if m:
+                            actual_gb = int(m.group(1))
+                            if m.group(2).upper() == "MB":
+                                actual_gb = -(-int(m.group(1)) // 1024)
+                        # 部分板卡（如 SM13）show_ddr 返回 SIZE:0GB，回退读 /proc/meminfo
+                        if actual_gb <= 0:
+                            _push_log(f"DDR检查: show_ddr 未给出有效容量（{output.strip()[:120]}），回退读 /proc/meminfo")
+                            try:
+                                mi_out, _, _ = ssh.exec_cmd(
+                                    "grep MemTotal /proc/meminfo", timeout=10,
+                                    sudo=True, sudo_password="linaro"
+                                )
+                                mi = _re_ddr.search(r"MemTotal:\s*(\d+)\s*kB", mi_out)
+                                if mi:
+                                    # MemTotal 是可用内存（DDR 有一部分被 CMA/保留占用），向上取整还原标称容量
+                                    mi_kb = int(mi.group(1))
+                                    actual_gb = -(-mi_kb // (1024 * 1024))
+                                    from_meminfo = True
+                                    _push_log(f"DDR检查: /proc/meminfo MemTotal = {mi_kb} kB")
+                            except Exception as e:
+                                _push_log(f"DDR检查失败: 读取 /proc/meminfo 异常: {e}")
+                                return False
+                        if actual_gb <= 0:
+                            _push_log("DDR检查失败: 无法获取 DDR 容量（show_ddr 与 /proc/meminfo 均无有效值）")
                             return False
-                        actual_gb = int(m.group(1))
-                        if m.group(2).upper() == "MB":
-                            actual_gb = actual_gb // 1024
                         _push_log(f"DDR检查: 实际 DDR = {actual_gb}GB")
                         try:
                             stdout2, _, _ = ssh.exec_cmd(
@@ -1218,11 +1249,14 @@ class ConfigService:
                             return False
                         expected_gb = int(m3.group(1))
                         _push_log(f"DDR检查: 期望 DDR = {expected_gb}GB")
-                        if actual_gb == expected_gb:
-                            _push_log(f"DDR检查通过: 实际 {actual_gb}GB == 期望 {expected_gb}GB")
+                        # meminfo 口径少了 CMA/保留内存，允许最多 2GB 的向下偏差
+                        slack = 2 if from_meminfo else 0
+                        if expected_gb - slack <= actual_gb <= expected_gb:
+                            _push_log(f"DDR检查通过: 实际 {actual_gb}GB ≈ 期望 {expected_gb}GB")
                             return True
                         else:
-                            _push_log(f"DDR检查失败: 实际 {actual_gb}GB != 期望 {expected_gb}GB (DTS_TYPE={dts_type})")
+                            _push_log(f"DDR检查失败: 实际 {actual_gb}GB 不在期望 {expected_gb}GB"
+                                      f"{'（允许 -%dGB）' % slack if slack else ''} 范围内 (DTS_TYPE={dts_type})")
                             return False
                     return execute
                 step = TestStep(
@@ -1578,6 +1612,10 @@ class ConfigService:
             "evb_interface_test": "EVB接口测试",
             "evb_aging_test": "EVB老化测试",
             "se9_mac_check": "SE9-MAC地址校验",
+            "se13_interface_test": "SE13-整机接口测试",
+            "se13_aging_test": "SE13-整机老化测试",
+            "sm13_interface_test": "SM13-整机接口测试",
+            "sm13_aging_test": "SM13-整机老化测试",
         }
         if type_key in labels:
             return labels[type_key]
@@ -1600,6 +1638,10 @@ class ConfigService:
             "evb_interface_test": "EVB 开发板接口功能测试",
             "evb_aging_test": "EVB 开发板老化测试",
             "se9_mac_check": "SE9 MAC 地址校验",
+            "se13_interface_test": "SE13 整机接口功能测试",
+            "se13_aging_test": "SE13 整机老化测试，长时间运行稳定性验证",
+            "sm13_interface_test": "SM13 整机接口功能测试（烧录、基础检查、以太网、USB）",
+            "sm13_aging_test": "SM13 整机老化测试，复用 cv84x6 老化包",
         }
         return descriptions.get(type_key, "")
 

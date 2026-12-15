@@ -83,8 +83,8 @@ def fill(req: FillReq):
             data = idh_service.fill_results([r.model_dump() for r in req.results],
                                             req.wo_no, req.test_code)
             return {"code": 0, "message": data.get("message", "回填成功"), "data": data}
-        # 未显式传结果：从测试记录中取最近完成、且 SN 在本工单号池里的记录
-        results = _collect_results()
+        # 未显式传结果：从烧录绑定中取本工单的成功烧录记录
+        results = _collect_results(req.wo_no)
         if not results:
             raise ValueError("没有可回填的测试结果（请先完成测试并烧录 SN）")
         data = idh_service.fill_results(results, req.wo_no, req.test_code)
@@ -95,45 +95,55 @@ def fill(req: FillReq):
         raise HTTPException(status_code=502, detail=str(e))
 
 
-def _collect_results() -> List[dict]:
-    """从测试结果库收集本工单已测 SN 的结果。"""
+def _collect_results(wo_no: str = "") -> List[dict]:
+    """收集本工单的测试结果。
+
+    以 OEM 烧录绑定为准：只取本工单批次、烧录成功（result=pass）、且已完成/失败的测试。
+    同一 SN 多次烧录时取最后一次，避免重复上报。
+    """
     import sqlite3
     from ..config import Config
     from ..services.oem_service import get_oem_service
 
     cfg = idh_service._load()
-    wo = (cfg.get("wo_no") or "").strip()
+    wo = (wo_no or "").strip() or (cfg.get("wo_no") or "").strip()
     if not wo:
         return []
+    line = (cfg.get("line") or "SE13").strip()
     svc = get_oem_service()
     svc.ensure_tables()
     con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=10)
     con.row_factory = sqlite3.Row
     try:
-        # 本工单导入的 SN 池
-        sns = [r["sn0"] for r in con.execute(
-            "SELECT sn0 FROM oem_sn_pool WHERE batch=? AND status IN ('used','reserved')", (f"IDH-{wo}",))]
-        if not sns:
+        # 一次 JOIN 取完，避免逐条查询；按 sn0 取最后一条绑定
+        rows = con.execute(
+            "SELECT b.sn0, b.burned_at, r.test_id, r.product_model, r.status, "
+            "r.total_steps, r.passed, r.failed, r.duration_seconds "
+            "FROM oem_bindings b JOIN web_test_records r ON r.test_id = b.test_id "
+            "WHERE b.batch=? AND b.line=? AND b.result='pass' "
+            "AND b.test_id IS NOT NULL AND b.test_id != '' "
+            "AND r.status IN ('completed','failed') "
+            "ORDER BY b.id", (f"IDH-{wo}", line)).fetchall()
+        if not rows:
             return []
+        latest = {}
+        for r in rows:
+            latest[r["sn0"]] = r          # 后出现的覆盖前面的，即最后一次烧录
         out = []
-        for sn in sns:
-            row = con.execute(
-                "SELECT * FROM web_test_records WHERE serial_number=? OR board_sn=? "
-                "ORDER BY id DESC LIMIT 1", (sn, sn)).fetchone()
-            if not row:
-                continue
-            passed = (row["status"] == "completed")
+        for sn, r in latest.items():
             out.append({
                 "sn": sn,
-                "passed": passed,
+                "passed": (r["status"] == "completed"),
                 "result": {
-                    "test_id": row["test_id"],
-                    "product_model": row["product_model"],
-                    "status": row["status"],
-                    "total_steps": row["total_steps"],
-                    "passed_steps": row["passed"],
-                    "failed_steps": row["failed"],
-                    "duration_seconds": row["duration_seconds"],
+                    "test_id": r["test_id"],
+                    "product_model": r["product_model"],
+                    "status": r["status"],
+                    "total_steps": r["total_steps"],
+                    "passed_steps": r["passed"],
+                    "failed_steps": r["failed"],
+                    "duration_seconds": r["duration_seconds"],
+                    "batch": f"IDH-{wo}",
+                    "burned_at": r["burned_at"],
                 },
             })
         return out

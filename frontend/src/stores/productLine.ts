@@ -1,6 +1,6 @@
 import { ref, computed } from "vue"
 
-export type ProductLine = "Athena2" | "X2"
+export type ProductLine = "Athena2" | "X2" | "SM13"
 
 interface ProductLineConfig {
   key: ProductLine
@@ -26,12 +26,27 @@ const X2_CONFIG: ProductLineConfig = {
   agingTestType: "se13_aging_test",
 }
 
+const SM13_CONFIG: ProductLineConfig = {
+  key: "SM13",
+  label: "SM13 产测",
+  testTypes: ["sm13_interface_test"],
+  profiles: ["SM13 通用接口测试"],
+  agingTestType: "sm13_aging_test",
+}
+
+// 按 key 查表，避免三元表达式在新增产品线时静默回落到 Athena2
+const LINE_CONFIGS: Record<ProductLine, ProductLineConfig> = {
+  Athena2: ATHENA2_CONFIG,
+  X2: X2_CONFIG,
+  SM13: SM13_CONFIG,
+}
+
 const current = ref<ProductLine>(loadProductLine())
 
 function loadProductLine(): ProductLine {
   try {
     const saved = localStorage.getItem("productLine")
-    if (saved === "X2") return "X2"
+    if (saved === "X2" || saved === "SM13") return saved
   } catch {}
   return "Athena2"
 }
@@ -41,9 +56,7 @@ function switchTo(line: ProductLine) {
   try { localStorage.setItem("productLine", line) } catch {}
 }
 
-const config = computed<ProductLineConfig>(() =>
-  current.value === "X2" ? X2_CONFIG : ATHENA2_CONFIG
-)
+const config = computed<ProductLineConfig>(() => LINE_CONFIGS[current.value] || ATHENA2_CONFIG)
 
 const defaultTestType = computed(() => config.value.testTypes[0])
 

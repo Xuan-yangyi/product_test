@@ -122,10 +122,11 @@ def oem_import_from_dir(req: ImportDirReq):
 @router.get("/pool/{kind}")
 def oem_pool(kind: str,
              q: str = Query(""), status: str = Query(""), line: str = Query("SE13"),
+             batch: str = Query(""),
              page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=200)):
     if kind not in ("sn", "mac"):
         raise HTTPException(status_code=400, detail="kind 必须为 sn 或 mac")
-    return get_oem_service().list_pool(kind, q, status, page, page_size, line)
+    return get_oem_service().list_pool(kind, q, status, page, page_size, line, batch)
 
 
 @router.post("/reserve")

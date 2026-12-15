@@ -37,6 +37,10 @@ dts_groups:
     - "cv84x6_sm13v1_64G"
 
 default_dts: "cv84x6_se13v1_32G"
+# 按产品线区分的默认 DTS：接口测试页用当前产品线取，避免 SM13 沿用 SE13 的 DTS
+default_dts_by_line:
+  SE13: "cv84x6_se13v1_32G"
+  SM13: "cv84x6_sm13v1_32G"
 
 mac_prefix: "E0"
 reserve_ttl_seconds: 600
