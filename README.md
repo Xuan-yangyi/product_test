@@ -3,14 +3,21 @@
 > 嵌入式设备产测工具 — 从 QT 桌面应用迁移至 Web 网页方式，支持 SE9 / SE13 / SM13 / EVB 等 CVITEK 芯片平台。
 
 
-[![Release](https://img.shields.io/badge/release-v2.1.2-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Release](https://img.shields.io/badge/release-v2.1.3-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
-> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.1.2 && ./init.sh`
+> **生产部署（Release）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && git checkout v2.1.3 && ./init.sh`
 >
 > **开发调试（main）**: `git clone https://github.com/Xuan-yangyi/product_test.git && cd product_test && ./init.sh`
 
 > ⚠️ **老化测试**: Release 不包含老化二进制（约 5.2GB），请从 [Wiki](https://wiki.sophgo.com/pages/viewpage.action?pageId=163064732) 下载并解压到 `data/AGING_test_files/soc_aging/`。
+
+## v2.1.3 更新（三路预览 + HDMI 摄像头闭环）
+
+- **三路预览**：调机预览新增「屏幕（HDMI）」窗口，与正面/背面同尺寸
+- **HDMI 自动检测**：相机拍屏幕判有没有画面，替代人工点「HDMI 正常」，默认超时 60s
+- **可配置**：屏幕相机地址、检测区域、阈值、超时都在 `cfg/camera_config.json`
+- **相机地址约定**：正面 192.168.150.9 / 背面 192.168.150.8 / 屏幕 192.168.150.10
 
 ## v2.1.2 更新（SM13 产品线 + 生产批次隔离）
 
