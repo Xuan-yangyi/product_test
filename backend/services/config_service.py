@@ -928,6 +928,60 @@ class ConfigService:
                     timeout=86400 * 3,  # 最长 3 天
                     required=True,
                 )
+            elif name == "hdmi_camera_check":
+                # 摄像头判黑屏：轮询屏幕相机，出现亮画面即通过，超时判失败
+                def make_hdmi_camera_check(case_name):
+                    def execute(context):
+                        from .hdmi_camera_service import wait_for_screen, load_config as _hdmi_cfg
+                        test_id = context.get("test_id", "")
+                        on_log = context.get("_on_log_callback")
+                        import os as _os_hdmi
+                        from ..config import Config as _Config_hdmi
+                        _syslog_path = str(_Config_hdmi.LOG_DIR / f"syslog_{test_id}.log")
+
+                        def _push_log(msg):
+                            ts = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            if on_log:
+                                on_log(test_id, "INFO", "syslog", msg)
+                            try:
+                                _os_hdmi.makedirs(_os_hdmi.path.dirname(_syslog_path), exist_ok=True)
+                                with open(_syslog_path, "a") as _lf:
+                                    _lf.write(f"[{ts}] {msg}\n")
+                            except Exception:
+                                pass
+
+                        try:
+                            cfg = _hdmi_cfg()["screen"]
+                            timeout_s = float(cfg.get("timeout_seconds", 60))
+                            _push_log(f"HDMI检测：屏幕相机 {cfg.get('rtsp')}，超时 {timeout_s:.0f}s")
+                            res = wait_for_screen(log=_push_log)
+                        except Exception as e:
+                            _push_log(f"HDMI检测失败: {e}")
+                            return False
+                        if res.get("pass"):
+                            _push_log(f"HDMI检测通过: max={res.get('max')} "
+                                      f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
+                            return True
+                        if "error" in res:
+                            _push_log(f"HDMI检测失败: {res['error']}")
+                        else:
+                            _push_log(f"HDMI检测超时: 屏幕未出现画面，最后 max={res.get('max')} "
+                                      f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
+                        return False
+                    return execute
+
+                try:
+                    from .hdmi_camera_service import load_config as _hdmi_load
+                    _t = int(_hdmi_load()["screen"].get("timeout_seconds", 60))
+                except Exception:
+                    _t = 60
+                step = TestStep(
+                    name=name,
+                    label=case["label"],
+                    execute=make_hdmi_camera_check(name),
+                    timeout=_t + 30,
+                    required=False,
+                )
             elif name in ("led_check", "hdmi_check", "power_key_check", "reset_key_check", "rtc_cell_check"):
                 # 人工检查：由执行器发起 interaction，前端为每一项单独弹窗确认
                 step = TestStep(
@@ -1666,6 +1720,7 @@ class ConfigService:
             "ddr_size_check": "DDR容量检查",
             "led_check": "LED检查",
             "hdmi_check": "HDMI检查",
+            "hdmi_camera_check": "HDMI检测（摄像头）",
             "power_key_check": "电源键检查",
             "reset_key_check": "复位键检查",
             "rtc_cell_check": "RTC电池检查",

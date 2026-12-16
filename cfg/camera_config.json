@@ -1,0 +1,15 @@
+{
+  "screen": {
+    "rtsp": "rtsp://192.168.1.9:8554/live1",
+    "roi": [
+      0.3,
+      0.25,
+      0.7,
+      0.75
+    ],
+    "max_value_min": 200,
+    "bright_ratio_min": 0.005,
+    "timeout_seconds": 60,
+    "poll_seconds": 2
+  }
+}
