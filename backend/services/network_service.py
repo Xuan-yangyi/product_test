@@ -1,25 +1,25 @@
 """盒子自身网络配置（netplan eth0 静态地址）
 
 只负责 eth0 的静态四项：IP / 前缀(掩码) / 网关 / DNS。
-其余网口（eth1 相机网口等）原样保留，不做任何改动。
+写入采用**合并**方式：只改这四个字段，mtu / macaddress / 额外路由等原样保留。
 
 取舍说明：
 - 盒子上的产测服务以 root 运行（product-test.service User=root），可直接写 netplan。
 - 改 IP 会把当前 HTTP 连接掐断，所以 apply 放在后台线程里延迟执行，
   接口先返回「已提交」，前端用新地址重连。
-- apply 后要自证：检查 eth0 上是否真的拿到新地址，失败则回滚备份。
+- 写盘前先 netplan generate 校验语法；apply 后自证地址，失败回滚并校验回滚结果。
 """
 from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import shutil
 import subprocess
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import yaml
 
@@ -34,7 +34,8 @@ VERIFY_TIMEOUT = 20      # 秒；apply 后等新地址生效的最长时间
 
 # 最近一次应用结果（进程内状态，重启后清空，日志文件里仍可追溯）
 _apply_state = {"status": "idle", "message": "", "finished_at": ""}
-_apply_lock = threading.Lock()
+_apply_lock = threading.Lock()      # apply 线程互斥
+_save_lock = threading.Lock()       # 写盘 + 排期互斥，避免两次保存交错
 
 
 def _log_path() -> Path:
@@ -84,7 +85,10 @@ def _load_netplan() -> dict:
 
 
 def _iface_cfg(data: dict) -> dict:
-    return ((data.get("network") or {}).get("ethernets") or {}).get(IFACE) or {}
+    network = data.get("network") or {}
+    if not isinstance(network, dict):
+        return {}
+    return (network.get("ethernets") or {}).get(IFACE) or {}
 
 
 def _parse_address(entry: str):
@@ -93,6 +97,12 @@ def _parse_address(entry: str):
         ip_s, prefix_s = entry.split("/", 1)
         return ipaddress.IPv4Address(ip_s), int(prefix_s)
     return ipaddress.IPv4Address(entry), 24
+
+
+def _is_default_route(route: dict) -> bool:
+    """兼容 `to: default`（netplan ≥0.103）与 `to: 0.0.0.0/0` 两种写法。"""
+    to = str((route or {}).get("to", "")).strip()
+    return to in ("default", "0.0.0.0/0", "::/0")
 
 
 def get_eth0() -> dict:
@@ -115,7 +125,7 @@ def get_eth0() -> dict:
 
     gateway = ""
     for route in cfg.get("routes") or []:
-        if str(route.get("to", "")).startswith("default") and route.get("via"):
+        if _is_default_route(route) and route.get("via"):
             gateway = str(route["via"])
             break
     if not gateway and cfg.get("gateway4"):
@@ -131,6 +141,7 @@ def get_eth0() -> dict:
         "netmask": netmask,
         "gateway": gateway,
         "dns": [str(d) for d in dns],
+        "addresses": [str(a) for a in addresses],
         "dhcp4": bool(cfg.get("dhcp4", False)),
         "current_ip": get_live_ip(),
     }
@@ -245,41 +256,98 @@ def normalize_payload(payload: dict) -> dict:
     }
 
 
-def _render_eth0(cfg: dict) -> dict:
-    """把归一化配置渲染成 netplan 的 eth0 段。"""
-    block = {
-        "dhcp4": False,
-        "addresses": [f"{cfg['address']}/{cfg['prefix']}"],
-        "optional": True,
-    }
+def _merge_eth0(block: dict, cfg: dict) -> dict:
+    """把归一化配置合并进原 eth0 段，保留 mtu / macaddress / 额外路由等未涉及的键。"""
+    block = dict(block or {})
+    block["dhcp4"] = False
+
+    # 主地址替换，其它附加地址保留
+    new_addr = f"{cfg['address']}/{cfg['prefix']}"
+    old_primary = ""
+    for a in block.get("addresses") or []:
+        try:
+            old_primary = str(a).split("/")[0]
+            break
+        except Exception:
+            continue
+    extras = [a for a in (block.get("addresses") or []) if str(a).split("/")[0] != old_primary]
+    block["addresses"] = [new_addr] + [a for a in extras if str(a) != new_addr]
+
+    # 默认路由替换，其它静态路由保留；老写法 gateway4 清掉避免冲突
+    routes = [r for r in (block.get("routes") or []) if not _is_default_route(r)]
     if cfg.get("gateway"):
-        block["routes"] = [{"to": "default", "via": cfg["gateway"]}]
+        routes.insert(0, {"to": "0.0.0.0/0", "via": cfg["gateway"]})
+    if routes:
+        block["routes"] = routes
+    else:
+        block.pop("routes", None)
+    block.pop("gateway4", None)
+
     if cfg.get("dns"):
-        block["nameservers"] = {"addresses": list(cfg["dns"])}
+        ns = dict(block.get("nameservers") or {})
+        ns["addresses"] = list(cfg["dns"])
+        block["nameservers"] = ns
     return block
 
 
-def save_eth0(payload: dict) -> dict:
-    """写入 netplan（只改 eth0），返回待应用的配置；真正 apply 由后台线程做。"""
-    cfg = normalize_payload(payload)
-    data = _load_netplan()
-    ethernets = data.setdefault("network", {}).setdefault("ethernets", {})
-    if IFACE not in ethernets:
-        raise ValueError(f"netplan 中不存在 {IFACE} 配置")
-
-    backup = NETPLAN_FILE.with_name(
-        f"{NETPLAN_FILE.name}.bak.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    )
-    shutil.copy2(NETPLAN_FILE, backup)
-
-    ethernets[IFACE] = _render_eth0(cfg)
-    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    with open(NETPLAN_FILE, "w", encoding="utf-8") as f:
+def _write_atomic(path: Path, text: str) -> None:
+    """同目录临时文件 + fsync + os.replace，避免写一半断电留下残文件。"""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _netplan_generate() -> tuple[bool, str]:
+    """只校验语法/语义，不改动网络。"""
+    try:
+        res = subprocess.run(["netplan", "generate"], capture_output=True, text=True, timeout=60)
+        out = ((res.stdout or "") + (res.stderr or "")).strip()
+        return res.returncode == 0, out
+    except Exception as e:
+        return False, str(e)
+
+
+def save_eth0(payload: dict) -> dict:
+    """写入 netplan（只合并 eth0 的四个字段），返回待应用的配置；apply 由后台线程做。"""
+    cfg = normalize_payload(payload)
+    if _apply_state.get("status") == "applying":
+        raise ValueError("上一次网络变更还在应用中，请稍后再试")
+
+    with _save_lock:
+        data = _load_netplan()
+        network = data.get("network")
+        if not isinstance(network, dict):
+            raise ValueError("netplan 的 network 段格式异常")
+        ethernets = network.setdefault("ethernets", {})
+        if not isinstance(ethernets, dict) or IFACE not in ethernets:
+            raise ValueError(f"netplan 中不存在 {IFACE} 配置")
+
+        old_ip = get_live_ip()
+        backup = NETPLAN_FILE.with_name(
+            f"{NETPLAN_FILE.name}.bak.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+        shutil.copy2(NETPLAN_FILE, backup)
+
+        ethernets[IFACE] = _merge_eth0(ethernets.get(IFACE) or {}, cfg)
+        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
+        _write_atomic(NETPLAN_FILE, text)
+
+        # 写盘后先做语法校验，不通过立刻恢复备份，绝不带着坏配置去 apply
+        ok, out = _netplan_generate()
+        if not ok:
+            try:
+                shutil.copy2(backup, NETPLAN_FILE)
+            except Exception as e:
+                _log(f"恢复备份失败: {e}")
+            _log(f"netplan generate 校验失败，已回滚文件: {out}")
+            raise ValueError(f"netplan 配置校验失败: {out or 'generate 返回非 0'}")
 
     _log(f"写入 {NETPLAN_FILE}: {IFACE} {cfg['address']}/{cfg['prefix']} "
          f"gw={cfg['gateway'] or '-'} dns={','.join(cfg['dns']) or '-'}（备份 {backup.name}）")
-    return {"config": cfg, "backup": str(backup)}
+    return {"config": cfg, "backup": str(backup), "old_ip": old_ip}
 
 
 def _run_netplan_apply() -> tuple[bool, str]:
@@ -293,24 +361,29 @@ def _run_netplan_apply() -> tuple[bool, str]:
         return False, str(e)
 
 
-def apply_in_background(expected_ip: str, backup: Path, delay: int = APPLY_DELAY) -> None:
-    """延迟 apply；失败或地址没生效则回滚到备份配置。"""
+def _wait_ip(expected: str, timeout: int = VERIFY_TIMEOUT) -> str:
+    deadline = time.time() + timeout
+    landed = ""
+    while time.time() < deadline:
+        landed = get_live_ip()
+        if landed == expected:
+            return landed
+        time.sleep(1)
+    return landed
+
+
+def apply_in_background(expected_ip: str, backup: Path, old_ip: str = "",
+                        delay: int = APPLY_DELAY) -> None:
+    """延迟 apply；失败或地址没生效则回滚到备份配置，并校验回滚结果。"""
 
     def worker():
         with _apply_lock:
             _set_state("applying", f"{delay}s 后应用 {expected_ip}")
             time.sleep(delay)
             ok, out = _run_netplan_apply()
-            _log(f"netplan apply 返回 code={ok} {out}")
+            _log(f"netplan apply code_ok={ok} {out}")
 
-            landed = ""
-            deadline = time.time() + VERIFY_TIMEOUT
-            while time.time() < deadline:
-                landed = get_live_ip()
-                if landed == expected_ip:
-                    break
-                time.sleep(1)
-
+            landed = _wait_ip(expected_ip) if ok else ""
             if ok and landed == expected_ip:
                 _set_state("ok", f"已生效: {expected_ip}")
                 _log(f"应用成功: {IFACE} 当前地址 {landed}")
@@ -320,9 +393,14 @@ def apply_in_background(expected_ip: str, backup: Path, delay: int = APPLY_DELAY
             try:
                 shutil.copy2(backup, NETPLAN_FILE)
                 ok2, out2 = _run_netplan_apply()
-                _log(f"回滚 apply code={ok2} {out2}")
-                time.sleep(3)
-                _set_state("rolled_back", f"已回滚到原配置（当前 {get_live_ip() or '未知'}）")
+                _log(f"回滚 apply code_ok={ok2} {out2}")
+                restored = _wait_ip(old_ip) if old_ip else get_live_ip()
+                if ok2 and (not old_ip or restored == old_ip):
+                    _set_state("rolled_back", f"已回滚到原地址 {restored}")
+                else:
+                    _set_state("failed",
+                               f"回滚未完全生效（期望 {old_ip or '原配置'}，实际 {restored or '无'}），"
+                               "请现场检查接线/地址后重试")
             except Exception as e:
                 _set_state("failed", f"回滚失败: {e}")
                 _log(f"回滚失败: {e}")

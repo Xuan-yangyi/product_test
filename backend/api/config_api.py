@@ -294,7 +294,7 @@ async def update_network_config(req: NetworkConfigRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
     cfg = saved["config"]
-    ns.apply_in_background(cfg["address"], Path(saved["backup"]))
+    ns.apply_in_background(cfg["address"], Path(saved["backup"]), saved.get("old_ip", ""))
     return {
         "status": "scheduled",
         "message": f"{ns.APPLY_DELAY} 秒后应用，请用新地址重新打开页面",

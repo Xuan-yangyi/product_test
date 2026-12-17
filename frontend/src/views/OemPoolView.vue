@@ -206,7 +206,8 @@ function statusType(s: string) {
 
 function statusText(row: any) {
   const map: Record<string, string> = {
-    unused: '未使用', reserved: '占用中', used: '已使用', failed: '烧录失败',
+    unused: '未使用', reserved: '占用中', burning: '烧录中',
+    used: '已使用', failed: '烧录失败',
   }
   const base = map[row?.status] || row?.status || '-'
   // 号被别的产品线烧掉时，本线这一行会同步成「已使用」，标注来源线避免误解
@@ -217,7 +218,8 @@ function statusText(row: any) {
 }
 
 function statusTip(row: any) {
-  if (!row?.used_line) return ''
+  // 只有「已使用」才提示来源线；failed/reserved 行即便回查到他线绑定也不该混着说
+  if (row?.status !== 'used' || !row.used_line) return ''
   return `${row.used_line} 烧录${row.used_device_ip ? `，设备 ${row.used_device_ip}` : ''}`
 }
 

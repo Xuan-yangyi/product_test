@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional
 
 from ..config import Config
@@ -214,16 +214,24 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
     svc = get_oem_service()
     svc.ensure_tables()
     con = svc._db()
-    inserted, skipped = 0, 0
+    inserted, skipped, errors = 0, 0, []
     try:
         for sn in sn_list:
+            # 与 CSV 导入同一套跨产品线判定：他线已用/占用中的号不能再进本线，
+            # 否则同一 SN 会被两台设备各烧一次
+            action, detail = svc._pool_conflict(con, "oem_sn_pool", "sn0", line, sn)
+            if action != "ok":
+                skipped += 1
+                if len(errors) < 50:
+                    errors.append({"sn": sn, "reason": f"SN {detail}"})
+                continue
             try:
                 con.execute(
                     "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
                     (line, sn, sn, batch))
                 inserted += 1
             except sqlite3.IntegrityError:
-                # 唯一约束冲突 = 该 SN 已导入过，按重复跳过
+                # 唯一约束冲突 = 该 SN 已在本线号池
                 skipped += 1
         con.execute(
             "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
@@ -235,7 +243,8 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
         con.close()
     return {"inserted": inserted, "skipped": skipped, "total": len(sn_list),
             "batch": batch, "line": line, "wo_no": data.get("wo_no") or wo_no,
-            "message": f"导入 {inserted} 个 SN（重复跳过 {skipped} 个）"}
+            "errors": errors,
+            "message": f"导入 {inserted} 个 SN（跳过 {skipped} 个）"}
 
 
 def build_result_payload(test_id: str, sn: str, passed: bool, detail: dict) -> dict:
@@ -295,6 +304,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
             "duration_seconds": task.get("duration_seconds", 0),
         }
         res = fill_results([{"sn": sn, "passed": passed, "result": detail}])
+        # 直连成功：作废该 SN 在队列里的旧报文体，避免补传时用旧结果覆盖新结果
+        supersede_pending(sn)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
         return res
     except Exception as e:
@@ -331,6 +342,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 BACKOFF_SECONDS = [30, 60, 300]   # 第 1/2/3 次失败后的重试间隔，之后固定 300s
+MAX_ATTEMPTS = 10                 # 反复失败（工单号错/平台拒绝）不再无限重试
+_flush_lock = threading.Lock()    # 后台循环与人工重试互斥
 
 
 def _outbox_db():
@@ -358,32 +371,53 @@ def _ensure_outbox(con) -> None:
 
 def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
              wo_no: str, test_code: str, error: str = "") -> int:
-    """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。"""
+    """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。
+
+    主库正忙（database is locked）时重试几次，仍失败则把报文体落盘，
+    绝不能因为入队失败把这条结果彻底丢掉。
+    """
     item = {"sn": sn, "passed": bool(passed), "result": detail or {},
             "wo_no": wo_no, "test_code": test_code}
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    last_exc = None
+    for attempt in range(3):
+        try:
+            con = sqlite3.connect(str(_outbox_db()), timeout=10)
+            try:
+                _ensure_outbox(con)
+                row = con.execute(
+                    "SELECT id FROM idh_outbox WHERE test_id=? AND sn=? AND status='pending' "
+                    "ORDER BY id DESC LIMIT 1", (test_id, sn)).fetchone()
+                if row:
+                    con.execute(
+                        "UPDATE idh_outbox SET payload_json=?, last_error=?, updated_at=?, "
+                        "next_retry_at=? WHERE id=?",
+                        (json.dumps(item, ensure_ascii=False), error, now, now, row[0]))
+                    con.commit()
+                    return int(row[0])
+                cur = con.execute(
+                    "INSERT INTO idh_outbox (test_id, sn, payload_json, status, attempts, "
+                    "last_error, next_retry_at, created_at, updated_at) "
+                    "VALUES (?,?,?, 'pending', 0, ?, ?, ?, ?)",
+                    (test_id, sn, json.dumps(item, ensure_ascii=False), error, now, now, now))
+                con.commit()
+                return int(cur.lastrowid)
+            finally:
+                con.close()
+        except sqlite3.OperationalError as e:      # 数据库忙/被锁
+            last_exc = e
+            time.sleep(0.5 * (attempt + 1))
+
     try:
-        _ensure_outbox(con)
-        row = con.execute(
-            "SELECT id FROM idh_outbox WHERE test_id=? AND sn=? AND status='pending' "
-            "ORDER BY id DESC LIMIT 1", (test_id, sn)).fetchone()
-        if row:
-            con.execute(
-                "UPDATE idh_outbox SET payload_json=?, last_error=?, updated_at=?, "
-                "next_retry_at=? WHERE id=?",
-                (json.dumps(item, ensure_ascii=False), error, now, now, row[0]))
-            con.commit()
-            return int(row[0])
-        cur = con.execute(
-            "INSERT INTO idh_outbox (test_id, sn, payload_json, status, attempts, "
-            "last_error, next_retry_at, created_at, updated_at) "
-            "VALUES (?,?,?, 'pending', 0, ?, ?, ?, ?)",
-            (test_id, sn, json.dumps(item, ensure_ascii=False), error, now, now, now))
-        con.commit()
-        return int(cur.lastrowid)
-    finally:
-        con.close()
+        dump_dir = Config.LOG_DIR / "outbox-failed"
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        dump = dump_dir / f"{int(time.time() * 1000)}-{(sn or 'unknown').replace('/', '_')}.json"
+        with open(dump, "w", encoding="utf-8") as f:
+            json.dump(item, f, ensure_ascii=False)
+        logger.error(f"待回传入队失败，已落盘 {dump}: {last_exc}")
+    except Exception as e:
+        logger.error(f"待回传入队失败且落盘也失败，结果可能丢失: {e}")
+    return 0
 
 
 def _backoff_seconds(attempts: int) -> int:
@@ -400,15 +434,22 @@ def list_outbox(limit: int = 50) -> dict:
     try:
         _ensure_outbox(con)
         con.row_factory = sqlite3.Row
+        # 进程崩溃会把行卡在 sending，10 分钟后回收成 pending，否则永远不补传
+        stale = (datetime.now() - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+        con.execute("UPDATE idh_outbox SET status='pending' "
+                    "WHERE status='sending' AND (updated_at IS NULL OR updated_at < ?)", (stale,))
+        con.commit()
         rows = con.execute(
             "SELECT id, test_id, sn, status, attempts, last_error, next_retry_at, "
             "created_at, updated_at FROM idh_outbox ORDER BY id DESC LIMIT ?",
             (int(limit),)).fetchall()
         pending = con.execute(
-            "SELECT COUNT(*) FROM idh_outbox WHERE status='pending'").fetchone()[0]
+            "SELECT COUNT(*) FROM idh_outbox WHERE status IN ('pending','sending')").fetchone()[0]
         sent = con.execute(
             "SELECT COUNT(*) FROM idh_outbox WHERE status='sent'").fetchone()[0]
-        return {"pending": pending, "sent": sent,
+        dead = con.execute(
+            "SELECT COUNT(*) FROM idh_outbox WHERE status='dead'").fetchone()[0]
+        return {"pending": pending, "sent": sent, "dead": dead,
                 "items": [dict(r) for r in rows]}
     finally:
         con.close()
@@ -419,72 +460,116 @@ def flush_outbox(force: bool = False) -> dict:
 
     force=False 只处理 next_retry_at 到期的记录（后台定时调用）；
     force=True 忽略退避（人工点「立即补传」）。
+
+    并发保护：进程内互斥 + 逐条 DB 认领（pending -> sending），
+    后台循环与人工重试同时触发也不会重复回填。
     """
     cfg = _load()
     if not (cfg.get("enabled") and cfg.get("base_url")):
         return {"ok": False, "message": "IDH 未启用或未配置地址", "sent": 0, "failed": 0}
 
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    con = sqlite3.connect(str(_outbox_db()), timeout=10)
-    try:
-        _ensure_outbox(con)
-        con.row_factory = sqlite3.Row
-        if force:
-            rows = con.execute(
-                "SELECT * FROM idh_outbox WHERE status='pending' ORDER BY id ASC"
-            ).fetchall()
-        else:
-            rows = con.execute(
-                "SELECT * FROM idh_outbox WHERE status='pending' "
-                "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY id ASC",
-                (now,)).fetchall()
-    finally:
-        con.close()
+    if not _flush_lock.acquire(blocking=False):
+        return {"ok": True, "sent": 0, "failed": 0, "message": "已有补传任务在执行，请稍后刷新"}
 
     sent = failed = 0
-    for row in rows:
-        try:
-            item = json.loads(row["payload_json"])
-        except Exception as e:
-            item, last_error = None, f"报文体损坏: {e}"
-        else:
-            last_error = ""
-
-        if item is not None:
-            try:
-                fill_results(
-                    [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
-                      "result": item.get("result") or {}}],
-                    wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
-                )
-                last_error = ""
-            except Exception as e:
-                last_error = str(e)
-
+    try:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         con = sqlite3.connect(str(_outbox_db()), timeout=10)
         try:
-            if not last_error:
-                con.execute(
-                    "UPDATE idh_outbox SET status='sent', attempts=attempts+1, "
-                    "last_error='', updated_at=? WHERE id=?", (now, row["id"]))
-                sent += 1
+            _ensure_outbox(con)
+            con.row_factory = sqlite3.Row
+            if force:
+                rows = con.execute(
+                    "SELECT * FROM idh_outbox WHERE status='pending' ORDER BY id ASC"
+                ).fetchall()
             else:
-                attempts = int(row["attempts"] or 0) + 1
-                nxt = datetime.now().timestamp() + _backoff_seconds(attempts)
-                nxt_s = datetime.fromtimestamp(nxt).strftime("%Y-%m-%d %H:%M:%S")
-                con.execute(
-                    "UPDATE idh_outbox SET attempts=?, last_error=?, next_retry_at=?, "
-                    "updated_at=? WHERE id=?",
-                    (attempts, last_error[:500], nxt_s, now, row["id"]))
-                failed += 1
-            con.commit()
+                rows = con.execute(
+                    "SELECT * FROM idh_outbox WHERE status='pending' "
+                    "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY id ASC",
+                    (now,)).fetchall()
         finally:
             con.close()
+
+        for row in rows:
+            # 认领：只有把 pending 改成 sending 成功的那一方才发，避免重复回填
+            con = sqlite3.connect(str(_outbox_db()), timeout=10)
+            try:
+                cur = con.execute(
+                    "UPDATE idh_outbox SET status='sending', updated_at=? "
+                    "WHERE id=? AND status='pending'", (now, row["id"]))
+                con.commit()
+                claimed = cur.rowcount == 1
+            finally:
+                con.close()
+            if not claimed:
+                continue
+
+            try:
+                item = json.loads(row["payload_json"])
+            except Exception as e:
+                item, last_error = None, f"报文体损坏: {e}"
+            else:
+                last_error = ""
+
+            if item is not None:
+                try:
+                    fill_results(
+                        [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
+                          "result": item.get("result") or {}}],
+                        wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
+                    )
+                    last_error = ""
+                except Exception as e:
+                    last_error = str(e)
+
+            con = sqlite3.connect(str(_outbox_db()), timeout=10)
+            try:
+                if not last_error:
+                    con.execute(
+                        "UPDATE idh_outbox SET status='sent', attempts=attempts+1, "
+                        "last_error='', updated_at=? WHERE id=?", (now, row["id"]))
+                    sent += 1
+                else:
+                    attempts = int(row["attempts"] or 0) + 1
+                    # 反复失败（工单号错、平台拒绝等）不再无限重试，标 dead 交人工处理
+                    status = "dead" if attempts >= MAX_ATTEMPTS else "pending"
+                    nxt = datetime.now().timestamp() + _backoff_seconds(attempts)
+                    nxt_s = datetime.fromtimestamp(nxt).strftime("%Y-%m-%d %H:%M:%S")
+                    con.execute(
+                        "UPDATE idh_outbox SET status=?, attempts=?, last_error=?, "
+                        "next_retry_at=?, updated_at=? WHERE id=?",
+                        (status, attempts, last_error[:500], nxt_s, now, row["id"]))
+                    failed += 1
+                con.commit()
+            finally:
+                con.close()
+    finally:
+        _flush_lock.release()
 
     if sent or failed:
         logger.info(f"IDH 待回传补传: 成功 {sent}，失败 {failed}")
     return {"ok": True, "sent": sent, "failed": failed,
             "message": f"补传完成：成功 {sent}，失败 {failed}"}
+
+
+def supersede_pending(sn: str) -> int:
+    """直连回填成功后，把该 SN 在队列里的旧报文体作废，避免旧结果覆盖新结果。"""
+    if not sn:
+        return 0
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    try:
+        _ensure_outbox(con)
+        cur = con.execute(
+            "UPDATE idh_outbox SET status='superseded', updated_at=? "
+            "WHERE sn=? AND status='pending'", (now, sn))
+        con.commit()
+        return cur.rowcount
+    except Exception as e:
+        logger.warning(f"作废旧待回传记录失败（忽略）: {e}")
+        return 0
+    finally:
+        con.close()
 
 
 async def outbox_loop(interval: float = 60.0) -> None:
