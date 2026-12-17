@@ -238,15 +238,16 @@ class ConfigService:
             if section not in ("chip_type_check", "firmware_version_check",
                                "ddr_size_check", "check_inter_flag"):
                 has_script = True
-        # 确保 remove_test_files 始终在最后执行（清理在所有测试完成后）
-        rm_idx = None
-        for idx, c in enumerate(enabled_cases):
-            if c["name"] == "remove_test_files":
-                rm_idx = idx
-                break
-        if rm_idx is not None:
-            rm_case = enabled_cases.pop(rm_idx)
-            enabled_cases.append(rm_case)
+        # 确保清理类步骤始终在最后执行（清理在所有测试完成后）
+        for _rm_name in ("remove_aging_files", "remove_test_files"):
+            rm_idx = None
+            for idx, c in enumerate(enabled_cases):
+                if c["name"] == _rm_name:
+                    rm_idx = idx
+                    break
+            if rm_idx is not None:
+                rm_case = enabled_cases.pop(rm_idx)
+                enabled_cases.append(rm_case)
 
         if has_script and not has_upload:
             # 注入 upload_test_files 到最前面
@@ -291,7 +292,7 @@ class ConfigService:
                 return 3
             if n == "set_interface_flag":
                 return 4
-            if n == "remove_test_files":
+            if n in ("remove_test_files", "remove_aging_files"):
                 return 5
             return 2
 
@@ -1721,6 +1722,9 @@ class ConfigService:
             "led_check": "LED检查",
             "hdmi_check": "HDMI检查",
             "hdmi_camera_check": "HDMI检测（摄像头）",
+            "i2c_pmbus_check": "I2C回环（PMBus）",
+            "i2c_rtc_check": "I2C回环（RTC）",
+            "uart_loopback_check": "UART1自回环",
             "power_key_check": "电源键检查",
             "reset_key_check": "复位键检查",
             "rtc_cell_check": "RTC电池检查",
@@ -1729,6 +1733,7 @@ class ConfigService:
             "burn_mac": "烧录MAC",
             "upload_test_files": "上传测试文件",
             "remove_test_files": "清理测试文件",
+            "remove_aging_files": "清理老化文件",
         }
         if case_name in _label_map:
             return _label_map[case_name]
