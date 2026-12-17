@@ -150,6 +150,9 @@ function stepDesc(name: string) {
 
 function onLineChange(line: string) {
   Object.assign(form, LINE_DEFAULTS[line] || {})
+  // 换产品线必须清掉已选号，否则会拿别的线的号去跑
+  form.sn_id = null
+  form.mac_id = null
   loadPool()
 }
 
@@ -213,7 +216,15 @@ async function loadFlow() {
   try {
     flow.value = await http.get(`/production/flow/${flow.value.flow_id}`, { silent: true } as any)
     if (flow.value?.status !== 'running') stopPolling()
-  } catch { /* 忽略单次失败 */ }
+  } catch (e: any) {
+    // 后端重启/流程丢失（404）时要停下来，否则轮询永不结束、开始按钮一直禁用
+    const code = e?.response?.status
+    if (code === 404) {
+      stopPolling()
+      ElMessage.warning('流程已不存在（平台可能重启过），请重新开始')
+      flow.value = { ...(flow.value || {}), status: 'unknown' }
+    }
+  }
 }
 
 function stopPolling() {

@@ -80,16 +80,20 @@ class UbootDriver:
         return text
 
     # ------------------------------------------------------------ 交互
-    def wait_for(self, pattern: str, timeout: float, poke_every: float = 0) -> tuple[bool, str]:
+    def wait_for(self, pattern: str, timeout: float, poke_every: float = 0,
+                 should_stop: Optional[Callable[[], bool]] = None) -> tuple[bool, str]:
         """等串口输出匹配正则；返回 (是否命中, 命中位置前的文本)。
 
         poke_every > 0 时周期性发一个回车：u-boot 的提示符只在它自己打印的那一刻出现，
         如果平台是在提示符之后才打开串口（现场很常见），不回敲就永远等不到。
+        should_stop 用于中止请求，每轮检查一次。
         """
         rx = re.compile(pattern)
         deadline = time.time() + timeout
         last_poke = time.time()
         while time.time() < deadline:
+            if should_stop and should_stop():
+                return False, self._buf
             self._read_available()
             m = rx.search(self._buf)
             if m:
@@ -116,15 +120,21 @@ class UbootDriver:
     def run_sequence(self, commands: list[str], variables: dict,
                      prompt_regex: str, cmd_timeout: float,
                      md5_regex: str = "", expected_md5: str = "",
-                     last_marker: str = "") -> list[dict]:
+                     last_marker: str = "",
+                     should_stop: Optional[Callable[[], bool]] = None) -> list[dict]:
         """逐条执行指令，中途抓 md5 与期望比对。
 
         最后一条通常是「升级固件」，它执行完会直接重启、不会再回到提示符，
         所以最后一条只按 `last_marker`（如升级完成/重启日志）判，或者干脆不等待，
         交给下一步的启动检测。
+
+        配了 md5_regex + expected_md5 却整轮都没抓到 → 直接失败（不能静默放行）。
         """
         results = []
+        md5_checked = False
         for idx, raw in enumerate(commands):
+            if should_stop and should_stop():
+                raise UbootError("已中止")
             is_last = (idx == len(commands) - 1)
             cmd = _render(raw, variables)
             self.send(cmd)
@@ -134,7 +144,7 @@ class UbootDriver:
                 continue
 
             pattern = last_marker if (is_last and last_marker) else prompt_regex
-            ok, _ = self.wait_for(pattern, cmd_timeout)
+            ok, _ = self.wait_for(pattern, cmd_timeout, should_stop=should_stop)
             results.append({"cmd": cmd, "ok": ok})
             if not ok:
                 raise UbootError(f"指令超时（{cmd_timeout}s 未匹配 {pattern}）: {cmd}")
@@ -147,7 +157,11 @@ class UbootDriver:
                         raise UbootError(
                             f"u-boot 侧 md5 不符：设备 {found} / 本地 {expected_md5}")
                     results[-1]["md5_ok"] = True
+                    md5_checked = True
                     self._log(f"[verify] u-boot md5 一致: {found}")
+        if md5_regex and expected_md5 and not md5_checked:
+            raise UbootError(
+                "配置了 md5 校验但整轮未从 u-boot 回显中抓到 md5（检查指令里是否有 hash 输出）")
         return results
 
 

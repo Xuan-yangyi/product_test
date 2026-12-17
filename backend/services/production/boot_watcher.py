@@ -12,12 +12,13 @@ from .uboot_driver import UbootDriver, UbootError
 
 def wait_ready(port: str, baudrate: int, ready_regex: str, timeout: float,
                log_path: Optional[Path] = None,
-               on_log: Optional[Callable[[str], None]] = None) -> tuple[bool, str]:
+               on_log: Optional[Callable[[str], None]] = None,
+               should_stop: Optional[Callable[[], bool]] = None) -> tuple[bool, str]:
     """盯着 SOC 串口，直到出现就绪标记（登录提示/命令提示符）。"""
     drv = UbootDriver(port, baudrate, log_path=log_path, on_log=on_log)
     try:
         drv.open()
-        ok, text = drv.wait_for(ready_regex, timeout)
+        ok, text = drv.wait_for(ready_regex, timeout, should_stop=should_stop)
         return ok, text
     except UbootError as e:
         if on_log:

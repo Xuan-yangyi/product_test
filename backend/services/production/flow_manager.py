@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -32,7 +34,8 @@ logger = logging.getLogger(__name__)
 CONFIG_PATH = Config.CFG_DIR / "production_config.json"
 SESSION_ROOT = Config.DATA_DIR / "production"
 LOG_ROOT = Config.LOG_DIR / "production"
-API_BASE = "http://127.0.0.1:8099/api/v1"
+# 接口测试走本平台自身的 HTTP 接口；端口可用环境变量覆盖（开发环境常见 8080）
+API_BASE = os.environ.get("PT_API_BASE", "http://127.0.0.1:8099/api/v1")
 
 DEFAULT_CONFIG = {
     "serial": {"soc": "/dev/ttyUSB0", "mcu": "/dev/ttyUSB1", "baudrate": 115200},
@@ -69,15 +72,24 @@ def load_config() -> dict:
     return cfg
 
 
+_config_lock = threading.Lock()
+
+
 def save_config(payload: dict) -> dict:
-    cfg = load_config()
-    for k, v in (payload or {}).items():
-        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-            cfg[k].update(v)
-        else:
-            cfg[k] = v
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    # 读-改-写必须串行，否则两个 PUT 并发会丢更新/写出半截配置
+    with _config_lock:
+        cfg = load_config()
+        for k, v in (payload or {}).items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CONFIG_PATH)
     return cfg
 
 
@@ -111,6 +123,7 @@ class FlowManager:
         self._flows: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._tftp = get_tftp_server()
+        self._active_flow_id = ""
 
     # ------------------------------------------------------------------ 配置
     def config(self) -> dict:
@@ -158,23 +171,37 @@ class FlowManager:
     # ------------------------------------------------------------------ 控制
     def start(self, params: dict) -> dict:
         cfg = load_config()
-        flow_id = uuid.uuid4().hex[:12]
-        flow = {
-            "flow_id": flow_id,
-            "status": "running",
-            "step": "prepare",
-            "params": params,
-            "steps": [],
-            "logs": [],
-            "error": "",
-            "test_id": "",
-            "started_at": _now(),
-            "finished_at": "",
-            "abort": threading.Event(),
-            "cfg": cfg,
-        }
         with self._lock:
+            # 同时只允许一条流程：TFTP 根目录是全局单例，串口也是独占的，
+            # 两条并发会互相串号（OEM.txt 被交叉烧录）并抢同一串口
+            if self._active_flow_id:
+                active = self._flows.get(self._active_flow_id)
+                if active and active["status"] == "running":
+                    raise RuntimeError(f"已有生产流程在运行（{self._active_flow_id}），请先等待或中止")
+            flow_id = uuid.uuid4().hex[:12]
+            flow = {
+                "flow_id": flow_id,
+                "status": "running",
+                "step": "prepare",
+                "params": params,
+                "steps": [],
+                "logs": [],
+                "error": "",
+                "test_id": "",
+                "started_at": _now(),
+                "finished_at": "",
+                "abort": threading.Event(),
+                "cfg": cfg,
+                "session": "",
+                "claimed": {"sn": [], "mac": []},
+            }
             self._flows[flow_id] = flow
+            self._active_flow_id = flow_id
+            # 只保留最近 30 条，避免长跑内存无限增长
+            if len(self._flows) > 30:
+                for old in sorted(self._flows.values(), key=lambda f: f["started_at"])[:-30]:
+                    if old["status"] != "running":
+                        self._flows.pop(old["flow_id"], None)
         ensure_runs_table()
         self._persist(flow)
         threading.Thread(target=self._run, args=(flow,), daemon=True,
@@ -217,11 +244,13 @@ class FlowManager:
         self._log(flow, f"=== 阶段 {flow['step']} {'完成' if ok else '失败'} {detail}".rstrip())
 
     def _fail(self, flow: dict, error: str) -> None:
-        flow["status"] = "failed"
+        # 中止导致的失败单独记为 aborted，便于统计时区分「设备问题」和「人为中止」
+        aborted = flow["abort"].is_set()
+        flow["status"] = "aborted" if aborted else "failed"
         flow["error"] = error
         flow["finished_at"] = _now()
         self._step_done(flow, ok=False, detail=error)
-        self._log(flow, f"流程失败: {error}")
+        self._log(flow, f"流程{'已中止' if aborted else '失败'}: {error}")
         self._persist(flow)
 
     # -- 主流程 ---------------------------------------------------------
@@ -241,26 +270,93 @@ class FlowManager:
             self._step(flow, "done")
             self._step_done(flow)
             self._persist(flow)
+            self._commit_claims(flow, ok=True)
         except Exception as e:
             logger.exception("生产流程异常")
             self._fail(flow, f"异常: {e}")
+        finally:
+            self._cleanup(flow)
+
+    def _cleanup(self, flow: dict) -> None:
+        """流程收尾：停 TFTP（不再对外提供 OEM/固件）、删会话目录（含 SN/MAC）、号释放。"""
+        try:
+            # 直接停服务：set_root("") 会把根变成当前工作目录，反而把整个平台目录暴露出去
+            self._tftp.stop()
+        except Exception:
+            pass
+        session = flow.get("session") or ""
+        if session and Path(session).is_dir():
+            try:
+                shutil.rmtree(session, ignore_errors=True)
+            except Exception:
+                pass
+        if flow["status"] != "done":
+            self._commit_claims(flow, ok=False)
+        with self._lock:
+            if self._active_flow_id == flow["flow_id"]:
+                self._active_flow_id = ""
+        self._persist(flow)
+
+    def _should_stop(self, flow: dict) -> bool:
+        return flow["abort"].is_set()
 
     def _prepare(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "prepare")
         params = flow["params"]
         try:
-            # 1) 取号池里的 SN/MAC
+            # 0) 工位地址校验：拒绝本机地址（历史上把平台自己当设备烧过）
+            device_ip = str(params.get("device_ip") or "").strip()
+            server_ip = str(params.get("server_ip") or "").strip()
+            try:
+                from ..oem_service import get_oem_service
+                if get_oem_service()._is_local_ip(device_ip):
+                    raise ValueError(f"设备 IP {device_ip} 是平台自身地址，请填写被测板 IP")
+            except ValueError:
+                raise
+            except Exception:
+                pass
+            if server_ip in ("", "127.0.0.1", "localhost") or server_ip == device_ip:
+                raise ValueError(f"平台自身 IP 不可用（{server_ip}）：u-boot 无法从该地址拉取文件")
+
+            # 1) 取号池里的 SN/MAC（校验收属产品线且未使用）
+            line = params.get("line") or "SM13"
             sn = self._pool_row("sn", params.get("sn_id"))
             mac = self._pool_row("mac", params.get("mac_id"))
             if not sn or not mac:
                 raise ValueError("请先选择 SN 与 MAC")
+            for row, kind in ((sn, "SN"), (mac, "MAC")):
+                if row["line"] != line:
+                    raise ValueError(f"{kind} 属于 {row['line']} 号池，与当前产品线 {line} 不一致")
+                if row["status"] != "unused":
+                    raise ValueError(f"{kind} {row['sn0'] if kind == 'SN' else row['mac0']} "
+                                     f"当前状态为 {row['status']}，不能用于生产")
             flow["params"].update({"sn0": sn["sn0"], "sn1": sn["sn1"],
                                    "mac0": mac["mac0"], "mac1": mac["mac1"]})
 
-            # 2) 固件校验
+            # 2) 占用号池（原子认领，失败立刻退出，避免两条流程抢同一号）
+            from ..oem_service import get_oem_service
+            svc = get_oem_service()
+            svc.reserve("sn", [sn["id"]])
+            flow["claimed"]["sn"] = [sn["id"]]
+            try:
+                svc.reserve("mac", [mac["id"]])
+                flow["claimed"]["mac"] = [mac["id"]]
+            except Exception:
+                svc.release("sn", [sn["id"]])
+                flow["claimed"]["sn"] = []
+                raise
+            self._log(flow, f"已占用号池 SN id={sn['id']} / MAC id={mac['id']}")
+
+            # 3) 固件校验（文件名必须是纯文件名，防止路径穿越）
             fw_dir = firmware_service.firmware_dir(cfg)
-            fw_name = params.get("firmware") or cfg.get("firmware", {}).get("file", "")
-            fw_path = fw_dir / fw_name
+            fw_name = str(params.get("firmware") or cfg.get("firmware", {}).get("file", ""))
+            if not fw_name or Path(fw_name).name != fw_name or "/" in fw_name or "\\" in fw_name:
+                raise ValueError(f"固件文件名非法: {fw_name!r}")
+            fw_path = (fw_dir / fw_name).resolve()
+            try:
+                fw_path.relative_to(fw_dir.resolve())
+            except ValueError:
+                raise ValueError(f"固件路径越界: {fw_name}")
             check = firmware_service.verify(fw_path, cfg)
             flow["firmware"] = {"name": fw_name, "path": str(fw_path),
                                 "size": fw_path.stat().st_size if fw_path.is_file() else 0}
@@ -271,9 +367,10 @@ class FlowManager:
             if not check["ok"]:
                 raise ValueError(check["reason"])
 
-            # 3) 生成 OEM.txt 到会话目录
+            # 4) 生成 OEM.txt 到会话目录
             session = SESSION_ROOT / flow["flow_id"]
             session.mkdir(parents=True, exist_ok=True)
+            flow["session"] = str(session)
             fields = oem_text.default_fields(
                 sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"],
                 {
@@ -291,13 +388,15 @@ class FlowManager:
             flow["md5"]["oem"] = oem_md5
             self._log(flow, f"已生成 OEM.txt (md5={oem_md5})")
 
-            # 4) 固件软链进会话目录（TFTP 只暴露会话目录）
+            # 5) 固件软链进会话目录（TFTP 只暴露会话目录）
             link = session / fw_name
             if link.exists() or link.is_symlink():
                 link.unlink()
-            link.symlink_to(fw_path.resolve())
+            link.symlink_to(fw_path)
 
-            # 5) 启动 TFTP
+            # 6) 启动 TFTP（bind/port 取配置，改配置能生效）
+            tftp_cfg = cfg.get("tftp", {})
+            self._tftp.configure(tftp_cfg.get("bind", "0.0.0.0"), int(tftp_cfg.get("port", 69)))
             self._tftp.set_root(session)
             if not self._tftp.start():
                 raise RuntimeError(self._tftp.status().get("error") or "TFTP 启动失败")
@@ -308,6 +407,39 @@ class FlowManager:
 
         self._step_done(flow, detail=f"SN={flow['params'].get('sn0')} MAC={flow['params'].get('mac0')}")
         return True
+
+    def _commit_claims(self, flow: dict, ok: bool) -> None:
+        """流程结束：成功把号置 used，失败释放回 unused。"""
+        claimed = flow.get("claimed") or {}
+        sn_ids, mac_ids = claimed.get("sn") or [], claimed.get("mac") or []
+        if not sn_ids and not mac_ids:
+            return
+        from ..oem_service import get_oem_service
+        svc = get_oem_service()
+        try:
+            if ok:
+                con = _db()
+                try:
+                    now = _now()
+                    for table, ids in (("oem_sn_pool", sn_ids), ("oem_mac_pool", mac_ids)):
+                        marks = ",".join("?" for _ in ids)
+                        con.execute(
+                            f"UPDATE {table} SET status='used', used_at=?, reserve_token=NULL, "
+                            f"reserved_at=NULL, test_id=?, device_ip=? WHERE id IN ({marks})",
+                            [now, flow.get("test_id", ""), flow["params"].get("device_ip", "")] + ids)
+                    con.commit()
+                finally:
+                    con.close()
+                self._log(flow, "号池已标记为已使用")
+            else:
+                if sn_ids:
+                    svc.release("sn", sn_ids)
+                if mac_ids:
+                    svc.release("mac", mac_ids)
+                self._log(flow, "号池占用已释放")
+        except Exception as e:
+            self._log(flow, f"号池状态更新失败（需人工核对）: {e}")
+        flow["claimed"] = {"sn": [], "mac": []}
 
     def _uboot(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "uboot")
@@ -322,8 +454,11 @@ class FlowManager:
             drv.open()
             self._log(flow, f"等待 u-boot 提示符（{ub.get('prompt_regex')}）…")
             ok, _ = drv.wait_for(ub.get("prompt_regex", "=>"),
-                                 float(ub.get("prompt_timeout", 300)), poke_every=3)
+                                 float(ub.get("prompt_timeout", 300)), poke_every=3,
+                                 should_stop=lambda: self._should_stop(flow))
             if not ok:
+                if self._should_stop(flow):
+                    raise UbootError("已中止")
                 raise UbootError("未检测到 u-boot 提示符")
             self._log(flow, "已进入 u-boot")
 
@@ -343,7 +478,8 @@ class FlowManager:
                                    float(ub.get("cmd_timeout", 600)),
                                    md5_regex=cfg.get("verify", {}).get("uboot_md5_regex", ""),
                                    expected_md5=flow["md5"].get("firmware", ""),
-                                   last_marker=ub.get("expect_marker", "") or "")
+                                   last_marker=ub.get("expect_marker", "") or "",
+                                   should_stop=lambda: self._should_stop(flow))
             self._log(flow, f"u-boot 指令执行完成（{len(res)} 条）")
         except Exception as e:
             self._fail(flow, f"u-boot 阶段失败: {e}")
@@ -361,7 +497,7 @@ class FlowManager:
         log_path = LOG_ROOT / f"{flow['flow_id']}.log"
         mcu = McuRecorder(ser_cfg.get("mcu", "/dev/ttyUSB1"),
                           int(ser_cfg.get("baudrate", 115200)),
-                          on_log=lambda t: flow["logs"].append(t))
+                          on_log=lambda t: self._log(flow, t))
         mcu.start()
         try:
             ok, _ = wait_ready(ser_cfg.get("soc", "/dev/ttyUSB0"),
@@ -369,18 +505,31 @@ class FlowManager:
                                boot.get("ready_regex", "login:"),
                                float(boot.get("timeout", 300)),
                                log_path=log_path,
-                               on_log=lambda t: flow["logs"].append(t))
+                               on_log=lambda t: self._log(flow, t),
+                               should_stop=lambda: self._should_stop(flow))
             if not ok:
-                raise RuntimeError("等待系统启动超时")
+                raise RuntimeError("等待系统启动超时或已中止")
             self._log(flow, "串口检测到系统已启动")
 
-            # 升级后校验：SSH 读版本（可选，配了才做）
+            # 升级后校验：SSH 读版本（可选，配了才做）。
+            # getty 出来时 sshd 未必已就绪，这里在 boot.timeout 内退避重试，
+            # 且「连不上」与「版本不符」分开报错，避免偶发误判。
             verify = cfg.get("verify", {})
             cmd, expect = verify.get("post_boot_cmd", ""), verify.get("post_boot_expect", "")
             device_ip = flow["params"].get("device_ip", "")
             if cmd and device_ip:
-                out = self._ssh_cmd(device_ip, cmd)
+                out, last_err = "", ""
+                for _ in range(6):
+                    if self._should_stop(flow):
+                        raise RuntimeError("已中止")
+                    out = self._ssh_cmd(device_ip, cmd)
+                    if out and not out.startswith("[ssh 失败]"):
+                        break
+                    last_err = out
+                    time.sleep(5)
                 self._log(flow, f"{cmd} -> {out[:200]}")
+                if not out or out.startswith("[ssh 失败]"):
+                    raise RuntimeError(f"升级后校验失败：无法 SSH 登录设备（{last_err[:120]}）")
                 if expect and expect not in out:
                     raise RuntimeError(f"升级后校验失败：{cmd} 输出不含 {expect}")
         except Exception as e:
@@ -414,11 +563,17 @@ class FlowManager:
                 deadline = time.time() + float(params.get("test_timeout", 3600))
                 status = "running"
                 while time.time() < deadline:
-                    if flow["abort"].is_set():
+                    if self._should_stop(flow):
+                        # 中止时要把已经起来的接口测试停掉，否则它会继续占着设备
+                        try:
+                            client.post(f"{API_BASE}/tests/{test_id}/stop", timeout=10)
+                        except Exception as e:
+                            self._log(flow, f"停止接口测试失败（忽略）: {e}")
                         raise RuntimeError("已中止")
                     time.sleep(5)
-                    info = client.get(f"{API_BASE}/tests/{test_id}").json()
-                    status = info.get("status", "")
+                    r = client.get(f"{API_BASE}/tests/{test_id}")
+                    r.raise_for_status()
+                    status = r.json().get("status", "")
                     if status in ("completed", "failed", "stopped"):
                         break
                 self._log(flow, f"接口测试结束: {status}")

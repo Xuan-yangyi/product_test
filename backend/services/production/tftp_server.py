@@ -84,6 +84,13 @@ class TFTPServer:
     def set_root(self, root: str | Path) -> None:
         self._root = Path(root).resolve()
 
+    def configure(self, bind: str, port: int) -> None:
+        """未启动时更新监听地址（配置改了能生效）。"""
+        if self.running:
+            return
+        self._bind = bind
+        self._port = int(port)
+
     def status(self) -> dict:
         return {
             "running": self.running,
@@ -170,9 +177,13 @@ class TFTPServer:
 
     def _serve(self, sock, addr, f, filename, size, blksize, options) -> None:
         expected_ack = 0
-        # 选项协商：有 blksize/tsize 就先回 OACK
-        oack = {"blksize": str(blksize), "tsize": str(size)}
-        if any(k in options for k in ("blksize", "tsize")):
+        # 只回客户端请求过的选项，不硬塞
+        oack = {}
+        if "blksize" in options:
+            oack["blksize"] = str(blksize)
+        if "tsize" in options:
+            oack["tsize"] = str(size)
+        if oack:
             pkt = struct.pack(">H", OP_OACK) + b"".join(
                 f"{k}\x00{v}\x00".encode() for k, v in oack.items())
             if not self._send_and_wait(sock, addr, pkt, expected_ack=0):
@@ -191,9 +202,8 @@ class TFTPServer:
                 self._transfer["sent"] = sent_total
             if len(chunk) < blksize:
                 break
+            # TFTP 块号是 16 位自然回绕（65535 → 0），不能跳过 0，否则 1GB 固件必然错位
             block = (block + 1) & 0xFFFF
-            if block == 0:
-                block = 1
 
         with self._lock:
             self._transfer.update({"active": False, "done": True, "sent": sent_total,
@@ -203,29 +213,49 @@ class TFTPServer:
                     "seconds": round(time.time() - self._transfer.get("started", time.time()), 1)})
 
     def _send_and_wait(self, sock, addr, pkt: bytes, expected_ack: int) -> bool:
-        for _ in range(MAX_RETRY):
+        """发一包并等对应 ACK。
+
+        只有「超时」才计一次重试；重复 ACK/迟到 ACK 这类无关包直接忽略，
+        否则网络一抖动，几个重复 ACK 就把重试次数耗光、误判传输失败。
+        """
+        retries = 0
+        while retries < MAX_RETRY:
             sock.sendto(pkt, addr)
-            try:
-                resp, peer = sock.recvfrom(1024)
-            except socket.timeout:
-                continue
-            if peer[0] != addr[0] or peer[1] != addr[1]:
-                continue
-            if len(resp) >= 4:
-                op, blk = struct.unpack(">HH", resp[:4])
-                if op == OP_ACK and blk == expected_ack:
-                    return True
-                if op == OP_ERROR:
-                    raise RuntimeError(f"客户端报错: {resp[4:].decode('latin1', 'replace')}")
+            deadline = time.time() + ACK_TIMEOUT
+            while time.time() < deadline:
+                try:
+                    resp, peer = sock.recvfrom(1024)
+                except socket.timeout:
+                    break
+                if peer[0] != addr[0] or peer[1] != addr[1]:
+                    continue
+                if len(resp) >= 4:
+                    op, blk = struct.unpack(">HH", resp[:4])
+                    if op == OP_ERROR:
+                        raise RuntimeError(f"客户端报错: {resp[4:].decode('latin1', 'replace')}")
+                    if op == OP_ACK and blk == expected_ack:
+                        return True
+                    # 其它 ACK（重复/迟到/乱序）忽略，不消耗重试次数
+            retries += 1
         return False
 
     def _resolve(self, filename: str) -> Optional[Path]:
+        """把请求的文件名解析到 root 内。
+
+        注意：会话目录里的固件是**软链**，指向 data/Firmware 下的真实文件。
+        所以不能用「resolve 后是否在 root 内」判断（那会把合法的软链判成越界），
+        改为：词法上拒绝绝对路径与 `..`，再确认「解析后的父目录」仍在 root 内。
+        """
         name = filename.replace("\\", "/").lstrip("/")
-        if ".." in name.split("/"):
+        if not name or ".." in name.split("/"):
             return None
-        path = (self._root / name).resolve()
+        path = self._root / name
         try:
-            path.relative_to(self._root)
+            parent = path.parent.resolve()
+        except Exception:
+            return None
+        try:
+            parent.relative_to(self._root)
         except ValueError:
             return None
         return path if path.is_file() else None

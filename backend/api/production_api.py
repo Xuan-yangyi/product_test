@@ -41,8 +41,8 @@ def put_config(payload: dict):
 
 
 @router.get("/firmware")
-def list_firmware():
-    return firmware_service.list_firmware(load_config())
+def list_firmware(with_md5: bool = False):
+    return firmware_service.list_firmware(load_config(), with_md5=with_md5)
 
 
 @router.post("/flow")
@@ -56,7 +56,13 @@ def start_flow(req: FlowRequest):
             params["server_ip"] = ""
     if not params.get("device_ip"):
         raise HTTPException(status_code=400, detail="请填写工位设备 IP（u-boot 会把它设为 ipaddr）")
-    flow = get_flow_manager().start(params)
+    if params.get("server_ip") in ("", "127.0.0.1", "localhost"):
+        raise HTTPException(status_code=400,
+                            detail=f"平台自身 IP 不可用（{params.get('server_ip')}），u-boot 无法拉取文件")
+    try:
+        flow = get_flow_manager().start(params)
+    except RuntimeError as e:      # 已有流程在跑
+        raise HTTPException(status_code=409, detail=str(e))
     return {"code": 0, "data": flow}
 
 

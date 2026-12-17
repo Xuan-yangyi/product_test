@@ -38,7 +38,8 @@ def _cache_save(data: dict) -> None:
 
 def md5_of(path: Path, use_cache: bool = True) -> str:
     stat = path.stat()
-    key = f"{path.name}:{stat.st_size}:{int(stat.st_mtime)}"
+    # 键里必须带目录：不同芯片目录下可能有同名同大小同 mtime 的包
+    key = f"{path.resolve()}:{stat.st_size}:{int(stat.st_mtime)}"
     if use_cache:
         cached = _cache_load()
         if cached.get(key):
@@ -85,8 +86,12 @@ def manifest_expected(dir_path: Path, filename: str, patterns: list[str]) -> Opt
     return None
 
 
-def list_firmware(cfg: dict) -> dict:
-    """列出芯片目录下的固件包，附带大小/时间/md5/清单校验结果。"""
+def list_firmware(cfg: dict, with_md5: bool = False) -> dict:
+    """列出芯片目录下的固件包。
+
+    默认只对「配置文件里指定的默认包」算 md5（1GB 包全量算要好几秒，多包会把
+    页面请求拖超时）；其余文件 md5 返回 null，需要时用 /firmware?with_md5=1 全量算。
+    """
     d = firmware_dir(cfg)
     patterns = cfg.get("verify", {}).get("md5_manifest", ["*.md5", "md5sum.txt"])
     default_file = cfg.get("firmware", {}).get("file", "")
@@ -96,15 +101,16 @@ def list_firmware(cfg: dict) -> dict:
             if not p.is_file() or p.suffix in (".md5", ".txt"):
                 continue
             expected = manifest_expected(d, p.name, patterns)
-            actual = md5_of(p)
+            is_default = p.name == default_file
+            actual = md5_of(p) if (with_md5 or is_default) else None
             items.append({
                 "name": p.name,
                 "size": p.stat().st_size,
                 "mtime": int(p.stat().st_mtime),
                 "md5": actual,
                 "expected_md5": expected or "",
-                "verified": (actual == expected) if expected else None,
-                "default": p.name == default_file,
+                "verified": (actual == expected) if (expected and actual) else None,
+                "default": is_default,
             })
     return {"dir": str(d), "exists": d.is_dir(), "items": items}
 
