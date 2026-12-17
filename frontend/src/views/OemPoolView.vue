@@ -58,9 +58,11 @@
           <el-table-column prop="id" label="#" width="60" />
           <el-table-column prop="sn0" label="SN0" min-width="170" />
           <el-table-column prop="sn1" label="SN1" min-width="170" />
-          <el-table-column label="状态" width="100">
+          <el-table-column label="状态" width="140">
             <template #default="{ row }">
-              <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
+              <el-tooltip :content="statusTip(row)" :disabled="!statusTip(row)">
+                <el-tag size="small" :type="statusType(row.status)">{{ statusText(row) }}</el-tag>
+              </el-tooltip>
             </template>
           </el-table-column>
           <el-table-column prop="batch" label="批次" width="140" />
@@ -108,9 +110,11 @@
           <el-table-column prop="id" label="#" width="60" />
           <el-table-column prop="mac0" label="MAC0" min-width="150" />
           <el-table-column prop="mac1" label="MAC1" min-width="150" />
-          <el-table-column label="状态" width="100">
+          <el-table-column label="状态" width="140">
             <template #default="{ row }">
-              <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
+              <el-tooltip :content="statusTip(row)" :disabled="!statusTip(row)">
+                <el-tag size="small" :type="statusType(row.status)">{{ statusText(row) }}</el-tag>
+              </el-tooltip>
             </template>
           </el-table-column>
           <el-table-column prop="batch" label="批次" width="140" />
@@ -198,6 +202,23 @@ const bindTotal = ref(0)
 
 function statusType(s: string) {
   return s === 'unused' ? 'success' : s === 'reserved' ? 'warning' : 'info'
+}
+
+function statusText(row: any) {
+  const map: Record<string, string> = {
+    unused: '未使用', reserved: '占用中', used: '已使用', failed: '烧录失败',
+  }
+  const base = map[row?.status] || row?.status || '-'
+  // 号被别的产品线烧掉时，本线这一行会同步成「已使用」，标注来源线避免误解
+  if (row?.status === 'used' && row.used_line && row.used_line !== activeLine.value) {
+    return `${base}（${row.used_line}）`
+  }
+  return base
+}
+
+function statusTip(row: any) {
+  if (!row?.used_line) return ''
+  return `${row.used_line} 烧录${row.used_device_ip ? `，设备 ${row.used_device_ip}` : ''}`
 }
 
 onMounted(async () => {

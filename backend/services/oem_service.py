@@ -389,6 +389,22 @@ class OemService:
             items = [dict(r) for r in con.execute(
                 f"SELECT * FROM {table}{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
                 args + [page_size, (page - 1) * page_size])]
+            # 同一编号可能被别的产品线烧掉（跨线共享时本行也会被同步成 used），
+            # 这里回查绑定表，让页面能看到「是哪条产品线用的、烧在哪台设备上」
+            if items:
+                keys = [it.get(col) for it in items if it.get(col)]
+                if keys:
+                    marks = ",".join("?" for _ in keys)
+                    bind_rows = con.execute(
+                        f"SELECT {col}, line, device_ip, test_id, burned_at FROM oem_bindings "
+                        f"WHERE {col} IN ({marks}) AND result='pass' ORDER BY id", keys).fetchall()
+                    used_map = {r[col]: dict(r) for r in bind_rows}   # 后出现的覆盖，取最后一次
+                    for it in items:
+                        b = used_map.get(it.get(col))
+                        if b:
+                            it["used_line"] = b["line"]
+                            it["used_device_ip"] = b["device_ip"]
+                            it["used_test_id"] = b["test_id"]
             # 批次汇总：不受 batch 过滤影响，否则选中一个批次后下拉只剩它自己；
             # 空批次（历史数据）不列出，避免与「全部批次」的取值冲突
             batches = [{"batch": r["batch"], "total": r["c"], "unused": r["u"]}
