@@ -566,10 +566,40 @@ class OemService:
         finally:
             con.close()
 
+    def _is_local_ip(self, ip: str) -> bool:
+        """判断目标 IP 是不是平台自己（本机/回环）。
+
+        burn 会通过 SSH 在目标上跑烧录脚本，若目标是平台自身，会把平台所在盒子的
+        OEM 区（/dev/mmcblk0boot1）当被测板烧掉——必须拦死。
+        """
+        ip = (ip or "").strip()
+        if ip in ("127.0.0.1", "localhost", "::1"):
+            return True
+        try:
+            import socket as _socket
+            if _socket.gethostbyname(_socket.gethostname()) == ip:
+                return True
+        except Exception:
+            pass
+        try:
+            import re as _re
+            import subprocess as _sp
+            out = _sp.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True, timeout=5).stdout
+            for m in _re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)", out):
+                if m.group(1) == ip:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def burn(self, req: dict) -> dict:
         device_ip = (req.get("device_ip") or "").strip()
         if not device_ip:
             raise ValueError("device_ip 不能为空")
+        if self._is_local_ip(device_ip):
+            raise ValueError(
+                f"拒绝烧录：{device_ip} 是平台自身地址。"
+                "烧录会改写目标设备的 OEM 区，请填写被测板的 IP")
         rules = self.rules()
         ptype = str(req.get("product_type") or "")
         pdef = next((p for p in rules.get("product_types", []) if p.get("code") == ptype), None)
