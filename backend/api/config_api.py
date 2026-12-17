@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, UploadFile, HTTPException
 from pydantic import BaseModel
 from ..services.config_service import ConfigService
@@ -252,3 +253,53 @@ async def update_profile_test_options(
         return cs.update_profile_test_options(name, req.test_options)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# 盒子自身网络配置（eth0 静态地址）
+# ---------------------------------------------------------------------------
+
+class NetworkConfigRequest(BaseModel):
+    address: str
+    prefix: Optional[int] = None
+    netmask: Optional[str] = None
+    gateway: str = ""
+    dns: list[str] = []
+
+
+@router.get("/config/network")
+async def get_network_config():
+    """当前 eth0 静态配置 + 运行时地址 + 最近一次应用结果"""
+    from ..services import network_service as ns
+    data = ns.get_eth0()
+    data["apply_state"] = ns.get_apply_state()
+    data["self_ip"] = ns.get_self_ip()
+    return data
+
+
+@router.put("/config/network")
+async def update_network_config(req: NetworkConfigRequest):
+    """保存 eth0 静态配置并异步应用。
+
+    改 IP 会掐断当前连接，所以接口只负责「落盘 + 排期」，
+    真正 apply 由后台线程延迟执行，失败会自动回滚。
+    """
+    from ..services import network_service as ns
+    payload = req.model_dump()
+    try:
+        saved = ns.save_eth0(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    cfg = saved["config"]
+    ns.apply_in_background(cfg["address"], Path(saved["backup"]))
+    return {
+        "status": "scheduled",
+        "message": f"{ns.APPLY_DELAY} 秒后应用，请用新地址重新打开页面",
+        "config": cfg,
+        "access_url": f"http://{cfg['address']}:8099",
+        "delay_seconds": ns.APPLY_DELAY,
+    }
+

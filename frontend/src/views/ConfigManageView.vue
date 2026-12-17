@@ -2,9 +2,14 @@
   <div class="config-view">
     <div class="page-header">
       <h2 class="page-title">配置管理</h2>
-      <el-button type="primary" @click="showCreateDialog = true">
-        <el-icon><Plus /></el-icon> 新建配置
-      </el-button>
+      <div>
+        <el-button @click="openNetworkDialog">
+          <el-icon><Connection /></el-icon> 网络配置
+        </el-button>
+        <el-button type="primary" @click="showCreateDialog = true">
+          <el-icon><Plus /></el-icon> 新建配置
+        </el-button>
+      </div>
     </div>
 
     <div class="profile-layout">
@@ -150,16 +155,110 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- 盒子自身网络配置（eth0 静态 IP） -->
+    <el-dialog v-model="showNetDialog" title="网络配置（eth0 静态 IP）" width="520px" destroy-on-close>
+      <el-alert type="warning" :closable="false" show-icon style="margin-bottom: 12px">
+        <template #title>
+          修改后 {{ netDelay }} 秒生效，当前页面会断开，请用新地址重新打开。
+        </template>
+        <div class="form-tip">
+          产测结果保存在本机数据库；无网络时 IDH 回填会进入待回传队列，恢复后自动补传。
+        </div>
+      </el-alert>
+
+      <el-form :model="netForm" label-width="90px">
+        <el-form-item label="IP 地址" required>
+          <el-input v-model="netForm.address" placeholder="如 10.80.40.68" />
+        </el-form-item>
+        <el-form-item label="子网掩码">
+          <el-input v-model="netForm.netmask" placeholder="255.255.255.0 或 24" />
+        </el-form-item>
+        <el-form-item label="默认网关">
+          <el-input v-model="netForm.gateway" placeholder="如 10.80.40.254" />
+        </el-form-item>
+        <el-form-item label="DNS">
+          <el-input v-model="netForm.dns" placeholder="多个用逗号分隔，如 10.80.10.10,114.114.114.114" />
+        </el-form-item>
+        <el-form-item label="当前生效">
+          <span class="form-tip">{{ netInfo.live_ip || '未知' }}</span>
+        </el-form-item>
+        <el-form-item label="上次应用" v-if="netInfo.apply_state?.status && netInfo.apply_state.status !== 'idle'">
+          <el-tag :type="netInfo.apply_state.status === 'ok' ? 'success'
+                          : netInfo.apply_state.status === 'applying' ? 'warning' : 'danger'" size="small">
+            {{ netInfo.apply_state.status }}
+          </el-tag>
+          <span class="form-tip" style="margin-left: 8px">{{ netInfo.apply_state.message }}</span>
+        </el-form-item>
+      </el-form>
+
+      <template #footer>
+        <el-button @click="showNetDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingNet" @click="saveNetwork">保存并应用</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, UploadFilled } from '@element-plus/icons-vue'
+import { Plus, Delete, UploadFilled, Connection } from '@element-plus/icons-vue'
 import { configApi } from '@/api/config'
 import http from '@/api/http'
 import AiConfigPanel from '@/components/AiConfigPanel.vue'
+
+// ---- 盒子自身网络配置（eth0） ----
+const showNetDialog = ref(false)
+const savingNet = ref(false)
+const netDelay = ref(3)
+const netForm = reactive({ address: '', netmask: '', gateway: '', dns: '' })
+const netInfo = reactive<any>({ live_ip: '', apply_state: null })
+
+async function openNetworkDialog() {
+  try {
+    const res: any = await configApi.getNetwork()
+    netInfo.live_ip = res?.current_ip || res?.self_ip || ''
+    netInfo.apply_state = res?.apply_state || null
+    netForm.address = res?.address || ''
+    netForm.netmask = res?.netmask || ''
+    netForm.gateway = res?.gateway || ''
+    netForm.dns = (res?.dns || []).join(',')
+    showNetDialog.value = true
+  } catch (e: any) {
+    ElMessage.error(e?.message || '读取网络配置失败')
+  }
+}
+
+async function saveNetwork() {
+  if (!netForm.address.trim()) {
+    ElMessage.warning('请填写 IP 地址')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将把 eth0 改为 ${netForm.address}，${netDelay.value} 秒后生效，当前页面会断开。继续？`,
+      '确认修改网络', { type: 'warning', confirmButtonText: '保存并应用', cancelButtonText: '取消' }
+    )
+  } catch { return }
+
+  savingNet.value = true
+  try {
+    const res: any = await configApi.updateNetwork({
+      address: netForm.address.trim(),
+      netmask: netForm.netmask.trim() || undefined,
+      gateway: netForm.gateway.trim(),
+      dns: netForm.dns.split(',').map(d => d.trim()).filter(Boolean),
+    })
+    netDelay.value = res?.delay_seconds ?? 3
+    ElMessage.success(`已提交，${netDelay.value} 秒后生效：${res?.access_url || netForm.address}`)
+    showNetDialog.value = false
+  } catch (e: any) {
+    ElMessage.error(e?.message || '保存失败')
+  } finally {
+    savingNet.value = false
+  }
+}
 
 interface Profile {
   name: string

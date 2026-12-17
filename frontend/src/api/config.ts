@@ -46,4 +46,10 @@ export const configApi = {
     http.put(`/config/profiles/${encodeURIComponent(name)}/test-options`, { test_options: testOptions }),
   updateProfileDts: (name: string, dtsType: string) =>
     http.put(`/config/profiles/${encodeURIComponent(name)}/dts`, { dts_type: dtsType }),
+
+  // 盒子自身网络（eth0 静态地址）
+  getNetwork: () => http.get('/config/network'),
+  updateNetwork: (payload: {
+    address: string; prefix?: number; netmask?: string; gateway?: string; dns?: string[]
+  }) => http.put('/config/network', payload, { timeout: 15000 } as any),
 }
