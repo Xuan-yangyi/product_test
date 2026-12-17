@@ -86,28 +86,72 @@ class OemService:
         con.row_factory = sqlite3.Row
         return con
 
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _pool_ddl(table: str, c0: str, c1: str) -> str:
+        """号池建表语句。
+
+        唯一约束按「产品线 + 编号」：同一 SN/MAC 可以同时存在于 SE13、SM13 等多个号池，
+        但同一条产品线内不允许重复。是否还能被使用由 status 决定（已用过的不能再用）。
+        """
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table}(\n"
+            "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+            "    line TEXT NOT NULL DEFAULT 'SE13',\n"
+            f"    {c0} TEXT NOT NULL,\n"
+            f"    {c1} TEXT NOT NULL,\n"
+            "    status TEXT NOT NULL DEFAULT 'unused',\n"
+            "    batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,\n"
+            "    reserve_token TEXT, test_id TEXT, device_ip TEXT,\n"
+            f"    UNIQUE(line, {c0}), UNIQUE(line, {c1})\n"
+            ");\n"
+        )
+
+    def _migrate_pool_unique_per_line(self, con) -> None:
+        """把旧库的全局唯一（sn0 UNIQUE）重建成按产品线唯一。
+
+        列级 UNIQUE 无法用索引改掉，只能重建表；老数据本身满足更严的全局唯一，
+        拷进新表不会有约束冲突。
+        """
+        for table, c0 in (("oem_sn_pool", "sn0"), ("oem_mac_pool", "mac0")):
+            row = con.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+            sql = (row[0] if row else "") or ""
+            if f"{c0} TEXT NOT NULL UNIQUE" not in sql:
+                continue
+            tmp = f"{table}_mig_tmp"
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                # 双检：并发请求可能已经迁移完
+                row = con.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                if f"{c0} TEXT NOT NULL UNIQUE" not in ((row[0] if row else "") or ""):
+                    con.commit()
+                    continue
+                con.execute(f"DROP TABLE IF EXISTS {tmp}")
+                con.execute(f"ALTER TABLE {table} RENAME TO {tmp}")
+                c1 = "sn1" if c0 == "sn0" else "mac1"
+                con.execute(self._pool_ddl(table, c0, c1))
+                # 必须按列名搬：旧表的 line 列是 ALTER 后加的，位置与新建表不同，
+                # 用 SELECT * 会整体错位
+                new_cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+                old_cols = {r[1] for r in con.execute(f"PRAGMA table_info({tmp})")}
+                cols = [c for c in new_cols if c in old_cols]
+                collist = ",".join(cols)
+                con.execute(f"INSERT INTO {table} ({collist}) SELECT {collist} FROM {tmp}")
+                con.execute(f"DROP TABLE {tmp}")
+                con.commit()
+                logger.info(f"{table} 唯一约束已改为按产品线（line,{c0}）")
+            except Exception as e:
+                con.rollback()
+                logger.warning(f"{table} 唯一约束迁移失败: {e}")
+
     def ensure_tables(self):
         con = self._db()
         try:
             con.executescript("""
-            CREATE TABLE IF NOT EXISTS oem_sn_pool(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                line TEXT NOT NULL DEFAULT 'SE13',
-                sn0 TEXT NOT NULL UNIQUE,
-                sn1 TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'unused',
-                batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,
-                reserve_token TEXT, test_id TEXT, device_ip TEXT
-            );
-            CREATE TABLE IF NOT EXISTS oem_mac_pool(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                line TEXT NOT NULL DEFAULT 'SE13',
-                mac0 TEXT NOT NULL UNIQUE,
-                mac1 TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'unused',
-                batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,
-                reserve_token TEXT, test_id TEXT, device_ip TEXT
-            );
+            """ + self._pool_ddl("oem_sn_pool", "sn0", "sn1") + """
+            """ + self._pool_ddl("oem_mac_pool", "mac0", "mac1") + """
             CREATE TABLE IF NOT EXISTS oem_bindings(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 line TEXT NOT NULL DEFAULT 'SE13',
@@ -152,6 +196,9 @@ class OemService:
                             "ON oem_bindings(batch, test_id)")
             except sqlite3.OperationalError:
                 pass
+            # 号池唯一约束：旧库是全局唯一，重建为按产品线唯一（必须放在补 line 列之后）
+            con.commit()   # 迁移内要用 BEGIN IMMEDIATE，先结束当前事务
+            self._migrate_pool_unique_per_line(con)
             con.commit()
         finally:
             con.close()
@@ -192,6 +239,29 @@ class OemService:
     def _normalize_mac(self, v: str) -> str:
         return re.sub(r"[^0-9A-Fa-f]", "", (v or "").strip()).upper()
 
+    def _pool_conflict(self, con, table: str, col: str, line: str, value: str):
+        """判断一个编号能否导入当前产品线。
+
+        同一 SN/MAC 允许同时存在于多个产品线号池，但**已使用过的不能再进别的线**，
+        否则同一编号可能被两台设备各烧一次。
+
+        返回 (action, detail)：action = "ok" | "reject"；
+        ok 时 detail 为「同时存在的其它产品线」（逗号分隔，可能为空）。
+        """
+        rows = con.execute(
+            f"SELECT line, status FROM {table} WHERE {col}=?", (value,)).fetchall()
+        other_lines = sorted({r["line"] for r in rows if r["line"] != line})
+        for r in rows:
+            if r["line"] == line:
+                if r["status"] == "used":
+                    return "reject", "已在本产品线使用"
+                return "reject", "本产品线号池已存在（跳过）"
+            if r["status"] == "used":
+                return "reject", f"已在 {r['line']} 使用"
+            if r["status"] == "reserved":
+                return "reject", f"正在 {r['line']} 占用中"
+        return "ok", ",".join(other_lines)
+
     def import_csv(self, kind: str, content: bytes, batch: str = "", line: str = "SE13",
                    source: str = "") -> dict:
         if kind not in ("sn", "mac"):
@@ -210,7 +280,7 @@ class OemService:
 
         self.ensure_tables()
         con = self._db()
-        inserted, errors = 0, []
+        inserted, errors, shared = 0, [], 0
         seen = set()
         batch = batch or datetime.now().strftime("B%Y%m%d%H%M%S")
         try:
@@ -227,13 +297,19 @@ class OemService:
                         errors.append({"line": i, "reason": "文件内重复"})
                         continue
                     seen.add(a.upper())
+                    action, detail = self._pool_conflict(con, "oem_sn_pool", "sn0", line, a)
+                    if action != "ok":
+                        errors.append({"line": i, "reason": f"SN {detail}"})
+                        continue
+                    if detail:
+                        shared += 1
                     try:
                         con.execute(
                             "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
                             (line, a, b, batch))
                         inserted += 1
                     except sqlite3.IntegrityError:
-                        errors.append({"line": i, "reason": "SN 已存在（库内重复）"})
+                        errors.append({"line": i, "reason": "SN 本产品线号池已存在（跳过）"})
                 else:
                     m0, m1 = self._normalize_mac(a), self._normalize_mac(b)
                     if not re.fullmatch(rf"{prefix}[0-9A-F]{{10}}", m0) or \
@@ -244,13 +320,19 @@ class OemService:
                         errors.append({"line": i, "reason": "文件内重复"})
                         continue
                     seen.add(m0)
+                    action, detail = self._pool_conflict(con, "oem_mac_pool", "mac0", line, m0)
+                    if action != "ok":
+                        errors.append({"line": i, "reason": f"MAC {detail}"})
+                        continue
+                    if detail:
+                        shared += 1
                     try:
                         con.execute(
                             "INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) VALUES(?,?,?,'unused',?)",
                             (line, m0, m1, batch))
                         inserted += 1
                     except sqlite3.IntegrityError:
-                        errors.append({"line": i, "reason": "MAC 已存在（库内重复）"})
+                        errors.append({"line": i, "reason": "MAC 本产品线号池已存在（跳过）"})
             con.execute(
                 "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -262,7 +344,8 @@ class OemService:
         finally:
             con.close()
         return {"inserted": inserted, "skipped": len(errors), "errors": errors[:50],
-                "batch": batch, "line": line, "source": source, "md5": md5}
+                "batch": batch, "line": line, "source": source, "md5": md5,
+                "shared": shared}
 
     def import_file(self, kind: str, line: str, filename: str) -> dict:
         """从 oem_cfg_data/<line>/<filename> 导入（任选文件）"""
@@ -332,6 +415,16 @@ class OemService:
             con.execute("BEGIN IMMEDIATE")
             self._cleanup_expired(con)
             marks = ",".join("?" for _ in ids)
+            # 同一编号可能同时存在于多个产品线号池，占用前先确认没被别的线用掉
+            key_col = "sn0" if table == "oem_sn_pool" else "mac0"
+            for r in con.execute(
+                    f"SELECT id,{key_col} AS v FROM {table} WHERE id IN ({marks})", ids).fetchall():
+                conflict = con.execute(
+                    f"SELECT line, status FROM {table} WHERE {key_col}=? AND id<>? "
+                    "AND status IN ('reserved','used') LIMIT 1", (r["v"], r["id"])).fetchone()
+                if conflict:
+                    con.rollback()
+                    raise ValueError(f"{r['v']} 已在 {conflict['line']} 使用/占用，请换号")
             cur = con.execute(
                 f"UPDATE {table} SET status='reserved', reserve_token=?, reserved_at=? "
                 f"WHERE status='unused' AND id IN ({marks})",
@@ -541,14 +634,18 @@ class OemService:
         try:
             if success:
                 now = _now()
+                # 同一 SN/MAC 可能在其它产品线号池各有一行，本线烧录成功后一并置 used，
+                # 否则另一条产线还能把同一个编号烧到第二台设备上
                 for r in sn_rows:
                     con.execute("UPDATE oem_sn_pool SET status='used', used_at=?, reserve_token=NULL, "
-                                "reserved_at=NULL, test_id=?, device_ip=? WHERE id=?",
-                                (now, test_id, device_ip, r["id"]))
+                                "reserved_at=NULL, test_id=?, device_ip=? "
+                                "WHERE id=? OR (sn0=? AND status IN ('unused','reserved'))",
+                                (now, test_id, device_ip, r["id"], r["sn0"]))
                 for r in mac_rows:
                     con.execute("UPDATE oem_mac_pool SET status='used', used_at=?, reserve_token=NULL, "
-                                "reserved_at=NULL, test_id=?, device_ip=? WHERE id=?",
-                                (now, test_id, device_ip, r["id"]))
+                                "reserved_at=NULL, test_id=?, device_ip=? "
+                                "WHERE id=? OR (mac0=? AND status IN ('unused','reserved'))",
+                                (now, test_id, device_ip, r["id"], r["mac0"]))
             else:
                 # 标号失败：标记为 failed，避免半烧录的号被当作 unused 重复分配
                 for r in sn_rows:

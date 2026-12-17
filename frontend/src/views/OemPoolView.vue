@@ -261,6 +261,20 @@ async function loadMac() {
   } catch (e) {}
 }
 
+// 导入结果提示：成功条数 + 按原因归并的未导入统计（不要只报第一条）
+function reportImport(res: any, prefix = '导入') {
+  if (res.inserted) {
+    const shared = res.shared ? `，其中 ${res.shared} 条同时存在于其它产品线号池` : ''
+    ElMessage.success(`${prefix}成功 ${res.inserted} 条${shared}`)
+  }
+  const errs: any[] = res.errors || []
+  if (!errs.length) return
+  const byReason = new Map<string, number>()
+  for (const e of errs) byReason.set(e.reason, (byReason.get(e.reason) || 0) + 1)
+  const detail = [...byReason.entries()].map(([r, n]) => `${r}×${n}`).join('；')
+  ElMessage.warning(`有 ${res.skipped ?? errs.length} 行未导入：${detail}`)
+}
+
 async function importCsv(kind: 'sn' | 'mac', file: File) {
   try {
     const fd = new FormData()
@@ -269,10 +283,7 @@ async function importCsv(kind: 'sn' | 'mac', file: File) {
     const res: any = await http.post(`/oem/import/${kind}`, fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     } as any)
-    if (res.inserted) ElMessage.success(`导入成功 ${res.inserted} 条`)
-    if (res.errors?.length) {
-      ElMessage.warning(`有 ${res.errors.length} 行未导入：${res.errors[0].reason}（第 ${res.errors[0].line} 行）`)
-    }
+    reportImport(res)
     kind === 'sn' ? loadSn() : loadMac()
   } catch (e: any) {
     ElMessage.error('导入失败: ' + (e?.detail || e?.message || '未知错误'))
@@ -285,12 +296,7 @@ async function importSelected(kind: 'sn' | 'mac') {
   if (!filename) return
   try {
     const res: any = await http.post('/oem/import-file', { kind, line: activeLine.value, filename })
-    if (res.inserted) {
-      ElMessage.success(`导入 ${res.inserted} 条（${res.source}，md5 ${String(res.md5 || '').slice(0, 8)}…）`)
-    }
-    if (res.errors?.length) {
-      ElMessage.warning(`有 ${res.errors.length} 行未导入：${res.errors[0].reason}`)
-    }
+    reportImport(res)
     await loadFiles(false)
     await loadLines()
     kind === 'sn' ? loadSn() : loadMac()
@@ -302,10 +308,7 @@ async function importSelected(kind: 'sn' | 'mac') {
 async function importFromDir(kind: 'sn' | 'mac') {
   try {
     const res: any = await http.post('/oem/import-from-dir', { kind, line: activeLine.value })
-    if (res.inserted) ElMessage.success(`从目录导入 ${res.inserted} 条（${res.source}）`)
-    if (res.errors?.length) {
-      ElMessage.warning(`有 ${res.errors.length} 行未导入：${res.errors[0].reason}`)
-    }
+    reportImport(res, '从目录导入')
     await loadFiles(false)
     await loadLines()
     kind === 'sn' ? loadSn() : loadMac()
