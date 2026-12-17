@@ -12,3 +12,6 @@ paths:
   cam_back:
     source: publisher
     sourceOnDemand: no
+  cam_screen:
+    source: publisher
+    sourceOnDemand: no

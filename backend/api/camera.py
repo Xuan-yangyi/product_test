@@ -284,14 +284,14 @@ WEBRTC_BOARD = os.environ.get("WEBRTC_BOARD_BASE", "http://127.0.0.1:8889")
 def webrtc_config():
     return {
         "boardUrl": WEBRTC_BOARD,
-        "cams": ["front", "back"],
+        "cams": ["front", "back", "screen"],
         "iceUdpPort": 8189,
         "mode": "whep",
     }
 
 @router.api_route("/webrtc/whep/{cam}", methods=["POST", "OPTIONS"])
 async def webrtc_whep(cam: str, request: Request):
-    if cam not in ("cam_front", "cam_back"):
+    if cam not in ("cam_front", "cam_back", "cam_screen"):
         raise HTTPException(status_code=400, detail=f"unknown cam: {cam}")
     sdp_offer = await request.body()
     if not sdp_offer:
@@ -312,3 +312,52 @@ async def webrtc_whep(cam: str, request: Request):
             raise HTTPException(status_code=503, detail="MediaMTX board unreachable") from e
         except httpx.HTTPError as e:
             raise HTTPException(status_code=502, detail=f"MediaMTX 请求失败: {e}") from e
+
+
+# ============================================================================
+# HDMI 屏幕摄像头（第三路）：预览快照 + 黑屏判定 + 配置
+# ============================================================================
+from ..services import hdmi_camera_service as _hdmi
+
+
+@router.get("/screen")
+def screen_status():
+    """屏幕相机配置 + 最近一次检测结果。"""
+    try:
+        cfg = _hdmi.load_config()["screen"]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取相机配置失败: {e}")
+    return {"config": cfg, "last": _hdmi.last_result()}
+
+
+@router.get("/screen/snapshot")
+def screen_snapshot():
+    """抓一帧 JPEG，用于调焦时确认取景。"""
+    cfg = _hdmi.load_config()["screen"]
+    try:
+        data = _hdmi.snapshot_jpeg(cfg["rtsp"])
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return Response(content=data, media_type="image/jpeg")
+
+
+@router.post("/screen/check")
+def screen_check():
+    """立即检测一次（不等超时）。"""
+    try:
+        return _hdmi.check_once()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@router.get("/screen/config")
+def screen_config_get():
+    return _hdmi.load_config()
+
+
+@router.put("/screen/config")
+def screen_config_put(payload: dict):
+    try:
+        return _hdmi.save_config(payload or {})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))

@@ -1,0 +1,276 @@
+"""HDMI 屏幕摄像头检测
+
+用一台对准 HDMI 屏幕的摄像头判断屏幕是否亮着（有画面），替代「人工点 HDMI 正常」。
+
+判定思路（现场实测标定）：
+  取画面中央 ROI，统计灰度最大值与「亮像素(>200) 占比」。
+  有画面时屏幕白字会产生饱和白（max=255、占比 ~8.6%）；
+  黑屏时受环境光影响均值仍有 ~70，但 ROI 内不会出现饱和白（max~145、占比 0）。
+  所以只看「有没有饱和白」，不看均值 —— 均值会被环境光和自动增益带偏。
+
+取帧用 ffmpeg 输出 PGM（P5 头自带宽高），避免引入 Pillow 依赖。
+"""
+import json
+import logging
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+from ..config import Config
+
+logger = logging.getLogger(__name__)
+
+CONFIG_PATH = Config.CFG_DIR / "camera_config.json"
+
+DEFAULTS: Dict = {
+    "screen": {
+        "rtsp": "rtsp://192.168.1.9:8554/live1",
+        "roi": [0.30, 0.25, 0.70, 0.75],   # 左, 上, 右, 下（归一化）
+        "max_value_min": 200,              # ROI 内最大灰度需达到该值
+        "bright_ratio_min": 0.005,         # 亮像素(>200) 占比下限
+        "timeout_seconds": 60,
+        "poll_seconds": 2,
+    }
+}
+
+# ffmpeg 优先级：环境变量 > 板端 sophon ffmpeg > PATH
+_FFMPEG_CANDIDATES = [
+    "/opt/sophon/sophon-ffmpeg_2.2.0/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+]
+
+_last_result: Dict = {}
+
+
+# --------------------------------------------------------------------- 配置
+def load_config() -> Dict:
+    cfg = json.loads(json.dumps(DEFAULTS))       # 深拷贝
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        for k, v in (data.get("screen") or {}).items():
+            if k in cfg["screen"]:
+                cfg["screen"][k] = v
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.warning(f"读取 camera_config.json 失败，使用默认配置: {e}")
+    return cfg
+
+
+def _validate_screen(patch: Dict) -> Dict:
+    out: Dict = {}
+    if "rtsp" in patch:
+        rtsp = str(patch.get("rtsp") or "").strip()
+        if rtsp and not rtsp.lower().startswith("rtsp://"):
+            raise ValueError("摄像头地址必须以 rtsp:// 开头")
+        out["rtsp"] = rtsp
+    if "roi" in patch:
+        roi = patch.get("roi")
+        if (not isinstance(roi, (list, tuple)) or len(roi) != 4
+                or not all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in roi)):
+            raise ValueError("roi 需为 4 个 0~1 之间的数")
+        l, t, r, b = [float(x) for x in roi]
+        if not (l < r and t < b):
+            raise ValueError("roi 需满足 左<右 且 上<下")
+        out["roi"] = [l, t, r, b]
+    if "max_value_min" in patch:
+        v = int(patch["max_value_min"])
+        if not 0 <= v <= 255:
+            raise ValueError("max_value_min 需在 0~255")
+        out["max_value_min"] = v
+    if "bright_ratio_min" in patch:
+        v = float(patch["bright_ratio_min"])
+        if not 0 <= v <= 1:
+            raise ValueError("bright_ratio_min 需在 0~1")
+        out["bright_ratio_min"] = v
+    if "timeout_seconds" in patch:
+        v = int(patch["timeout_seconds"])
+        if not 1 <= v <= 600:
+            raise ValueError("timeout_seconds 需在 1~600")
+        out["timeout_seconds"] = v
+    if "poll_seconds" in patch:
+        v = float(patch["poll_seconds"])
+        if not 0.5 <= v <= 30:
+            raise ValueError("poll_seconds 需在 0.5~30")
+        out["poll_seconds"] = v
+    return out
+
+
+def save_config(payload: Dict) -> Dict:
+    cfg = load_config()
+    cfg["screen"].update(_validate_screen(payload or {}))
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    tmp.replace(CONFIG_PATH)
+    return cfg
+
+
+# --------------------------------------------------------------------- 取帧
+def _ffmpeg_bin() -> str:
+    env = (os.environ.get("HDMI_FFMPEG") or "").strip()
+    if env and os.path.exists(env):
+        return env
+    for p in _FFMPEG_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    return "ffmpeg"
+
+
+_PGM_RE = re.compile(rb"P5\s+(\d+)\s+(\d+)\s+255\s")
+
+
+def grab_gray(rtsp: str, timeout: float = 10.0):
+    """抓一帧灰度图，返回 (raw_bytes, width, height)。"""
+    if not rtsp:
+        raise RuntimeError("未配置屏幕摄像头地址")
+    cmd = [
+        _ffmpeg_bin(), "-loglevel", "error", "-rtsp_transport", "tcp",
+        "-timeout", "5000000", "-i", rtsp,
+        "-frames:v", "1", "-pix_fmt", "gray",
+        "-f", "image2pipe", "-vcodec", "pgm", "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"抓帧超时（{timeout:.0f}s）")
+    if proc.returncode != 0:
+        tail = (proc.stderr or b"").decode("utf-8", "ignore").strip()[-200:]
+        raise RuntimeError(f"抓帧失败: {tail or 'ffmpeg 返回非 0'}")
+    raw = proc.stdout or b""
+    m = _PGM_RE.match(raw[:64])
+    if not m:
+        raise RuntimeError("抓帧失败: 无法解析 PGM 头")
+    w, h = int(m.group(1)), int(m.group(2))
+    body = raw[m.end():]
+    if w <= 0 or h <= 0 or len(body) < w * h:
+        raise RuntimeError(f"抓帧失败: 图像数据不完整（{len(body)} < {w * h}）")
+    return body[: w * h], w, h
+
+
+def analyze(gray: bytes, w: int, h: int, roi: List[float],
+            bright_threshold: int = 200) -> Dict:
+    """按 ROI 统计灰度分布（直方图法，一次遍历）。"""
+    l, t, r, b = roi
+    x0, x1 = int(w * l), int(w * r)
+    y0, y1 = int(h * t), int(h * b)
+    x0, x1 = max(0, min(x0, w)), max(0, min(x1, w))
+    y0, y1 = max(0, min(y0, h)), max(0, min(y1, h))
+    if x1 <= x0 or y1 <= y0:
+        raise RuntimeError(f"ROI 无效: {roi}")
+
+    hist = [0] * 256
+    total = 0
+    mx = 0
+    for y in range(y0, y1):
+        base = y * w
+        row = gray[base + x0: base + x1]
+        for v in row:
+            hist[v] += 1
+            if v > mx:
+                mx = v
+            total += 1
+    if not total:
+        raise RuntimeError("ROI 内无像素")
+
+    acc = 0
+    p90 = 0
+    bright = 0
+    for v in range(256):
+        acc += hist[v]
+        if v > bright_threshold:
+            bright += hist[v]
+        if p90 == 0 and acc >= total * 0.9:
+            p90 = v
+    mean = sum(v * hist[v] for v in range(256)) / total
+    return {
+        "width": w, "height": h, "roi": [x0, y0, x1, y1],
+        "pixels": total,
+        "mean": round(mean, 1),
+        "p90": p90,
+        "max": mx,
+        "bright_ratio": round(bright / total, 5),
+    }
+
+
+def judge(stats: Dict, screen_cfg: Dict) -> bool:
+    return (stats.get("max", 0) >= int(screen_cfg.get("max_value_min", 200))
+            and stats.get("bright_ratio", 0) >= float(screen_cfg.get("bright_ratio_min", 0.005)))
+
+
+def snapshot_jpeg(rtsp: str, timeout: float = 10.0) -> bytes:
+    """抓一帧 JPEG（调焦预览用）。"""
+    if not rtsp:
+        raise RuntimeError("未配置屏幕摄像头地址")
+    cmd = [
+        _ffmpeg_bin(), "-loglevel", "error", "-rtsp_transport", "tcp",
+        "-timeout", "5000000", "-i", rtsp,
+        "-frames:v", "1", "-f", "image2", "-vcodec", "mjpeg", "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"抓图超时（{timeout:.0f}s）")
+    if proc.returncode != 0 or not proc.stdout:
+        tail = (proc.stderr or b"").decode("utf-8", "ignore").strip()[-200:]
+        raise RuntimeError(f"抓图失败: {tail or 'ffmpeg 返回空'}")
+    return proc.stdout
+
+
+def check_once(screen_cfg: Optional[Dict] = None) -> Dict:
+    """立即检测一次，返回统计与判定结果。"""
+    cfg = (screen_cfg or load_config())["screen"]
+    gray, w, h = grab_gray(cfg["rtsp"])
+    stats = analyze(gray, w, h, cfg["roi"])
+    stats["pass"] = judge(stats, cfg)
+    stats["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    stats["rtsp"] = cfg["rtsp"]
+    global _last_result
+    _last_result = stats
+    return stats
+
+
+def last_result() -> Dict:
+    return dict(_last_result)
+
+
+def wait_for_screen(timeout_s: Optional[float] = None, poll_s: Optional[float] = None,
+                    log: Optional[Callable[[str], None]] = None) -> Dict:
+    """轮询直到屏幕出现画面，或超时。
+
+    返回最后一次统计（含 pass）。每轮通过 log 输出 max/ratio，便于现场排障。
+    """
+    cfg_all = load_config()
+    cfg = cfg_all["screen"]
+    timeout_s = float(timeout_s if timeout_s is not None else cfg.get("timeout_seconds", 60))
+    poll_s = float(poll_s if poll_s is not None else cfg.get("poll_seconds", 2))
+    deadline = time.time() + timeout_s
+    last: Dict = {}
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            last = check_once(cfg_all)
+            msg = (f"HDMI检测[{attempt}]: max={last['max']} "
+                   f"ratio={last['bright_ratio'] * 100:.2f}% "
+                   f"mean={last['mean']} -> {'PASS' if last['pass'] else '继续等待'}")
+        except Exception as e:
+            last = {"pass": False, "error": str(e)}
+            msg = f"HDMI检测[{attempt}]: 取帧失败 {e}"
+        if log:
+            log(msg)
+        if last.get("pass"):
+            return last
+        now = time.time()
+        if now >= deadline:
+            last["timeout"] = True
+            return last
+        time.sleep(min(poll_s, max(0.1, deadline - now)))

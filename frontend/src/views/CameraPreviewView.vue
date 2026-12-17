@@ -24,7 +24,7 @@
         <template #header>
           <div class="card-head">
             <span class="title">{{ sideLabel(s) }}
-              <el-tag size="small" :type="s==='front'?'success':'info'" effect="plain">{{ s==='front'?'识别中':'仅预览' }}</el-tag>
+              <el-tag size="small" :type="s==='front' ? (frontOnline ? 'success' : 'info') : 'info'" effect="plain">{{ s==='front' ? (frontOnline ? '识别中' : '未就绪') : '仅预览' }}</el-tag>
             </span>
           </div>
         </template>
@@ -94,6 +94,30 @@
         <span class="cap-sub">点击缩略图放大 · 每 2s 自动刷新</span>
       </div>
     </el-card>
+
+    <!-- ③ 第三路：屏幕（HDMI） —— 拍屏幕，用于判黑屏 / 调焦 -->
+    <div class="boards boards-third">
+      <el-card shadow="never" class="board-card">
+        <template #header>
+          <div class="card-head">
+            <span class="title">屏幕（HDMI）
+              <el-tag size="small" effect="plain"
+                      :type="screenPass === null ? 'info' : (screenPass ? 'success' : 'danger')">
+                {{ screenPass === null ? '等待画面' : (screenPass ? '有画面' : '黑屏') }}
+              </el-tag>
+            </span>
+          </div>
+        </template>
+        <div class="frame-wrap">
+          <video :ref="el=>setVideoRef('screen',el)" autoplay playsinline muted class="frame"
+                 @click="toggleFullscreen('screen')" style="cursor:pointer" :style="filterStyle" title="点击全屏" />
+        </div>
+        <div class="screen-meta" v-if="screenStats">
+          max={{ screenStats.max }} · 亮像素占比 {{ (screenStats.ratio * 100).toFixed(2) }}%
+          · 均值 {{ screenStats.mean }}
+        </div>
+      </el-card>
+    </div>
 
     <!-- ④ 调节帮助（V3.0：不再需要停预览/重启推流） -->
     <el-dialog v-model="finishDialog" title="调节帮助" width="620px">
@@ -198,6 +222,39 @@ const res = ref<CamRes>('1080p')       // 默认 1080p：4K 单路 84Mbps、编�
                                        // 观感延迟约 1.5-2s；1080p 约 1s，细节仍够核对 SN。
                                        // 要看铭牌小字可临时切 4K（上拉框内可选）。
 const cameras = ref<CamStatus[]>([])
+// 第三路（屏幕/HDMI）：直接从预览画面取样算亮度，不额外拉 RTSP 会话
+// （相机并发会话有限，额外拉流会和预览抢连接）
+const screenStats = ref<{ max: number; ratio: number; mean: number } | null>(null)
+const screenPass = computed<boolean | null>(() => {
+  const s = screenStats.value
+  if (!s) return null
+  return s.max >= 200 && s.ratio >= 0.005
+})
+let screenTimer: any = null
+function sampleScreen() {
+  const v = videoRefs.get('screen') as HTMLVideoElement | undefined
+  if (!v || !v.videoWidth || v.readyState < 2) { screenStats.value = null; return }
+  const W = 160, H = 120
+  const cv = document.createElement('canvas')
+  cv.width = W; cv.height = H
+  const ctx = cv.getContext('2d', { willReadFrequently: true } as any)
+  if (!ctx) return
+  ctx.drawImage(v, 0, 0, W, H)
+  let data: Uint8ClampedArray
+  try { data = ctx.getImageData(0, 0, W, H).data } catch { return }
+  // 与后端一致的 ROI：横向 30%~70%，纵向 25%~75%
+  let max = 0, bright = 0, sum = 0, n = 0
+  for (let y = Math.floor(H * 0.25); y < Math.floor(H * 0.75); y++) {
+    for (let x = Math.floor(W * 0.3); x < Math.floor(W * 0.7); x++) {
+      const i = (y * W + x) * 4
+      const g = (data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114) | 0
+      if (g > max) max = g
+      if (g > 200) bright++
+      sum += g; n++
+    }
+  }
+  screenStats.value = n ? { max, ratio: bright / n, mean: Math.round(sum / n) } : null
+}
 const tick = ref(0)                    // 换值即强制 <img> 重连
 const fps = ref(0)
 const finishDialog = ref(false)
@@ -234,6 +291,12 @@ function viewState(c: CamStatus | undefined): ViewState {
   if (c.age !== null && c.age > 5) return 'stalled'
   return 'running'
 }
+
+// 正面相机是否在线：离线时不再显示「识别中」，避免误以为正在识别
+const frontOnline = computed<boolean>(() => {
+  const c = cameras.value.find((x: any) => x.name === 'front')
+  return !!(c && c.source_ok)
+})
 
 function sideLabel(name: CamSide) {
   return name === 'front' ? '正面' : '背面'
@@ -380,6 +443,8 @@ onMounted(() => {
   // 进页面即走恢复入口：建流 + 探一次状态/抓拍。失败会自动走 goOffline。
   reconnectBoard()
   keepAliveTimer = window.setInterval(keepAlive, 5000)
+  // 屏幕亮度每 3s 从预览画面采一次（无需额外拉流，也不用点按钮）
+  screenTimer = window.setInterval(sampleScreen, 3000)
 })
 
 onBeforeUnmount(() => {
@@ -387,6 +452,7 @@ onBeforeUnmount(() => {
   if (pollTimer) window.clearTimeout(pollTimer)
   if (capTimer) window.clearTimeout(capTimer)
   if (keepAliveTimer) window.clearInterval(keepAliveTimer)
+  if (screenTimer) window.clearInterval(screenTimer)
 })
 </script>
 
@@ -417,6 +483,16 @@ onBeforeUnmount(() => {
   grid-template-columns: 1fr 1fr;
   gap: 14px;
 }
+/* 第三路（屏幕）单独一行，占用与正面/背面相同的一格宽度 */
+.boards-third {
+  margin-top: 14px;
+}
+.screen-meta {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-secondary, #888);
+}
+.screen-err { color: #f56c6c; }
 @media (max-width: 1100px) {
   .boards {
     grid-template-columns: 1fr;
