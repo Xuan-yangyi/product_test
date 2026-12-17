@@ -95,6 +95,21 @@ def fill(req: FillReq):
         raise HTTPException(status_code=502, detail=str(e))
 
 
+@router.get("/outbox")
+def get_outbox(limit: int = 50):
+    """待回传队列（断网时排队的回填报文）"""
+    return idh_service.list_outbox(limit)
+
+
+@router.post("/outbox/retry")
+def retry_outbox():
+    """立即补传一次（忽略退避间隔）"""
+    try:
+        return {"code": 0, "data": idh_service.flush_outbox(force=True)}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
 def _collect_results(wo_no: str = "") -> List[dict]:
     """收集本工单的测试结果。
 

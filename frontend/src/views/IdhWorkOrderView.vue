@@ -100,6 +100,43 @@
         <div v-if="fillResult.detail">{{ fillResult.detail }}</div>
       </el-alert>
     </el-card>
+
+    <!-- 待回传队列：断网时排队的回填报文 -->
+    <el-card shadow="never" class="section-card">
+      <template #header>
+        <div class="card-head">
+          <span>
+            待回传
+            <el-tag size="small" :type="outbox.pending > 0 ? 'warning' : 'success'"
+                    style="margin-left: 8px">
+              {{ outbox.pending }} 条
+            </el-tag>
+          </span>
+          <div class="head-actions">
+            <el-button size="small" @click="loadOutbox">刷新</el-button>
+            <el-button size="small" type="primary" :loading="retrying"
+                       :disabled="!outbox.pending" @click="retryOutbox">立即补传</el-button>
+          </div>
+        </div>
+      </template>
+      <div class="hint">
+        产线无网络时回填报文不会丢：先存本机数据库并在这里排队，网络恢复后每 60 秒自动补传。
+      </div>
+      <el-empty v-if="!outbox.items.length" description="没有待回传记录" :image-size="60" />
+      <el-table v-else :data="outbox.items" size="small" height="260">
+        <el-table-column prop="sn" label="SN" min-width="180" />
+        <el-table-column prop="status" label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.status === 'sent' ? 'success' : (row.attempts ? 'danger' : 'warning')">
+              {{ row.status === 'sent' ? '已回传' : (row.attempts ? '重试中' : '待回传') }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="attempts" label="次数" width="70" />
+        <el-table-column prop="next_retry_at" label="下次重试" width="160" />
+        <el-table-column prop="last_error" label="失败原因" min-width="200" show-overflow-tooltip />
+      </el-table>
+    </el-card>
   </div>
 </template>
 
@@ -117,6 +154,10 @@ const importing = ref(false)
 const filling = ref(false)
 const order = ref<any>(null)
 const fillResult = ref<any>(null)
+
+// 待回传队列（断网排队 + 自动补传）
+const outbox = reactive<any>({ pending: 0, sent: 0, items: [] })
+const retrying = ref(false)
 
 const snRows = computed(() => (order.value?.sn_list || []).map((sn: string) => ({ sn })))
 
@@ -198,6 +239,31 @@ async function fillResults() {
   }
 }
 
+async function loadOutbox() {
+  try {
+    const res: any = await http.get('/idh/outbox', { silent: true } as any)
+    outbox.pending = res?.pending ?? 0
+    outbox.sent = res?.sent ?? 0
+    outbox.items = res?.items || []
+  } catch (e: any) {
+    // 队列读不到不影响主流程，静默失败
+  }
+}
+
+async function retryOutbox() {
+  retrying.value = true
+  try {
+    const res: any = await http.post('/idh/outbox/retry', {}, { timeout: 60000, silent: true } as any)
+    const d = res?.data || {}
+    ElMessage.success(d.message || `补传完成：成功 ${d.sent ?? 0}，失败 ${d.failed ?? 0}`)
+    await loadOutbox()
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '补传失败'))
+  } finally {
+    retrying.value = false
+  }
+}
+
 function copySns() {
   const text = (order.value?.sn_list || []).join('\n')
   if (!text) return
@@ -207,7 +273,10 @@ function copySns() {
   )
 }
 
-onMounted(loadConfig)
+onMounted(() => {
+  loadConfig()
+  loadOutbox()
+})
 </script>
 
 <style scoped>

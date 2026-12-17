@@ -61,6 +61,9 @@ app.include_router(camera_router)
 app.include_router(oem_router)
 app.include_router(idh_router)
 
+_outbox_task = None
+
+
 @app.on_event("startup")
 async def startup_event():
     """启动时显示服务器实际 IP 地址"""
@@ -72,6 +75,23 @@ async def startup_event():
         _logging.getLogger("uvicorn").info(f"Server accessible at http://{local_ip}")
     except Exception:
         pass
+
+    # IDH 待回传队列：断网时排队的回填报文，由后台定时补传
+    global _outbox_task
+    try:
+        import asyncio as _asyncio
+        from .services import idh_service as _idh
+        _outbox_task = _asyncio.create_task(_idh.outbox_loop())
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"IDH 待回传循环启动失败: {e}")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    global _outbox_task
+    if _outbox_task is not None:
+        _outbox_task.cancel()
+        _outbox_task = None
 
 @app.get("/api/health")
 async def health_check():

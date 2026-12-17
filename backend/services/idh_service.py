@@ -298,5 +298,202 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
         return res
     except Exception as e:
-        logger.warning(f"IDH 自动回填失败: {e}")
+        # 产线断网/IDH 不可达时不丢结果：落本地待回传队列，后台自动补传
+        logger.warning(f"IDH 自动回填失败，转入待回传队列: {e}")
+        try:
+            cfg = _load()
+            _enqueue(
+                test_id=str(task.get("test_id", "")),
+                sn=(task.get("serial_number") or task.get("board_sn") or "").strip(),
+                passed=(task.get("status") == "completed"),
+                detail={
+                    "test_id": task.get("test_id", ""),
+                    "product_model": task.get("product_model", ""),
+                    "total_steps": task.get("total_steps", 0),
+                    "passed": task.get("passed", 0),
+                    "failed": task.get("failed", 0),
+                    "duration_seconds": task.get("duration_seconds", 0),
+                },
+                wo_no=(cfg.get("wo_no") or "").strip(),
+                test_code=(cfg.get("test_code") or "").strip(),
+                error=str(e),
+            )
+        except Exception as e2:
+            logger.warning(f"写入待回传队列失败: {e2}")
         return None
+
+
+# ---------------------------------------------------------------------------
+# 待回传队列（idh_outbox）
+#
+# 产线可能没有外网/IDH 暂时不可达。测试结果本身已落本地 SQLite，
+# 这里只保证「回填报文」不丢：发送失败入队，后台每 60s 补传，也可人工触发。
+# ---------------------------------------------------------------------------
+
+BACKOFF_SECONDS = [30, 60, 300]   # 第 1/2/3 次失败后的重试间隔，之后固定 300s
+
+
+def _outbox_db():
+    return Config.DATA_DIR / "results.db"
+
+
+def _ensure_outbox(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            test_id TEXT,
+            sn TEXT,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            next_retry_at TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+    """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_idh_outbox_status "
+                "ON idh_outbox(status, next_retry_at)")
+
+
+def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
+             wo_no: str, test_code: str, error: str = "") -> int:
+    """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。"""
+    item = {"sn": sn, "passed": bool(passed), "result": detail or {},
+            "wo_no": wo_no, "test_code": test_code}
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    try:
+        _ensure_outbox(con)
+        row = con.execute(
+            "SELECT id FROM idh_outbox WHERE test_id=? AND sn=? AND status='pending' "
+            "ORDER BY id DESC LIMIT 1", (test_id, sn)).fetchone()
+        if row:
+            con.execute(
+                "UPDATE idh_outbox SET payload_json=?, last_error=?, updated_at=?, "
+                "next_retry_at=? WHERE id=?",
+                (json.dumps(item, ensure_ascii=False), error, now, now, row[0]))
+            con.commit()
+            return int(row[0])
+        cur = con.execute(
+            "INSERT INTO idh_outbox (test_id, sn, payload_json, status, attempts, "
+            "last_error, next_retry_at, created_at, updated_at) "
+            "VALUES (?,?,?, 'pending', 0, ?, ?, ?, ?)",
+            (test_id, sn, json.dumps(item, ensure_ascii=False), error, now, now, now))
+        con.commit()
+        return int(cur.lastrowid)
+    finally:
+        con.close()
+
+
+def _backoff_seconds(attempts: int) -> int:
+    if attempts <= 0:
+        return BACKOFF_SECONDS[0]
+    if attempts > len(BACKOFF_SECONDS):
+        return BACKOFF_SECONDS[-1]
+    return BACKOFF_SECONDS[attempts - 1]
+
+
+def list_outbox(limit: int = 50) -> dict:
+    """待回传列表 + 统计。"""
+    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    try:
+        _ensure_outbox(con)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT id, test_id, sn, status, attempts, last_error, next_retry_at, "
+            "created_at, updated_at FROM idh_outbox ORDER BY id DESC LIMIT ?",
+            (int(limit),)).fetchall()
+        pending = con.execute(
+            "SELECT COUNT(*) FROM idh_outbox WHERE status='pending'").fetchone()[0]
+        sent = con.execute(
+            "SELECT COUNT(*) FROM idh_outbox WHERE status='sent'").fetchone()[0]
+        return {"pending": pending, "sent": sent,
+                "items": [dict(r) for r in rows]}
+    finally:
+        con.close()
+
+
+def flush_outbox(force: bool = False) -> dict:
+    """补传待回传记录。
+
+    force=False 只处理 next_retry_at 到期的记录（后台定时调用）；
+    force=True 忽略退避（人工点「立即补传」）。
+    """
+    cfg = _load()
+    if not (cfg.get("enabled") and cfg.get("base_url")):
+        return {"ok": False, "message": "IDH 未启用或未配置地址", "sent": 0, "failed": 0}
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    try:
+        _ensure_outbox(con)
+        con.row_factory = sqlite3.Row
+        if force:
+            rows = con.execute(
+                "SELECT * FROM idh_outbox WHERE status='pending' ORDER BY id ASC"
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT * FROM idh_outbox WHERE status='pending' "
+                "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY id ASC",
+                (now,)).fetchall()
+    finally:
+        con.close()
+
+    sent = failed = 0
+    for row in rows:
+        try:
+            item = json.loads(row["payload_json"])
+        except Exception as e:
+            item, last_error = None, f"报文体损坏: {e}"
+        else:
+            last_error = ""
+
+        if item is not None:
+            try:
+                fill_results(
+                    [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
+                      "result": item.get("result") or {}}],
+                    wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
+                )
+                last_error = ""
+            except Exception as e:
+                last_error = str(e)
+
+        con = sqlite3.connect(str(_outbox_db()), timeout=10)
+        try:
+            if not last_error:
+                con.execute(
+                    "UPDATE idh_outbox SET status='sent', attempts=attempts+1, "
+                    "last_error='', updated_at=? WHERE id=?", (now, row["id"]))
+                sent += 1
+            else:
+                attempts = int(row["attempts"] or 0) + 1
+                nxt = datetime.now().timestamp() + _backoff_seconds(attempts)
+                nxt_s = datetime.fromtimestamp(nxt).strftime("%Y-%m-%d %H:%M:%S")
+                con.execute(
+                    "UPDATE idh_outbox SET attempts=?, last_error=?, next_retry_at=?, "
+                    "updated_at=? WHERE id=?",
+                    (attempts, last_error[:500], nxt_s, now, row["id"]))
+                failed += 1
+            con.commit()
+        finally:
+            con.close()
+
+    if sent or failed:
+        logger.info(f"IDH 待回传补传: 成功 {sent}，失败 {failed}")
+    return {"ok": True, "sent": sent, "failed": failed,
+            "message": f"补传完成：成功 {sent}，失败 {failed}"}
+
+
+async def outbox_loop(interval: float = 60.0) -> None:
+    """后台补传循环（由 main.startup_event 启动）。"""
+    import asyncio
+    while True:
+        try:
+            await asyncio.to_thread(flush_outbox, False)
+        except Exception as e:
+            logger.warning(f"待回传后台补传异常: {e}")
+        await asyncio.sleep(interval)
+
