@@ -1,0 +1,260 @@
+"""内置只读 TFTP 服务（UDP 69）。
+
+为什么自己写而不装 tftpd-hpa：
+- 产线盒子可能没有外网，装包不可靠；
+- 传输事件（文件名/字节数/耗时/对端）要能直接进平台日志和页面。
+
+实现要点：
+- 只响应 RRQ（读请求），不提供写；
+- 支持 `blksize` / `tsize` 协商（u-boot 会用），否则 1GB 固件包按 512B/块传输不可用；
+- 根目录可切换：每次生产流程把 OEM.txt + 固件软链放进会话目录，避免暴露整个固件目录；
+- 同一时刻只允许一个传输，状态对外可查（进度、是否完成、md5 由调用方比对）。
+"""
+from __future__ import annotations
+
+import logging
+import os
+import socket
+import struct
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+logger = logging.getLogger(__name__)
+
+OP_RRQ, OP_WRQ, OP_DATA, OP_ACK, OP_ERROR, OP_OACK = 1, 2, 3, 4, 5, 6
+
+DEFAULT_BLKSIZE = 512
+MAX_BLKSIZE = 65464
+ACK_TIMEOUT = 3.0
+MAX_RETRY = 5
+
+
+class TFTPServer:
+    def __init__(self, root: str | Path = ".", bind: str = "0.0.0.0", port: int = 69,
+                 on_event: Optional[Callable[[dict], None]] = None):
+        self._root = Path(root).resolve()
+        self._bind = bind
+        self._port = port
+        self._on_event = on_event
+        self._sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._transfer = {"active": False}
+        self._error = ""
+
+    # ---------------------------------------------------------------- 生命周期
+    def start(self) -> bool:
+        if self._thread and self._thread.is_alive():
+            return True
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self._bind, self._port))
+            sock.settimeout(1.0)
+        except Exception as e:
+            self._error = f"TFTP 绑定 {self._bind}:{self._port} 失败: {e}"
+            logger.error(self._error)
+            return False
+        self._sock = sock
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="tftp-server")
+        self._thread.start()
+        self._emit({"type": "server_start", "bind": self._bind, "port": self._port,
+                    "root": str(self._root)})
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+        if self._thread:
+            self._thread.join(timeout=3)
+        self._sock = None
+
+    @property
+    def running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def set_root(self, root: str | Path) -> None:
+        self._root = Path(root).resolve()
+
+    def status(self) -> dict:
+        return {
+            "running": self.running,
+            "bind": self._bind,
+            "port": self._port,
+            "root": str(self._root),
+            "error": self._error,
+            "transfer": dict(self._transfer),
+        }
+
+    # ---------------------------------------------------------------- 主循环
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle(data, addr)
+            except Exception as e:      # 单个请求失败不能拖垮服务
+                logger.warning(f"TFTP 请求处理失败 {addr}: {e}")
+
+    def _handle(self, data: bytes, addr) -> None:
+        if len(data) < 4:
+            return
+        opcode = struct.unpack(">H", data[:2])[0]
+        if opcode != OP_RRQ:
+            self._send_error(addr, 4, "只支持读请求")
+            return
+
+        parts = data[2:].split(b"\x00")
+        if len(parts) < 2:
+            return
+        filename = parts[0].decode("utf-8", "replace")
+        options = {}
+        rest = [p for p in parts[2:] if p]
+        for i in range(0, len(rest) - 1, 2):
+            options[rest[i].decode("latin1").lower()] = rest[i + 1].decode("latin1")
+
+        path = self._resolve(filename)
+        if not path:
+            self._send_error(addr, 1, "文件不存在")
+            self._emit({"type": "not_found", "file": filename, "peer": f"{addr[0]}:{addr[1]}"})
+            return
+
+        try:
+            f = open(path, "rb")
+        except Exception:
+            self._send_error(addr, 1, "无法打开文件")
+            return
+
+        blksize = DEFAULT_BLKSIZE
+        try:
+            if "blksize" in options:
+                blksize = max(8, min(int(options["blksize"]), MAX_BLKSIZE))
+        except ValueError:
+            pass
+
+        size = os.path.getsize(path)
+        with self._lock:
+            self._transfer = {"active": True, "file": filename, "size": size,
+                              "sent": 0, "started": time.time(), "done": False,
+                              "peer": f"{addr[0]}:{addr[1]}", "error": ""}
+        self._emit({"type": "transfer_start", "file": filename, "size": size,
+                    "peer": f"{addr[0]}:{addr[1]}", "blksize": blksize})
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(ACK_TIMEOUT)
+        try:
+            sock.bind((self._bind, 0))
+            self._serve(sock, addr, f, filename, size, blksize, options)
+        except Exception as e:
+            with self._lock:
+                self._transfer.update({"active": False, "error": str(e)})
+            self._emit({"type": "transfer_error", "file": filename, "error": str(e)})
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+            sock.close()
+
+    def _serve(self, sock, addr, f, filename, size, blksize, options) -> None:
+        expected_ack = 0
+        # 选项协商：有 blksize/tsize 就先回 OACK
+        oack = {"blksize": str(blksize), "tsize": str(size)}
+        if any(k in options for k in ("blksize", "tsize")):
+            pkt = struct.pack(">H", OP_OACK) + b"".join(
+                f"{k}\x00{v}\x00".encode() for k, v in oack.items())
+            if not self._send_and_wait(sock, addr, pkt, expected_ack=0):
+                raise RuntimeError("OACK 无应答")
+            expected_ack = 0
+
+        block = 1
+        sent_total = 0
+        while True:
+            chunk = f.read(blksize)
+            pkt = struct.pack(">HH", OP_DATA, block) + chunk
+            if not self._send_and_wait(sock, addr, pkt, expected_ack=block):
+                raise RuntimeError(f"块 {block} 无 ACK（已发送 {sent_total} 字节）")
+            sent_total += len(chunk)
+            with self._lock:
+                self._transfer["sent"] = sent_total
+            if len(chunk) < blksize:
+                break
+            block = (block + 1) & 0xFFFF
+            if block == 0:
+                block = 1
+
+        with self._lock:
+            self._transfer.update({"active": False, "done": True, "sent": sent_total,
+                                   "finished": time.time()})
+        self._emit({"type": "transfer_done", "file": filename, "size": size,
+                    "sent": sent_total, "ok": sent_total == size,
+                    "seconds": round(time.time() - self._transfer.get("started", time.time()), 1)})
+
+    def _send_and_wait(self, sock, addr, pkt: bytes, expected_ack: int) -> bool:
+        for _ in range(MAX_RETRY):
+            sock.sendto(pkt, addr)
+            try:
+                resp, peer = sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            if peer[0] != addr[0] or peer[1] != addr[1]:
+                continue
+            if len(resp) >= 4:
+                op, blk = struct.unpack(">HH", resp[:4])
+                if op == OP_ACK and blk == expected_ack:
+                    return True
+                if op == OP_ERROR:
+                    raise RuntimeError(f"客户端报错: {resp[4:].decode('latin1', 'replace')}")
+        return False
+
+    def _resolve(self, filename: str) -> Optional[Path]:
+        name = filename.replace("\\", "/").lstrip("/")
+        if ".." in name.split("/"):
+            return None
+        path = (self._root / name).resolve()
+        try:
+            path.relative_to(self._root)
+        except ValueError:
+            return None
+        return path if path.is_file() else None
+
+    def _send_error(self, addr, code: int, msg: str) -> None:
+        try:
+            tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            tmp.sendto(struct.pack(">HH", OP_ERROR, code) + msg.encode() + b"\x00", addr)
+            tmp.close()
+        except Exception:
+            pass
+
+    def _emit(self, event: dict) -> None:
+        if self._on_event:
+            try:
+                self._on_event(event)
+            except Exception:
+                pass
+
+
+_server: Optional[TFTPServer] = None
+
+
+def get_tftp_server(on_event: Optional[Callable[[dict], None]] = None,
+                    bind: str = "0.0.0.0", port: int = 69) -> TFTPServer:
+    """进程内单例：TFTP 端口全局只有一个。"""
+    global _server
+    if _server is None:
+        _server = TFTPServer(bind=bind, port=port, on_event=on_event)
+    elif on_event and _server._on_event is None:
+        _server._on_event = on_event
+    return _server

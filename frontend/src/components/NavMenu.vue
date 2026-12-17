@@ -27,6 +27,10 @@
         </template>
       </el-dropdown>
     </div>
+    <el-menu-item index="/production">
+      <el-icon><Promotion /></el-icon>
+      <span>生产测试</span>
+    </el-menu-item>
     <el-menu-item index="/cluster-aging">
       <el-icon><Connection /></el-icon>
       <span>老化测试</span>
@@ -65,7 +69,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files, Tickets } from '@element-plus/icons-vue'
+import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files, Tickets, Promotion } from '@element-plus/icons-vue'
 import { useProductLine } from '@/stores/productLine'
 
 const route = useRoute()

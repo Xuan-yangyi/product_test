@@ -1,0 +1,246 @@
+<template>
+  <div class="production-view">
+    <div class="page-header">
+      <h2 class="page-title">生产测试</h2>
+      <div class="header-actions">
+        <el-tag size="small" type="info">u-boot 烧 OEM → TFTP 升级固件 → 串口验启动 → 接口测试</el-tag>
+        <el-button v-if="flow && flow.status === 'running'" type="danger" size="small" @click="abortFlow">
+          中止
+        </el-button>
+      </div>
+    </div>
+
+    <div class="layout">
+      <!-- 左：准备区 -->
+      <el-card shadow="never" class="panel">
+        <template #header>工位准备</template>
+        <el-form :model="form" label-width="96px" size="small">
+          <el-form-item label="产品线">
+            <el-select v-model="form.line" style="width: 140px" @change="onLineChange">
+              <el-option label="SM13" value="SM13" />
+              <el-option label="SE13" value="SE13" />
+            </el-select>
+            <el-input v-model="form.test_type" style="width: 200px; margin-left: 8px" placeholder="测试类型" />
+          </el-form-item>
+          <el-form-item label="工位设备 IP">
+            <el-input v-model="form.device_ip" placeholder="u-boot 会把该值设为 ipaddr" />
+          </el-form-item>
+          <el-form-item label="SN">
+            <el-select v-model="form.sn_id" filterable style="width: 100%" placeholder="从号池选择">
+              <el-option v-for="s in snOptions" :key="s.id" :label="`${s.sn0} / ${s.sn1}`" :value="s.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="MAC">
+            <el-select v-model="form.mac_id" filterable style="width: 100%" placeholder="从号池选择">
+              <el-option v-for="m in macOptions" :key="m.id" :label="`${m.mac0} / ${m.mac1}`" :value="m.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="固件">
+            <el-select v-model="form.firmware" style="width: 100%" placeholder="data/Firmware 下的固件包">
+              <el-option v-for="f in firmwareOptions" :key="f.name" :value="f.name">
+                <span>{{ f.name }}</span>
+                <span style="float: right; color: var(--text-secondary); font-size: 12px">
+                  {{ (f.size / 1048576).toFixed(0) }}MB
+                  <el-tag v-if="f.verified === true" size="small" type="success">md5 ✓</el-tag>
+                  <el-tag v-else-if="f.verified === false" size="small" type="danger">md5 ✗</el-tag>
+                  <el-tag v-else size="small" type="info">无清单</el-tag>
+                </span>
+              </el-option>
+            </el-select>
+          </el-form-item>
+          <el-form-item label="PRODUCT_TYPE">
+            <el-input v-model="form.product_type" style="width: 120px" />
+            <span class="tip">MODULE_TYPE</span>
+            <el-input v-model="form.module_type" style="width: 150px" />
+          </el-form-item>
+          <el-form-item label="DTS_TYPE">
+            <el-input v-model="form.dts_type" />
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" :loading="starting" :disabled="flow?.status === 'running'"
+                       @click="startFlow">开始生产流程</el-button>
+            <el-button @click="loadAll">刷新</el-button>
+          </el-form-item>
+        </el-form>
+        <div class="tip" style="margin-top: 6px">
+          串口：SOC {{ cfg?.serial?.soc }} / MCU {{ cfg?.serial?.mcu }}（当前在线：
+          {{ (cfg?._serial_ports?.available || []).join(', ') || '无' }}）
+        </div>
+      </el-card>
+
+      <!-- 右：流程 + 日志 -->
+      <div class="right-col">
+        <el-card shadow="never" class="panel">
+          <template #header>
+            <div class="card-head">
+              <span>流程状态</span>
+              <el-tag size="small" :type="statusType">{{ flow?.status || '未开始' }}</el-tag>
+            </div>
+          </template>
+          <el-steps :active="activeStep" finish-status="success" align-center>
+            <el-step title="准备" :description="stepDesc('prepare')" />
+            <el-step title="u-boot" :description="stepDesc('uboot')" />
+            <el-step title="启动检测" :description="stepDesc('booting')" />
+            <el-step title="接口测试" :description="stepDesc('testing')" />
+            <el-step title="完成" :description="stepDesc('done')" />
+          </el-steps>
+          <el-alert v-if="flow?.error" :title="flow.error" type="error" :closable="false" style="margin-top: 12px" />
+          <div v-if="flow?.md5" class="md5-line">
+            固件 md5：{{ flow.md5.firmware || '-' }}
+            <el-tag size="small" :type="flow.md5.ok ? 'success' : 'danger'">
+              {{ flow.md5.ok ? '校验通过' : '校验失败' }}
+            </el-tag>
+            <span class="tip" style="margin-left: 8px">OEM md5：{{ flow.md5.oem || '-' }}</span>
+          </div>
+        </el-card>
+
+        <el-card shadow="never" class="panel log-panel">
+          <template #header>
+            <div class="card-head">
+              <span>实时日志</span>
+              <span class="tip">{{ flow?.flow_id || '' }}</span>
+            </div>
+          </template>
+          <pre class="log">{{ (flow?.logs || []).join('\n') || '尚无日志' }}</pre>
+        </el-card>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+defineOptions({ name: 'ProductionTestView' })
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ElMessage } from 'element-plus'
+import http from '@/api/http'
+
+const cfg = ref<any>(null)
+const firmwareOptions = ref<any[]>([])
+const snOptions = ref<any[]>([])
+const macOptions = ref<any[]>([])
+const flow = ref<any>(null)
+const starting = ref(false)
+let pollTimer: number | undefined
+
+const LINE_DEFAULTS: Record<string, any> = {
+  SM13: { test_type: 'sm13_interface_test', product_type: '0x16', module_type: 'SM13', dts_type: 'cv84x6_sm13v1_32G', product: 'SM13', chip: 'CV1688' },
+  SE13: { test_type: 'se13_interface_test', product_type: '0x01', module_type: 'S64-A0-A3-10', dts_type: 'cv84x6_se13v1_32G', product: 'SE13', chip: 'CV84X6' },
+}
+
+const form = reactive<any>({
+  line: 'SM13', test_type: '', product_type: '', module_type: '', dts_type: '',
+  product: '', chip: 'BM1688', hw_version: 'V1',
+  sn_id: null, mac_id: null, device_ip: '', firmware: '', profile: '',
+})
+
+const statusType = computed(() => {
+  const s = flow.value?.status
+  return s === 'done' ? 'success' : s === 'failed' ? 'danger' : s === 'running' ? 'warning' : 'info'
+})
+
+const activeStep = computed(() => {
+  const map: Record<string, number> = { prepare: 0, uboot: 1, booting: 2, testing: 3, done: 5 }
+  return map[flow.value?.step || ''] ?? 0
+})
+
+function stepDesc(name: string) {
+  const st = (flow.value?.steps || []).find((s: any) => s.name === name)
+  return st ? (st.status === 'done' ? '完成' : st.status === 'failed' ? '失败' : '进行中') : ''
+}
+
+function onLineChange(line: string) {
+  Object.assign(form, LINE_DEFAULTS[line] || {})
+  loadPool()
+}
+
+async function loadAll() {
+  try {
+    cfg.value = await http.get('/production/config', { silent: true } as any)
+  } catch (e: any) { /* 忽略 */ }
+  try {
+    const fw: any = await http.get('/production/firmware', { silent: true } as any)
+    firmwareOptions.value = fw?.items || []
+    if (!form.firmware) {
+      const def = firmwareOptions.value.find((f: any) => f.default)
+      form.firmware = def?.name || firmwareOptions.value[0]?.name || ''
+    }
+  } catch (e: any) { /* 忽略 */ }
+  await loadPool()
+}
+
+async function loadPool() {
+  try {
+    const sn: any = await http.get(`/oem/pool/sn?line=${form.line}&status=unused&page_size=200`, { silent: true } as any)
+    snOptions.value = sn?.items || []
+  } catch { snOptions.value = [] }
+  try {
+    const mac: any = await http.get(`/oem/pool/mac?line=${form.line}&status=unused&page_size=200`, { silent: true } as any)
+    macOptions.value = mac?.items || []
+  } catch { macOptions.value = [] }
+}
+
+async function startFlow() {
+  if (!form.device_ip) { ElMessage.warning('请填写工位设备 IP'); return }
+  if (!form.sn_id || !form.mac_id) { ElMessage.warning('请选择 SN 与 MAC'); return }
+  starting.value = true
+  try {
+    const res: any = await http.post('/production/flow', { ...form, server_ip: '' }, { timeout: 30000 } as any)
+    flow.value = res?.data || null
+    ElMessage.success('流程已启动')
+    startPolling()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '启动失败')
+  } finally {
+    starting.value = false
+  }
+}
+
+async function abortFlow() {
+  if (!flow.value) return
+  try {
+    await http.post(`/production/flow/${flow.value.flow_id}/abort`, {})
+    ElMessage.info('已请求中止')
+  } catch (e: any) { ElMessage.error(e?.message || '中止失败') }
+}
+
+function startPolling() {
+  stopPolling()
+  pollTimer = window.setInterval(loadFlow, 3000)
+}
+
+async function loadFlow() {
+  if (!flow.value?.flow_id) return
+  try {
+    flow.value = await http.get(`/production/flow/${flow.value.flow_id}`, { silent: true } as any)
+    if (flow.value?.status !== 'running') stopPolling()
+  } catch { /* 忽略单次失败 */ }
+}
+
+function stopPolling() {
+  if (pollTimer) { window.clearInterval(pollTimer); pollTimer = undefined }
+}
+
+onMounted(() => {
+  Object.assign(form, LINE_DEFAULTS[form.line])
+  loadAll()
+})
+
+onBeforeUnmount(stopPolling)
+</script>
+
+<style scoped>
+.production-view { padding: 16px; }
+.page-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.page-title { margin: 0; font-size: 18px; }
+.header-actions { display: flex; align-items: center; gap: 8px; }
+.layout { display: grid; grid-template-columns: 420px 1fr; gap: 12px; align-items: start; }
+.right-col { display: flex; flex-direction: column; gap: 12px; }
+.card-head { display: flex; align-items: center; justify-content: space-between; }
+.tip { color: var(--text-secondary); font-size: 12px; margin-left: 6px; }
+.md5-line { margin-top: 12px; font-size: 12px; color: var(--text-secondary); }
+.log-panel .log {
+  max-height: 420px; overflow: auto; margin: 0; font-size: 12px;
+  line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+  background: var(--bg-secondary); padding: 10px; border-radius: 4px;
+}
+</style>

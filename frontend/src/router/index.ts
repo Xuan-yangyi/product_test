@@ -62,6 +62,12 @@ const router = createRouter({
       meta: { title: '配置管理' },
     },
     {
+      path: '/production',
+      name: 'production',
+      component: () => import('@/views/ProductionTestView.vue'),
+      meta: { title: '生产测试' },
+    },
+    {
       path: '/cluster-aging',
       name: 'cluster-aging',
       component: () => import('@/views/ClusterAgingView.vue'),

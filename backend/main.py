@@ -12,6 +12,7 @@ from .api.ai_api import router as ai_router
 from .api.camera import router as camera_router
 from .api.oem_api import router as oem_router
 from .api.idh_api import router as idh_router
+from .api.production_api import router as production_router
 import os as _os
 import socket as _socket
 import logging as _logging
@@ -60,6 +61,7 @@ app.include_router(captures_router)
 app.include_router(camera_router)
 app.include_router(oem_router)
 app.include_router(idh_router)
+app.include_router(production_router)
 
 _outbox_task = None
 

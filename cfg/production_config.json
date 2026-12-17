@@ -1,0 +1,43 @@
+{
+  "serial": {
+    "soc": "/dev/ttyUSB0",
+    "mcu": "/dev/ttyUSB1",
+    "baudrate": 115200
+  },
+  "uboot": {
+    "prompt_regex": "(=>|U-Boot>|cvitek>)",
+    "prompt_timeout": 300,
+    "command_sequence": [
+      "setenv ipaddr ${device_ip}",
+      "setenv serverip ${server_ip}",
+      "tftp ${loadaddr} OEM.txt",
+      "echo OEM_TFTP_DONE",
+      "tftp ${loadaddr} ${firmware_file}",
+      "echo FIRMWARE_TFTP_DONE"
+    ],
+    "cmd_timeout": 600,
+    "expect_marker": ""
+  },
+  "boot": {
+    "ready_regex": "(login:|sophon.*#|Buildroot.*#)",
+    "timeout": 300
+  },
+  "tftp": {
+    "bind": "0.0.0.0",
+    "port": 69
+  },
+  "firmware": {
+    "dir": "data/Firmware/cv84x6",
+    "file": "sdcard.tgz"
+  },
+  "verify": {
+    "md5_manifest": ["*.md5", "md5sum.txt"],
+    "uboot_md5_regex": "md5[^0-9a-fA-F]*([0-9a-fA-F]{32})",
+    "post_boot_cmd": "bm_version",
+    "post_boot_expect": "SophonSDK"
+  },
+  "test": {
+    "test_type": "sm13_interface_test",
+    "profile": "SM13 通用接口测试"
+  }
+}
