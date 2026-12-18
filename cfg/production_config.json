@@ -1,0 +1,59 @@
+{
+  "serial": {
+    "soc": "/dev/ttyUSB0",
+    "mcu": "/dev/ttyUSB1",
+    "baudrate": 115200
+  },
+  "uboot": {
+    "prompt_regex": "(=>|U-Boot>|cvitek>|sophon#)",
+    "prompt_timeout": 300,
+    "command_sequence": [
+      "setenv ipaddr ${device_ip}",
+      "setenv serverip ${server_ip}",
+      "setenv ethact ethernet@290e0000",
+      "setenv netmask 255.255.255.0",
+      "setenv tftpblocksize ${tftp_blocksize}",
+      "setenv tftpwindowsize ${tftp_windowsize}",
+      "setenv ota_path ${ota_path}",
+      "setenv reset_after 1",
+      "tftp ${ramdisk_addr_r} ${oem_file}",
+      "cvi_oem_write ${ramdisk_addr_r} 0x200",
+      "tftp ${scriptaddr} /${ota_path}/boot.scr",
+      "source ${scriptaddr}"
+    ],
+    "cmd_timeout": 3600,
+    "expect_marker": "",
+    "idle_timeout": 180
+  },
+  "boot": {
+    "ready_regex": "(login:|sophon.*#|Buildroot.*#)",
+    "timeout": 300,
+    "fatal_regex": "(Kernel panic|can't get kernel image|Could not find configuration node|ERROR: can't get kernel image|watchdog reset)",
+    "idle_timeout": 120
+  },
+  "tftp": {
+    "bind": "0.0.0.0",
+    "port": 69,
+    "blocksize": 1468,
+    "rate_mibps": 3.7,
+    "windowsize": 1
+  },
+  "firmware": {
+    "dir": "data/Firmware/cv84x6",
+    "file": "tftp"
+  },
+  "verify": {
+    "md5_manifest": [
+      "*.md5",
+      "md5sum.txt"
+    ],
+    "uboot_md5_regex": "",
+    "post_boot_cmd": "bm_version",
+    "post_boot_expect": "SophonSDK",
+    "uboot_fatal_regex": "(ERROR: load package failed|ERROR: emmc write failed|ERROR: switch to mmc0|Unknown command|Bad FIT|Could not find configuration node)"
+  },
+  "test": {
+    "test_type": "sm13_interface_test",
+    "profile": "SM13(S64-N3-83-10)"
+  }
+}

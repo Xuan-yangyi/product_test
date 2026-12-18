@@ -12,11 +12,12 @@ from .api.ai_api import router as ai_router
 from .api.camera import router as camera_router
 from .api.oem_api import router as oem_router
 from .api.idh_api import router as idh_router
+from .api.production_api import router as production_router
 import os as _os
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.1.3")
+app = FastAPI(title="Athena2 Product Test", version="2.1.4")
 
 # 安全加固（默认不改变原有可用性）：
 # - PT_CORS_ORIGINS：逗号分隔的白名单；不设置时仅同源可用（前端与 API 同端口，无需 CORS）
@@ -60,6 +61,10 @@ app.include_router(captures_router)
 app.include_router(camera_router)
 app.include_router(oem_router)
 app.include_router(idh_router)
+app.include_router(production_router)
+
+_outbox_task = None
+
 
 @app.on_event("startup")
 async def startup_event():
@@ -73,9 +78,26 @@ async def startup_event():
     except Exception:
         pass
 
+    # IDH 待回传队列：断网时排队的回填报文，由后台定时补传
+    global _outbox_task
+    try:
+        import asyncio as _asyncio
+        from .services import idh_service as _idh
+        _outbox_task = _asyncio.create_task(_idh.outbox_loop())
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"IDH 待回传循环启动失败: {e}")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    global _outbox_task
+    if _outbox_task is not None:
+        _outbox_task.cancel()
+        _outbox_task = None
+
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "version": "2.1.3"}
+    return {"status": "ok", "version": "2.1.4"}
 
 # 挂载前端静态文件
 frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"

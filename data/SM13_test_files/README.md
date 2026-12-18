@@ -13,6 +13,20 @@
 | `test_network.sh` | 以太网链路与连通性 | 复用 SE13 |
 | `test_usb.sh` | USB 控制器与存储读写 | 复用 SE13 |
 | `set_interface_flag.sh` | 写入接口标志 | 复用 SE13 |
+| `test_i2c_pmbus.sh` | I2C0 / PMBus 回环（0x20 JWH63782，J1703/J1704） | SM13 专属 |
+| `test_i2c_rtc.sh` | I2C1 / RTC_I2C 回环（0x4C，J1700/J1701） | SM13 专属 |
+| `test_uart_loopback.sh` | UART1 自回环（/dev/ttyS1，J1702） | SM13 专属 |
+
+### 回环测试夹具要求
+
+| 测试项 | 工装 |
+|--------|------|
+| `test_i2c_pmbus.sh` | J1703、J1704 两处 1x2 座子**都接上** |
+| `test_i2c_rtc.sh` | J1700、J1701 两处 1x2 座子**都接上** |
+| `test_uart_loopback.sh` | J1702 1x2 座子短接（TX↔RX 自回环） |
+
+> 任一座子未接，对应脚本会因器件无应答而判 FAIL。
+> 注意：PMBus（0x20）**不支持 SMBus 读**，禁止用 `i2cget`/`i2cdump` 探测，会把 I2C0 控制器读死，只能 `i2ctransfer`。
 
 ## 老化
 

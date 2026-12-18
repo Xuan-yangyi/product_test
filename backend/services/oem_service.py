@@ -36,6 +36,15 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+# 号池状态中文名（仅用于报错文案）
+_STATUS_CN = {"unused": "未使用", "reserved": "被占用", "burning": "烧录中",
+              "used": "已使用", "failed": "烧录失败"}
+
+# 号池唯一约束迁移：失败后 60s 内不再重试，避免每个请求都去抢写锁
+_MIGRATION_STATE = {"last_try": 0.0, "failed": False}
+_MIGRATION_RETRY_SECONDS = 60.0
+
+
 class OemService:
     # ------------------------------------------------------------------ #
     def rules(self) -> dict:
@@ -86,28 +95,80 @@ class OemService:
         con.row_factory = sqlite3.Row
         return con
 
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _pool_ddl(table: str, c0: str, c1: str) -> str:
+        """号池建表语句。
+
+        唯一约束按「产品线 + 编号」：同一 SN/MAC 可以同时存在于 SE13、SM13 等多个号池，
+        但同一条产品线内不允许重复。是否还能被使用由 status 决定（已用过的不能再用）。
+        """
+        return (
+            f"CREATE TABLE IF NOT EXISTS {table}(\n"
+            "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+            "    line TEXT NOT NULL DEFAULT 'SE13',\n"
+            f"    {c0} TEXT NOT NULL,\n"
+            f"    {c1} TEXT NOT NULL,\n"
+            "    status TEXT NOT NULL DEFAULT 'unused',\n"
+            "    batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,\n"
+            "    reserve_token TEXT, test_id TEXT, device_ip TEXT,\n"
+            f"    UNIQUE(line, {c0}), UNIQUE(line, {c1})\n"
+            ");\n"
+        )
+
+    def _migrate_pool_unique_per_line(self, con) -> None:
+        """把旧库的全局唯一（sn0 UNIQUE）重建成按产品线唯一。
+
+        列级 UNIQUE 无法用索引改掉，只能重建表；老数据本身满足更严的全局唯一，
+        拷进新表不会有约束冲突。
+        """
+        for table, c0 in (("oem_sn_pool", "sn0"), ("oem_mac_pool", "mac0")):
+            if _MIGRATION_STATE["failed"] and \
+                    time.time() - _MIGRATION_STATE["last_try"] < _MIGRATION_RETRY_SECONDS:
+                return
+            row = con.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+            sql = (row[0] if row else "") or ""
+            if f"{c0} TEXT NOT NULL UNIQUE" not in sql:
+                continue
+            tmp = f"{table}_mig_tmp"
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                # 双检：并发请求可能已经迁移完
+                row = con.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                if f"{c0} TEXT NOT NULL UNIQUE" not in ((row[0] if row else "") or ""):
+                    con.commit()
+                    continue
+                con.execute(f"DROP TABLE IF EXISTS {tmp}")
+                con.execute(f"ALTER TABLE {table} RENAME TO {tmp}")
+                c1 = "sn1" if c0 == "sn0" else "mac1"
+                con.execute(self._pool_ddl(table, c0, c1))
+                # 必须按列名搬：旧表的 line 列是 ALTER 后加的，位置与新建表不同，
+                # 用 SELECT * 会整体错位
+                new_cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+                old_cols = {r[1] for r in con.execute(f"PRAGMA table_info({tmp})")}
+                cols = [c for c in new_cols if c in old_cols]
+                collist = ",".join(cols)
+                con.execute(f"INSERT INTO {table} ({collist}) SELECT {collist} FROM {tmp}")
+                con.execute(f"DROP TABLE {tmp}")
+                con.commit()
+                _MIGRATION_STATE["failed"] = False
+                logger.info(f"{table} 唯一约束已改为按产品线（line,{c0}）")
+            except Exception as e:
+                con.rollback()
+                _MIGRATION_STATE["failed"] = True
+                _MIGRATION_STATE["last_try"] = time.time()
+                logger.error(
+                    f"{table} 唯一约束迁移失败（{_MIGRATION_RETRY_SECONDS:.0f}s 内不再重试，"
+                    f"旧约束仍然生效，跨产品线导入会撞唯一约束）: {e}")
+
     def ensure_tables(self):
         con = self._db()
         try:
             con.executescript("""
-            CREATE TABLE IF NOT EXISTS oem_sn_pool(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                line TEXT NOT NULL DEFAULT 'SE13',
-                sn0 TEXT NOT NULL UNIQUE,
-                sn1 TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'unused',
-                batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,
-                reserve_token TEXT, test_id TEXT, device_ip TEXT
-            );
-            CREATE TABLE IF NOT EXISTS oem_mac_pool(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                line TEXT NOT NULL DEFAULT 'SE13',
-                mac0 TEXT NOT NULL UNIQUE,
-                mac1 TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'unused',
-                batch TEXT DEFAULT '', reserved_at TEXT, used_at TEXT,
-                reserve_token TEXT, test_id TEXT, device_ip TEXT
-            );
+            """ + self._pool_ddl("oem_sn_pool", "sn0", "sn1") + """
+            """ + self._pool_ddl("oem_mac_pool", "mac0", "mac1") + """
             CREATE TABLE IF NOT EXISTS oem_bindings(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 line TEXT NOT NULL DEFAULT 'SE13',
@@ -152,6 +213,9 @@ class OemService:
                             "ON oem_bindings(batch, test_id)")
             except sqlite3.OperationalError:
                 pass
+            # 号池唯一约束：旧库是全局唯一，重建为按产品线唯一（必须放在补 line 列之后）
+            con.commit()   # 迁移内要用 BEGIN IMMEDIATE，先结束当前事务
+            self._migrate_pool_unique_per_line(con)
             con.commit()
         finally:
             con.close()
@@ -160,10 +224,18 @@ class OemService:
         ttl = int(self.rules().get("reserve_ttl_seconds", 600))
         cutoff = (datetime.now() - timedelta(seconds=ttl)).isoformat(timespec="seconds")
         for table in ("oem_sn_pool", "oem_mac_pool"):
+            # 只回收「选中未烧」的占用；burning 表示正在烧录，不能被 TTL 抢走
             con.execute(
                 f"UPDATE {table} SET status='unused', reserve_token=NULL, reserved_at=NULL "
                 "WHERE status='reserved' AND (reserved_at IS NULL OR reserved_at < ?)",
                 (cutoff,),
+            )
+            # 烧录中途进程崩溃会留下 burning，超过 2 小时按失败处理，交人工确认
+            stale = (datetime.now() - timedelta(hours=2)).isoformat(timespec="seconds")
+            con.execute(
+                f"UPDATE {table} SET status='failed', reserve_token=NULL "
+                "WHERE status='burning' AND (reserved_at IS NULL OR reserved_at < ?)",
+                (stale,),
             )
 
     # ------------------------------------------------------------------ #
@@ -192,6 +264,29 @@ class OemService:
     def _normalize_mac(self, v: str) -> str:
         return re.sub(r"[^0-9A-Fa-f]", "", (v or "").strip()).upper()
 
+    def _pool_conflict(self, con, table: str, col: str, line: str, value: str):
+        """判断一个编号能否导入当前产品线。
+
+        同一 SN/MAC 允许同时存在于多个产品线号池，但**已使用过的不能再进别的线**，
+        否则同一编号可能被两台设备各烧一次。
+
+        返回 (action, detail)：action = "ok" | "reject"；
+        ok 时 detail 为「同时存在的其它产品线」（逗号分隔，可能为空）。
+        """
+        rows = con.execute(
+            f"SELECT line, status FROM {table} WHERE {col}=?", (value,)).fetchall()
+        other_lines = sorted({r["line"] for r in rows if r["line"] != line})
+        for r in rows:
+            if r["line"] == line:
+                if r["status"] == "used":
+                    return "reject", "已在本产品线使用"
+                return "reject", "本产品线号池已存在（跳过）"
+            if r["status"] == "used":
+                return "reject", f"已在 {r['line']} 使用"
+            if r["status"] in ("reserved", "burning"):
+                return "reject", f"正在 {r['line']} 占用中"
+        return "ok", ",".join(other_lines)
+
     def import_csv(self, kind: str, content: bytes, batch: str = "", line: str = "SE13",
                    source: str = "") -> dict:
         if kind not in ("sn", "mac"):
@@ -210,7 +305,7 @@ class OemService:
 
         self.ensure_tables()
         con = self._db()
-        inserted, errors = 0, []
+        inserted, errors, shared = 0, [], 0
         seen = set()
         batch = batch or datetime.now().strftime("B%Y%m%d%H%M%S")
         try:
@@ -227,13 +322,19 @@ class OemService:
                         errors.append({"line": i, "reason": "文件内重复"})
                         continue
                     seen.add(a.upper())
+                    action, detail = self._pool_conflict(con, "oem_sn_pool", "sn0", line, a)
+                    if action != "ok":
+                        errors.append({"line": i, "reason": f"SN {detail}"})
+                        continue
+                    if detail:
+                        shared += 1
                     try:
                         con.execute(
                             "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
                             (line, a, b, batch))
                         inserted += 1
                     except sqlite3.IntegrityError:
-                        errors.append({"line": i, "reason": "SN 已存在（库内重复）"})
+                        errors.append({"line": i, "reason": "SN 号池约束冲突（并发导入或唯一约束迁移未完成）"})
                 else:
                     m0, m1 = self._normalize_mac(a), self._normalize_mac(b)
                     if not re.fullmatch(rf"{prefix}[0-9A-F]{{10}}", m0) or \
@@ -244,13 +345,19 @@ class OemService:
                         errors.append({"line": i, "reason": "文件内重复"})
                         continue
                     seen.add(m0)
+                    action, detail = self._pool_conflict(con, "oem_mac_pool", "mac0", line, m0)
+                    if action != "ok":
+                        errors.append({"line": i, "reason": f"MAC {detail}"})
+                        continue
+                    if detail:
+                        shared += 1
                     try:
                         con.execute(
                             "INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) VALUES(?,?,?,'unused',?)",
                             (line, m0, m1, batch))
                         inserted += 1
                     except sqlite3.IntegrityError:
-                        errors.append({"line": i, "reason": "MAC 已存在（库内重复）"})
+                        errors.append({"line": i, "reason": "MAC 号池约束冲突（并发导入或唯一约束迁移未完成）"})
             con.execute(
                 "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -262,7 +369,8 @@ class OemService:
         finally:
             con.close()
         return {"inserted": inserted, "skipped": len(errors), "errors": errors[:50],
-                "batch": batch, "line": line, "source": source, "md5": md5}
+                "batch": batch, "line": line, "source": source, "md5": md5,
+                "shared": shared}
 
     def import_file(self, kind: str, line: str, filename: str) -> dict:
         """从 oem_cfg_data/<line>/<filename> 导入（任选文件）"""
@@ -293,7 +401,7 @@ class OemService:
                 other = "sn1" if kind == "sn" else "mac1"
                 where.append(f"({col} LIKE ? OR {other} LIKE ?)")
                 args += [f"%{q}%", f"%{q}%"]
-            if status in ("unused", "reserved", "used"):
+            if status in ("unused", "reserved", "burning", "used", "failed"):
                 where.append("status = ?")
                 args.append(status)
             if batch:
@@ -306,6 +414,22 @@ class OemService:
             items = [dict(r) for r in con.execute(
                 f"SELECT * FROM {table}{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
                 args + [page_size, (page - 1) * page_size])]
+            # 同一编号可能被别的产品线烧掉（跨线共享时本行也会被同步成 used），
+            # 这里回查绑定表，让页面能看到「是哪条产品线用的、烧在哪台设备上」
+            if items:
+                keys = [it.get(col) for it in items if it.get(col)]
+                if keys:
+                    marks = ",".join("?" for _ in keys)
+                    bind_rows = con.execute(
+                        f"SELECT {col}, line, device_ip, test_id, burned_at FROM oem_bindings "
+                        f"WHERE {col} IN ({marks}) AND result='pass' ORDER BY id", keys).fetchall()
+                    used_map = {r[col]: dict(r) for r in bind_rows}   # 后出现的覆盖，取最后一次
+                    for it in items:
+                        b = used_map.get(it.get(col))
+                        if b:
+                            it["used_line"] = b["line"]
+                            it["used_device_ip"] = b["device_ip"]
+                            it["used_test_id"] = b["test_id"]
             # 批次汇总：不受 batch 过滤影响，否则选中一个批次后下拉只剩它自己；
             # 空批次（历史数据）不列出，避免与「全部批次」的取值冲突
             batches = [{"batch": r["batch"], "total": r["c"], "unused": r["u"]}
@@ -332,6 +456,16 @@ class OemService:
             con.execute("BEGIN IMMEDIATE")
             self._cleanup_expired(con)
             marks = ",".join("?" for _ in ids)
+            # 同一编号可能同时存在于多个产品线号池，占用前先确认没被别的线用掉
+            key_col = "sn0" if table == "oem_sn_pool" else "mac0"
+            for r in con.execute(
+                    f"SELECT id,{key_col} AS v FROM {table} WHERE id IN ({marks})", ids).fetchall():
+                conflict = con.execute(
+                    f"SELECT line, status FROM {table} WHERE {key_col}=? AND id<>? "
+                    "AND status IN ('reserved','burning','used') LIMIT 1", (r["v"], r["id"])).fetchone()
+                if conflict:
+                    con.rollback()
+                    raise ValueError(f"{r['v']} 已在 {conflict['line']} 使用/占用，请换号")
             cur = con.execute(
                 f"UPDATE {table} SET status='reserved', reserve_token=?, reserved_at=? "
                 f"WHERE status='unused' AND id IN ({marks})",
@@ -365,6 +499,20 @@ class OemService:
             con.close()
 
     # ------------------------------------------------------------------ #
+    def _release_claim(self, sn_rows, mac_rows, token: str, keep_status: str = "unused") -> None:
+        """释放 burn 认领（早退路径用），按 token 覆盖本线与跨线被认领的行。"""
+        if not token:
+            return
+        con = self._db()
+        try:
+            for table in ("oem_sn_pool", "oem_mac_pool"):
+                con.execute(
+                    f"UPDATE {table} SET status=?, reserve_token=NULL, reserved_at=NULL "
+                    "WHERE reserve_token=? AND status='burning'", (keep_status, token))
+            con.commit()
+        finally:
+            con.close()
+
     def _ensure_burn_script(self, ssh: SSHClient, line: str = "SE13") -> str:
         remote = "/tmp/burn_oem.sh"
         # 按产品线取脚本：SM13 目录存在时优先用它，便于后续替换成 SM13 专用脚本
@@ -418,10 +566,40 @@ class OemService:
         finally:
             con.close()
 
+    def _is_local_ip(self, ip: str) -> bool:
+        """判断目标 IP 是不是平台自己（本机/回环）。
+
+        burn 会通过 SSH 在目标上跑烧录脚本，若目标是平台自身，会把平台所在盒子的
+        OEM 区（/dev/mmcblk0boot1）当被测板烧掉——必须拦死。
+        """
+        ip = (ip or "").strip()
+        if ip in ("127.0.0.1", "localhost", "::1"):
+            return True
+        try:
+            import socket as _socket
+            if _socket.gethostbyname(_socket.gethostname()) == ip:
+                return True
+        except Exception:
+            pass
+        try:
+            import re as _re
+            import subprocess as _sp
+            out = _sp.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True, timeout=5).stdout
+            for m in _re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)", out):
+                if m.group(1) == ip:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def burn(self, req: dict) -> dict:
         device_ip = (req.get("device_ip") or "").strip()
         if not device_ip:
             raise ValueError("device_ip 不能为空")
+        if self._is_local_ip(device_ip):
+            raise ValueError(
+                f"拒绝烧录：{device_ip} 是平台自身地址。"
+                "烧录会改写目标设备的 OEM 区，请填写被测板的 IP")
         rules = self.rules()
         ptype = str(req.get("product_type") or "")
         pdef = next((p for p in rules.get("product_types", []) if p.get("code") == ptype), None)
@@ -451,10 +629,12 @@ class OemService:
         token = req.get("reserve_token") or ""
 
         self.ensure_tables()
+        burn_token = uuid.uuid4().hex
         con = self._db()
         try:
+            # 占号必须原子：校验 + 认领放在同一事务里，否则两个产品线可能同时选中同一编号
+            con.execute("BEGIN IMMEDIATE")
             self._cleanup_expired(con)
-            con.commit()
             marks = ",".join("?" for _ in sn_ids)
             sn_rows = con.execute(
                 f"SELECT * FROM oem_sn_pool WHERE id IN ({marks}) AND line=?", sn_ids + [line]).fetchall()
@@ -466,8 +646,41 @@ class OemService:
             for r in list(sn_rows) + list(mac_rows):
                 if r["status"] == "used":
                     raise ValueError("所选号已被使用，请刷新重选")
+                if r["status"] == "burning":
+                    raise ValueError("所选号正在烧录中，请勿重复提交")
                 if r["status"] == "reserved" and token and r["reserve_token"] != token:
                     raise ValueError("占用令牌不匹配，请刷新重选")
+
+            # 跨产品线冲突：同一编号在别的线已使用/占用/烧录中 -> 拒绝，避免两台设备同号
+            for table, col, rows in (("oem_sn_pool", "sn0", sn_rows),
+                                     ("oem_mac_pool", "mac0", mac_rows)):
+                for r in rows:
+                    other = con.execute(
+                        f"SELECT line, status FROM {table} WHERE {col}=? AND line<>? "
+                        "AND status IN ('used','reserved','burning') LIMIT 1",
+                        (r[col], line)).fetchone()
+                    if other:
+                        raise ValueError(
+                            f"{r[col]} 已在 {other['line']} {_STATUS_CN.get(other['status'], other['status'])}，"
+                            "不能重复烧录")
+
+            # 认领：本线所选行 + 其它线同号的未使用行都标记 burning（烧录中不受占用 TTL 回收）
+            claimed_at = _now()
+            for table, col, ids, rows in (("oem_sn_pool", "sn0", sn_ids, sn_rows),
+                                          ("oem_mac_pool", "mac0", mac_ids, mac_rows)):
+                marks = ",".join("?" for _ in ids)
+                con.execute(
+                    f"UPDATE {table} SET status='burning', reserve_token=?, reserved_at=? "
+                    f"WHERE id IN ({marks})", [burn_token, claimed_at] + ids)
+                for r in rows:
+                    con.execute(
+                        f"UPDATE {table} SET status='burning', reserve_token=?, reserved_at=? "
+                        f"WHERE {col}=? AND line<>? AND status='unused'",
+                        (burn_token, claimed_at, r[col], line))
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
         finally:
             con.close()
 
@@ -497,19 +710,8 @@ class OemService:
                 existing_sn = (existing.get("SN") or "").strip()
                 existing_sn1 = (existing.get("DEVICE_SN") or "").strip()
                 if existing_sn or existing_sn1:
-                    con2 = self._db()
-                    try:
-                        for r in sn_rows:
-                            con2.execute(
-                                "UPDATE oem_sn_pool SET status='unused', reserve_token=NULL, "
-                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
-                        for r in mac_rows:
-                            con2.execute(
-                                "UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
-                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
-                        con2.commit()
-                    finally:
-                        con2.close()
+                    # 已占号要原样释放（含跨产品线认领的行），否则该号会被 burning 卡住
+                    self._release_claim(sn_rows, mac_rows, burn_token, keep_status="unused")
                     return {
                         "success": False,
                         "code": "already_burned",
@@ -541,22 +743,32 @@ class OemService:
         try:
             if success:
                 now = _now()
+                # 同一 SN/MAC 可能在其它产品线号池各有一行，本线烧录成功后一并置 used，
+                # 否则另一条产线还能把同一个编号烧到第二台设备上（含他线此前 failed 的行）
                 for r in sn_rows:
                     con.execute("UPDATE oem_sn_pool SET status='used', used_at=?, reserve_token=NULL, "
-                                "reserved_at=NULL, test_id=?, device_ip=? WHERE id=?",
-                                (now, test_id, device_ip, r["id"]))
+                                "reserved_at=NULL, test_id=?, device_ip=? "
+                                "WHERE sn0=? AND status<>'used'",
+                                (now, test_id, device_ip, r["sn0"]))
                 for r in mac_rows:
                     con.execute("UPDATE oem_mac_pool SET status='used', used_at=?, reserve_token=NULL, "
-                                "reserved_at=NULL, test_id=?, device_ip=? WHERE id=?",
-                                (now, test_id, device_ip, r["id"]))
+                                "reserved_at=NULL, test_id=?, device_ip=? "
+                                "WHERE mac0=? AND status<>'used'",
+                                (now, test_id, device_ip, r["mac0"]))
             else:
-                # 标号失败：标记为 failed，避免半烧录的号被当作 unused 重复分配
+                # 烧录失败：本线行标记 failed 交人工重试，其它线只是被本次认领占住，恢复 unused
                 for r in sn_rows:
                     con.execute("UPDATE oem_sn_pool SET status='failed', reserve_token=NULL, "
-                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
+                                "reserved_at=NULL WHERE id=?", (r["id"],))
+                    con.execute("UPDATE oem_sn_pool SET status='unused', reserve_token=NULL, "
+                                "reserved_at=NULL WHERE sn0=? AND reserve_token=?",
+                                (r["sn0"], burn_token))
                 for r in mac_rows:
                     con.execute("UPDATE oem_mac_pool SET status='failed', reserve_token=NULL, "
-                                "reserved_at=NULL WHERE id=? AND status='reserved'", (r["id"],))
+                                "reserved_at=NULL WHERE id=?", (r["id"],))
+                    con.execute("UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                                "reserved_at=NULL WHERE mac0=? AND reserve_token=?",
+                                (r["mac0"], burn_token))
 
             if results:
                 con.execute(

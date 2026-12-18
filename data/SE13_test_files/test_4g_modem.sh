@@ -111,7 +111,8 @@ MODEM=$(lsusb 2>/dev/null | grep -iE "fibocom|sierra|huawei|quectel|simcom|telit
 if [ -z "$MODEM" ]; then
     log_warn "lsusb 未匹配已知 4G 模块，显示全部非 hub 设备:"
     lsusb 2>/dev/null | grep -v "root hub" | grep -v "Hub" | while read l; do [ -n "$l" ] && log_info "  $l"; done
-    add_result "4G模块检测" "SKIP" "未找到"
+    # 检测不到模块按失败处理（并写明原因是「检测不到」，与功能失败区分开）
+    add_result "4G模块检测" "FAIL" "未检测到 4G 模块"
     print_summary
 fi
 echo "$MODEM" | while read l; do [ -n "$l" ] && log_info "  $l"; done

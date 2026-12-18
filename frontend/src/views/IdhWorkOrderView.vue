@@ -34,6 +34,27 @@
         <el-form-item label="自动回填">
           <el-switch v-model="form.auto_fill" />
         </el-form-item>
+        <el-form-item label="本机分段">
+          <el-switch v-model="form.partition.enabled" />
+        </el-form-item>
+        <el-form-item v-if="form.partition.enabled" label="本机序号">
+          <span class="seg-label">第</span>
+          <el-input-number v-model="form.partition.index" :min="1" :max="form.partition.total"
+                           :controls="false" size="small" style="width: 60px" />
+          <span class="seg-label">/ 共</span>
+          <el-input-number v-model="form.partition.total" :min="1" :max="999"
+                           :controls="false" size="small" style="width: 66px" />
+          <span class="seg-label">台</span>
+        </el-form-item>
+        <el-form-item v-if="form.partition.enabled" label="段长">
+          <el-input-number v-model="form.partition.segment_size" :min="0" :max="99999"
+                           :controls="false" size="small" style="width: 80px" />
+          <span class="seg-label">0 = 自动（生产数量 ÷ 台数）</span>
+        </el-form-item>
+        <el-form-item v-if="form.partition.enabled" label="回填后释放">
+          <el-switch v-model="form.partition.auto_release" />
+          <span class="seg-label">整批回填成功后自动释放未使用的号</span>
+        </el-form-item>
         <el-form-item label="启用对接">
           <el-switch v-model="form.enabled" />
         </el-form-item>
@@ -44,6 +65,10 @@
       <div class="hint">
         产测码为平台唯一凭证，保存后不回显；建议启用「自动回填」，测试完成后自动上报结果。
       </div>
+      <div v-if="form.partition.enabled" class="hint">
+        本机分段：同一工单每台盒子必须填不同序号，否则会抢同一个 SN。归属按 SN 尾号判定，
+        刷新页面重新拉取也不会错位；本段用完要交给别的盒子时，改「共几台」或段长即可。
+      </div>
     </el-card>
 
     <!-- 工单信息 -->
@@ -53,8 +78,13 @@
           <span>工单信息</span>
           <div class="head-actions">
             <el-button size="small" :loading="loading" @click="fetchOrder">拉取工单</el-button>
+            <el-button size="small" :loading="previewing"
+                       :disabled="!order || !form.partition.enabled" @click="previewSegment">预览号段</el-button>
             <el-button size="small" type="primary" :loading="importing"
                        :disabled="!order" @click="importSns">导入待测 SN</el-button>
+            <el-button size="small" type="warning" :loading="releasing"
+                       :disabled="!order || !form.partition.enabled"
+                       @click="releasePool">释放本机号段</el-button>
             <el-button size="small" type="success" :loading="filling"
                        :disabled="!cfg.test_code_set" @click="fillResults">回填测试结果</el-button>
           </div>
@@ -82,6 +112,20 @@
           </el-tag>
         </div>
 
+        <div v-if="segment" class="segment-bar">
+          <el-tag size="small" type="info">
+            本机第 {{ segment.slice.index }}/{{ segment.slice.total }} 台
+          </el-tag>
+          <el-tag v-if="segment.slice.range" size="small">
+            尾号 {{ segment.slice.range[0] }}~{{ segment.slice.range[1] }}
+          </el-tag>
+          <el-tag v-else-if="segment.slice.mode === 'mod'" size="small">哈希分片</el-tag>
+          <span class="seg-text">
+            本段待测 <b>{{ segment.slice.matched }}</b> 个 / 工单待测 {{ segment.pending_total }} 个
+            <template v-if="segment.in_pool !== undefined">，已在本地号池 {{ segment.in_pool }} 个</template>
+          </span>
+        </div>
+
         <div class="sn-head">
           <span>待测 SN（{{ order.sn_list.length }}）</span>
           <el-button size="small" text @click="copySns">复制全部</el-button>
@@ -100,23 +144,74 @@
         <div v-if="fillResult.detail">{{ fillResult.detail }}</div>
       </el-alert>
     </el-card>
+
+    <!-- 待回传队列：断网时排队的回填报文 -->
+    <el-card shadow="never" class="section-card">
+      <template #header>
+        <div class="card-head">
+          <span>
+            待回传
+            <el-tag size="small" :type="outbox.pending > 0 ? 'warning' : 'success'"
+                    style="margin-left: 8px">
+              {{ outbox.pending }} 条
+            </el-tag>
+          </span>
+          <div class="head-actions">
+            <el-button size="small" @click="loadOutbox">刷新</el-button>
+            <el-button size="small" type="primary" :loading="retrying"
+                       :disabled="!outbox.pending" @click="retryOutbox">立即补传</el-button>
+          </div>
+        </div>
+      </template>
+      <div class="hint">
+        产线无网络时回填报文不会丢：先存本机数据库并在这里排队，网络恢复后每 60 秒自动补传。
+      </div>
+      <el-empty v-if="!outbox.items.length" description="没有待回传记录" :image-size="60" />
+      <el-table v-else :data="outbox.items" size="small" height="260">
+        <el-table-column prop="sn" label="SN" min-width="180" />
+        <el-table-column prop="status" label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.status === 'sent' ? 'success' : (row.attempts ? 'danger' : 'warning')">
+              {{ row.status === 'sent' ? '已回传' : (row.attempts ? '重试中' : '待回传') }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="attempts" label="次数" width="70" />
+        <el-table-column prop="next_retry_at" label="下次重试" width="160" />
+        <el-table-column prop="last_error" label="失败原因" min-width="200" show-overflow-tooltip />
+      </el-table>
+    </el-card>
   </div>
 </template>
 
 <script setup lang="ts">
 defineOptions({ name: 'IdhWorkOrderView' })
 import { ref, reactive, computed, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '@/api/http'
 
 const cfg = ref<any>({ enabled: false, base_url: '', wo_no: '', test_code_set: false, auto_fill: true, line: 'SE13' })
-const form = reactive({ enabled: false, base_url: '', wo_no: '', test_code: '', auto_fill: true, line: 'SE13' })
+const form = reactive({
+  enabled: false, base_url: '', wo_no: '', test_code: '', auto_fill: true, line: 'SE13',
+  // 本机号段：多台盒子同时生产时各自领一段，归属按 SN 尾号判定
+  partition: {
+    enabled: false, index: 1, total: 1, segment_size: 0,
+    mode: 'auto', auto_release: true, release_on_single_fill: false,
+  },
+})
 const saving = ref(false)
 const loading = ref(false)
 const importing = ref(false)
 const filling = ref(false)
+const previewing = ref(false)
+const releasing = ref(false)
 const order = ref<any>(null)
+const segment = ref<any>(null)
 const fillResult = ref<any>(null)
+
+// 待回传队列（断网排队 + 自动补传）
+const outbox = reactive<any>({ pending: 0, sent: 0, items: [] })
+const retrying = ref(false)
 
 const snRows = computed(() => (order.value?.sn_list || []).map((sn: string) => ({ sn })))
 
@@ -133,6 +228,14 @@ function applyCfg(c: any) {
   form.test_code = ''
   form.auto_fill = c?.auto_fill !== false
   form.line = c?.line || 'SE13'
+  const p = c?.partition || {}
+  form.partition.enabled = !!p.enabled
+  form.partition.index = Number(p.index || 1)
+  form.partition.total = Number(p.total || 1)
+  form.partition.segment_size = Number(p.segment_size || 0)
+  form.partition.mode = p.mode || 'auto'
+  form.partition.auto_release = p.auto_release !== false
+  form.partition.release_on_single_fill = !!p.release_on_single_fill
 }
 
 async function loadConfig() {
@@ -145,6 +248,10 @@ async function saveConfig() {
   saving.value = true
   try {
     const payload: any = { ...form }
+    // 先夹一次，避免「共几台」改小后本机序号越界被后端 400
+    if (payload.partition.index > payload.partition.total) {
+      payload.partition.index = payload.partition.total
+    }
     if (!payload.test_code) delete payload.test_code
     applyCfg(await http.post('/idh/config', payload, { silent: true } as any))
     ElMessage.success('配置已保存')
@@ -158,6 +265,7 @@ async function saveConfig() {
 async function fetchOrder() {
   loading.value = true
   fillResult.value = null
+  segment.value = null
   try {
     const res: any = await http.post('/idh/work-order', {}, { timeout: 30000, silent: true } as any)
     order.value = res.data
@@ -169,15 +277,58 @@ async function fetchOrder() {
   }
 }
 
+async function previewSegment() {
+  previewing.value = true
+  try {
+    const res: any = await http.get('/idh/segment', { timeout: 30000, silent: true } as any)
+    segment.value = res.data
+    const s = res.data.slice || {}
+    ElMessage.success(`本机第 ${s.index}/${s.total} 台，本段待测 ${s.matched} 个`)
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '预览号段失败'))
+  } finally {
+    previewing.value = false
+  }
+}
+
 async function importSns() {
   importing.value = true
   try {
     const res: any = await http.post('/idh/import', {}, { timeout: 60000, silent: true } as any)
-    ElMessage.success(res.data?.message || '导入完成')
+    const d = res.data || {}
+    if (d.slice) {
+      segment.value = { slice: d.slice, pending_total: d.pending_total ?? order.value?.sn_count ?? 0 }
+    }
+    ElMessage.success(d.message || '导入完成')
   } catch (e: any) {
     ElMessage.error(errMsg(e, '导入失败'))
   } finally {
     importing.value = false
+  }
+}
+
+async function releasePool() {
+  releasing.value = true
+  try {
+    // 先 dry_run 拿清单，操作员确认后再真删；绑定记录始终保留
+    const dry: any = await http.post('/idh/release', { dry_run: true }, { silent: true } as any)
+    const d = dry.data || {}
+    if (!d.to_release) {
+      ElMessage.info('本机号池没有未使用的号需要释放')
+      return
+    }
+    await ElMessageBox.confirm(
+      `将释放 ${d.to_release} 个未使用 SN（已用 ${d.kept_used} 个与全部绑定记录保留）。` +
+      `删除前会先落一份 CSV，确认继续？`,
+      '释放本机号段', { type: 'warning', confirmButtonText: '释放', cancelButtonText: '取消' },
+    )
+    const res: any = await http.post('/idh/release', { dry_run: false }, { timeout: 30000, silent: true } as any)
+    const r = res.data || {}
+    ElMessage.success(`已释放 ${r.released ?? 0} 个未使用 SN`)
+  } catch (e: any) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(errMsg(e, '释放失败'))
+  } finally {
+    releasing.value = false
   }
 }
 
@@ -186,8 +337,14 @@ async function fillResults() {
   fillResult.value = null
   try {
     const res: any = await http.post('/idh/fill', {}, { timeout: 60000, silent: true } as any)
-    fillResult.value = { ok: true, message: res.message || '回填成功',
-                         detail: res.data?.updated ? `已回填 ${res.data.updated} 个 SN` : '' }
+    const rel = res.data?.release
+    fillResult.value = {
+      ok: true, message: res.message || '回填成功',
+      detail: [
+        res.data?.updated ? `已回填 ${res.data.updated} 个 SN` : '',
+        rel?.released ? `已释放 ${rel.released} 个未使用 SN` : '',
+      ].filter(Boolean).join('；'),
+    }
     ElMessage.success('回填成功')
   } catch (e: any) {
     const msg = errMsg(e, '回填失败')
@@ -195,6 +352,31 @@ async function fillResults() {
     ElMessage.error(msg)
   } finally {
     filling.value = false
+  }
+}
+
+async function loadOutbox() {
+  try {
+    const res: any = await http.get('/idh/outbox', { silent: true } as any)
+    outbox.pending = res?.pending ?? 0
+    outbox.sent = res?.sent ?? 0
+    outbox.items = res?.items || []
+  } catch (e: any) {
+    // 队列读不到不影响主流程，静默失败
+  }
+}
+
+async function retryOutbox() {
+  retrying.value = true
+  try {
+    const res: any = await http.post('/idh/outbox/retry', {}, { timeout: 60000, silent: true } as any)
+    const d = res?.data || {}
+    ElMessage.success(d.message || `补传完成：成功 ${d.sent ?? 0}，失败 ${d.failed ?? 0}`)
+    await loadOutbox()
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '补传失败'))
+  } finally {
+    retrying.value = false
   }
 }
 
@@ -207,7 +389,10 @@ function copySns() {
   )
 }
 
-onMounted(loadConfig)
+onMounted(() => {
+  loadConfig()
+  loadOutbox()
+})
 </script>
 
 <style scoped>
@@ -221,4 +406,7 @@ onMounted(loadConfig)
 .lines-title { font-size: 13px; color: var(--text-secondary); }
 .line-tag { margin-right: 4px; }
 .sn-head { display: flex; align-items: center; justify-content: space-between; margin: 12px 0 8px; font-weight: 600; }
+.seg-label { margin: 0 4px; font-size: 12px; color: var(--text-secondary); }
+.segment-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
+.seg-text { font-size: 13px; color: var(--text-secondary); }
 </style>

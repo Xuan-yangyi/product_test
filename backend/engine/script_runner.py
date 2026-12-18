@@ -67,6 +67,9 @@ CASE_TO_SECTION = {
     "memory_storage_check": "MEMORY_STORAGE",
     "hw_status_check": "HW_STATUS",
     "se13_usb_4g_check": "SE13_USB_4G",
+    "i2c_pmbus_check": "I2C_PMBUS",
+    "i2c_rtc_check": "I2C_RTC",
+    "uart_loopback_check": "UART_LOOPBACK",
 }
 
 

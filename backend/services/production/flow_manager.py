@@ -1,0 +1,723 @@
+"""生产流程状态机：PREPARE → UBOOT → BOOTING → TESTING → DONE/FAILED。
+
+设计取舍：
+- 串口/TFTP 都是阻塞 IO，整条流程跑在独立线程里，接口只做查询与控制；
+- 接口测试复用现有 `POST /api/v1/tests` + `start`（走和页面完全一样的路径），
+  避免直接操作 TestManager 的内部事件循环；
+- 每个流程一个会话目录 `data/production/<flow_id>/`，TFTP 只暴露这个目录。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+import yaml
+
+from ...config import Config
+from . import firmware_service, oem_bin, oem_text
+from .boot_watcher import McuRecorder, wait_ready
+from .tftp_server import get_tftp_server
+from .uboot_driver import UbootDriver, UbootError
+
+logger = logging.getLogger(__name__)
+
+CONFIG_PATH = Config.CFG_DIR / "production_config.json"
+SESSION_ROOT = Config.DATA_DIR / "production"
+LOG_ROOT = Config.LOG_DIR / "production"
+# 接口测试走本平台自身的 HTTP 接口；端口可用环境变量覆盖（开发环境常见 8080）
+API_BASE = os.environ.get("PT_API_BASE", "http://127.0.0.1:8099/api/v1")
+
+DEFAULT_CONFIG = {
+    "serial": {"soc": "/dev/ttyUSB0", "mcu": "/dev/ttyUSB1", "baudrate": 115200},
+    "uboot": {"prompt_regex": "(=>|U-Boot>|cvitek>|sophon#)", "prompt_timeout": 300,
+              "command_sequence": [], "cmd_timeout": 600},
+    "boot": {"ready_regex": "(login:|sophon.*#)", "timeout": 300},
+    "tftp": {"bind": "0.0.0.0", "port": 69},
+    "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
+    "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
+               "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
+               "post_boot_expect": ""},
+    "test": {"test_type": "sm13_interface_test", "profile": ""},
+}
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        for k, v in data.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.warning(f"读取 production_config.json 失败，用默认值: {e}")
+    return cfg
+
+
+_config_lock = threading.Lock()
+
+
+def save_config(payload: dict) -> dict:
+    # 读-改-写必须串行，否则两个 PUT 并发会丢更新/写出半截配置
+    with _config_lock:
+        cfg = load_config()
+        for k, v in (payload or {}).items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CONFIG_PATH)
+    return cfg
+
+
+def _db():
+    con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=15)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def ensure_runs_table() -> None:
+    con = _db()
+    try:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS production_runs (
+                id TEXT PRIMARY KEY,
+                line TEXT, test_type TEXT, profile TEXT,
+                sn0 TEXT, sn1 TEXT, mac0 TEXT, mac1 TEXT,
+                device_ip TEXT, firmware TEXT, firmware_md5 TEXT,
+                status TEXT, step TEXT, error TEXT,
+                test_id TEXT, log_path TEXT,
+                started_at TEXT, finished_at TEXT
+            )
+        """)
+        con.commit()
+    finally:
+        con.close()
+
+
+class FlowManager:
+    def __init__(self):
+        self._flows: dict[str, dict] = {}
+        self._lock = threading.Lock()
+        self._tftp = get_tftp_server()
+        self._active_flow_id = ""
+
+    # ------------------------------------------------------------------ 配置
+    def config(self) -> dict:
+        cfg = load_config()
+        cfg["_serial_ports"] = self._scan_ports()
+        cfg["_tftp"] = self._tftp.status()
+        return cfg
+
+    @staticmethod
+    def _scan_ports() -> dict:
+        try:
+            from .uboot_driver import scan_ports
+            ports = scan_ports()
+        except Exception:
+            ports = []
+        return {"available": ports}
+
+    # ------------------------------------------------------------------ 查询
+    def get(self, flow_id: str) -> dict | None:
+        with self._lock:
+            flow = self._flows.get(flow_id)
+            return self._public(flow) if flow else None
+
+    def list(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            items = sorted(self._flows.values(), key=lambda f: f["started_at"], reverse=True)
+        return [self._public(f) for f in items[:limit]]
+
+    def _public(self, flow: dict) -> dict:
+        return {
+            "flow_id": flow["flow_id"],
+            "status": flow["status"],
+            "step": flow["step"],
+            "params": flow["params"],
+            "steps": flow["steps"],
+            "logs": list(flow["logs"])[-200:],
+            "error": flow["error"],
+            "test_id": flow["test_id"],
+            "firmware": flow.get("firmware", {}),
+            "md5": flow.get("md5", {}),
+            "started_at": flow["started_at"],
+            "finished_at": flow["finished_at"],
+        }
+
+    # ------------------------------------------------------------------ 控制
+    def start(self, params: dict) -> dict:
+        cfg = load_config()
+        with self._lock:
+            # 同时只允许一条流程：TFTP 根目录是全局单例，串口也是独占的，
+            # 两条并发会互相串号（OEM.txt 被交叉烧录）并抢同一串口
+            if self._active_flow_id:
+                active = self._flows.get(self._active_flow_id)
+                if active and active["status"] == "running":
+                    raise RuntimeError(f"已有生产流程在运行（{self._active_flow_id}），请先等待或中止")
+            flow_id = uuid.uuid4().hex[:12]
+            flow = {
+                "flow_id": flow_id,
+                "status": "running",
+                "step": "prepare",
+                "params": params,
+                "steps": [],
+                "logs": [],
+                "error": "",
+                "test_id": "",
+                "started_at": _now(),
+                "finished_at": "",
+                "abort": threading.Event(),
+                "cfg": cfg,
+                "session": "",
+                "claimed": {"sn": [], "mac": []},
+            }
+            self._flows[flow_id] = flow
+            self._active_flow_id = flow_id
+            # 只保留最近 30 条，避免长跑内存无限增长
+            if len(self._flows) > 30:
+                for old in sorted(self._flows.values(), key=lambda f: f["started_at"])[:-30]:
+                    if old["status"] != "running":
+                        self._flows.pop(old["flow_id"], None)
+        ensure_runs_table()
+        self._persist(flow)
+        threading.Thread(target=self._run, args=(flow,), daemon=True,
+                         name=f"production-{flow_id}").start()
+        return self._public(flow)
+
+    def abort(self, flow_id: str) -> bool:
+        with self._lock:
+            flow = self._flows.get(flow_id)
+        if not flow:
+            return False
+        flow["abort"].set()
+        self._log(flow, "收到中止请求")
+        return True
+
+    # ------------------------------------------------------------------ 内部
+    def _log(self, flow: dict, msg: str) -> None:
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        flow["logs"].append(line)
+        if len(flow["logs"]) > 800:
+            del flow["logs"][:200]
+        try:
+            path = LOG_ROOT / f"{flow['flow_id']}.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    def _step(self, flow: dict, name: str, detail: str = "") -> None:
+        flow["step"] = name
+        flow["steps"].append({"name": name, "status": "running",
+                              "started": _now(), "detail": detail})
+        self._log(flow, f"=== 阶段 {name} 开始 {detail}".rstrip())
+
+    def _step_done(self, flow: dict, ok: bool = True, detail: str = "") -> None:
+        if flow["steps"]:
+            flow["steps"][-1].update({"status": "done" if ok else "failed",
+                                      "finished": _now(), "detail": detail or flow["steps"][-1].get("detail", "")})
+        self._log(flow, f"=== 阶段 {flow['step']} {'完成' if ok else '失败'} {detail}".rstrip())
+
+    def _fail(self, flow: dict, error: str) -> None:
+        # 中止导致的失败单独记为 aborted，便于统计时区分「设备问题」和「人为中止」
+        aborted = flow["abort"].is_set()
+        flow["status"] = "aborted" if aborted else "failed"
+        flow["error"] = error
+        flow["finished_at"] = _now()
+        self._step_done(flow, ok=False, detail=error)
+        self._log(flow, f"流程{'已中止' if aborted else '失败'}: {error}")
+        self._persist(flow)
+
+    # -- 主流程 ---------------------------------------------------------
+    def _run(self, flow: dict) -> None:
+        cfg = flow["cfg"]
+        try:
+            if not self._prepare(flow, cfg):
+                return
+            if not self._uboot(flow, cfg):
+                return
+            if not self._booting(flow, cfg):
+                return
+            if not self._testing(flow, cfg):
+                return
+            if not self._restore_dts(flow, cfg):
+                return
+            flow["status"] = "done"
+            flow["finished_at"] = _now()
+            self._step(flow, "done")
+            self._step_done(flow)
+            self._persist(flow)
+            self._commit_claims(flow, ok=True)
+        except Exception as e:
+            logger.exception("生产流程异常")
+            self._fail(flow, f"异常: {e}")
+        finally:
+            self._cleanup(flow)
+
+    def _cleanup(self, flow: dict) -> None:
+        """流程收尾：停 TFTP（不再对外提供 OEM/固件）、删会话目录（含 SN/MAC）、号释放。"""
+        try:
+            # 直接停服务：set_root("") 会把根变成当前工作目录，反而把整个平台目录暴露出去
+            self._tftp.stop()
+            self._tftp.set_extra_root(None)   # 撤掉固件包目录的放行，避免下条流程残留
+        except Exception:
+            pass
+        session = flow.get("session") or ""
+        if session and Path(session).is_dir():
+            try:
+                shutil.rmtree(session, ignore_errors=True)
+            except Exception:
+                pass
+        if flow["status"] != "done":
+            self._commit_claims(flow, ok=False)
+        with self._lock:
+            if self._active_flow_id == flow["flow_id"]:
+                self._active_flow_id = ""
+        self._persist(flow)
+
+    def _should_stop(self, flow: dict) -> bool:
+        return flow["abort"].is_set()
+
+    def _prepare(self, flow: dict, cfg: dict) -> bool:
+        self._step(flow, "prepare")
+        params = flow["params"]
+        try:
+            # 0) 工位地址校验：拒绝本机地址（历史上把平台自己当设备烧过）
+            device_ip = str(params.get("device_ip") or "").strip()
+            server_ip = str(params.get("server_ip") or "").strip()
+            try:
+                from ..oem_service import get_oem_service
+                if get_oem_service()._is_local_ip(device_ip):
+                    raise ValueError(f"设备 IP {device_ip} 是平台自身地址，请填写被测板 IP")
+            except ValueError:
+                raise
+            except Exception:
+                pass
+            if server_ip in ("", "127.0.0.1", "localhost") or server_ip == device_ip:
+                raise ValueError(f"平台自身 IP 不可用（{server_ip}）：u-boot 无法从该地址拉取文件")
+
+            # 1) 取号池里的 SN/MAC（校验收属产品线且未使用）
+            line = params.get("line") or "SM13"
+            sn = self._pool_row("sn", params.get("sn_id"))
+            mac = self._pool_row("mac", params.get("mac_id"))
+            if not sn or not mac:
+                raise ValueError("请先选择 SN 与 MAC")
+            for row, kind in ((sn, "SN"), (mac, "MAC")):
+                if row["line"] != line:
+                    raise ValueError(f"{kind} 属于 {row['line']} 号池，与当前产品线 {line} 不一致")
+                if row["status"] != "unused":
+                    raise ValueError(f"{kind} {row['sn0'] if kind == 'SN' else row['mac0']} "
+                                     f"当前状态为 {row['status']}，不能用于生产")
+            flow["params"].update({"sn0": sn["sn0"], "sn1": sn["sn1"],
+                                   "mac0": mac["mac0"], "mac1": mac["mac1"]})
+
+            # 2) 占用号池（原子认领，失败立刻退出，避免两条流程抢同一号）
+            from ..oem_service import get_oem_service
+            svc = get_oem_service()
+            svc.reserve("sn", [sn["id"]])
+            flow["claimed"]["sn"] = [sn["id"]]
+            try:
+                svc.reserve("mac", [mac["id"]])
+                flow["claimed"]["mac"] = [mac["id"]]
+            except Exception:
+                svc.release("sn", [sn["id"]])
+                flow["claimed"]["sn"] = []
+                raise
+            self._log(flow, f"已占用号池 SN id={sn['id']} / MAC id={mac['id']}")
+
+            # 3) 固件校验（文件名必须是纯文件名，防止路径穿越）
+            fw_dir = firmware_service.firmware_dir(cfg)
+            fw_name = str(params.get("firmware") or cfg.get("firmware", {}).get("file", ""))
+            if not fw_name or Path(fw_name).name != fw_name or "/" in fw_name or "\\" in fw_name:
+                raise ValueError(f"固件文件名非法: {fw_name!r}")
+            fw_path = (fw_dir / fw_name).resolve()
+            try:
+                fw_path.relative_to(fw_dir.resolve())
+            except ValueError:
+                raise ValueError(f"固件路径越界: {fw_name}")
+            check = firmware_service.verify(fw_path, cfg)
+            fw_size = (firmware_service.package_size(fw_path) if fw_path.is_dir()
+                       else fw_path.stat().st_size if fw_path.is_file() else 0)
+            flow["firmware"] = {"name": fw_name, "path": str(fw_path),
+                                "kind": "package" if fw_path.is_dir() else "file",
+                                "size": fw_size}
+            flow["md5"] = {"firmware": check.get("md5", ""),
+                           "expected": check.get("expected", ""),
+                           "ok": check["ok"], "reason": check["reason"]}
+            self._log(flow, f"固件 {fw_name} 指纹={check.get('md5','')} ({check['reason']})")
+            if not check["ok"]:
+                raise ValueError(check["reason"])
+
+            # 4) 生成 OEM 到会话目录：oem.bin 给 u-boot 烧 boot1，OEM.txt 留档便于比对
+            session = SESSION_ROOT / flow["flow_id"]
+            session.mkdir(parents=True, exist_ok=True)
+            flow["session"] = str(session)
+            fields = oem_text.default_fields(
+                sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"],
+                {
+                    "product_type": params.get("product_type", ""),
+                    "module_type": params.get("module_type", ""),
+                    "dts_type": params.get("dts_type", ""),
+                    "product": params.get("product", ""),
+                    "chip": params.get("chip", ""),
+                    "hw_version": params.get("hw_version", "V1"),
+                    "vender": "SOPHGO",
+                })
+            blob = oem_bin.build_oem_bin(fields)
+            (session / "oem.bin").write_bytes(blob)
+            (session / "OEM.txt").write_text(oem_text.build_oem_text(fields), encoding="utf-8")
+            oem_md5 = firmware_service.md5_of(session / "oem.bin", use_cache=False)
+            flow["md5"]["oem"] = oem_md5
+            self._log(flow, f"已生成 oem.bin ({len(blob)}B, md5={oem_md5}) -> {session / 'oem.bin'}")
+
+            # 5) 固件软链进会话目录（TFTP 只暴露会话目录 + 固件包目录）
+            link = session / fw_name
+            if link.exists() or link.is_symlink():
+                if link.is_dir() and not link.is_symlink():
+                    shutil.rmtree(link, ignore_errors=True)
+                else:
+                    link.unlink()
+            link.symlink_to(fw_path)
+            self._tftp.set_extra_root(fw_path if fw_path.is_dir() else fw_path.parent)
+
+            # 6) 启动 TFTP（bind/port 取配置，改配置能生效）
+            tftp_cfg = cfg.get("tftp", {})
+            self._tftp.configure(tftp_cfg.get("bind", "0.0.0.0"), int(tftp_cfg.get("port", 69)))
+            self._tftp.set_root(session)
+            if not self._tftp.start():
+                raise RuntimeError(self._tftp.status().get("error") or "TFTP 启动失败")
+            self._log(flow, f"TFTP 就绪 {self._tftp.status()['bind']}:{self._tftp.status()['port']} -> {session}")
+        except Exception as e:
+            self._fail(flow, f"准备失败: {e}")
+            return False
+
+        self._step_done(flow, detail=f"SN={flow['params'].get('sn0')} MAC={flow['params'].get('mac0')}")
+        return True
+
+    def _commit_claims(self, flow: dict, ok: bool) -> None:
+        """流程结束：成功把号置 used，失败释放回 unused。"""
+        claimed = flow.get("claimed") or {}
+        sn_ids, mac_ids = claimed.get("sn") or [], claimed.get("mac") or []
+        if not sn_ids and not mac_ids:
+            return
+        from ..oem_service import get_oem_service
+        svc = get_oem_service()
+        try:
+            if ok:
+                con = _db()
+                try:
+                    now = _now()
+                    for table, ids in (("oem_sn_pool", sn_ids), ("oem_mac_pool", mac_ids)):
+                        marks = ",".join("?" for _ in ids)
+                        con.execute(
+                            f"UPDATE {table} SET status='used', used_at=?, reserve_token=NULL, "
+                            f"reserved_at=NULL, test_id=?, device_ip=? WHERE id IN ({marks})",
+                            [now, flow.get("test_id", ""), flow["params"].get("device_ip", "")] + ids)
+                    con.commit()
+                finally:
+                    con.close()
+                self._log(flow, "号池已标记为已使用")
+            else:
+                if sn_ids:
+                    svc.release("sn", sn_ids)
+                if mac_ids:
+                    svc.release("mac", mac_ids)
+                self._log(flow, "号池占用已释放")
+        except Exception as e:
+            self._log(flow, f"号池状态更新失败（需人工核对）: {e}")
+        flow["claimed"] = {"sn": [], "mac": []}
+
+    def _uboot(self, flow: dict, cfg: dict) -> bool:
+        self._step(flow, "uboot")
+        params = flow["params"]
+        ub = cfg.get("uboot", {})
+        ser_cfg = cfg.get("serial", {})
+        log_path = LOG_ROOT / f"{flow['flow_id']}.log"
+        drv = UbootDriver(ser_cfg.get("soc", "/dev/ttyUSB0"),
+                          int(ser_cfg.get("baudrate", 115200)),
+                          log_path=log_path, on_log=lambda t: flow["logs"].append(t))
+        try:
+            drv.open()
+            self._log(flow, f"等待 u-boot 提示符（{ub.get('prompt_regex')}）…")
+            ok, _ = drv.wait_for(ub.get("prompt_regex", "=>"),
+                                 float(ub.get("prompt_timeout", 300)), poke_every=3,
+                                 should_stop=lambda: self._should_stop(flow))
+            if not ok:
+                if self._should_stop(flow):
+                    raise UbootError("已中止")
+                raise UbootError("未检测到 u-boot 提示符")
+            self._log(flow, "已进入 u-boot")
+
+            variables = {
+                "device_ip": params.get("device_ip", ""),
+                "server_ip": params.get("server_ip", ""),
+                "firmware_file": flow["firmware"]["name"],
+                # tftp 包目录名：u-boot 侧用 /$ota_path/boot.scr 拉升级脚本
+                "ota_path": flow["firmware"]["name"] if flow["firmware"].get("kind") == "package" else "",
+                "oem_file": "oem.bin",
+                "oem_size": "0x200",
+                "tftp_blocksize": str(cfg.get("tftp", {}).get("blocksize", 1468)),
+                "tftp_windowsize": str(cfg.get("tftp", {}).get("windowsize", 16)),
+                "firmware_md5": flow["md5"].get("firmware", ""),
+                "oem_md5": flow["md5"].get("oem", ""),
+                "sn": flow["params"].get("sn0", ""),
+                "mac": flow["params"].get("mac0", ""),
+            }
+            seq = ub.get("command_sequence") or []
+            if not seq:
+                raise UbootError("尚未配置 u-boot 指令序列（等硬件同事提供后填入配置）")
+            res = drv.run_sequence(seq, variables, ub.get("prompt_regex", "=>"),
+                                   float(ub.get("cmd_timeout", 600)),
+                                   md5_regex=cfg.get("verify", {}).get("uboot_md5_regex", ""),
+                                   expected_md5=flow["md5"].get("firmware", ""),
+                                   last_marker=ub.get("expect_marker", "") or "",
+                                   should_stop=lambda: self._should_stop(flow),
+                                   fatal_regex=cfg.get("verify", {}).get("uboot_fatal_regex", ""),
+                                   idle_timeout=float(ub.get("idle_timeout", 180)))
+            self._log(flow, f"u-boot 指令执行完成（{len(res)} 条）")
+        except Exception as e:
+            self._fail(flow, f"u-boot 阶段失败: {e}")
+            return False
+        finally:
+            drv.close()
+
+        self._step_done(flow)
+        return True
+
+    def _booting(self, flow: dict, cfg: dict) -> bool:
+        self._step(flow, "booting")
+        ser_cfg = cfg.get("serial", {})
+        boot = cfg.get("boot", {})
+        log_path = LOG_ROOT / f"{flow['flow_id']}.log"
+        mcu = McuRecorder(ser_cfg.get("mcu", "/dev/ttyUSB1"),
+                          int(ser_cfg.get("baudrate", 115200)),
+                          on_log=lambda t: self._log(flow, t))
+        mcu.start()
+        try:
+            ok, text = wait_ready(ser_cfg.get("soc", "/dev/ttyUSB0"),
+                               int(ser_cfg.get("baudrate", 115200)),
+                               boot.get("ready_regex", "login:"),
+                               float(boot.get("timeout", 300)),
+                               log_path=log_path,
+                               on_log=lambda t: self._log(flow, t),
+                               should_stop=lambda: self._should_stop(flow),
+                               fatal_regex=boot.get("fatal_regex", ""),
+                               idle_timeout=float(boot.get("idle_timeout", 120)))
+            if not ok:
+                # 把设备自己报的错带出来（FIT 配置缺失/panic/看门狗复位），
+                # 不要统一报「超时」，否则分不清是刷坏了还是没启动
+                tail = (text or "")[-300:].replace("\n", " ")
+                raise RuntimeError(f"等待系统启动失败: {tail}")
+            self._log(flow, "串口检测到系统已启动")
+
+            # 升级后校验：SSH 读版本（可选，配了才做）。
+            # getty 出来时 sshd 未必已就绪，这里在 boot.timeout 内退避重试，
+            # 且「连不上」与「版本不符」分开报错，避免偶发误判。
+            verify = cfg.get("verify", {})
+            cmd, expect = verify.get("post_boot_cmd", ""), verify.get("post_boot_expect", "")
+            device_ip = flow["params"].get("device_ip", "")
+            if cmd and device_ip:
+                out, last_err = "", ""
+                # 串口可能先匹配到 u-boot/shell 提示符，真正的就绪判据是 SSH 能通，
+                # 所以在 boot.timeout 内一直退避重试，不能只试 30 秒
+                deadline = time.time() + float(boot.get("timeout", 300))
+                while time.time() < deadline:
+                    if self._should_stop(flow):
+                        raise RuntimeError("已中止")
+                    out = self._ssh_cmd(device_ip, cmd)
+                    if out and not out.startswith("[ssh 失败]"):
+                        break
+                    last_err = out
+                    time.sleep(5)
+                self._log(flow, f"{cmd} -> {out[:200]}")
+                if not out or out.startswith("[ssh 失败]"):
+                    raise RuntimeError(f"升级后校验失败：无法 SSH 登录设备（{last_err[:120]}）")
+                if expect and expect not in out:
+                    raise RuntimeError(f"升级后校验失败：{cmd} 输出不含 {expect}")
+        except Exception as e:
+            self._fail(flow, f"启动检测失败: {e}")
+            return False
+        finally:
+            mcu.stop()
+
+        self._step_done(flow, detail=f"MCU 输出 {len(mcu.lines)} 行")
+        return True
+
+    def _testing(self, flow: dict, cfg: dict) -> bool:
+        self._step(flow, "testing")
+        params = flow["params"]
+        test_type = params.get("test_type") or cfg.get("test", {}).get("test_type", "")
+        device_ip = params.get("device_ip", "")
+        try:
+            with httpx.Client(timeout=30) as client:
+                r = client.post(f"{API_BASE}/tests", json={
+                    "test_type": test_type,
+                    "product_model": params.get("product", ""),
+                    "device_ip": device_ip,
+                    "params": {"profile": params.get("profile", "")},
+                })
+                r.raise_for_status()
+                test_id = r.json()["test_id"]
+                flow["test_id"] = test_id
+                self._log(flow, f"已创建接口测试 {test_id}")
+                client.post(f"{API_BASE}/tests/{test_id}/start").raise_for_status()
+
+                deadline = time.time() + float(params.get("test_timeout", 3600))
+                status = "running"
+                while time.time() < deadline:
+                    if self._should_stop(flow):
+                        # 中止时要把已经起来的接口测试停掉，否则它会继续占着设备
+                        try:
+                            client.post(f"{API_BASE}/tests/{test_id}/stop", timeout=10)
+                        except Exception as e:
+                            self._log(flow, f"停止接口测试失败（忽略）: {e}")
+                        raise RuntimeError("已中止")
+                    time.sleep(5)
+                    r = client.get(f"{API_BASE}/tests/{test_id}")
+                    r.raise_for_status()
+                    status = r.json().get("status", "")
+                    if status in ("completed", "failed", "stopped"):
+                        break
+                self._log(flow, f"接口测试结束: {status}")
+                if status != "completed":
+                    raise RuntimeError(f"接口测试未通过（{status}）")
+        except Exception as e:
+            self._fail(flow, f"接口测试失败: {e}")
+            return False
+
+        self._step_done(flow, detail=f"test_id={flow['test_id']}")
+        return True
+
+    def _restore_dts(self, flow: dict, cfg: dict) -> bool:
+        """测试通过后把 DTS_TYPE 切回设备正式 DTS。
+
+        产测用的是专用的 dts（如 cv84x6_sm13f1_8G），出货前必须换回正式 dts，
+        否则设备下次启动仍按产测 dts 走。目标值优先取页面传参，其次取 oem_rules。
+        """
+        self._step(flow, "restore_dts")
+        params = flow["params"]
+        target = (params.get("restore_dts") or "").strip()
+        if not target:
+            from ..oem_service import get_oem_service
+            rules = get_oem_service().rules()
+            line = params.get("line") or "SM13"
+            target = ((rules.get("production_restore_dts") or {}).get(line) or "").strip()
+        if not target:
+            self._log(flow, "未配置恢复 DTS，跳过")
+            self._step_done(flow, detail="未配置")
+            return True
+        if target == (params.get("dts_type") or "").strip():
+            self._log(flow, f"正式 DTS 与产测 DTS 相同（{target}），无需切换")
+            self._step_done(flow, detail="无需切换")
+            return True
+
+        device_ip = params.get("device_ip", "")
+        try:
+            from ..oem_service import get_oem_service
+            from ...engine.ssh_client import SSHClient
+            svc = get_oem_service()
+            ssh = SSHClient()
+            if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
+                raise RuntimeError(f"SSH 连接 {device_ip} 失败")
+            try:
+                line = params.get("line") or "SM13"
+                script = svc._ensure_burn_script(ssh, line)
+                r = svc._burn_field(ssh, script, "DTS_TYPE", target)
+                if not r["ok"]:
+                    r = svc._burn_field(ssh, script, "DTS_TYPE", target)   # 偶发读回抖动，重试一次
+            finally:
+                ssh.close()
+            self._log(flow, f"DTS_TYPE 已切回 {target}: {'成功' if r['ok'] else '失败'}")
+            if not r["ok"]:
+                raise RuntimeError(f"切回 DTS 失败: {r['tail'][-200:]}")
+        except Exception as e:
+            self._fail(flow, f"恢复 DTS 失败: {e}")
+            return False
+
+        self._step_done(flow, detail=f"DTS_TYPE={target}")
+        return True
+
+    # -- 工具 -----------------------------------------------------------
+    @staticmethod
+    def _pool_row(kind: str, row_id) -> dict | None:
+        if not row_id:
+            return None
+        table = "oem_sn_pool" if kind == "sn" else "oem_mac_pool"
+        con = _db()
+        try:
+            row = con.execute(f"SELECT * FROM {table} WHERE id=?", (int(row_id),)).fetchone()
+            return dict(row) if row else None
+        finally:
+            con.close()
+
+    @staticmethod
+    def _ssh_cmd(ip: str, cmd: str) -> str:
+        try:
+            from ...engine.ssh_client import SSHClient
+            ssh = SSHClient()
+            if not ssh.connect(ip, user="linaro", password="linaro", timeout=10):
+                return ""
+            try:
+                out, err, _ = ssh.exec_cmd(cmd, timeout=30, sudo=True, sudo_password="linaro")
+                return (out or "") + (err or "")
+            finally:
+                ssh.close()
+        except Exception as e:
+            return f"[ssh 失败] {e}"
+
+    def _persist(self, flow: dict) -> None:
+        try:
+            con = _db()
+            try:
+                p = flow["params"]
+                con.execute(
+                    "INSERT OR REPLACE INTO production_runs "
+                    "(id,line,test_type,profile,sn0,sn1,mac0,mac1,device_ip,firmware,"
+                    " firmware_md5,status,step,error,test_id,log_path,started_at,finished_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (flow["flow_id"], p.get("line", ""), p.get("test_type", ""), p.get("profile", ""),
+                     p.get("sn0", ""), p.get("sn1", ""), p.get("mac0", ""), p.get("mac1", ""),
+                     p.get("device_ip", ""), flow.get("firmware", {}).get("name", ""),
+                     flow.get("md5", {}).get("firmware", ""), flow["status"], flow["step"],
+                     flow["error"], flow["test_id"], str(LOG_ROOT / f"{flow['flow_id']}.log"),
+                     flow["started_at"], flow["finished_at"]))
+                con.commit()
+            finally:
+                con.close()
+        except Exception as e:
+            logger.warning(f"写 production_runs 失败（忽略）: {e}")
+
+
+_manager: FlowManager | None = None
+
+
+def get_flow_manager() -> FlowManager:
+    global _manager
+    if _manager is None:
+        _manager = FlowManager()
+    return _manager

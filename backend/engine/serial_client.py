@@ -33,10 +33,11 @@ class SerialClient:
         return self._ser is not None and self._ser.is_open
 
     def open(self) -> bool:
-        """打开串口"""
+        """打开串口（支持 /dev/ttyUSB0 与 socket://host:port 两种写法）"""
         try:
-            self._ser = serial.Serial(
-                port=self.port,
+            # serial_for_url 对普通设备路径等价于 Serial，同时支持 socket:// 串口服务器
+            self._ser = serial.serial_for_url(
+                self.port,
                 baudrate=self.baudrate,
                 timeout=self.timeout,
                 bytesize=serial.EIGHTBITS,

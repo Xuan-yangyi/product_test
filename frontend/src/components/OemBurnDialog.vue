@@ -52,6 +52,9 @@
           <div v-if="canSkipBurn" style="margin-top: 4px; color: #67c23a;">
             该 SN 已在当前号池绑定（{{ existingBound.burned_at || '' }}），复测可直接「跳过烧录，仅做接口测试」。
           </div>
+          <div v-else-if="hasExistingSn" style="margin-top: 4px; color: #e6a23c;">
+            号池中未找到该 SN 的绑定记录，仍可「跳过烧录，仅做接口测试」——但测试结果不会关联批次与 IDH 回填。
+          </div>
           <div v-else>号池中未找到该 SN 的绑定记录；如需复测请先确认号池，或勾选下方「允许重新烧录」。</div>
         </el-alert>
         <el-checkbox v-if="hasExistingSn" v-model="allowReburn" style="margin: 0 0 8px 4px">
@@ -181,7 +184,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '@/api/http'
 
 const props = defineProps<{
@@ -227,9 +230,9 @@ const result = ref<any>(null)
 const existingOem = ref<any>(null)
 const allowReburn = ref(false)
 const hasExistingSn = computed(() => !!(existingOem.value?.sn0 || existingOem.value?.sn1))
-// 板上已有 SN 且能在当前号池绑定记录里查到 → 允许复测时跳过烧录
+// 板上已有 SN 就允许跳过烧录；能在号池绑定记录里查到则额外给绿色提示（结果可关联批次/IDH）
 const existingBound = ref<any>(null)
-const canSkipBurn = computed(() => !!existingBound.value)
+const canSkipBurn = computed(() => hasExistingSn.value)
 
 async function checkExistingBinding() {
   existingBound.value = null
@@ -246,16 +249,30 @@ async function checkExistingBinding() {
   }
 }
 
-// 跳过烧录：直接把板上已有 SN/MAC 作为本台结果返回给上层，继续接口测试
-function skipBurn() {
-  if (!existingBound.value) return
+// 跳过烧录：把板上已有 SN/MAC 作为本台结果返回给上层，继续接口测试
+async function skipBurn() {
   const b = existingBound.value
+  if (!b) {
+    // 号池查不到绑定时仍允许跳过（复测/返修板常见），但要明确代价
+    try {
+      await ElMessageBox.confirm(
+        `该 SN（${existingOem.value?.sn0 || '-'}）未在号池找到绑定记录。` +
+        '跳过烧录后接口测试照常进行，但结果不会关联批次与 IDH 回填。确定继续？',
+        '跳过烧录', { type: 'warning', confirmButtonText: '跳过烧录', cancelButtonText: '取消' })
+    } catch { return }
+  }
+  const sn0 = (b?.sn0 || existingOem.value?.sn0 || '').trim()
+  const sn1 = (b?.sn1 || existingOem.value?.sn1 || sn0).trim()
+  const mac0 = (b?.mac0 || existingOem.value?.mac0 || '').trim()
+  const mac1 = (b?.mac1 || existingOem.value?.mac1 || mac0).trim()
+  if (!sn0) return
   emit('done', {
     skipped: true,
     success: true,
     device_ip: props.deviceIp,
-    sn0: b.sn0, sn1: b.sn1, mac0: b.mac0, mac1: b.mac1,
-    message: '已跳过烧录（该 SN 已在号池绑定）',
+    sn0, sn1, mac0, mac1,
+    bound: !!b,
+    message: b ? '已跳过烧录（该 SN 已在号池绑定）' : '已跳过烧录（号池无绑定记录）',
   })
   emit('update:modelValue', false)
 }

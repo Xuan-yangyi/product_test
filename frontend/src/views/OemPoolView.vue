@@ -58,9 +58,11 @@
           <el-table-column prop="id" label="#" width="60" />
           <el-table-column prop="sn0" label="SN0" min-width="170" />
           <el-table-column prop="sn1" label="SN1" min-width="170" />
-          <el-table-column label="状态" width="100">
+          <el-table-column label="状态" width="140">
             <template #default="{ row }">
-              <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
+              <el-tooltip :content="statusTip(row)" :disabled="!statusTip(row)">
+                <el-tag size="small" :type="statusType(row.status)">{{ statusText(row) }}</el-tag>
+              </el-tooltip>
             </template>
           </el-table-column>
           <el-table-column prop="batch" label="批次" width="140" />
@@ -108,9 +110,11 @@
           <el-table-column prop="id" label="#" width="60" />
           <el-table-column prop="mac0" label="MAC0" min-width="150" />
           <el-table-column prop="mac1" label="MAC1" min-width="150" />
-          <el-table-column label="状态" width="100">
+          <el-table-column label="状态" width="140">
             <template #default="{ row }">
-              <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
+              <el-tooltip :content="statusTip(row)" :disabled="!statusTip(row)">
+                <el-tag size="small" :type="statusType(row.status)">{{ statusText(row) }}</el-tag>
+              </el-tooltip>
             </template>
           </el-table-column>
           <el-table-column prop="batch" label="批次" width="140" />
@@ -200,6 +204,25 @@ function statusType(s: string) {
   return s === 'unused' ? 'success' : s === 'reserved' ? 'warning' : 'info'
 }
 
+function statusText(row: any) {
+  const map: Record<string, string> = {
+    unused: '未使用', reserved: '占用中', burning: '烧录中',
+    used: '已使用', failed: '烧录失败',
+  }
+  const base = map[row?.status] || row?.status || '-'
+  // 号被别的产品线烧掉时，本线这一行会同步成「已使用」，标注来源线避免误解
+  if (row?.status === 'used' && row.used_line && row.used_line !== activeLine.value) {
+    return `${base}（${row.used_line}）`
+  }
+  return base
+}
+
+function statusTip(row: any) {
+  // 只有「已使用」才提示来源线；failed/reserved 行即便回查到他线绑定也不该混着说
+  if (row?.status !== 'used' || !row.used_line) return ''
+  return `${row.used_line} 烧录${row.used_device_ip ? `，设备 ${row.used_device_ip}` : ''}`
+}
+
 onMounted(async () => {
   await loadLines()
   await loadFiles()
@@ -261,6 +284,20 @@ async function loadMac() {
   } catch (e) {}
 }
 
+// 导入结果提示：成功条数 + 按原因归并的未导入统计（不要只报第一条）
+function reportImport(res: any, prefix = '导入') {
+  if (res.inserted) {
+    const shared = res.shared ? `，其中 ${res.shared} 条同时存在于其它产品线号池` : ''
+    ElMessage.success(`${prefix}成功 ${res.inserted} 条${shared}`)
+  }
+  const errs: any[] = res.errors || []
+  if (!errs.length) return
+  const byReason = new Map<string, number>()
+  for (const e of errs) byReason.set(e.reason, (byReason.get(e.reason) || 0) + 1)
+  const detail = [...byReason.entries()].map(([r, n]) => `${r}×${n}`).join('；')
+  ElMessage.warning(`有 ${res.skipped ?? errs.length} 行未导入：${detail}`)
+}
+
 async function importCsv(kind: 'sn' | 'mac', file: File) {
   try {
     const fd = new FormData()
@@ -269,10 +306,7 @@ async function importCsv(kind: 'sn' | 'mac', file: File) {
     const res: any = await http.post(`/oem/import/${kind}`, fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     } as any)
-    if (res.inserted) ElMessage.success(`导入成功 ${res.inserted} 条`)
-    if (res.errors?.length) {
-      ElMessage.warning(`有 ${res.errors.length} 行未导入：${res.errors[0].reason}（第 ${res.errors[0].line} 行）`)
-    }
+    reportImport(res)
     kind === 'sn' ? loadSn() : loadMac()
   } catch (e: any) {
     ElMessage.error('导入失败: ' + (e?.detail || e?.message || '未知错误'))
@@ -285,12 +319,7 @@ async function importSelected(kind: 'sn' | 'mac') {
   if (!filename) return
   try {
     const res: any = await http.post('/oem/import-file', { kind, line: activeLine.value, filename })
-    if (res.inserted) {
-      ElMessage.success(`导入 ${res.inserted} 条（${res.source}，md5 ${String(res.md5 || '').slice(0, 8)}…）`)
-    }
-    if (res.errors?.length) {
-      ElMessage.warning(`有 ${res.errors.length} 行未导入：${res.errors[0].reason}`)
-    }
+    reportImport(res)
     await loadFiles(false)
     await loadLines()
     kind === 'sn' ? loadSn() : loadMac()
@@ -302,10 +331,7 @@ async function importSelected(kind: 'sn' | 'mac') {
 async function importFromDir(kind: 'sn' | 'mac') {
   try {
     const res: any = await http.post('/oem/import-from-dir', { kind, line: activeLine.value })
-    if (res.inserted) ElMessage.success(`从目录导入 ${res.inserted} 条（${res.source}）`)
-    if (res.errors?.length) {
-      ElMessage.warning(`有 ${res.errors.length} 行未导入：${res.errors[0].reason}`)
-    }
+    reportImport(res, '从目录导入')
     await loadFiles(false)
     await loadLines()
     kind === 'sn' ? loadSn() : loadMac()

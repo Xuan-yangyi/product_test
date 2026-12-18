@@ -11,11 +11,11 @@ product_types:
     module_type: "S64-A0-A3-10"
   - code: "0x16"
     line: "SM13"
-    label: "SM13"
+    label: "SM13 S64-N3-83-10"
     product: "SM13"
     chip: "CV84X6"
     hw_version: "V1.0"
-    module_type: ""          # 待补充，界面可手工填写
+    module_type: "S64-N3-83-10"   # CV84X6 32GB DDR + 64GB eMMC SODIMM 模组
 
 fixed:
   vender: "SOPHGO"
@@ -35,11 +35,18 @@ dts_groups:
     - "cv84x6_sm13v1_24G"
     - "cv84x6_sm13v1_32G"
     - "cv84x6_sm13v1_64G"
+  # 产测专用 DTS：先进 uboot 烧它，接口测试通过后再切回设备正式 DTS
+  sm13f1:
+    - "cv84x6_sm13f1_8G"
 
 default_dts: "cv84x6_se13v1_32G"
 # 按产品线区分的默认 DTS：接口测试页用当前产品线取，避免 SM13 沿用 SE13 的 DTS
 default_dts_by_line:
   SE13: "cv84x6_se13v1_32G"
+  SM13: "cv84x6_sm13f1_8G"
+
+# 生产测试：测完要把 DTS_TYPE 切回设备正式 DTS（不填则沿用 default_dts_by_line）
+production_restore_dts:
   SM13: "cv84x6_sm13v1_32G"
 
 mac_prefix: "E0"

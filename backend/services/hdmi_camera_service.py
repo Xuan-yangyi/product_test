@@ -113,6 +113,42 @@ def save_config(payload: Dict) -> Dict:
 
 
 # --------------------------------------------------------------------- 取帧
+# --------------------------------------------------------------------- 相机探活
+def camera_host(rtsp: str) -> str:
+    """从 rtsp 地址里取主机名，取不到返回空串。"""
+    try:
+        from urllib.parse import urlparse
+        return (urlparse(rtsp or "").hostname or "").strip()
+    except Exception:
+        return ""
+
+
+def probe_camera(rtsp: str, attempts: int = 5, interval: float = 1.0) -> bool:
+    """ping 探活屏幕相机。
+
+    为什么先 ping 而不是直接抓帧：现场绝大多数失败是「相机没接 / 没上电 / 网段不对」，
+    这种情况让 ffmpeg 去连 RTSP 只会白等一个完整超时周期（默认 60s），日志刷满取帧失败。
+    先用 5 次快速 ping 判定，不通就直接转人工确认，不再抓帧。
+    """
+    host = camera_host(rtsp)
+    if not host:
+        return False
+    attempts = max(1, int(attempts))
+    for i in range(attempts):
+        try:
+            # -c1 只发 1 个包；-W1 单包最多等 1s
+            r = subprocess.run(["ping", "-c", "1", "-W", "1", host],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=3)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+        if i < attempts - 1:
+            time.sleep(interval)
+    return False
+
+
 def _ffmpeg_bin() -> str:
     env = (os.environ.get("HDMI_FFMPEG") or "").strip()
     if env and os.path.exists(env):
