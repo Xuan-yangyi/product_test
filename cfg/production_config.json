@@ -54,6 +54,6 @@
   },
   "test": {
     "test_type": "sm13_interface_test",
-    "profile": "SM13(S64-N3-83-10)"
+    "profile": "SM13 S64-N3-83-10"
   }
 }

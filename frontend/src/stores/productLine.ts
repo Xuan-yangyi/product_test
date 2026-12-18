@@ -30,7 +30,7 @@ const SM13_CONFIG: ProductLineConfig = {
   key: "SM13",
   label: "SM13 产测",
   testTypes: ["sm13_interface_test"],
-  profiles: ["SM13(S64-N3-83-10)"],
+  profiles: ["SM13 S64-N3-83-10"],
   agingTestType: "sm13_aging_test",
 }
 
