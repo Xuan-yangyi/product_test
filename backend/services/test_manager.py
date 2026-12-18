@@ -484,6 +484,11 @@ class TestManager:
         self.executor.stop(test_id)
         if test_id in self._tests:
             self._tests[test_id]["status"] = "stopped"
+            self._tests[test_id]["finished_at"] = datetime.now()
+            try:
+                self.result_service.save_test_result(self._tests[test_id])
+            except Exception as e:
+                logger.warning(f"停止后保存测试记录失败: {e}")
 
     def mark_test_failed(self, test_id: str, error_message: str):
         """标记测试为失败（用于启动失败等无法进入执行器流程的场景）"""
@@ -614,6 +619,12 @@ class TestManager:
                 task.setdefault("extra_info", {})["aging_log"] = f"log/aging_{test_id}.log"
                 task.setdefault("extra_info", {})["syslog_log"] = f"log/syslog_{test_id}.log"
             self.result_service.save_test_result(task)
+            # 额外落一份结果文件到「数据保存位置」（换机/清库后仍可带走）
+            try:
+                from .result_export import save_test_result as _export
+                _export(task, self.executor.get_status(test_id))
+            except Exception as _e:
+                logger.warning(f"测试结果落盘失败: {_e}")
             # 清理 SSH/串口连接
             task = self._tests.get(test_id, {})
             context = task.get("_context", {})

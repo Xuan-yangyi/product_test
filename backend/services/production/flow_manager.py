@@ -641,7 +641,8 @@ class FlowManager:
                     "test_type": test_type,
                     "product_model": params.get("product", ""),
                     "device_ip": device_ip,
-                    "params": {"profile": params.get("profile", "")},
+                    "params": {"profile": params.get("profile", ""),
+                               "flow_id": flow["flow_id"], "source": "production"},
                 })
                 r.raise_for_status()
                 test_id = r.json()["test_id"]

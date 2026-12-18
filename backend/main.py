@@ -17,7 +17,7 @@ import os as _os
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.1.10")
+app = FastAPI(title="Athena2 Product Test", version="2.1.11")
 
 # 安全加固（默认不改变原有可用性）：
 # - PT_CORS_ORIGINS：逗号分隔的白名单；不设置时仅同源可用（前端与 API 同端口，无需 CORS）
@@ -78,6 +78,18 @@ async def startup_event():
     except Exception:
         pass
 
+    # 后端重启后内存里的测试已不存在，残留的 running 记录标为 interrupted
+    try:
+        import sqlite3 as _sqlite3
+        from .config import Config as _Cfg
+        _con = _sqlite3.connect(str(_Cfg.DATA_DIR / "results.db"), timeout=10)
+        _con.execute("UPDATE web_test_records SET status='interrupted', "
+                     "finished_at=datetime('now','localtime') WHERE status='running'")
+        _con.commit()
+        _con.close()
+    except Exception:
+        pass
+
     # 数据保存位置（日志/抓拍/报告）：启动时应用一次
     try:
         from .services import storage_service as _storage
@@ -104,7 +116,7 @@ async def shutdown_event():
 
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "version": "2.1.10"}
+    return {"status": "ok", "version": "2.1.11"}
 
 # 挂载前端静态文件
 frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
