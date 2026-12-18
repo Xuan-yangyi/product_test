@@ -68,6 +68,9 @@
           串口：SOC {{ cfg?.serial?.soc }} / MCU {{ cfg?.serial?.mcu }}（当前在线：
           {{ (cfg?._serial_ports?.available || []).join(', ') || '无' }}）
         </div>
+        <div v-if="flashEta" class="tip" style="margin-top: 4px">
+          固件 {{ selectedFwMb }}MB，按实测 {{ flashRate }} MiB/s 预计刷机 {{ flashEta }}（含重启）
+        </div>
       </el-card>
 
       <!-- 右：流程 + 日志 -->
@@ -145,6 +148,18 @@ const form = reactive<any>({
 const statusType = computed(() => {
   const s = flow.value?.status
   return s === 'done' ? 'success' : s === 'failed' ? 'danger' : s === 'running' ? 'warning' : 'info'
+})
+
+// 刷机耗时预估：TFTP 实测约 3.7 MiB/s（49.5MB/12.8s），再加重启与写盘余量
+const flashRate = computed(() => Number(cfg.value?.tftp?.rate_mibps || 3.7))
+const selectedFwMb = computed(() => {
+  const f = firmwareOptions.value.find((x: any) => x.name === form.firmware)
+  return f?.size ? Math.round(f.size / 1048576) : 0
+})
+const flashEta = computed(() => {
+  if (!selectedFwMb.value) return ''
+  const sec = selectedFwMb.value / flashRate.value
+  return `约 ${Math.max(1, Math.ceil(sec / 60) + 1)} 分钟`
 })
 
 const activeStep = computed(() => {

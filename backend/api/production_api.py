@@ -49,6 +49,9 @@ def list_firmware(with_md5: bool = False):
 @router.post("/flow")
 def start_flow(req: FlowRequest):
     params = req.model_dump()
+    # 生产测试流是 SM13 专属（前端菜单/路由也只对 SM13 开放），后端再兜一层
+    if (params.get("line") or "SM13") != "SM13":
+        raise HTTPException(status_code=400, detail="生产测试流程仅支持 SM13")
     if not params.get("server_ip"):
         try:
             # 按 device_ip 选同网口的本机地址：产线用 eth1（192.168.150.x），

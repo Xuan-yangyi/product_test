@@ -83,20 +83,34 @@ class UbootDriver:
 
     # ------------------------------------------------------------ 交互
     def wait_for(self, pattern: str, timeout: float, poke_every: float = 0,
-                 should_stop: Optional[Callable[[], bool]] = None) -> tuple[bool, str]:
+                 should_stop: Optional[Callable[[], bool]] = None,
+                 fatal_regex: str = "", idle_timeout: float = 0) -> tuple[bool, str]:
         """等串口输出匹配正则；返回 (是否命中, 命中位置前的文本)。
 
         poke_every > 0 时周期性发一个回车：u-boot 的提示符只在它自己打印的那一刻出现，
         如果平台是在提示符之后才打开串口（现场很常见），不回敲就永远等不到。
         should_stop 用于中止请求，每轮检查一次。
+        fatal_regex 命中时立刻抛错：设备已经报了明确失败（加载失败/写盘失败/FIT 找不到
+        配置），再等下去只会白等到超时，必须和「卡住不动」区分开。
         """
         rx = re.compile(pattern)
+        frx = re.compile(fatal_regex) if fatal_regex else None
         deadline = time.time() + timeout
         last_poke = time.time()
+        last_data = time.time()
         while time.time() < deadline:
             if should_stop and should_stop():
                 return False, self._buf
-            self._read_available()
+            text = self._read_available()
+            if text:
+                last_data = time.time()
+            if frx:
+                fm = frx.search(self._buf)
+                if fm:
+                    raise UbootError(f"设备报错：{fm.group(0)}")
+            if idle_timeout and time.time() - last_data > idle_timeout:
+                # 有明确的「卡死」判定：长时间没有任何串口输出，不能一直等到总超时
+                raise UbootError(f"串口 {int(idle_timeout)}s 无任何输出（疑似卡死/掉电）")
             m = rx.search(self._buf)
             if m:
                 return True, self._buf[:m.end()]
@@ -123,7 +137,8 @@ class UbootDriver:
                      prompt_regex: str, cmd_timeout: float,
                      md5_regex: str = "", expected_md5: str = "",
                      last_marker: str = "",
-                     should_stop: Optional[Callable[[], bool]] = None) -> list[dict]:
+                     should_stop: Optional[Callable[[], bool]] = None,
+                     fatal_regex: str = "", idle_timeout: float = 0) -> list[dict]:
         """逐条执行指令，中途抓 md5 与期望比对。
 
         最后一条通常是「升级固件」，它执行完会直接重启、不会再回到提示符，
@@ -146,7 +161,8 @@ class UbootDriver:
                 continue
 
             pattern = last_marker if (is_last and last_marker) else prompt_regex
-            ok, _ = self.wait_for(pattern, cmd_timeout, should_stop=should_stop)
+            ok, _ = self.wait_for(pattern, cmd_timeout, should_stop=should_stop,
+                                  fatal_regex=fatal_regex, idle_timeout=idle_timeout)
             results.append({"cmd": cmd, "ok": ok})
             if not ok:
                 raise UbootError(f"指令超时（{cmd_timeout}s 未匹配 {pattern}）: {cmd}")

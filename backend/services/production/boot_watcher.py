@@ -13,12 +13,17 @@ from .uboot_driver import UbootDriver, UbootError
 def wait_ready(port: str, baudrate: int, ready_regex: str, timeout: float,
                log_path: Optional[Path] = None,
                on_log: Optional[Callable[[str], None]] = None,
-               should_stop: Optional[Callable[[], bool]] = None) -> tuple[bool, str]:
-    """盯着 SOC 串口，直到出现就绪标记（登录提示/命令提示符）。"""
+               should_stop: Optional[Callable[[], bool]] = None,
+               fatal_regex: str = "", idle_timeout: float = 0) -> tuple[bool, str]:
+    """盯着 SOC 串口，直到出现就绪标记（登录提示/命令提示符）。
+
+    fatal_regex 命中（如 FIT 配置缺失、kernel panic）立刻返回失败，不再干等超时。
+    """
     drv = UbootDriver(port, baudrate, log_path=log_path, on_log=on_log)
     try:
         drv.open()
-        ok, text = drv.wait_for(ready_regex, timeout, should_stop=should_stop)
+        ok, text = drv.wait_for(ready_regex, timeout, should_stop=should_stop,
+                                fatal_regex=fatal_regex, idle_timeout=idle_timeout)
         return ok, text
     except UbootError as e:
         if on_log:

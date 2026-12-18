@@ -481,6 +481,7 @@ class FlowManager:
                 "ota_path": flow["firmware"]["name"] if flow["firmware"].get("kind") == "package" else "",
                 "oem_file": "oem.bin",
                 "oem_size": "0x200",
+                "tftp_blocksize": str(cfg.get("tftp", {}).get("blocksize", 1468)),
                 "firmware_md5": flow["md5"].get("firmware", ""),
                 "oem_md5": flow["md5"].get("oem", ""),
                 "sn": flow["params"].get("sn0", ""),
@@ -494,7 +495,9 @@ class FlowManager:
                                    md5_regex=cfg.get("verify", {}).get("uboot_md5_regex", ""),
                                    expected_md5=flow["md5"].get("firmware", ""),
                                    last_marker=ub.get("expect_marker", "") or "",
-                                   should_stop=lambda: self._should_stop(flow))
+                                   should_stop=lambda: self._should_stop(flow),
+                                   fatal_regex=cfg.get("verify", {}).get("uboot_fatal_regex", ""),
+                                   idle_timeout=float(ub.get("idle_timeout", 180)))
             self._log(flow, f"u-boot 指令执行完成（{len(res)} 条）")
         except Exception as e:
             self._fail(flow, f"u-boot 阶段失败: {e}")
@@ -515,15 +518,20 @@ class FlowManager:
                           on_log=lambda t: self._log(flow, t))
         mcu.start()
         try:
-            ok, _ = wait_ready(ser_cfg.get("soc", "/dev/ttyUSB0"),
+            ok, text = wait_ready(ser_cfg.get("soc", "/dev/ttyUSB0"),
                                int(ser_cfg.get("baudrate", 115200)),
                                boot.get("ready_regex", "login:"),
                                float(boot.get("timeout", 300)),
                                log_path=log_path,
                                on_log=lambda t: self._log(flow, t),
-                               should_stop=lambda: self._should_stop(flow))
+                               should_stop=lambda: self._should_stop(flow),
+                               fatal_regex=boot.get("fatal_regex", ""),
+                               idle_timeout=float(boot.get("idle_timeout", 120)))
             if not ok:
-                raise RuntimeError("等待系统启动超时或已中止")
+                # 把设备自己报的错带出来（FIT 配置缺失/panic/看门狗复位），
+                # 不要统一报「超时」，否则分不清是刷坏了还是没启动
+                tail = (text or "")[-300:].replace("\n", " ")
+                raise RuntimeError(f"等待系统启动失败: {tail}")
             self._log(flow, "串口检测到系统已启动")
 
             # 升级后校验：SSH 读版本（可选，配了才做）。
