@@ -41,7 +41,7 @@ class McuRecorder:
         self.lines: list[str] = []
 
     def start(self) -> None:
-        if not Path(self.port).exists():
+        if "://" not in self.port and not Path(self.port).exists():
             if self._on_log:
                 self._on_log(f"[mcu] 串口不存在，跳过: {self.port}")
             return

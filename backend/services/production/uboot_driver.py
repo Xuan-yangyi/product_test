@@ -35,9 +35,11 @@ class UbootDriver:
     def open(self) -> None:
         if serial is None:
             raise UbootError("未安装 pyserial，无法使用串口")
-        if not Path(self.port).exists():
+        # 支持 /dev/ttyUSB0 与 socket://host:port（盒子内核没有 CP210x 时用串口服务器转发）
+        is_url = "://" in self.port
+        if not is_url and not Path(self.port).exists():
             raise UbootError(f"串口不存在: {self.port}")
-        self._ser = serial.Serial(self.port, self.baudrate, timeout=0.2)
+        self._ser = serial.serial_for_url(self.port, self.baudrate, timeout=0.2)
         self._log(f"[serial] 打开 {self.port} @ {self.baudrate}")
 
     def close(self) -> None:
