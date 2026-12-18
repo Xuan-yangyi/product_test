@@ -27,13 +27,36 @@
           </el-form-item>
           <el-form-item label="SN">
             <el-select v-model="form.sn_id" filterable style="width: 100%" placeholder="从号池选择">
-              <el-option v-for="s in snOptions" :key="s.id" :label="`${s.sn0} / ${s.sn1}`" :value="s.id" />
+              <el-option v-for="s in snOptions" :key="s.id" :value="s.id">
+                <div class="opt-main">{{ s.sn0 }}</div>
+                <div class="opt-sub">SN1：{{ s.sn1 }}</div>
+              </el-option>
             </el-select>
+            <div v-if="selectedSn" class="sel-detail">
+              <div>SN0：{{ selectedSn.sn0 }}</div>
+              <div>SN1：{{ selectedSn.sn1 }}</div>
+            </div>
+            <div v-else-if="!snOptions.length" class="tip">
+              SM13 号池没有未使用的 SN：请先到「OEM 数据」导入，或到「IDH 工单」拉取
+              <el-button size="small" text @click="$router.push('/oem')">去 OEM 数据</el-button>
+              <el-button size="small" text @click="$router.push('/idh')">去 IDH 工单</el-button>
+            </div>
           </el-form-item>
           <el-form-item label="MAC">
             <el-select v-model="form.mac_id" filterable style="width: 100%" placeholder="从号池选择">
-              <el-option v-for="m in macOptions" :key="m.id" :label="`${m.mac0} / ${m.mac1}`" :value="m.id" />
+              <el-option v-for="m in macOptions" :key="m.id" :value="m.id">
+                <div class="opt-main">{{ m.mac0 }}</div>
+                <div class="opt-sub">MAC1：{{ m.mac1 }}</div>
+              </el-option>
             </el-select>
+            <div v-if="selectedMac" class="sel-detail">
+              <div>MAC0：{{ selectedMac.mac0 }}</div>
+              <div>MAC1：{{ selectedMac.mac1 }}</div>
+            </div>
+            <div v-else-if="!macOptions.length" class="tip">
+              SM13 号池没有未使用的 MAC：请先到「OEM 数据」导入
+              <el-button size="small" text @click="$router.push('/oem')">去 OEM 数据</el-button>
+            </div>
           </el-form-item>
           <el-form-item label="固件">
             <el-select v-model="form.firmware" style="width: 100%" placeholder="data/Firmware 下的固件包">
@@ -56,7 +79,10 @@
           <el-form-item label="DTS_TYPE">
             <el-input v-model="form.dts_type" style="width: 200px" />
             <span class="tip">测试后恢复</span>
-            <el-input v-model="form.restore_dts" style="width: 200px" placeholder="留空则按产品线默认" />
+            <el-select v-model="form.restore_dts" filterable allow-create clearable
+                       style="width: 220px" placeholder="选择正式 DTS（sm13v1 内存型号）">
+              <el-option v-for="d in restoreDtsOptions" :key="d" :label="d" :value="d" />
+            </el-select>
           </el-form-item>
           <el-form-item>
             <el-button type="primary" :loading="starting" :disabled="flow?.status === 'running'"
@@ -124,6 +150,7 @@ const cfg = ref<any>(null)
 const firmwareOptions = ref<any[]>([])
 const snOptions = ref<any[]>([])
 const macOptions = ref<any[]>([])
+const restoreDtsOptions = ref<string[]>([])
 const flow = ref<any>(null)
 const starting = ref(false)
 let pollTimer: number | undefined
@@ -149,6 +176,10 @@ const statusType = computed(() => {
   const s = flow.value?.status
   return s === 'done' ? 'success' : s === 'failed' ? 'danger' : s === 'running' ? 'warning' : 'info'
 })
+
+// 选中的 SN/MAC 分两行显示（SN0/SN1、MAC0/MAC1）
+const selectedSn = computed(() => snOptions.value.find((s: any) => s.id === form.sn_id) || null)
+const selectedMac = computed(() => macOptions.value.find((m: any) => m.id === form.mac_id) || null)
 
 // 刷机耗时预估：TFTP 实测约 3.7 MiB/s（49.5MB/12.8s），再加重启与写盘余量
 const flashRate = computed(() => Number(cfg.value?.tftp?.rate_mibps || 3.7))
@@ -183,6 +214,12 @@ function onLineChange(line: string) {
 async function loadAll() {
   try {
     cfg.value = await http.get('/production/config', { silent: true } as any)
+  } catch (e: any) { /* 忽略 */ }
+  try {
+    // 恢复 DTS 的可选项：sm13f1 是产测 dts，sm13v1 是正式设备 dts（16/24/32/64G）
+    const rules: any = await http.get('/oem/rules', { silent: true } as any)
+    const groups = rules?.dts_groups || {}
+    restoreDtsOptions.value = [...(groups.sm13v1 || []), ...(groups.sm13v2 || [])]
   } catch (e: any) { /* 忽略 */ }
   try {
     const fw: any = await http.get('/production/firmware', { silent: true } as any)
@@ -272,6 +309,9 @@ onBeforeUnmount(stopPolling)
 .right-col { display: flex; flex-direction: column; gap: 12px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; }
 .tip { color: var(--text-secondary); font-size: 12px; margin-left: 6px; }
+.opt-main { line-height: 1.5; }
+.opt-sub { line-height: 1.2; font-size: 12px; color: var(--text-secondary); }
+.sel-detail { margin-top: 4px; font-size: 12px; color: var(--text-secondary); line-height: 1.7; }
 .md5-line { margin-top: 12px; font-size: 12px; color: var(--text-secondary); }
 .log-panel .log {
   max-height: 420px; overflow: auto; margin: 0; font-size: 12px;

@@ -17,7 +17,7 @@ import os as _os
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.1.4")
+app = FastAPI(title="Athena2 Product Test", version="2.1.5")
 
 # 安全加固（默认不改变原有可用性）：
 # - PT_CORS_ORIGINS：逗号分隔的白名单；不设置时仅同源可用（前端与 API 同端口，无需 CORS）
@@ -97,7 +97,7 @@ async def shutdown_event():
 
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "version": "2.1.4"}
+    return {"status": "ok", "version": "2.1.5"}
 
 # 挂载前端静态文件
 frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
