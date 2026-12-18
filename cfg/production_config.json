@@ -16,9 +16,7 @@
       "setenv ota_path ${ota_path}",
       "setenv reset_after 1",
       "tftp ${ramdisk_addr_r} ${oem_file}",
-      "mmc dev 0 2",
-      "mmc write ${ramdisk_addr_r} 0x0 0x1",
-      "mmc dev 0 0",
+      "cvi_oem_write ${ramdisk_addr_r} 0x200",
       "tftp ${scriptaddr} /${ota_path}/boot.scr",
       "source ${scriptaddr}"
     ],
@@ -38,7 +36,10 @@
     "file": "tftp"
   },
   "verify": {
-    "md5_manifest": ["*.md5", "md5sum.txt"],
+    "md5_manifest": [
+      "*.md5",
+      "md5sum.txt"
+    ],
     "uboot_md5_regex": "",
     "post_boot_cmd": "bm_version",
     "post_boot_expect": "SophonSDK"

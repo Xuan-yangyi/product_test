@@ -126,13 +126,14 @@ const starting = ref(false)
 let pollTimer: number | undefined
 
 const LINE_DEFAULTS: Record<string, any> = {
-  // SM13：产测用专用 dts（sm13f1_8G）烧 OEM，测试通过后再切回设备正式 dts
+  // SM13：产测用专用 dts（sm13f1_8G）烧 OEM，测试通过后再切回设备正式 dts；
+  // 刷机后系统 eth1 固定 192.168.150.1（u-boot 与 Linux 共用这个地址）
   SM13: { test_type: 'sm13_interface_test', product_type: '0x16', module_type: 'S64-N3-83-10',
           dts_type: 'cv84x6_sm13f1_8G', restore_dts: 'cv84x6_sm13v1_32G',
-          product: 'SM13', chip: 'CV84X6' },
+          product: 'SM13', chip: 'CV84X6', device_ip: '192.168.150.1' },
   SE13: { test_type: 'se13_interface_test', product_type: '0x01', module_type: 'S64-A0-A3-10',
           dts_type: 'cv84x6_se13v1_32G', restore_dts: '',
-          product: 'SE13', chip: 'CV84X6' },
+          product: 'SE13', chip: 'CV84X6', device_ip: '' },
 }
 
 const form = reactive<any>({
