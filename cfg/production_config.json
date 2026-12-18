@@ -27,9 +27,9 @@
   },
   "boot": {
     "ready_regex": "(login:|sophon.*#|Buildroot.*#)",
-    "timeout": 300,
+    "timeout": 900,
     "fatal_regex": "(Kernel panic|can't get kernel image|Could not find configuration node|ERROR: can't get kernel image|watchdog reset)",
-    "idle_timeout": 120
+    "idle_timeout": 180
   },
   "tftp": {
     "bind": "0.0.0.0",

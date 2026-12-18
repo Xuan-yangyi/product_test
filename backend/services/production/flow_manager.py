@@ -46,7 +46,7 @@ DEFAULT_CONFIG = {
     "serial": {"soc": "/dev/ttyUSB0", "mcu": "/dev/ttyUSB1", "baudrate": 115200},
     "uboot": {"prompt_regex": "(=>|U-Boot>|cvitek>|sophon#)", "prompt_timeout": 300,
               "command_sequence": [], "cmd_timeout": 600},
-    "boot": {"ready_regex": "(login:|sophon.*#)", "timeout": 300},
+    "boot": {"ready_regex": "(login:|sophon.*#)", "timeout": 900, "idle_timeout": 180},
     "tftp": {"bind": "0.0.0.0", "port": 69},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
@@ -568,12 +568,19 @@ class FlowManager:
         ser_cfg = cfg.get("serial", {})
         boot = cfg.get("boot", {})
         log_path = _log_root() / f"{flow['flow_id']}.log"
-        mcu_port = (flow.get("serial") or {}).get("mcu") or ser_cfg.get("mcu", "/dev/ttyUSB1")
-        mcu = McuRecorder(mcu_port, int(ser_cfg.get("baudrate", 115200)),
-                          on_log=lambda t: self._log(flow, t))
-        mcu.start()
+        # 必须用本流程检测后的映射：自动切换过端口时，配置里的 soc 可能指向 MCU
+        serial_map = flow.get("serial") or {}
+        soc_port = serial_map.get("soc") or ser_cfg.get("soc", "/dev/ttyUSB0")
+        mcu_port = serial_map.get("mcu") or ser_cfg.get("mcu", "/dev/ttyUSB1")
+        mcu = None
+        if mcu_port == soc_port:
+            self._log(flow, f"SOC/MCU 指向同一串口 {soc_port}，跳过 MCU 记录")
+        else:
+            mcu = McuRecorder(mcu_port, int(ser_cfg.get("baudrate", 115200)),
+                              on_log=lambda t: self._log(flow, t))
+            mcu.start()
         try:
-            ok, text = wait_ready(ser_cfg.get("soc", "/dev/ttyUSB0"),
+            ok, text = wait_ready(soc_port,
                                int(ser_cfg.get("baudrate", 115200)),
                                boot.get("ready_regex", "login:"),
                                float(boot.get("timeout", 300)),
@@ -617,9 +624,10 @@ class FlowManager:
             self._fail(flow, f"启动检测失败: {e}")
             return False
         finally:
-            mcu.stop()
+            if mcu:
+                mcu.stop()
 
-        self._step_done(flow, detail=f"MCU 输出 {len(mcu.lines)} 行")
+        self._step_done(flow, detail=f"SOC={soc_port}，MCU 输出 {len(mcu.lines) if mcu else 0} 行")
         return True
 
     def _testing(self, flow: dict, cfg: dict) -> bool:

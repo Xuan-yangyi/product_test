@@ -214,6 +214,8 @@ function onLineChange(line: string) {
 }
 
 async function loadAll() {
+  // 号池优先：固件列表/配置稍慢也不能挡着 SN/MAC 选择
+  await loadPool()
   try {
     cfg.value = await http.get('/production/config', { silent: true } as any)
   } catch (e: any) { /* 忽略 */ }
@@ -231,7 +233,6 @@ async function loadAll() {
       form.firmware = def?.name || firmwareOptions.value[0]?.name || ''
     }
   } catch (e: any) { /* 忽略 */ }
-  await loadPool()
 }
 
 async function loadPool() {

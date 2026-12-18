@@ -161,7 +161,7 @@ def list_firmware(cfg: dict, with_md5: bool = False) -> dict:
             is_default = p.name == default_file
             if p.is_dir():
                 # tftp 包目录：只有默认包（或显式 with_md5）才逐文件算，避免 1GB 拖慢页面
-                info = verify_package(p, cfg) if (with_md5 or is_default) else None
+                info = verify_package(p, cfg) if with_md5 else None  # 默认不算，1.4GB 全量校验会拖慢页面；流程 prepare 会强制校验
                 items.append({
                     "name": p.name,
                     "kind": "package",
