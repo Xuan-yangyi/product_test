@@ -139,7 +139,8 @@ WIFI_MODULE=$(detect_wifi_module)
 if [ -z "$WIFI_MODULE" ]; then
     log_warn "lspci 未检测到 WiFi/Network 设备"
     lspci 2>/dev/null | grep -iE "net|eth|controller" | while read l; do log_info "  $l"; done
-    add_result "WiFi模块检测" "SKIP" "lspci 无 WiFi 设备"
+    # 检测不到模块按失败处理（并写明原因是「检测不到」，与功能失败区分开）
+    add_result "WiFi模块检测" "FAIL" "未检测到 WiFi 模块（lspci 无设备）"
     print_summary
 fi
 case "$WIFI_MODULE" in

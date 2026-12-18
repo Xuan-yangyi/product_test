@@ -165,7 +165,8 @@ test_usb_device_enum() {
     devices=$(lsusb 2>/dev/null | grep -v "root hub")
     if [ -z "$devices" ]; then
         log_warn "仅检测到 root hub，无 USB 外设连接"
-        add_result "USB 设备枚举" "SKIP" "仅 root hub"
+        # 产线口径：检测不到外设按失败处理，原因写明「检测不到」，与功能失败区分
+        add_result "USB 设备枚举" "FAIL" "未检测到 USB 外设（仅 root hub）"
         return 0
     fi
 
@@ -200,7 +201,8 @@ test_usb_storage_detect() {
             return 0
         fi
         log_warn "未检测到 USB 存储设备 (检查 U 盘是否插入)"
-        add_result "USB 存储检测" "SKIP" "无 USB 存储设备"
+        # 产线口径：没插 U 盘按失败处理（原因写明「检测不到」），不再静默 SKIP→PASS
+        add_result "USB 存储检测" "FAIL" "未检测到 USB 存储设备"
         return 0
     fi
 

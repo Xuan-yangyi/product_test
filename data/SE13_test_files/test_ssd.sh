@@ -133,8 +133,9 @@ test_ssd_presence() {
         log_info "未检测到 NVMe 或 SATA SSD"
         run_sudo lspci 2>/dev/null | grep -i "non-volatile\|nvme" || log_info "  (无 SSD PCIe 设备)"
         run_sudo ls /dev/nvme* 2>/dev/null || log_info "  /dev/nvme* 不存在"
-        sentinel_skip "SSD" "SSD 设备未检测到"
-        add_result "SSD 检测" "SKIP" "设备未安装"
+        # 产线口径：没装 SSD 按失败处理（原因写明「检测不到」）；不能再输出 QA_PASS_SSD
+        add_result "SSD 检测" "FAIL" "未检测到 SSD 设备"
+        print_summary
         return 1
     fi
 }
