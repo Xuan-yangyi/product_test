@@ -12,6 +12,31 @@
       </div>
     </div>
 
+    <el-card shadow="never" class="section-card storage-card">
+      <template #header>
+        <div class="card-head">
+          <span>数据保存位置</span>
+          <el-tag size="small" type="info">
+            可用 {{ storage?.free_gb ?? '-' }}G / 共 {{ storage?.total_gb ?? '-' }}G
+          </el-tag>
+        </div>
+      </template>
+      <el-form :inline="true">
+        <el-form-item label="保存到">
+          <el-select v-model="storageRoot" style="width: 420px" filterable>
+            <el-option v-for="l in (storage?.locations || [])" :key="l.path" :value="l.path"
+                       :label="`${l.path}（可用 ${l.free_gb}G / 共 ${l.total_gb}G）${l.note ? ' · ' + l.note : ''}`" />
+          </el-select>
+          <el-button type="primary" :loading="savingStorage" @click="saveStorage">保存</el-button>
+        </el-form-item>
+      </el-form>
+      <div class="tip">
+        测试日志、SN 抓拍图、AI 报告写到该目录下的 <code>log/</code>、<code>sn_captures/</code>、<code>ai_reports/</code>；
+        数据库 <code>results.db</code> 仍保留在 /data。接入 SSD 并挂载后，挂载点会出现在下拉里；
+        当前：日志 {{ storage?.logs_dir || '-' }}，抓拍 {{ storage?.captures_dir || '-' }}
+      </div>
+    </el-card>
+
     <div class="profile-layout">
       <!-- 左侧 Profile 列表 -->
       <el-card shadow="never" class="profile-list-card">
@@ -306,6 +331,33 @@ const caseLabelMap: Record<string, string> = {
 }
 
 const profiles = ref<Profile[]>([])
+
+// 数据保存位置（日志/抓拍/AI 报告）
+const storage = ref<any>(null)
+const storageRoot = ref('')
+const savingStorage = ref(false)
+
+async function loadStorage() {
+  try {
+    const res: any = await http.get('/config/storage', { silent: true } as any)
+    storage.value = res
+    storageRoot.value = res.root || ''
+  } catch (e) { /* 忽略 */ }
+}
+
+async function saveStorage() {
+  if (!storageRoot.value) return
+  savingStorage.value = true
+  try {
+    const res: any = await http.put('/config/storage', { root: storageRoot.value }, { silent: true } as any)
+    storage.value = res
+    ElMessage.success('数据保存位置已更新')
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || e?.message || '保存失败')
+  } finally {
+    savingStorage.value = false
+  }
+}
 const selectedName = ref('')
 const selectedProfile = ref<Profile | null>(null)
 const showCreateDialog = ref(false)
@@ -344,6 +396,7 @@ const testCaseGroups = computed(() => {
 })
 
 onMounted(async () => {
+  loadStorage()
   await loadProfiles()
   loadDtsOptions()
 })
@@ -536,6 +589,7 @@ function formatDate(iso: string): string {
   margin: 0;
   color: var(--text-primary);
 }
+.storage-card { margin-bottom: 16px; }
 .profile-layout {
   display: flex;
   gap: 20px;

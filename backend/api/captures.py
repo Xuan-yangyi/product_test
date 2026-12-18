@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, UploadFile, File, Form, Query, HTTPException
 from ..config import Config
+from ..services import storage_service
 from ..services.sn_capture_service import SnCaptureService
 
 router = APIRouter(prefix="/api/v1", tags=["captures"])
@@ -87,7 +88,7 @@ async def upload_capture(
     stamp = (captured_at or datetime.now()).strftime("%Y%m%d_%H%M%S")
     ext = ".png" if image.content_type == "image/png" else ".jpg"
     rel = Path("sn_captures") / sn / f"{stamp}_{side}{ext}"   # v2.1 带 side, 正反同秒不覆盖
-    data_dir = Config.DATA_DIR.resolve()
+    data_dir = storage_service.data_root().resolve()
     abs_path = _ensure_within(data_dir, (data_dir / rel).resolve())
     abs_path.parent.mkdir(parents=True, exist_ok=True)
     abs_path.write_bytes(data)
@@ -125,7 +126,10 @@ async def get_capture_image(cap_id: int):
     row = svc.get(cap_id)
     if not row:
         raise HTTPException(status_code=404, detail="抓拍不存在")
-    abs_path = Config.DATA_DIR / row["image_path"]
+    abs_path = storage_service.data_root() / row["image_path"]
+    if not abs_path.exists():
+        # 切换保存位置后，旧图仍在历史目录
+        abs_path = storage_service.LEGACY_DATA / row["image_path"]
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="图片文件缺失")
     return FileResponse(str(abs_path))

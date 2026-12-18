@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, UploadFile, HTTPException
 from pydantic import BaseModel
+from ..services import storage_service
 from ..services.config_service import ConfigService
 from ..models.schemas import CreateProductModelRequest
 from ..config import Config
@@ -303,3 +304,16 @@ async def update_network_config(req: NetworkConfigRequest):
         "delay_seconds": ns.APPLY_DELAY,
     }
 
+
+@router.get("/config/storage")
+def get_storage():
+    """当前数据保存位置（日志/抓拍/AI 报告）+ 可选挂载点。"""
+    return storage_service.get_config()
+
+
+@router.put("/config/storage")
+def put_storage(payload: dict):
+    try:
+        return storage_service.set_root(str(payload.get("root") or ""))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))

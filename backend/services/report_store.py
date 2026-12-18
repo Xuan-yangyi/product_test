@@ -11,10 +11,10 @@ import time
 import uuid
 
 from ..config import Config
+from . import storage_service
 
 TTL_SECONDS = 30 * 60
 
-REPORT_DIR = Config.DATA_DIR / "ai_reports"
 
 # report_id 仅允许十六进制字符和连字符，防止路径穿越
 _REPORT_ID_RE = re.compile(r"^[0-9a-fA-F-]{1,64}$")
@@ -28,8 +28,9 @@ def _path(report_id: str):
     if not isinstance(report_id, str) or not _REPORT_ID_RE.fullmatch(report_id):
         return None
     try:
-        base = REPORT_DIR.resolve()
-        p = (REPORT_DIR / f"{report_id}.json").resolve()
+        d = storage_service.reports_dir()
+        base = d.resolve()
+        p = (d / f"{report_id}.json").resolve()
         p.relative_to(base)
         return p
     except (ValueError, OSError):
@@ -39,9 +40,10 @@ def _path(report_id: str):
 def _cleanup(now: float) -> None:
     """删除过期报告文件（加锁调用）"""
     try:
-        if not REPORT_DIR.exists():
+        d = storage_service.reports_dir()
+        if not d.exists():
             return
-        for f in REPORT_DIR.glob("*.json"):
+        for f in d.glob("*.json"):
             try:
                 if now - f.stat().st_mtime > TTL_SECONDS:
                     f.unlink(missing_ok=True)
@@ -59,7 +61,7 @@ def save(payload: dict) -> str:
         _cache[rid] = record
         _cleanup(time.time())
         try:
-            REPORT_DIR.mkdir(parents=True, exist_ok=True)
+            storage_service.reports_dir().mkdir(parents=True, exist_ok=True)
             path = _path(rid)
             if path is not None:
                 with open(path, "w", encoding="utf-8") as f:
@@ -77,6 +79,9 @@ def get(report_id: str):
         item = _cache.get(report_id)
         if not item and path is not None:
             try:
+                legacy = storage_service.legacy_reports_dir() / f"{report_id}.json"
+                if not path.exists() and legacy.exists():
+                    path = legacy
                 if path.exists():
                     with open(path, "r", encoding="utf-8") as f:
                         item = json.load(f)
