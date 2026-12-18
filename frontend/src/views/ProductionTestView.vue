@@ -40,6 +40,7 @@
               SM13 号池没有未使用的 SN：请先到「OEM 数据」导入，或到「IDH 工单」拉取
               <el-button size="small" text @click="$router.push('/oem')">去 OEM 数据</el-button>
               <el-button size="small" text @click="$router.push('/idh')">去 IDH 工单</el-button>
+              <div v-if="otherLineHint" class="tip" style="margin-top: 4px">{{ otherLineHint }}</div>
             </div>
           </el-form-item>
           <el-form-item label="MAC">
@@ -150,6 +151,7 @@ const cfg = ref<any>(null)
 const firmwareOptions = ref<any[]>([])
 const snOptions = ref<any[]>([])
 const macOptions = ref<any[]>([])
+const otherLineHint = ref('')
 const restoreDtsOptions = ref<string[]>([])
 const flow = ref<any>(null)
 const starting = ref(false)
@@ -241,6 +243,21 @@ async function loadPool() {
     const mac: any = await http.get(`/oem/pool/mac?line=${form.line}&status=unused&page_size=200`, { silent: true } as any)
     macOptions.value = mac?.items || []
   } catch { macOptions.value = [] }
+
+  // 号池按产品线隔离：号导到了别的线（常见是 SE13）时，这里给出可解释的提示
+  otherLineHint.value = ''
+  if (!snOptions.value.length) {
+    try {
+      const st: any = await http.get('/oem/lines', { silent: true } as any)
+      const lines = st?.lines || {}
+      const parts = Object.entries(lines)
+        .filter(([l, info]: any) => l !== form.line && (info?.sn_counts?.unused || 0) > 0)
+        .map(([l, info]: any) => `${l} ${info.sn_counts.unused} 个`)
+      if (parts.length) {
+        otherLineHint.value = `其他产品线还有未使用号：${parts.join('，')}。号池按产品线隔离，需在 OEM 数据页把产品线切到 SM13 后重新导入`
+      }
+    } catch { /* 忽略 */ }
+  }
 }
 
 async function startFlow() {

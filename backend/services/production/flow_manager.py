@@ -500,6 +500,9 @@ class FlowManager:
                                    fatal_regex=cfg.get("verify", {}).get("uboot_fatal_regex", ""),
                                    idle_timeout=float(ub.get("idle_timeout", 180)))
             self._log(flow, f"u-boot 指令执行完成（{len(res)} 条）")
+            # OEM 已在 u-boot 写进 boot1，这里落一条绑定记录：
+            # 1) OEM 页面/结果页能追溯；2) IDH 自动回填依赖 oem_bindings 判断 SN 属于哪个工单
+            self._record_binding(flow, cfg)
         except Exception as e:
             self._fail(flow, f"u-boot 阶段失败: {e}")
             return False
@@ -589,6 +592,7 @@ class FlowManager:
 
                 deadline = time.time() + float(params.get("test_timeout", 3600))
                 status = "running"
+                final = {}
                 while time.time() < deadline:
                     if self._should_stop(flow):
                         # 中止时要把已经起来的接口测试停掉，否则它会继续占着设备
@@ -600,18 +604,83 @@ class FlowManager:
                     time.sleep(5)
                     r = client.get(f"{API_BASE}/tests/{test_id}")
                     r.raise_for_status()
-                    status = r.json().get("status", "")
+                    final = r.json()
+                    status = final.get("status", "")
                     if status in ("completed", "failed", "stopped"):
                         break
                 self._log(flow, f"接口测试结束: {status}")
                 if status != "completed":
+                    self._fill_idh(flow, final, passed=False)
                     raise RuntimeError(f"接口测试未通过（{status}）")
+                self._fill_idh(flow, final, passed=True)
         except Exception as e:
             self._fail(flow, f"接口测试失败: {e}")
             return False
 
         self._step_done(flow, detail=f"test_id={flow['test_id']}")
         return True
+
+    def _record_binding(self, flow: dict, cfg: dict) -> None:
+        """u-boot 烧完 OEM 后写一条 oem_bindings（OEM 页面可追溯，IDH 回填靠它认工单）。"""
+        if flow.get("binding_recorded"):
+            return
+        claimed = flow.get("claimed") or {}
+        sn_ids, mac_ids = claimed.get("sn") or [], claimed.get("mac") or []
+        if not sn_ids or not mac_ids:
+            return
+        params = flow["params"]
+        con = _db()
+        try:
+            sn = con.execute("SELECT * FROM oem_sn_pool WHERE id=?", (sn_ids[0],)).fetchone()
+            mac = con.execute("SELECT * FROM oem_mac_pool WHERE id=?", (mac_ids[0],)).fetchone()
+            if not sn or not mac:
+                return
+            batch = sn["batch"] or ""
+            con.execute(
+                "INSERT INTO oem_bindings(line,sn0,sn1,mac0,mac1,product_type,module_type,dts_type,"
+                "hw_version,product,chip,vender,test_id,device_ip,operator,burned_at,result,message,batch) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (params.get("line") or "SM13", sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"],
+                 params.get("product_type", ""), params.get("module_type", ""),
+                 params.get("dts_type", ""), params.get("hw_version", "V1.0"),
+                 params.get("product", ""), params.get("chip", ""), "SOPHGO",
+                 "", params.get("device_ip", ""), "production", _now(), "pass",
+                 "u-boot OEM 烧录", batch))
+            con.commit()
+            flow["binding_recorded"] = True
+            flow["batch"] = batch
+            self._log(flow, f"已记录 OEM 绑定 SN={sn['sn0']} MAC={mac['mac0']} batch={batch or '-'}")
+        except Exception as e:
+            self._log(flow, f"记录 OEM 绑定失败（不影响烧录）: {e}")
+        finally:
+            con.close()
+
+    def _fill_idh(self, flow: dict, final: dict, passed: bool) -> None:
+        """接口测试结束后回填 IDH（仅 IDH- 批次；断网由 idh_service 自动入队补传）。"""
+        try:
+            batch = flow.get("batch") or ""
+            sn = (flow["params"].get("sn0") or "").strip()
+            if not sn or not batch.startswith("IDH-"):
+                return
+            from .. import idh_service
+            task = {
+                "status": "completed" if passed else "failed",
+                "serial_number": sn,
+                "test_id": flow.get("test_id", ""),
+                "product_model": (flow["params"].get("product")
+                                  or flow["params"].get("product_type") or "SM13"),
+                "total_steps": final.get("total_steps", 0),
+                "passed": final.get("passed", 0),
+                "failed": final.get("failed", 0),
+                "duration_seconds": final.get("duration_seconds", 0),
+            }
+            res = idh_service.auto_fill_on_complete(task)
+            if res:
+                self._log(flow, f"IDH 已回填（{batch}）: {res}")
+            else:
+                self._log(flow, f"IDH 未回填（未启用/非工单 SN/已跳过）: {batch}")
+        except Exception as e:
+            self._log(flow, f"IDH 回填异常（已忽略，可人工补传）: {e}")
 
     def _restore_dts(self, flow: dict, cfg: dict) -> bool:
         """测试通过后把 DTS_TYPE 切回设备正式 DTS。

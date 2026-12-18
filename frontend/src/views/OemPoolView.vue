@@ -169,6 +169,7 @@
 import { ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import http from '@/api/http'
+import { useProductLine } from '@/stores/productLine'
 
 const snItems = ref<any[]>([])
 const macItems = ref<any[]>([])
@@ -187,7 +188,9 @@ const macPage = ref(1)
 const snTotal = ref(0)
 const macTotal = ref(0)
 
-const activeLine = ref('SE13')
+// 默认跟随顶部产品线，避免在 SM13 产线上把号误导进 SE13 号池
+const LINE_BY_PRODUCT: Record<string, string> = { Athena2: 'A2', X2: 'SE13', SM13: 'SM13' }
+const activeLine = ref(LINE_BY_PRODUCT[useProductLine().current.value] || 'SE13')
 const lineInfo = ref<any>({})
 const linesInfo = ref<any>({})
 const files = ref<any[]>([])
