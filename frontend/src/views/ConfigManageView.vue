@@ -328,7 +328,8 @@ const testEnabledCount = computed(() => Object.values(testOpts).filter(Boolean).
 const caseGroupDefs: { label: string; names: string[] }[] = [
   { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
-  { label: '外设自动检查', names: ['audio_check', 'usb_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
+  { label: '外设自动检查', names: ['audio_check', 'usb_check', 'i2c_pmbus_check', 'i2c_rtc_check',
+                                   'uart_loopback_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
   { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
   { label: '网络检查', names: ['eth_check', '4g_check', '5g_check', 'wifi_check', 'bluetooth_check'] },
   { label: '存储/文件', names: ['drive_check', 'upload_test_files', 'remove_test_files'] },
@@ -415,6 +416,10 @@ function applyTestOpts(opts: Record<string, boolean>) {
   for (const c of testCaseDefs.value) {
     testOpts[c.name] = opts[c.name] ?? false
   }
+  // HDMI 是合并项：配置里保存的是 hdmi_check / hdmi_camera_check 两个键
+  if ('hdmi_check' in testOpts) {
+    testOpts.hdmi_check = !!(opts.hdmi_check || opts.hdmi_camera_check)
+  }
 }
 
 function toggleAllTestOpts(enabled: boolean) {
@@ -430,6 +435,10 @@ async function saveTestOptions() {
     const opts: Record<string, boolean> = {}
     for (const c of testCaseDefs.value) {
       opts[c.name] = !!testOpts[c.name]
+    }
+    // HDMI 合并项：两个键写同一个值，避免只改一个、另一个仍然生效
+    if ('hdmi_check' in opts) {
+      opts.hdmi_camera_check = opts.hdmi_check
     }
     await configApi.updateProfileTestOptions(selectedProfile.value.name, opts)
     ElMessage.success('测试选项已保存')
