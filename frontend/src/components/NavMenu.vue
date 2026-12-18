@@ -27,7 +27,7 @@
         </template>
       </el-dropdown>
     </div>
-    <el-menu-item index="/production">
+    <el-menu-item v-if="currentLine === 'SM13'" index="/production">
       <el-icon><Promotion /></el-icon>
       <span>生产测试</span>
     </el-menu-item>

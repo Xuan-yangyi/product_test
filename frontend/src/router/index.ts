@@ -1,4 +1,5 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
+import { useProductLine } from '@/stores/productLine'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -66,6 +67,8 @@ const router = createRouter({
       name: 'production',
       component: () => import('@/views/ProductionTestView.vue'),
       meta: { title: '生产测试' },
+      // 生产测试是 SM13 专属流程：直接输 URL 进来时，非 SM13 产品线退回接口测试
+      beforeEnter: () => (useProductLine().current.value === 'SM13' ? true : '/interface-test'),
     },
     {
       path: '/cluster-aging',

@@ -113,36 +113,40 @@ def save_config(payload: Dict) -> Dict:
 
 
 # --------------------------------------------------------------------- 取帧
-def ping_camera(tries: int = 5, timeout: int = 1, interval: float = 1.0):
-    """探测屏幕相机是否可达（按 RTSP 里的主机 ping）。
-
-    现场没有接摄像头时，直接去抓帧只会每 5s 刷一条 Connection timed out，
-    所以先 ping tries 次：一次通就算可达；全不通由调用方降级为人工确认。
-    返回 (是否可达, 主机)。
-    """
-    try:
-        rtsp = str(load_config().get("screen", {}).get("rtsp", ""))
-    except Exception:
-        rtsp = ""
-    host = ""
+# --------------------------------------------------------------------- 相机探活
+def camera_host(rtsp: str) -> str:
+    """从 rtsp 地址里取主机名，取不到返回空串。"""
     try:
         from urllib.parse import urlparse
-        host = urlparse(rtsp).hostname or ""
+        return (urlparse(rtsp or "").hostname or "").strip()
     except Exception:
-        host = ""
+        return ""
+
+
+def probe_camera(rtsp: str, attempts: int = 5, interval: float = 1.0) -> bool:
+    """ping 探活屏幕相机。
+
+    为什么先 ping 而不是直接抓帧：现场绝大多数失败是「相机没接 / 没上电 / 网段不对」，
+    这种情况让 ffmpeg 去连 RTSP 只会白等一个完整超时周期（默认 60s），日志刷满取帧失败。
+    先用 5 次快速 ping 判定，不通就直接转人工确认，不再抓帧。
+    """
+    host = camera_host(rtsp)
     if not host:
-        return False, ""
-    for i in range(max(1, tries)):
+        return False
+    attempts = max(1, int(attempts))
+    for i in range(attempts):
         try:
-            res = subprocess.run(["ping", "-c", "1", "-W", str(timeout), host],
-                                 capture_output=True, timeout=timeout + 2)
-            if res.returncode == 0:
-                return True, host
+            # -c1 只发 1 个包；-W1 单包最多等 1s
+            r = subprocess.run(["ping", "-c", "1", "-W", "1", host],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=3)
+            if r.returncode == 0:
+                return True
         except Exception:
             pass
-        if i < tries - 1:
+        if i < attempts - 1:
             time.sleep(interval)
-    return False, host
+    return False
 
 
 def _ffmpeg_bin() -> str:
