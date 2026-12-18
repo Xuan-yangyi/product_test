@@ -113,6 +113,38 @@ def save_config(payload: Dict) -> Dict:
 
 
 # --------------------------------------------------------------------- 取帧
+def ping_camera(tries: int = 5, timeout: int = 1, interval: float = 1.0):
+    """探测屏幕相机是否可达（按 RTSP 里的主机 ping）。
+
+    现场没有接摄像头时，直接去抓帧只会每 5s 刷一条 Connection timed out，
+    所以先 ping tries 次：一次通就算可达；全不通由调用方降级为人工确认。
+    返回 (是否可达, 主机)。
+    """
+    try:
+        rtsp = str(load_config().get("screen", {}).get("rtsp", ""))
+    except Exception:
+        rtsp = ""
+    host = ""
+    try:
+        from urllib.parse import urlparse
+        host = urlparse(rtsp).hostname or ""
+    except Exception:
+        host = ""
+    if not host:
+        return False, ""
+    for i in range(max(1, tries)):
+        try:
+            res = subprocess.run(["ping", "-c", "1", "-W", str(timeout), host],
+                                 capture_output=True, timeout=timeout + 2)
+            if res.returncode == 0:
+                return True, host
+        except Exception:
+            pass
+        if i < tries - 1:
+            time.sleep(interval)
+    return False, host
+
+
 def _ffmpeg_bin() -> str:
     env = (os.environ.get("HDMI_FFMPEG") or "").strip()
     if env and os.path.exists(env):

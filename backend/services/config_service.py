@@ -301,6 +301,7 @@ class ConfigService:
         steps = []
         for i, case in enumerate(enabled_cases):
             name = case["name"]
+            step = None      # 每个用例独立构建，避免沿用上一轮残留对象
 
             # SE13: SN/MAC 由 burn_oem.sh 一次性写入（同一脚本覆盖 OEM/SN/MAC），
             # 独立执行会因缺少 <name> <value> 参数而误报 QA_FAIL_OEM，故跳过
@@ -930,6 +931,28 @@ class ConfigService:
                     required=True,
                 )
             elif name == "hdmi_camera_check":
+                # 先探一次屏幕相机：连不通就别去抓帧（否则每 5s 刷一条 Connection timed out），
+                # 直接降级成人工确认，复用现有 interaction 机制
+                from .hdmi_camera_service import ping_camera as _ping_cam
+                _cam_ok, _cam_host = _ping_cam(tries=5)
+                if not _cam_ok:
+                    logger.warning(f"屏幕相机 {_cam_host or '(未配置)'} 不可达，HDMI 检测降级为人工确认")
+                    step = TestStep(
+                        name=name,
+                        label=case["label"],
+                        execute=(lambda _ctx: True),
+                        timeout=900,
+                        required=False,
+                        interaction={
+                            "message": (f"屏幕相机 {_cam_host or '(未配置)'} 不可达（已 ping 5 次），"
+                                        "请人工确认 HDMI 是否正常显示（确认=正常 / 取消=异常）"),
+                            "dialog_type": "confirm",
+                            "timeout": 900,
+                        },
+                    )
+                else:
+                    step = None
+
                 # 摄像头判黑屏：轮询屏幕相机，出现亮画面即通过，超时判失败
                 def make_hdmi_camera_check(case_name):
                     def execute(context):
@@ -976,13 +999,14 @@ class ConfigService:
                     _t = int(_hdmi_load()["screen"].get("timeout_seconds", 60))
                 except Exception:
                     _t = 60
-                step = TestStep(
-                    name=name,
-                    label=case["label"],
-                    execute=make_hdmi_camera_check(name),
-                    timeout=_t + 30,
-                    required=False,
-                )
+                if step is None:
+                    step = TestStep(
+                        name=name,
+                        label=case["label"],
+                        execute=make_hdmi_camera_check(name),
+                        timeout=_t + 30,
+                        required=False,
+                    )
             elif name in ("led_check", "hdmi_check", "power_key_check", "reset_key_check", "rtc_cell_check"):
                 # 人工检查：由执行器发起 interaction，前端为每一项单独弹窗确认
                 step = TestStep(
@@ -1380,7 +1404,8 @@ class ConfigService:
                     timeout=30,
                     required=False,
                 )
-            steps.append(step)
+            if step is not None:
+                steps.append(step)
 
         return steps
 
