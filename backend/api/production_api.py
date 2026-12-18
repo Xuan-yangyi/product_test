@@ -51,8 +51,10 @@ def start_flow(req: FlowRequest):
     params = req.model_dump()
     if not params.get("server_ip"):
         try:
-            from ..services.network_service import get_self_ip
-            params["server_ip"] = get_self_ip()
+            # 按 device_ip 选同网口的本机地址：产线用 eth1（192.168.150.x），
+            # 用默认路由的 eth0 会 ping 不通，u-boot 也就拉不到文件
+            from ..services.network_service import get_ip_for_peer
+            params["server_ip"] = get_ip_for_peer(params.get("device_ip", ""))
         except Exception:
             params["server_ip"] = ""
     if not params.get("device_ip"):

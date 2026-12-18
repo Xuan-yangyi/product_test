@@ -39,7 +39,7 @@ API_BASE = os.environ.get("PT_API_BASE", "http://127.0.0.1:8099/api/v1")
 
 DEFAULT_CONFIG = {
     "serial": {"soc": "/dev/ttyUSB0", "mcu": "/dev/ttyUSB1", "baudrate": 115200},
-    "uboot": {"prompt_regex": "(=>|U-Boot>|cvitek>)", "prompt_timeout": 300,
+    "uboot": {"prompt_regex": "(=>|U-Boot>|cvitek>|sophon#)", "prompt_timeout": 300,
               "command_sequence": [], "cmd_timeout": 600},
     "boot": {"ready_regex": "(login:|sophon.*#)", "timeout": 300},
     "tftp": {"bind": "0.0.0.0", "port": 69},
@@ -534,7 +534,10 @@ class FlowManager:
             device_ip = flow["params"].get("device_ip", "")
             if cmd and device_ip:
                 out, last_err = "", ""
-                for _ in range(6):
+                # 串口可能先匹配到 u-boot/shell 提示符，真正的就绪判据是 SSH 能通，
+                # 所以在 boot.timeout 内一直退避重试，不能只试 30 秒
+                deadline = time.time() + float(boot.get("timeout", 300))
+                while time.time() < deadline:
                     if self._should_stop(flow):
                         raise RuntimeError("已中止")
                     out = self._ssh_cmd(device_ip, cmd)

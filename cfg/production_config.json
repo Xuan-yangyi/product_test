@@ -5,11 +5,13 @@
     "baudrate": 115200
   },
   "uboot": {
-    "prompt_regex": "(=>|U-Boot>|cvitek>)",
+    "prompt_regex": "(=>|U-Boot>|cvitek>|sophon#)",
     "prompt_timeout": 300,
     "command_sequence": [
       "setenv ipaddr ${device_ip}",
       "setenv serverip ${server_ip}",
+      "setenv ethact ethernet@290e0000",
+      "setenv netmask 255.255.255.0",
       "setenv tftpblocksize 1468",
       "setenv ota_path ${ota_path}",
       "setenv reset_after 1",

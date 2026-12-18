@@ -162,6 +162,27 @@ def get_live_ip() -> str:
     return ""
 
 
+def get_ip_for_peer(peer_ip: str) -> str:
+    """选一个能直达 peer 的本机地址（u-boot 只能同网段 ARP，用错网口会 ping 不通）。
+
+    用 UDP connect 让内核选路（不实际发包）：device_ip 在 192.168.150.x 时
+    会选中 eth1 的地址，而不是默认路由上的 eth0。
+    """
+    peer_ip = (peer_ip or "").strip()
+    if peer_ip:
+        try:
+            import socket as _socket
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            s.connect((peer_ip, 9))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith("127."):
+                return ip
+        except Exception:
+            pass
+    return get_self_ip()
+
+
 def get_self_ip() -> str:
     """盒子自身业务地址，供需要「本机地址」的模块使用。
 
