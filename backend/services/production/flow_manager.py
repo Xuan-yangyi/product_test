@@ -24,6 +24,7 @@ import httpx
 import yaml
 
 from ...config import Config
+from .. import storage_service
 from . import firmware_service, oem_bin, oem_text
 from .boot_watcher import McuRecorder, wait_ready
 from .tftp_server import get_tftp_server
@@ -33,7 +34,11 @@ logger = logging.getLogger(__name__)
 
 CONFIG_PATH = Config.CFG_DIR / "production_config.json"
 SESSION_ROOT = Config.DATA_DIR / "production"
-LOG_ROOT = Config.LOG_DIR / "production"
+def _log_root():
+    return storage_service.logs_dir() / "production"
+
+
+LOG_ROOT = _log_root()   # 兼容旧引用；实际写日志用 _log_root()
 # 接口测试走本平台自身的 HTTP 接口；端口可用环境变量覆盖（开发环境常见 8080）
 API_BASE = os.environ.get("PT_API_BASE", "http://127.0.0.1:8099/api/v1")
 
@@ -224,7 +229,7 @@ class FlowManager:
         if len(flow["logs"]) > 800:
             del flow["logs"][:200]
         try:
-            path = LOG_ROOT / f"{flow['flow_id']}.log"
+            path = _log_root() / f"{flow['flow_id']}.log"
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
@@ -496,7 +501,7 @@ class FlowManager:
         soc_port, mcu_port = self._detect_ports(
             flow, ub, ser_cfg.get("soc", "/dev/ttyUSB0"), ser_cfg.get("mcu", "/dev/ttyUSB1"), baud)
         flow["serial"] = {"soc": soc_port, "mcu": mcu_port}
-        log_path = LOG_ROOT / f"{flow['flow_id']}.log"
+        log_path = _log_root() / f"{flow['flow_id']}.log"
         drv = UbootDriver(soc_port, baud,
                           log_path=log_path, on_log=lambda t: flow["logs"].append(t))
         try:
@@ -562,7 +567,7 @@ class FlowManager:
         self._step(flow, "booting")
         ser_cfg = cfg.get("serial", {})
         boot = cfg.get("boot", {})
-        log_path = LOG_ROOT / f"{flow['flow_id']}.log"
+        log_path = _log_root() / f"{flow['flow_id']}.log"
         mcu_port = (flow.get("serial") or {}).get("mcu") or ser_cfg.get("mcu", "/dev/ttyUSB1")
         mcu = McuRecorder(mcu_port, int(ser_cfg.get("baudrate", 115200)),
                           on_log=lambda t: self._log(flow, t))
@@ -819,7 +824,7 @@ class FlowManager:
                      p.get("sn0", ""), p.get("sn1", ""), p.get("mac0", ""), p.get("mac1", ""),
                      p.get("device_ip", ""), flow.get("firmware", {}).get("name", ""),
                      flow.get("md5", {}).get("firmware", ""), flow["status"], flow["step"],
-                     flow["error"], flow["test_id"], str(LOG_ROOT / f"{flow['flow_id']}.log"),
+                     flow["error"], flow["test_id"], str(_log_root() / f"{flow['flow_id']}.log"),
                      flow["started_at"], flow["finished_at"]))
                 con.commit()
             finally:
