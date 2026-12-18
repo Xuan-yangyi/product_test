@@ -10,8 +10,11 @@
 - 测试完成后可按 SN 回填结果；支持手动回填与自动回填开关
 - 限流 30 次/60s：不做高频轮询，全部为「拉取 → 测试 → 批量回填」
 """
+import hashlib
 import json
 import logging
+import math
+import re
 import sqlite3
 import threading
 import time
@@ -40,7 +43,21 @@ DEFAULTS = {
     "auto_fill": True,         # 测试完成后自动回填
     "timeout": 15,
     "line": "SE13",            # 导入号池时的产品线
+    # 多台盒子同时生产：每台只领工单的一段，避免抢同一个 SN。
+    # 归属按 SN 自身尾号判定，不看列表位置（列表会随回填变短、位置会漂移）。
+    "partition": {
+        "enabled": False,          # 默认关闭，关闭时行为与旧版完全一致
+        "index": 1,                # 本机第几台（1 起）
+        "total": 1,                # 本批共几台盒子
+        "segment_size": 0,         # 0 = 按 production_qty/total 自动算
+        "mode": "auto",            # auto | tail | mod
+        "auto_release": True,      # 整批回填成功后自动释放未用号
+        "release_on_single_fill": False,  # 单台回填也释放（危险，默认关）
+    },
 }
+
+_MAX_SAMPLE = 50     # 预览接口最多回显的 SN 条数
+_TAIL_RE = re.compile(r"(\d+)$")
 
 
 def _quote(v: str) -> str:
@@ -56,8 +73,46 @@ def _load() -> dict:
     except Exception:
         data = {}
     cfg = dict(DEFAULTS)
+    cfg["partition"] = dict(DEFAULTS["partition"])   # 深拷贝，避免改到模块级默认值
     cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
+    # partition 是嵌套 dict，整体覆盖会丢默认键，这里逐键合并
+    part = data.get("partition")
+    if isinstance(part, dict):
+        cfg["partition"].update({k: v for k, v in part.items() if k in DEFAULTS["partition"]})
     return cfg
+
+
+def _norm_partition(part: dict, base: Optional[dict] = None) -> dict:
+    """把前端传来的字段统一成正确类型，避免字符串/空值落盘后算出奇怪区间。
+
+    base 是当前已保存的号段配置：只传部分键时（如只改 index）其余键保持原值，
+    不会被重置回默认值。
+    """
+    out = dict(DEFAULTS["partition"])
+    if isinstance(base, dict):
+        out.update({k: base[k] for k in out if k in base})
+    if not isinstance(part, dict):
+        return out
+    for key in ("enabled", "auto_release", "release_on_single_fill"):
+        if key in part:
+            out[key] = bool(part[key])
+    for key in ("index", "total", "segment_size"):
+        if key in part and part[key] not in (None, ""):
+            try:
+                out[key] = int(part[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"本机号段 {key} 必须是整数")
+    mode = str(part.get("mode") or out["mode"]).strip()
+    if mode not in ("auto", "tail", "mod"):
+        raise ValueError("本机号段 mode 只能是 auto/tail/mod")
+    out["mode"] = mode
+    if out["total"] < 1:
+        raise ValueError("共几台必须 ≥ 1")
+    if out["index"] < 1 or out["index"] > out["total"]:
+        raise ValueError("本机第几台必须在 1 ~ 共几台 之间")
+    if out["segment_size"] < 0:
+        raise ValueError("段长不能为负")
+    return out
 
 
 def _save(cfg: dict) -> None:
@@ -127,6 +182,7 @@ def public_config() -> dict:
         "test_code_set": bool(cfg.get("test_code")),
         "auto_fill": cfg["auto_fill"],
         "line": cfg["line"],
+        "partition": cfg["partition"],
     }
 
 
@@ -135,6 +191,8 @@ def update_config(payload: dict) -> dict:
     for key in ("enabled", "base_url", "wo_no", "auto_fill", "line"):
         if key in payload and payload[key] is not None:
             cfg[key] = payload[key]
+    if "partition" in payload and payload["partition"] is not None:
+        cfg["partition"] = _norm_partition(payload["partition"], cfg["partition"])
     if cfg.get("line") not in ("A2", "SE13", "SM13"):
         raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
     # 产测码：留空表示保持不变
@@ -199,6 +257,8 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
 
     号池按 SN0/SN1 成对使用，而工单只下发每台一个 SN，故 SN0=SN1=工单 SN；
     成对的 MAC 仍由操作员在选号弹窗中从 MAC 号池选择。
+
+    开启「本机号段」时只导入本机那一段，其余 SN 留给其它盒子/后续拉取。
     """
     from .oem_service import get_oem_service
 
@@ -210,13 +270,30 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
 
     cfg = _load()
     line = cfg.get("line") or "SE13"
-    batch = f"IDH-{(data.get('wo_no') or wo_no)}"
+    wo = data.get("wo_no") or wo_no
+    batch = f"IDH-{wo}"
+    picked, slice_info = select_station_slice(
+        sn_list, cfg["partition"], data.get("production_qty") or 0)
+    if slice_info["enabled"] and not picked:
+        return {"inserted": 0, "skipped": 0, "total": 0, "batch": batch, "line": line,
+                "wo_no": wo, "slice": slice_info,
+                "message": f"本机号段（第 {slice_info['index']}/{slice_info['total']} 台）"
+                           f"当前没有待测 SN"}
+
+    # 导入记录里带上号段，便于事后核对哪台盒子领了哪一段
+    if slice_info["enabled"]:
+        rng = slice_info.get("range")
+        label = (f"IDH:{wo}:S{rng[0]}-{rng[1]}" if rng
+                 else f"IDH:{wo}:M{slice_info['index']}of{slice_info['total']}")
+    else:
+        label = f"IDH:{wo}"
+
     svc = get_oem_service()
     svc.ensure_tables()
     con = svc._db()
     inserted, skipped, errors = 0, 0, []
     try:
-        for sn in sn_list:
+        for sn in picked:
             # 与 CSV 导入同一套跨产品线判定：他线已用/占用中的号不能再进本线，
             # 否则同一 SN 会被两台设备各烧一次
             action, detail = svc._pool_conflict(con, "oem_sn_pool", "sn0", line, sn)
@@ -236,19 +313,242 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
         con.execute(
             "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
             "VALUES(?,?,?,?,?,?,?,?)",
-            (line, "sn", f"IDH:{data.get('wo_no') or wo_no}", "", inserted, skipped,
+            (line, "sn", label, "", inserted, skipped,
              batch, datetime.now().isoformat(timespec="seconds")))
         con.commit()
     finally:
         con.close()
-    return {"inserted": inserted, "skipped": skipped, "total": len(sn_list),
-            "batch": batch, "line": line, "wo_no": data.get("wo_no") or wo_no,
-            "errors": errors,
-            "message": f"导入 {inserted} 个 SN（跳过 {skipped} 个）"}
+    msg = f"导入 {inserted} 个 SN（跳过 {skipped} 个）"
+    if slice_info["enabled"]:
+        rng = slice_info.get("range")
+        where = f"尾号 {rng[0]}~{rng[1]}" if rng else f"哈希分片 {slice_info['index']}/{slice_info['total']}"
+        msg += f"；本机第 {slice_info['index']}/{slice_info['total']} 台，{where}"
+    return {"inserted": inserted, "skipped": skipped, "total": len(picked),
+            "pending_total": len(sn_list),
+            "batch": batch, "line": line, "wo_no": wo,
+            "errors": errors, "slice": slice_info,
+            "message": msg}
+
+
+def preview_station_slice(wo_no: str = "", test_code: str = "") -> dict:
+    """预览本机号段（只读：拉取 + 切分 + 比对本地号池，不写任何表）。"""
+    from .oem_service import get_oem_service
+
+    cfg = _load()
+    data = fetch_work_order(wo_no, test_code)
+    sn_list = data.get("sn_list") or []
+    picked, slice_info = select_station_slice(
+        sn_list, cfg["partition"], data.get("production_qty") or 0)
+
+    in_pool = 0
+    if picked:
+        line = cfg.get("line") or "SE13"
+        svc = get_oem_service()
+        svc.ensure_tables()
+        con = svc._db()
+        try:
+            # 号池规模不大，整线取出在内存里求交集，避开 SQL 变量上限
+            have = {r["sn0"] for r in con.execute(
+                "SELECT sn0 FROM oem_sn_pool WHERE line=?", (line,))}
+            in_pool = sum(1 for s in picked if s in have)
+        finally:
+            con.close()
+
+    return {"wo_no": data.get("wo_no") or wo_no,
+            "production_qty": data.get("production_qty") or 0,
+            "pending_total": len(sn_list),
+            "slice": slice_info,
+            "in_pool": in_pool,
+            "sample": picked[:_MAX_SAMPLE]}
+
+
+def release_work_order_pool(wo_no: str = "", dry_run: bool = True,
+                            line: str = "") -> dict:
+    """释放本机「本工单 + 未使用」的号：只删 oem_sn_pool 的 unused 行。
+
+    已用/失败行与 oem_bindings 全部保留（绑定记录是追溯依据）；
+    删除前先落一份 CSV，出问题能查删了哪些号。
+    """
+    from .oem_service import get_oem_service
+
+    cfg = _load()
+    wo = (wo_no or cfg.get("wo_no") or "").strip()
+    if not wo:
+        raise ValueError("工单号不能为空")
+    line = (line or cfg.get("line") or "SE13").strip()
+    batch = f"IDH-{wo}"
+
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    try:
+        rows = con.execute(
+            "SELECT sn0, sn1 FROM oem_sn_pool WHERE line=? AND batch=? AND status='unused' "
+            "ORDER BY id", (line, batch)).fetchall()
+        counts = {r["status"]: r["c"] for r in con.execute(
+            "SELECT status, COUNT(*) c FROM oem_sn_pool WHERE line=? AND batch=? GROUP BY status",
+            (line, batch))}
+        result = {"wo_no": wo, "line": line, "batch": batch, "dry_run": bool(dry_run),
+                  "to_release": len(rows), "released": 0,
+                  "kept_used": counts.get("used", 0),
+                  "kept_other": sum(counts.get(k, 0) for k in ("reserved", "burning", "failed")),
+                  "counts": counts, "csv": "",
+                  "sample": [r["sn0"] for r in rows[:_MAX_SAMPLE]]}
+        if dry_run or not rows:
+            return result
+
+        # 先落审计 CSV，再删；落盘失败就不删，宁可留着也不能丢审计
+        import csv as _csv
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = svc._line_dir(line) / "released"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"{wo}_{ts}.csv"
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            w = _csv.writer(f)
+            w.writerow(["sn0", "sn1", "batch", "status"])
+            for r in rows:
+                w.writerow([r["sn0"], r["sn1"], batch, "unused"])
+        cur = con.execute(
+            "DELETE FROM oem_sn_pool WHERE line=? AND batch=? AND status='unused'",
+            (line, batch))
+        con.commit()
+        result["released"] = cur.rowcount
+        result["csv"] = str(path)
+        logger.info(f"释放本机号段: {wo} line={line} released={cur.rowcount} csv={path}")
+        return result
+    finally:
+        con.close()
+
+
+def maybe_auto_release(wo_no: str = "", trigger: str = "batch_fill") -> Optional[dict]:
+    """回填成功后的自动释放。
+
+    只在本机号段启用时才做——没开号段就释放会把刚导入、还没测的号全删掉。
+    trigger="single_fill"（单台自动回填）默认不释放，避免测到一半池子被清空。
+    """
+    try:
+        cfg = _load()
+        part = cfg["partition"]
+        if not part.get("enabled"):
+            return None
+        if trigger == "batch_fill" and not part.get("auto_release"):
+            return None
+        if trigger == "single_fill" and not part.get("release_on_single_fill"):
+            return None
+        return release_work_order_pool(wo_no, dry_run=False)
+    except Exception as e:
+        logger.warning(f"自动释放本机号段失败（忽略，不影响回填）: {e}")
+        return None
 
 
 def build_result_payload(test_id: str, sn: str, passed: bool, detail: dict) -> dict:
     return {"sn": sn, "passed": passed, "result": detail or {}}
+
+
+# ---------------------------------------------------------------------------
+# 本机号段：多台盒子同时生产时，各自只领工单的一段，避免抢同一个 SN
+#
+# sn_list 只含 pending（已回填的会从列表消失），所以**不能按列表下标切**——
+# 位置会随回填漂移。归属一律按 SN 自身判定：
+#   tail 模式：取 SN 末尾连续数字，落在本机区间才算（如 00008 → 8）
+#   mod  模式：md5(sn) % 共几台 == 本机第几台 - 1（尾号非数字的工单兜底）
+# ---------------------------------------------------------------------------
+
+def _tail_digits(part: dict, production_qty: int = 0) -> int:
+    """SN 末尾取几位作为序号。
+
+    不能直接取「末尾连续数字」——像 BCCC8F26120600008 会把日期 261206 也吞进去。
+    工单生产数量决定位数：400 台 → 取末 3 位（00008→8、00100→100）。
+    """
+    explicit = int(part.get("tail_digits") or 0)
+    if explicit > 0:
+        return explicit
+    qty = int(production_qty or 0)
+    if qty > 0:
+        return len(str(qty))
+    return 5
+
+
+def sn_partition_key(sn: str, digits: int = 0) -> Optional[int]:
+    """SN 末尾数字按指定位数取值（digits=0 时取全部末尾数字）；不是数字结尾返回 None。"""
+    m = _TAIL_RE.search(str(sn or "").strip())
+    if not m:
+        return None
+    tail = m.group(1)
+    if digits and len(tail) >= digits:
+        tail = tail[-digits:]
+    return int(tail)
+
+
+def _mod_bucket(sn: str, total: int) -> int:
+    digest = hashlib.md5(str(sn).encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) % max(1, total)
+
+
+def segment_range(part: dict, production_qty: int = 0,
+                  sn_list: Optional[List[str]] = None, digits: int = 0) -> tuple:
+    """返回 (start, end, size, source)；无法推算时 start/end 为 None。
+
+    段长优先用手填的 segment_size；没填则 ceil(production_qty / total)，
+    工单没给生产数量时退化为 ceil(最大尾号 / total)。
+    """
+    total = max(1, int(part.get("total") or 1))
+    index = min(max(1, int(part.get("index") or 1)), total)
+    size = int(part.get("segment_size") or 0)
+    source = "manual"
+    if size <= 0:
+        base = int(production_qty or 0)
+        if base <= 0 and sn_list:
+            tails = [k for k in (sn_partition_key(s, digits) for s in sn_list) if k is not None]
+            base = max(tails) if tails else 0
+        if base <= 0:
+            return None, None, 0, ""
+        size = math.ceil(base / total)
+        source = "production_qty" if production_qty else "max_tail"
+    return (index - 1) * size + 1, index * size, size, source
+
+
+def select_station_slice(sn_list: List[str], part: dict,
+                         production_qty: int = 0) -> tuple:
+    """按本机号段筛 SN，返回 (本段列表, 统计)。未启用号段时原样返回。"""
+    sn_list = [str(s).strip() for s in (sn_list or []) if str(s).strip()]
+    digits = _tail_digits(part, production_qty)
+    stats = {
+        "enabled": bool(part.get("enabled")),
+        "index": int(part.get("index") or 1),
+        "total": int(part.get("total") or 1),
+        "mode": "off", "tail_digits": digits,
+        "range": None, "range_source": "",
+        "matched": len(sn_list), "pending_total": len(sn_list),
+        "skipped_no_tail": 0,
+    }
+    if not stats["enabled"]:
+        return sn_list, stats
+
+    # auto：整个列表的 SN 都以数字结尾才用 tail，否则用 mod（不会静默丢号）
+    mode = str(part.get("mode") or "auto")
+    keys = [sn_partition_key(s, digits) for s in sn_list]
+    if mode == "auto":
+        mode = "tail" if sn_list and all(k is not None for k in keys) else "mod"
+    stats["mode"] = mode
+
+    if mode == "tail":
+        start, end, size, source = segment_range(part, production_qty, sn_list, digits)
+        stats.update({"range": [start, end] if start else None,
+                      "range_source": source, "segment_size": size})
+        if start is None:
+            # 连最大尾号都推不出来（列表为空或全非数字）：不猜，交回全部由操作员判断
+            stats["matched"] = len(sn_list)
+            return sn_list, stats
+        picked = [s for s, k in zip(sn_list, keys) if k is not None and start <= k <= end]
+        stats["skipped_no_tail"] = sum(1 for k in keys if k is None)
+        stats["matched"] = len(picked)
+        return picked, stats
+
+    bucket = stats["index"] - 1
+    picked = [s for s in sn_list if _mod_bucket(s, stats["total"]) == bucket]
+    stats["matched"] = len(picked)
+    return picked, stats
 
 
 def _sn_in_work_order(sn: str, cfg: dict) -> bool:
@@ -307,6 +607,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         # 直连成功：作废该 SN 在队列里的旧报文体，避免补传时用旧结果覆盖新结果
         supersede_pending(sn)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
+        # 单台回填默认不释放（会把还没测的号一起删掉），仅在显式开启时执行
+        maybe_auto_release(cfg.get("wo_no") or "", trigger="single_fill")
         return res
     except Exception as e:
         # 产线断网/IDH 不可达时不丢结果：落本地待回传队列，后台自动补传

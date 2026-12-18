@@ -19,6 +19,8 @@ class ConfigReq(BaseModel):
     test_code: Optional[str] = None
     auto_fill: Optional[bool] = None
     line: Optional[str] = None
+    # 本机号段：只传需要改的键，未传的键保持原值
+    partition: Optional[dict] = None
 
 
 class WorkOrderReq(BaseModel):
@@ -36,6 +38,11 @@ class FillReq(BaseModel):
     results: List[ResultItem] = []
     wo_no: str = ""
     test_code: str = ""
+
+
+class ReleaseReq(BaseModel):
+    wo_no: str = ""
+    dry_run: bool = True
 
 
 @router.get("/config")
@@ -65,10 +72,37 @@ def work_order(req: WorkOrderReq):
 
 @router.post("/import")
 def import_sns(req: WorkOrderReq):
-    """拉取工单并把待测 SN 导入号池。"""
+    """拉取工单并把待测 SN 导入号池（开启本机号段时只导入本机那一段）。"""
     try:
         return {"code": 0, "message": "success",
                 "data": idh_service.import_work_order_sns(req.wo_no, req.test_code)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.get("/segment")
+def get_segment(wo_no: str = "", test_code: str = ""):
+    """预览本机号段：本段命中多少 SN、前几条是什么、已在本地号池的有多少（只读）。"""
+    try:
+        return {"code": 0, "message": "success",
+                "data": idh_service.preview_station_slice(wo_no, test_code)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.post("/release")
+def release_pool(req: ReleaseReq):
+    """释放本机「本工单 + 未使用」的号；绑定记录保留，删前落 CSV。
+
+    dry_run=true 只统计不删，页面先预览再确认。
+    """
+    try:
+        return {"code": 0, "message": "success",
+                "data": idh_service.release_work_order_pool(req.wo_no, req.dry_run)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
@@ -88,6 +122,11 @@ def fill(req: FillReq):
         if not results:
             raise ValueError("没有可回填的测试结果（请先完成测试并烧录 SN）")
         data = idh_service.fill_results(results, req.wo_no, req.test_code)
+        # 整批回填 = 操作员表示本工单收尾；开启本机号段时顺手释放没用掉的号。
+        # 单台自动回填不走这里，避免测到一半把号池清空。
+        released = idh_service.maybe_auto_release(req.wo_no, trigger="batch_fill")
+        if released:
+            data["release"] = released
         return {"code": 0, "message": data.get("message", "回填成功"), "data": data}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
