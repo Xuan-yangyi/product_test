@@ -17,6 +17,7 @@ class FlowRequest(BaseModel):
     product_type: str = ""
     module_type: str = ""
     dts_type: str = ""
+    restore_dts: str = ""      # 测试通过后切回的正式 dts；留空按 oem_rules 的 production_restore_dts
     product: str = ""
     chip: str = "BM1688"
     hw_version: str = "V1"

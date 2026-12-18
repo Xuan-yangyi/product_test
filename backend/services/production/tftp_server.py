@@ -31,6 +31,14 @@ ACK_TIMEOUT = 3.0
 MAX_RETRY = 5
 
 
+def _is_under(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
 class TFTPServer:
     def __init__(self, root: str | Path = ".", bind: str = "0.0.0.0", port: int = 69,
                  on_event: Optional[Callable[[dict], None]] = None):
@@ -44,6 +52,12 @@ class TFTPServer:
         self._lock = threading.Lock()
         self._transfer = {"active": False}
         self._error = ""
+        # 允许额外放行的目录：会话目录里的 tftp/ 是指向固件包目录的软链，
+        # 解析后落在 root 之外，必须显式登记才能提供（只放行固件包这一层）。
+        self._extra_roots: list[Path] = []
+
+    def set_extra_root(self, path: str | Path | None) -> None:
+        self._extra_roots = [Path(path).resolve()] if path else []
 
     # ---------------------------------------------------------------- 生命周期
     def start(self) -> bool:
@@ -254,9 +268,8 @@ class TFTPServer:
             parent = path.parent.resolve()
         except Exception:
             return None
-        try:
-            parent.relative_to(self._root)
-        except ValueError:
+        allowed = [self._root] + self._extra_roots
+        if not any(_is_under(parent, base) for base in allowed):
             return None
         return path if path.is_file() else None
 

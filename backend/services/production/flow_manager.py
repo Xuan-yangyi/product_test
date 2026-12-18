@@ -24,7 +24,7 @@ import httpx
 import yaml
 
 from ...config import Config
-from . import firmware_service, oem_text
+from . import firmware_service, oem_bin, oem_text
 from .boot_watcher import McuRecorder, wait_ready
 from .tftp_server import get_tftp_server
 from .uboot_driver import UbootDriver, UbootError
@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
               "command_sequence": [], "cmd_timeout": 600},
     "boot": {"ready_regex": "(login:|sophon.*#)", "timeout": 300},
     "tftp": {"bind": "0.0.0.0", "port": 69},
-    "firmware": {"dir": "data/Firmware/cv84x6", "file": "sdcard.tgz"},
+    "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
                "post_boot_expect": ""},
@@ -265,6 +265,8 @@ class FlowManager:
                 return
             if not self._testing(flow, cfg):
                 return
+            if not self._restore_dts(flow, cfg):
+                return
             flow["status"] = "done"
             flow["finished_at"] = _now()
             self._step(flow, "done")
@@ -282,6 +284,7 @@ class FlowManager:
         try:
             # 直接停服务：set_root("") 会把根变成当前工作目录，反而把整个平台目录暴露出去
             self._tftp.stop()
+            self._tftp.set_extra_root(None)   # 撤掉固件包目录的放行，避免下条流程残留
         except Exception:
             pass
         session = flow.get("session") or ""
@@ -358,16 +361,19 @@ class FlowManager:
             except ValueError:
                 raise ValueError(f"固件路径越界: {fw_name}")
             check = firmware_service.verify(fw_path, cfg)
+            fw_size = (firmware_service.package_size(fw_path) if fw_path.is_dir()
+                       else fw_path.stat().st_size if fw_path.is_file() else 0)
             flow["firmware"] = {"name": fw_name, "path": str(fw_path),
-                                "size": fw_path.stat().st_size if fw_path.is_file() else 0}
+                                "kind": "package" if fw_path.is_dir() else "file",
+                                "size": fw_size}
             flow["md5"] = {"firmware": check.get("md5", ""),
                            "expected": check.get("expected", ""),
                            "ok": check["ok"], "reason": check["reason"]}
-            self._log(flow, f"固件 {fw_name} md5={check.get('md5','')} ({check['reason']})")
+            self._log(flow, f"固件 {fw_name} 指纹={check.get('md5','')} ({check['reason']})")
             if not check["ok"]:
                 raise ValueError(check["reason"])
 
-            # 4) 生成 OEM.txt 到会话目录
+            # 4) 生成 OEM 到会话目录：oem.bin 给 u-boot 烧 boot1，OEM.txt 留档便于比对
             session = SESSION_ROOT / flow["flow_id"]
             session.mkdir(parents=True, exist_ok=True)
             flow["session"] = str(session)
@@ -382,17 +388,22 @@ class FlowManager:
                     "hw_version": params.get("hw_version", "V1"),
                     "vender": "SOPHGO",
                 })
-            text = oem_text.build_oem_text(fields)
-            (session / "OEM.txt").write_text(text, encoding="utf-8")
-            oem_md5 = firmware_service.md5_of(session / "OEM.txt", use_cache=False)
+            blob = oem_bin.build_oem_bin(fields)
+            (session / "oem.bin").write_bytes(blob)
+            (session / "OEM.txt").write_text(oem_text.build_oem_text(fields), encoding="utf-8")
+            oem_md5 = firmware_service.md5_of(session / "oem.bin", use_cache=False)
             flow["md5"]["oem"] = oem_md5
-            self._log(flow, f"已生成 OEM.txt (md5={oem_md5})")
+            self._log(flow, f"已生成 oem.bin ({len(blob)}B, md5={oem_md5}) -> {session / 'oem.bin'}")
 
-            # 5) 固件软链进会话目录（TFTP 只暴露会话目录）
+            # 5) 固件软链进会话目录（TFTP 只暴露会话目录 + 固件包目录）
             link = session / fw_name
             if link.exists() or link.is_symlink():
-                link.unlink()
+                if link.is_dir() and not link.is_symlink():
+                    shutil.rmtree(link, ignore_errors=True)
+                else:
+                    link.unlink()
             link.symlink_to(fw_path)
+            self._tftp.set_extra_root(fw_path if fw_path.is_dir() else fw_path.parent)
 
             # 6) 启动 TFTP（bind/port 取配置，改配置能生效）
             tftp_cfg = cfg.get("tftp", {})
@@ -466,6 +477,10 @@ class FlowManager:
                 "device_ip": params.get("device_ip", ""),
                 "server_ip": params.get("server_ip", ""),
                 "firmware_file": flow["firmware"]["name"],
+                # tftp 包目录名：u-boot 侧用 /$ota_path/boot.scr 拉升级脚本
+                "ota_path": flow["firmware"]["name"] if flow["firmware"].get("kind") == "package" else "",
+                "oem_file": "oem.bin",
+                "oem_size": "0x200",
                 "firmware_md5": flow["md5"].get("firmware", ""),
                 "oem_md5": flow["md5"].get("oem", ""),
                 "sn": flow["params"].get("sn0", ""),
@@ -584,6 +599,55 @@ class FlowManager:
             return False
 
         self._step_done(flow, detail=f"test_id={flow['test_id']}")
+        return True
+
+    def _restore_dts(self, flow: dict, cfg: dict) -> bool:
+        """测试通过后把 DTS_TYPE 切回设备正式 DTS。
+
+        产测用的是专用的 dts（如 cv84x6_sm13f1_8G），出货前必须换回正式 dts，
+        否则设备下次启动仍按产测 dts 走。目标值优先取页面传参，其次取 oem_rules。
+        """
+        self._step(flow, "restore_dts")
+        params = flow["params"]
+        target = (params.get("restore_dts") or "").strip()
+        if not target:
+            from ..oem_service import get_oem_service
+            rules = get_oem_service().rules()
+            line = params.get("line") or "SM13"
+            target = ((rules.get("production_restore_dts") or {}).get(line) or "").strip()
+        if not target:
+            self._log(flow, "未配置恢复 DTS，跳过")
+            self._step_done(flow, detail="未配置")
+            return True
+        if target == (params.get("dts_type") or "").strip():
+            self._log(flow, f"正式 DTS 与产测 DTS 相同（{target}），无需切换")
+            self._step_done(flow, detail="无需切换")
+            return True
+
+        device_ip = params.get("device_ip", "")
+        try:
+            from ..oem_service import get_oem_service
+            from ...engine.ssh_client import SSHClient
+            svc = get_oem_service()
+            ssh = SSHClient()
+            if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
+                raise RuntimeError(f"SSH 连接 {device_ip} 失败")
+            try:
+                line = params.get("line") or "SM13"
+                script = svc._ensure_burn_script(ssh, line)
+                r = svc._burn_field(ssh, script, "DTS_TYPE", target)
+                if not r["ok"]:
+                    r = svc._burn_field(ssh, script, "DTS_TYPE", target)   # 偶发读回抖动，重试一次
+            finally:
+                ssh.close()
+            self._log(flow, f"DTS_TYPE 已切回 {target}: {'成功' if r['ok'] else '失败'}")
+            if not r["ok"]:
+                raise RuntimeError(f"切回 DTS 失败: {r['tail'][-200:]}")
+        except Exception as e:
+            self._fail(flow, f"恢复 DTS 失败: {e}")
+            return False
+
+        self._step_done(flow, detail=f"DTS_TYPE={target}")
         return True
 
     # -- 工具 -----------------------------------------------------------

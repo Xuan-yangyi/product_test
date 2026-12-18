@@ -54,7 +54,9 @@
             <el-input v-model="form.module_type" style="width: 150px" />
           </el-form-item>
           <el-form-item label="DTS_TYPE">
-            <el-input v-model="form.dts_type" />
+            <el-input v-model="form.dts_type" style="width: 200px" />
+            <span class="tip">测试后恢复</span>
+            <el-input v-model="form.restore_dts" style="width: 200px" placeholder="留空则按产品线默认" />
           </el-form-item>
           <el-form-item>
             <el-button type="primary" :loading="starting" :disabled="flow?.status === 'running'"
@@ -82,6 +84,7 @@
             <el-step title="u-boot" :description="stepDesc('uboot')" />
             <el-step title="启动检测" :description="stepDesc('booting')" />
             <el-step title="接口测试" :description="stepDesc('testing')" />
+            <el-step title="恢复 DTS" :description="stepDesc('restore_dts')" />
             <el-step title="完成" :description="stepDesc('done')" />
           </el-steps>
           <el-alert v-if="flow?.error" :title="flow.error" type="error" :closable="false" style="margin-top: 12px" />
@@ -123,12 +126,17 @@ const starting = ref(false)
 let pollTimer: number | undefined
 
 const LINE_DEFAULTS: Record<string, any> = {
-  SM13: { test_type: 'sm13_interface_test', product_type: '0x16', module_type: 'SM13', dts_type: 'cv84x6_sm13v1_32G', product: 'SM13', chip: 'CV1688' },
-  SE13: { test_type: 'se13_interface_test', product_type: '0x01', module_type: 'S64-A0-A3-10', dts_type: 'cv84x6_se13v1_32G', product: 'SE13', chip: 'CV84X6' },
+  // SM13：产测用专用 dts（sm13f1_8G）烧 OEM，测试通过后再切回设备正式 dts
+  SM13: { test_type: 'sm13_interface_test', product_type: '0x16', module_type: 'S64-N3-83-10',
+          dts_type: 'cv84x6_sm13f1_8G', restore_dts: 'cv84x6_sm13v1_32G',
+          product: 'SM13', chip: 'CV84X6' },
+  SE13: { test_type: 'se13_interface_test', product_type: '0x01', module_type: 'S64-A0-A3-10',
+          dts_type: 'cv84x6_se13v1_32G', restore_dts: '',
+          product: 'SE13', chip: 'CV84X6' },
 }
 
 const form = reactive<any>({
-  line: 'SM13', test_type: '', product_type: '', module_type: '', dts_type: '',
+  line: 'SM13', test_type: '', product_type: '', module_type: '', dts_type: '', restore_dts: '',
   product: '', chip: 'BM1688', hw_version: 'V1',
   sn_id: null, mac_id: null, device_ip: '', firmware: '', profile: '',
 })
@@ -139,7 +147,7 @@ const statusType = computed(() => {
 })
 
 const activeStep = computed(() => {
-  const map: Record<string, number> = { prepare: 0, uboot: 1, booting: 2, testing: 3, done: 5 }
+  const map: Record<string, number> = { prepare: 0, uboot: 1, booting: 2, testing: 3, restore_dts: 4, done: 6 }
   return map[flow.value?.step || ''] ?? 0
 })
 

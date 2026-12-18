@@ -38,8 +38,10 @@ def default_fields(sn: str, sn1: str, mac0: str, mac1: str, product: dict) -> di
         "MAC1": (mac1 or "").lower(),
         "PRODUCT_TYPE": product.get("product_type", ""),
         "MODULE_TYPE": product.get("module_type", ""),
-        "INTERFACE_FLAG": "0x01",
-        "AGING_FLAG": "0x01",
+        # 烧录时两个标志必须为 0：INTERFACE_FLAG 由接口测试通过后的 set_interface_flag 置 1，
+        # 在这里提前置 1 会让设备看起来"已测过"
+        "INTERFACE_FLAG": "0x00",
+        "AGING_FLAG": "0x00",
         "CONSOLE_FLAG": "0x00",
         "PHY_LED_FLAG": "0x00",
         "VENDER": product.get("vender", "SOPHGO"),

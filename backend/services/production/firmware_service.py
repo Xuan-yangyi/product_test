@@ -38,8 +38,8 @@ def _cache_save(data: dict) -> None:
 
 def md5_of(path: Path, use_cache: bool = True) -> str:
     stat = path.stat()
-    # 键里必须带目录：不同芯片目录下可能有同名同大小同 mtime 的包
-    key = f"{path.resolve()}:{stat.st_size}:{int(stat.st_mtime)}"
+    # 键里必须带目录，且用纳秒 mtime：秒级 mtime 下「同秒内改写同大小文件」会命中旧缓存
+    key = f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
     if use_cache:
         cached = _cache_load()
         if cached.get(key):
@@ -64,6 +64,66 @@ def firmware_dir(cfg: dict) -> Path:
     if not d.is_absolute():
         d = Config.ATHENA2_ROOT / d
     return d
+
+
+def package_dir(cfg: dict) -> Path:
+    """tftp 包目录（如 data/Firmware/cv84x6/tftp）：里面是 boot.scr + 分片固件 + md5.txt。"""
+    name = str(cfg.get("firmware", {}).get("file", "") or "")
+    return firmware_dir(cfg) / name
+
+
+def _read_md5_manifest(pkg: Path) -> list[tuple[str, str]]:
+    """读包内 md5.txt（`<md5>  <file>` 格式），返回 [(文件名, md5)]。"""
+    manifest = pkg / "md5.txt"
+    if not manifest.is_file():
+        return []
+    out = []
+    for line in manifest.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and len(parts[0]) == 32:
+            out.append((parts[-1].lstrip("*"), parts[0].lower()))
+    return out
+
+
+def verify_package(pkg: Path, cfg: dict) -> dict:
+    """逐文件校验 tftp 包（以包内 md5.txt 为准）。
+
+    1GB 包全部算一遍要十几秒，`md5_of` 按 (路径,大小,mtime) 缓存，重复启动流程很快。
+    返回的 md5 用清单文件本身的 md5 作为「包指纹」，不拿 1GB 数据当指纹。
+    """
+    if not pkg.is_dir():
+        return {"ok": False, "reason": f"固件包目录不存在: {pkg}", "md5": "", "checked": 0}
+    entries = _read_md5_manifest(pkg)
+    if not entries:
+        return {"ok": False, "reason": f"包内缺少 md5.txt: {pkg}", "md5": "", "checked": 0}
+
+    failed, missing = [], []
+    for name, expected in entries:
+        f = pkg / name
+        if not f.is_file():
+            missing.append(name)
+            continue
+        if md5_of(f) != expected:
+            failed.append(name)
+    fingerprint = md5_of(pkg / "md5.txt")
+    if missing or failed:
+        detail = []
+        if missing:
+            detail.append(f"缺文件 {len(missing)} 个: {', '.join(missing[:5])}")
+        if failed:
+            detail.append(f"md5 不一致 {len(failed)} 个: {', '.join(failed[:5])}")
+        return {"ok": False, "reason": "；".join(detail), "md5": fingerprint,
+                "checked": len(entries), "missing": missing, "failed": failed}
+    return {"ok": True, "reason": f"包内 {len(entries)} 个文件 md5 全部一致",
+            "md5": fingerprint, "checked": len(entries)}
+
+
+def package_size(pkg: Path) -> int:
+    total = 0
+    for p in pkg.rglob("*"):
+        if p.is_file():
+            total += p.stat().st_size
+    return total
 
 
 def manifest_expected(dir_path: Path, filename: str, patterns: list[str]) -> Optional[str]:
@@ -98,13 +158,29 @@ def list_firmware(cfg: dict, with_md5: bool = False) -> dict:
     items = []
     if d.is_dir():
         for p in sorted(d.iterdir()):
+            is_default = p.name == default_file
+            if p.is_dir():
+                # tftp 包目录：只有默认包（或显式 with_md5）才逐文件算，避免 1GB 拖慢页面
+                info = verify_package(p, cfg) if (with_md5 or is_default) else None
+                items.append({
+                    "name": p.name,
+                    "kind": "package",
+                    "size": package_size(p),
+                    "mtime": int(p.stat().st_mtime),
+                    "md5": info["md5"] if info else None,
+                    "expected_md5": "",
+                    "verified": info["ok"] if info else None,
+                    "reason": info["reason"] if info else "",
+                    "default": is_default,
+                })
+                continue
             if not p.is_file() or p.suffix in (".md5", ".txt"):
                 continue
             expected = manifest_expected(d, p.name, patterns)
-            is_default = p.name == default_file
             actual = md5_of(p) if (with_md5 or is_default) else None
             items.append({
                 "name": p.name,
+                "kind": "file",
                 "size": p.stat().st_size,
                 "mtime": int(p.stat().st_mtime),
                 "md5": actual,
@@ -116,7 +192,9 @@ def list_firmware(cfg: dict, with_md5: bool = False) -> dict:
 
 
 def verify(path: Path, cfg: dict) -> dict:
-    """校验单个固件包：优先比清单，无清单则仅返回实际 md5（由调用方决定是否接受）。"""
+    """校验固件：目录按包内 md5.txt 逐文件校验，单文件优先比清单。"""
+    if path.is_dir():
+        return verify_package(path, cfg)
     if not path.is_file():
         return {"ok": False, "reason": f"固件不存在: {path}", "md5": ""}
     patterns = cfg.get("verify", {}).get("md5_manifest", ["*.md5", "md5sum.txt"])

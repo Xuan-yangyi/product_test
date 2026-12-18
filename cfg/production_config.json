@@ -10,12 +10,17 @@
     "command_sequence": [
       "setenv ipaddr ${device_ip}",
       "setenv serverip ${server_ip}",
-      "tftp ${loadaddr} OEM.txt",
-      "echo OEM_TFTP_DONE",
-      "tftp ${loadaddr} ${firmware_file}",
-      "echo FIRMWARE_TFTP_DONE"
+      "setenv tftpblocksize 1468",
+      "setenv ota_path ${ota_path}",
+      "setenv reset_after 1",
+      "tftp ${ramdisk_addr_r} ${oem_file}",
+      "mmc dev 0 2",
+      "mmc write ${ramdisk_addr_r} 0x0 0x1",
+      "mmc dev 0 0",
+      "tftp ${scriptaddr} /${ota_path}/boot.scr",
+      "source ${scriptaddr}"
     ],
-    "cmd_timeout": 600,
+    "cmd_timeout": 3600,
     "expect_marker": ""
   },
   "boot": {
@@ -28,11 +33,11 @@
   },
   "firmware": {
     "dir": "data/Firmware/cv84x6",
-    "file": "sdcard.tgz"
+    "file": "tftp"
   },
   "verify": {
     "md5_manifest": ["*.md5", "md5sum.txt"],
-    "uboot_md5_regex": "md5[^0-9a-fA-F]*([0-9a-fA-F]{32})",
+    "uboot_md5_regex": "",
     "post_boot_cmd": "bm_version",
     "post_boot_expect": "SophonSDK"
   },
