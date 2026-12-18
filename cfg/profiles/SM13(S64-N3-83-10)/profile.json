@@ -1,0 +1,25 @@
+{
+  "name": "SM13(S64-N3-83-10)",
+  "test_type": "sm13_interface_test",
+  "product_model": "SM13",
+  "created_at": "2026-12-10T15:10:06",
+  "updated_at": "2026-12-10T15:10:06",
+  "module_type": "S64-N3-83-10",
+  "product_type": "0x16",
+  "dts_type": "cv84x6_sm13v1_32G",
+  "test_options": {
+    "chip_type_check": true,
+    "ddr_size_check": false,
+    "firmware_version_check": true,
+    "emmc_check": true,
+    "upload_test_files": true,
+    "eth_check": true,
+    "usb_check": true,
+    "audio_check": true,
+    "i2c_pmbus_check": true,
+    "i2c_rtc_check": true,
+    "uart_loopback_check": true,
+    "set_interface_flag": true,
+    "remove_test_files": true
+  }
+}
