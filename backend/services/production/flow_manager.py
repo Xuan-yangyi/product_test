@@ -482,6 +482,7 @@ class FlowManager:
                 "oem_file": "oem.bin",
                 "oem_size": "0x200",
                 "tftp_blocksize": str(cfg.get("tftp", {}).get("blocksize", 1468)),
+                "tftp_windowsize": str(cfg.get("tftp", {}).get("windowsize", 16)),
                 "firmware_md5": flow["md5"].get("firmware", ""),
                 "oem_md5": flow["md5"].get("oem", ""),
                 "sn": flow["params"].get("sn0", ""),

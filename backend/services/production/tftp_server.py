@@ -29,6 +29,8 @@ DEFAULT_BLKSIZE = 512
 MAX_BLKSIZE = 65464
 ACK_TIMEOUT = 3.0
 MAX_RETRY = 5
+# RFC 7440 windowsize：一次连发 N 块、只等窗口末尾的 ACK，避免逐块往返
+MAX_WINDOW = 32
 
 
 def _is_under(path: Path, base: Path) -> bool:
@@ -165,19 +167,27 @@ class TFTPServer:
         except ValueError:
             pass
 
+        windowsize = 1
+        try:
+            if "windowsize" in options:
+                windowsize = max(1, min(int(options["windowsize"]), MAX_WINDOW))
+        except ValueError:
+            pass
+
         size = os.path.getsize(path)
         with self._lock:
             self._transfer = {"active": True, "file": filename, "size": size,
                               "sent": 0, "started": time.time(), "done": False,
                               "peer": f"{addr[0]}:{addr[1]}", "error": ""}
         self._emit({"type": "transfer_start", "file": filename, "size": size,
-                    "peer": f"{addr[0]}:{addr[1]}", "blksize": blksize})
+                    "peer": f"{addr[0]}:{addr[1]}", "blksize": blksize,
+                    "windowsize": windowsize})
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(ACK_TIMEOUT)
         try:
             sock.bind((self._bind, 0))
-            self._serve(sock, addr, f, filename, size, blksize, options)
+            self._serve(sock, addr, f, filename, size, blksize, options, windowsize)
         except Exception as e:
             with self._lock:
                 self._transfer.update({"active": False, "error": str(e)})
@@ -189,12 +199,15 @@ class TFTPServer:
                 pass
             sock.close()
 
-    def _serve(self, sock, addr, f, filename, size, blksize, options) -> None:
+    def _serve(self, sock, addr, f, filename, size, blksize, options,
+               windowsize: int = 1) -> None:
         expected_ack = 0
         # 只回客户端请求过的选项，不硬塞
         oack = {}
         if "blksize" in options:
             oack["blksize"] = str(blksize)
+        if "windowsize" in options:
+            oack["windowsize"] = str(windowsize)
         if "tsize" in options:
             oack["tsize"] = str(size)
         if oack:
@@ -206,18 +219,23 @@ class TFTPServer:
 
         block = 1
         sent_total = 0
-        while True:
-            chunk = f.read(blksize)
-            pkt = struct.pack(">HH", OP_DATA, block) + chunk
-            if not self._send_and_wait(sock, addr, pkt, expected_ack=block):
-                raise RuntimeError(f"块 {block} 无 ACK（已发送 {sent_total} 字节）")
-            sent_total += len(chunk)
+        finished = False
+        while not finished:
+            # 按窗口读一批块；遇到短块（含 0 字节 EOF 块）表示文件结束
+            window = []
+            for _ in range(windowsize):
+                chunk = f.read(blksize)
+                window.append((block, chunk))
+                finished = len(chunk) < blksize
+                block = (block + 1) & 0xFFFF   # 16 位回绕，不能跳过 0
+                if finished:
+                    break
+            last_block = window[-1][0]
+            if not self._send_window(sock, addr, window, last_block):
+                raise RuntimeError(f"块 {last_block} 无 ACK（已发送 {sent_total} 字节）")
+            sent_total += sum(len(c) for _, c in window)
             with self._lock:
                 self._transfer["sent"] = sent_total
-            if len(chunk) < blksize:
-                break
-            # TFTP 块号是 16 位自然回绕（65535 → 0），不能跳过 0，否则 1GB 固件必然错位
-            block = (block + 1) & 0xFFFF
 
         with self._lock:
             self._transfer.update({"active": False, "done": True, "sent": sent_total,
@@ -225,6 +243,31 @@ class TFTPServer:
         self._emit({"type": "transfer_done", "file": filename, "size": size,
                     "sent": sent_total, "ok": sent_total == size,
                     "seconds": round(time.time() - self._transfer.get("started", time.time()), 1)})
+
+    def _send_window(self, sock, addr, window, last_block: int) -> bool:
+        """连发一个窗口的 DATA 块，只等窗口末尾块的 ACK（RFC 7440）。
+
+        超时就把整个窗口重发一遍：客户端会把重复块丢掉、仍然 ACK 末块，
+        比逐块往返快得多，也不需要维护每块的发送状态。
+        """
+        for _ in range(MAX_RETRY):
+            for blk, chunk in window:
+                sock.sendto(struct.pack(">HH", OP_DATA, blk) + chunk, addr)
+            deadline = time.time() + ACK_TIMEOUT
+            while time.time() < deadline:
+                try:
+                    resp, peer = sock.recvfrom(1024)
+                except socket.timeout:
+                    break
+                if peer[0] != addr[0] or peer[1] != addr[1]:
+                    continue
+                if len(resp) >= 4:
+                    op, blk = struct.unpack(">HH", resp[:4])
+                    if op == OP_ERROR:
+                        raise RuntimeError(f"客户端报错: {resp[4:].decode('latin1', 'replace')}")
+                    if op == OP_ACK and blk == last_block:
+                        return True
+        return False
 
     def _send_and_wait(self, sock, addr, pkt: bytes, expected_ack: int) -> bool:
         """发一包并等对应 ACK。
