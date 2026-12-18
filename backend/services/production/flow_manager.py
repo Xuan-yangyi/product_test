@@ -452,14 +452,52 @@ class FlowManager:
             self._log(flow, f"号池状态更新失败（需人工核对）: {e}")
         flow["claimed"] = {"sn": [], "mac": []}
 
+    def _detect_ports(self, flow: dict, ub: dict, soc: str, mcu: str, baud: int) -> tuple:
+        """探测哪个串口有 u-boot 提示符。
+
+        USB 转串口重新插拔后 ttyUSB0/1 的顺序会变，配置写死很容易读错口
+        （表现为一直等提示符、日志里却是 MCU 的 [INF] 输出）。这里两个口各试一次，
+        谁有提示符就用谁，并同步交换 MCU 口。
+        """
+        probe = float(ub.get("probe_timeout", 15))
+        banner = r"U-Boot\s+\d{4}\.\d+"
+        for port in [p for p in (soc, mcu) if p]:
+            drv = UbootDriver(port, baud)
+            try:
+                drv.open()
+                # 主动问一句 version：只有真 u-boot 会回 "U-Boot 2021.10-..."
+                # （Linux 根 shell 的 sophon# 提示符与 u-boot 相同，不能只靠提示符判断）
+                drv.send("version")
+                ok, _ = drv.wait_for(banner, probe, poke_every=2,
+                                     should_stop=lambda: self._should_stop(flow))
+            except Exception as e:
+                self._log(flow, f"串口探测 {port} 失败: {e}")
+                ok = False
+            finally:
+                try:
+                    drv.close()
+                except Exception:
+                    pass
+            if ok:
+                if port != soc:
+                    self._log(flow, f"u-boot 在 {port}（配置 soc={soc}），本次自动切换")
+                    return port, soc
+                self._log(flow, f"u-boot 在 {port}（与配置一致）")
+                return soc, mcu
+        self._log(flow, "两个串口都没有回 u-boot 版本（检查板子是否停在 u-boot / 串口接线）")
+        return soc, mcu
+
     def _uboot(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "uboot")
         params = flow["params"]
         ub = cfg.get("uboot", {})
         ser_cfg = cfg.get("serial", {})
+        baud = int(ser_cfg.get("baudrate", 115200))
+        soc_port, mcu_port = self._detect_ports(
+            flow, ub, ser_cfg.get("soc", "/dev/ttyUSB0"), ser_cfg.get("mcu", "/dev/ttyUSB1"), baud)
+        flow["serial"] = {"soc": soc_port, "mcu": mcu_port}
         log_path = LOG_ROOT / f"{flow['flow_id']}.log"
-        drv = UbootDriver(ser_cfg.get("soc", "/dev/ttyUSB0"),
-                          int(ser_cfg.get("baudrate", 115200)),
+        drv = UbootDriver(soc_port, baud,
                           log_path=log_path, on_log=lambda t: flow["logs"].append(t))
         try:
             drv.open()
@@ -471,7 +509,15 @@ class FlowManager:
                 if self._should_stop(flow):
                     raise UbootError("已中止")
                 raise UbootError("未检测到 u-boot 提示符")
-            self._log(flow, "已进入 u-boot")
+            # 校验控制台身份：提示符 sophon# 在 Linux 里也一样，必须再确认是 u-boot，
+            # 否则后续 setenv/mmc 会发到 Linux shell 上
+            drv.send("version")
+            is_uboot, _ = drv.wait_for(r"U-Boot\s+\d{4}\.\d+", 8,
+                                       should_stop=lambda: self._should_stop(flow))
+            if not is_uboot:
+                raise UbootError("串口有提示符但未返回 u-boot 版本（可能是 Linux 控制台），"
+                                 "已中止，未发送任何烧录指令")
+            self._log(flow, "已确认 u-boot 控制台")
 
             variables = {
                 "device_ip": params.get("device_ip", ""),
@@ -517,8 +563,8 @@ class FlowManager:
         ser_cfg = cfg.get("serial", {})
         boot = cfg.get("boot", {})
         log_path = LOG_ROOT / f"{flow['flow_id']}.log"
-        mcu = McuRecorder(ser_cfg.get("mcu", "/dev/ttyUSB1"),
-                          int(ser_cfg.get("baudrate", 115200)),
+        mcu_port = (flow.get("serial") or {}).get("mcu") or ser_cfg.get("mcu", "/dev/ttyUSB1")
+        mcu = McuRecorder(mcu_port, int(ser_cfg.get("baudrate", 115200)),
                           on_log=lambda t: self._log(flow, t))
         mcu.start()
         try:
