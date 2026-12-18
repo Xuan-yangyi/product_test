@@ -159,7 +159,15 @@ class ConfigService:
             raise ValueError(f"测试用例不存在: {case_name} (section={matched_section})")
 
         new_value = "1" if enabled else "0"
-        parser.set(matched_section, case_name, new_value)
+        # HDMI 是合并后的一个开关：配置里同时存在 hdmi_check 与 hdmi_camera_check 时，
+        # 只写其中一个会让另一个继续生效（前端取消勾选后仍然抓帧）。两个键一起写。
+        _HDMI_ALIASES = ("hdmi_check", "hdmi_camera_check")
+        if case_name in _HDMI_ALIASES:
+            for alias in _HDMI_ALIASES:
+                if alias in parser[matched_section]:
+                    parser.set(matched_section, alias, new_value)
+        else:
+            parser.set(matched_section, case_name, new_value)
 
         with open(cfg_path, "w", encoding="utf-8") as f:
             parser.write(f)
