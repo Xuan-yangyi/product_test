@@ -10,8 +10,9 @@
     "command_sequence": [
       "setenv ipaddr ${device_ip}",
       "setenv serverip ${server_ip}",
-      "setenv ethact ethernet@290e0000",
+      "setenv ethact ${ethact}",
       "setenv netmask 255.255.255.0",
+      "ping ${server_ip}",
       "setenv tftpblocksize ${tftp_blocksize}",
       "setenv tftpwindowsize ${tftp_windowsize}",
       "setenv ota_path ${ota_path}",
@@ -23,10 +24,11 @@
     ],
     "cmd_timeout": 3600,
     "expect_marker": "",
-    "idle_timeout": 180
+    "idle_timeout": 180,
+    "ethact": "ethernet@290e0000"
   },
   "boot": {
-    "ready_regex": "(login:|sophon.*#|Buildroot.*#)",
+    "ready_regex": "(login:|Buildroot.*login:)",
     "timeout": 900,
     "fatal_regex": "(Kernel panic|can't get kernel image|Could not find configuration node|ERROR: can't get kernel image|watchdog reset)",
     "idle_timeout": 180
@@ -50,7 +52,7 @@
     "uboot_md5_regex": "",
     "post_boot_cmd": "bm_version",
     "post_boot_expect": "SophonSDK",
-    "uboot_fatal_regex": "(ERROR: load package failed|ERROR: emmc write failed|ERROR: switch to mmc0|Unknown command|Bad FIT|Could not find configuration node)"
+    "uboot_fatal_regex": "(ERROR: load package failed|ERROR: emmc write failed|ERROR: switch to mmc0|Unknown command|Bad FIT|Could not find configuration node|Retry count exceeded|TFTP error|Loading: T T|ping failed)"
   },
   "test": {
     "test_type": "sm13_interface_test",

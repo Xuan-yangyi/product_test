@@ -22,8 +22,11 @@
             </el-select>
             <el-input v-model="form.test_type" style="width: 200px; margin-left: 8px" placeholder="测试类型" />
           </el-form-item>
-          <el-form-item label="工位设备 IP">
-            <el-input v-model="form.device_ip" placeholder="u-boot 会把该值设为 ipaddr" />
+          <el-form-item label="u-boot IP">
+            <el-input v-model="form.uboot_ip" placeholder="TFTP 网用，如 192.168.150.1；留空同系统 IP" />
+          </el-form-item>
+          <el-form-item label="系统 IP">
+            <el-input v-model="form.device_ip" placeholder="SSH/接口测试用，如 192.168.150.1 或 10.80.40.24" />
           </el-form-item>
           <el-form-item label="SN">
             <el-select v-model="form.sn_id" filterable style="width: 100%" placeholder="从号池选择">
@@ -162,7 +165,7 @@ const LINE_DEFAULTS: Record<string, any> = {
   // 刷机后系统 eth1 固定 192.168.150.1（u-boot 与 Linux 共用这个地址）
   SM13: { test_type: 'sm13_interface_test', product_type: '0x16', module_type: 'S64-N3-83-10',
           dts_type: 'cv84x6_sm13f1_8G', restore_dts: 'cv84x6_sm13v1_32G',
-          product: 'SM13', chip: 'CV84X6', device_ip: '192.168.150.1' },
+          product: 'SM13', chip: 'CV84X6', device_ip: '192.168.150.1', uboot_ip: '192.168.150.1' },
   SE13: { test_type: 'se13_interface_test', product_type: '0x01', module_type: 'S64-A0-A3-10',
           dts_type: 'cv84x6_se13v1_32G', restore_dts: '',
           product: 'SE13', chip: 'CV84X6', device_ip: '' },
@@ -171,7 +174,7 @@ const LINE_DEFAULTS: Record<string, any> = {
 const form = reactive<any>({
   line: 'SM13', test_type: '', product_type: '', module_type: '', dts_type: '', restore_dts: '',
   product: '', chip: 'BM1688', hw_version: 'V1',
-  sn_id: null, mac_id: null, device_ip: '', firmware: '', profile: '',
+  sn_id: null, mac_id: null, device_ip: '', uboot_ip: '', firmware: '', profile: '',
 })
 
 const statusType = computed(() => {
