@@ -46,7 +46,7 @@ DEFAULT_CONFIG = {
     "serial": {"soc": "/dev/ttyUSB0", "mcu": "/dev/ttyUSB1", "baudrate": 115200},
     "uboot": {"prompt_regex": "(=>|U-Boot>|cvitek>|sophon#)", "prompt_timeout": 300,
               "command_sequence": [], "cmd_timeout": 600},
-    "boot": {"ready_regex": "(login:|sophon.*#)", "timeout": 900, "idle_timeout": 180},
+    "boot": {"ready_regex": "(login:|Buildroot.*login:)", "timeout": 900, "idle_timeout": 180},
     "tftp": {"bind": "0.0.0.0", "port": 69},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
@@ -129,6 +129,30 @@ class FlowManager:
         self._lock = threading.Lock()
         self._tftp = get_tftp_server()
         self._active_flow_id = ""
+        self._cleanup_orphans()
+
+    def _cleanup_orphans(self) -> None:
+        """进程启动时的收尾：删孤儿会话目录、把幽灵 running 记录标为 interrupted。
+
+        平台重启会直接杀掉流程线程，finally 里的清理不会执行；不扫的话会留下
+        会话目录（含 SN/MAC）和永远 running 的记录，还可能让下一条流程复用错误状态。
+        """
+        try:
+            if SESSION_ROOT.is_dir():
+                for d in SESSION_ROOT.iterdir():
+                    if d.is_dir():
+                        shutil.rmtree(d, ignore_errors=True)
+            con = _db()
+            try:
+                con.execute("UPDATE production_runs SET status='interrupted', "
+                            "step=COALESCE(NULLIF(step,''),'unknown'), "
+                            "error='平台重启，流程被中断', finished_at=? "
+                            "WHERE status='running'", (_now(),))
+                con.commit()
+            finally:
+                con.close()
+        except Exception as e:
+            logger.warning(f"启动清理孤儿会话失败（忽略）: {e}")
 
     # ------------------------------------------------------------------ 配置
     def config(self) -> dict:
@@ -286,13 +310,23 @@ class FlowManager:
 
     def _cleanup(self, flow: dict) -> None:
         """流程收尾：停 TFTP（不再对外提供 OEM/固件）、删会话目录（含 SN/MAC）、号释放。"""
+        session = flow.get("session") or ""
         try:
-            # 直接停服务：set_root("") 会把根变成当前工作目录，反而把整个平台目录暴露出去
-            self._tftp.stop()
-            self._tftp.set_extra_root(None)   # 撤掉固件包目录的放行，避免下条流程残留
+            # 只有当前 TFTP 仍在服务本流程的会话目录时才停，
+            # 否则旧流程的 finally 会把新流程刚起的 TFTP 杀掉（现场故障根因之一）
+            cur_root = str(self._tftp.status().get("root") or "")
+            owns = bool(session) and cur_root and Path(cur_root) == Path(session).resolve()
+            if owns:
+                self._tftp.stop()
+                self._tftp.set_extra_root(None)
+                self._tftp.set_event_handler(None)
+            pinned = flow.get("_pinned_arp") or {}
+            if pinned.get("ip"):
+                import subprocess as _sp
+                _sp.run(["ip", "neigh", "del", pinned["ip"], "dev", pinned.get("dev", "eth1")],
+                        capture_output=True, text=True, timeout=5)
         except Exception:
             pass
-        session = flow.get("session") or ""
         if session and Path(session).is_dir():
             try:
                 shutil.rmtree(session, ignore_errors=True)
@@ -400,7 +434,16 @@ class FlowManager:
             flow["md5"]["oem"] = oem_md5
             self._log(flow, f"已生成 oem.bin ({len(blob)}B, md5={oem_md5}) -> {session / 'oem.bin'}")
 
-            # 5) 固件软链进会话目录（TFTP 只暴露会话目录 + 固件包目录）
+            # 5) 先清掉上一轮可能残留的 TFTP（含救援/异常退出留下的实例），
+            # 再建软链、放行固件包；顺序反了会把本流程刚设的 extra_root 清空
+            try:
+                if self._tftp.running or self._tftp.status().get("root"):
+                    self._tftp.stop()
+                self._tftp.set_extra_root(None)
+            except Exception:
+                pass
+
+            # 固件软链进会话目录（TFTP 只暴露会话目录 + 固件包目录）
             link = session / fw_name
             if link.exists() or link.is_symlink():
                 if link.is_dir() and not link.is_symlink():
@@ -411,18 +454,70 @@ class FlowManager:
             self._tftp.set_extra_root(fw_path if fw_path.is_dir() else fw_path.parent)
 
             # 6) 启动 TFTP（bind/port 取配置，改配置能生效）
+            self._tftp.set_event_handler(lambda e: self._log(flow, f"[tftp] {e}"))
             tftp_cfg = cfg.get("tftp", {})
             self._tftp.configure(tftp_cfg.get("bind", "0.0.0.0"), int(tftp_cfg.get("port", 69)))
             self._tftp.set_root(session)
             if not self._tftp.start():
                 raise RuntimeError(self._tftp.status().get("error") or "TFTP 启动失败")
             self._log(flow, f"TFTP 就绪 {self._tftp.status()['bind']}:{self._tftp.status()['port']} -> {session}")
+            self._tftp_selftest(flow, tftp_cfg, fw_name, fw_path.is_dir())
         except Exception as e:
             self._fail(flow, f"准备失败: {e}")
             return False
 
         self._step_done(flow, detail=f"SN={flow['params'].get('sn0')} MAC={flow['params'].get('mac0')}")
         return True
+
+    def _tftp_selftest(self, flow: dict, tftp_cfg: dict, fw_name: str, is_package: bool) -> None:
+        """在通知板子拉文件之前，先用本地 TFTP 客户端自检一次。
+
+        现场踩过：服务实例复用了旧的 root/extra，oem.bin 能拉、/tftp/boot.scr 拉不到，
+        板子一直 T 到超时。这里提前暴露，失败直接中止，不让板子白等。
+        """
+        import socket as _socket
+        import struct as _struct
+
+        host = "127.0.0.1"
+        port = int(tftp_cfg.get("port", 69))
+
+        def fetch(name: str) -> int:
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            s.settimeout(3.0)
+            try:
+                req = _struct.pack(">H", 1) + name.encode() + b"\x00octet\x00blksize\x001468\x00"
+                s.sendto(req, (host, port))
+                pkt, addr = s.recvfrom(4096)
+                op = _struct.unpack(">H", pkt[:2])[0]
+                if op == 5:
+                    raise RuntimeError(pkt[4:].decode("latin1", "replace").strip("\x00"))
+                if op != 6:                       # OACK
+                    raise RuntimeError(f"预期 OACK，收到 opcode {op}")
+                s.sendto(_struct.pack(">HH", 4, 0), addr)   # ACK OACK
+                total = 0
+                while True:
+                    pkt, addr = s.recvfrom(4096)
+                    op, blk = _struct.unpack(">HH", pkt[:4])
+                    if op != 3:
+                        continue
+                    total += len(pkt) - 4
+                    s.sendto(_struct.pack(">HH", 4, blk), addr)
+                    if len(pkt) - 4 < 1468:
+                        return total
+            finally:
+                s.close()
+
+        try:
+            n = fetch("oem.bin")
+            if n != 512:
+                raise RuntimeError(f"oem.bin 大小异常: {n}")
+            if is_package:
+                n2 = fetch(f"{fw_name}/boot.scr")
+                if n2 <= 0:
+                    raise RuntimeError("boot.scr 为空")
+            self._log(flow, "TFTP 自检通过（oem.bin" + ("/boot.scr" if is_package else "") + "）")
+        except Exception as e:
+            raise RuntimeError(f"TFTP 自检失败（板子会拉不到文件）: {e}")
 
     def _commit_claims(self, flow: dict, ok: bool) -> None:
         """流程结束：成功把号置 used，失败释放回 unused。"""
@@ -492,6 +587,73 @@ class FlowManager:
         self._log(flow, "两个串口都没有回 u-boot 版本（检查板子是否停在 u-boot / 串口接线）")
         return soc, mcu
 
+    @staticmethod
+    def _mac_colon(mac: str) -> str:
+        h = re.sub(r"[^0-9a-fA-F]", "", mac or "").lower()
+        return ":".join(h[i:i + 2] for i in range(0, 12, 2)) if len(h) == 12 else ""
+
+    def _discover_ip_by_mac(self, mac: str) -> str:
+        """扫描两个网段，按 ARP 表里 MAC 反查板子当前 IP（DHCP/换网口都能兜住）。"""
+        want = self._mac_colon(mac)
+        if not want:
+            return ""
+        try:
+            import subprocess as _sp
+            _sp.run(["bash", "-c",
+                     "for net in 10.80.40 192.168.150; do "
+                     "seq 1 254 | xargs -P 128 -I{} ping -c1 -W1 $net.{} >/dev/null 2>&1; done"],
+                    capture_output=True, timeout=45)
+            out = _sp.run(["ip", "neigh"], capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            return ""
+        for line in out.splitlines():
+            if f"lladdr {want}" in line.lower():
+                m = re.match(r"^(\d+\.\d+\.\d+\.\d+)", line)
+                if m:
+                    return m.group(1)
+        return ""
+
+    def _pin_arp(self, flow: dict, drv, ub: dict) -> None:
+        """把板子的 IP→MAC 固定成静态 ARP。
+
+        现场踩过：eth1 网段里有设备做 proxy ARP，盒子的邻居表把板子 IP 解析成别人的 MAC，
+        TFTP 回包全发给那台设备，板子一直 T。这里从 u-boot 读 ethaddr 后写静态邻居项。
+        """
+        import re as _re
+        import subprocess as _sp
+        ip = (flow["params"].get("uboot_ip") or flow["params"].get("device_ip") or "").strip()
+        if not ip:
+            return
+        try:
+            # ethact=290e0000 对应 eth1addr；290d0000 对应 ethaddr
+            ethact = (flow["params"].get("ethact") or "").lower()
+            env_key = "eth1addr" if "290e" in ethact else "ethaddr"
+            drv.send(f"printenv {env_key}")
+            ok, text = drv.wait_for(rf"{env_key}=([0-9a-fA-F:]{{17}})", 4,
+                                    should_stop=lambda: self._should_stop(flow))
+            m = _re.search(rf"{env_key}=([0-9a-fA-F:]{{17}})", text or "")
+            if not ok or not m:
+                drv.send("printenv ethaddr")
+                ok, text = drv.wait_for(r"ethaddr=([0-9a-fA-F:]{17})", 4,
+                                        should_stop=lambda: self._should_stop(flow))
+                m = _re.search(r"ethaddr=([0-9a-fA-F:]{17})", text or "")
+            if not ok or not m:
+                self._log(flow, "未读到 u-boot MAC，跳过静态 ARP")
+                return
+            mac = m.group(1).lower()
+            route = _sp.run(["ip", "route", "get", ip], capture_output=True, text=True, timeout=5).stdout
+            dev_m = _re.search(r"\bdev\s+(\S+)", route)
+            dev = dev_m.group(1) if dev_m else "eth1"
+            r = _sp.run(["ip", "neigh", "replace", ip, "lladdr", mac, "dev", dev, "nud", "permanent"],
+                        capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                flow["_pinned_arp"] = {"ip": ip, "dev": dev}
+                self._log(flow, f"已固定静态 ARP: {ip} -> {mac} ({dev})，避免 proxy ARP 抢包")
+            else:
+                self._log(flow, f"写静态 ARP 失败（忽略）: {r.stderr.strip()}")
+        except Exception as e:
+            self._log(flow, f"固定静态 ARP 异常（忽略）: {e}")
+
     def _uboot(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "uboot")
         params = flow["params"]
@@ -523,9 +685,10 @@ class FlowManager:
                 raise UbootError("串口有提示符但未返回 u-boot 版本（可能是 Linux 控制台），"
                                  "已中止，未发送任何烧录指令")
             self._log(flow, "已确认 u-boot 控制台")
+            self._pin_arp(flow, drv, ub)
 
             variables = {
-                "device_ip": params.get("device_ip", ""),
+                "device_ip": params.get("uboot_ip") or params.get("device_ip", ""),
                 "server_ip": params.get("server_ip", ""),
                 "firmware_file": flow["firmware"]["name"],
                 # tftp 包目录名：u-boot 侧用 /$ota_path/boot.scr 拉升级脚本
@@ -533,6 +696,7 @@ class FlowManager:
                 "oem_file": "oem.bin",
                 "oem_size": "0x200",
                 "tftp_blocksize": str(cfg.get("tftp", {}).get("blocksize", 1468)),
+                "ethact": params.get("ethact") or cfg.get("uboot", {}).get("ethact") or "ethernet@290e0000",
                 "tftp_windowsize": str(cfg.get("tftp", {}).get("windowsize", 16)),
                 "firmware_md5": flow["md5"].get("firmware", ""),
                 "oem_md5": flow["md5"].get("oem", ""),
@@ -596,6 +760,22 @@ class FlowManager:
                 raise RuntimeError(f"等待系统启动失败: {tail}")
             self._log(flow, "串口检测到系统已启动")
 
+            # 板子每次烧录的 MAC 可能变化（换模块/换号），盒子 ARP 里可能还留着旧 MAC，
+            # 不清会导致 SSH 一直发到不存在的网卡（压测里表现为 900s 连不上）
+            try:
+                import subprocess as _sp
+                import re as _re
+                ip = flow["params"].get("device_ip", "")
+                if ip:
+                    route = _sp.run(["ip", "route", "get", ip], capture_output=True, text=True, timeout=5).stdout
+                    m = _re.search(r"\bdev\s+(\S+)", route)
+                    if m:
+                        _sp.run(["ip", "neigh", "flush", ip, "dev", m.group(1)],
+                                capture_output=True, text=True, timeout=5)
+                        self._log(flow, f"已清理 {ip} 的旧 ARP（{m.group(1)}），重新学习板子 MAC")
+            except Exception as e:
+                self._log(flow, f"清理 ARP 失败（忽略）: {e}")
+
             # 升级后校验：SSH 读版本（可选，配了才做）。
             # getty 出来时 sshd 未必已就绪，这里在 boot.timeout 内退避重试，
             # 且「连不上」与「版本不符」分开报错，避免偶发误判。
@@ -607,6 +787,7 @@ class FlowManager:
                 # 串口可能先匹配到 u-boot/shell 提示符，真正的就绪判据是 SSH 能通，
                 # 所以在 boot.timeout 内一直退避重试，不能只试 30 秒
                 deadline = time.time() + float(boot.get("timeout", 300))
+                last_disc = 0.0
                 while time.time() < deadline:
                     if self._should_stop(flow):
                         raise RuntimeError("已中止")
@@ -614,6 +795,16 @@ class FlowManager:
                     if out and not out.startswith("[ssh 失败]"):
                         break
                     last_err = out
+                    # 配置 IP 连不上：按 OEM MAC 扫网段找板子实际 IP（DHCP/网口变化）
+                    if time.time() - last_disc > 45:
+                        last_disc = time.time()
+                        found = self._discover_ip_by_mac(flow["params"].get("mac0", ""))
+                        if found and found != device_ip:
+                            self._log(flow, f"SSH {device_ip} 不通，按 MAC {flow['params'].get('mac0')} "
+                                            f"找到板子新地址 {found}，后续改用该地址")
+                            device_ip = found
+                            flow["params"]["device_ip"] = found
+                            continue
                     time.sleep(5)
                 self._log(flow, f"{cmd} -> {out[:200]}")
                 if not out or out.startswith("[ssh 失败]"):
@@ -648,7 +839,9 @@ class FlowManager:
                 test_id = r.json()["test_id"]
                 flow["test_id"] = test_id
                 self._log(flow, f"已创建接口测试 {test_id}")
-                client.post(f"{API_BASE}/tests/{test_id}/start").raise_for_status()
+                r = client.post(f"{API_BASE}/tests/{test_id}/start")
+                if r.status_code != 200:
+                    raise RuntimeError(f"启动接口测试失败 HTTP {r.status_code}: {r.text[:300]}")
 
                 deadline = time.time() + float(params.get("test_timeout", 3600))
                 status = "running"

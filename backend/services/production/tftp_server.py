@@ -52,50 +52,83 @@ class TFTPServer:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        # 生命周期锁：start/stop 必须互斥，否则「传输中 stop → start 复用旧线程但不重新 bind」
+        # 会留下一个没有监听 socket 的假运行状态（69 端口静默无响应）
+        self._life_lock = threading.RLock()
         self._transfer = {"active": False}
         self._error = ""
         # 允许额外放行的目录：会话目录里的 tftp/ 是指向固件包目录的软链，
         # 解析后落在 root 之外，必须显式登记才能提供（只放行固件包这一层）。
         self._extra_roots: list[Path] = []
 
+    def set_event_handler(self, handler: Optional[Callable[[dict], None]]) -> None:
+        self._on_event = handler
+
     def set_extra_root(self, path: str | Path | None) -> None:
         self._extra_roots = [Path(path).resolve()] if path else []
 
     # ---------------------------------------------------------------- 生命周期
-    def start(self) -> bool:
-        if self._thread and self._thread.is_alive():
-            return True
+    def _sock_ok(self) -> bool:
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self._bind, self._port))
-            sock.settimeout(1.0)
-        except Exception as e:
-            self._error = f"TFTP 绑定 {self._bind}:{self._port} 失败: {e}"
-            logger.error(self._error)
+            return self._sock is not None and self._sock.fileno() >= 0
+        except Exception:
             return False
-        self._sock = sock
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="tftp-server")
-        self._thread.start()
-        self._emit({"type": "server_start", "bind": self._bind, "port": self._port,
-                    "root": str(self._root)})
-        return True
 
-    def stop(self) -> None:
-        self._stop.set()
-        if self._sock:
+    def start(self) -> bool:
+        """启动/复用服务。返回 False 表示没有可用监听，调用方必须当失败处理。"""
+        with self._life_lock:
+            if self._thread and self._thread.is_alive():
+                if self._sock_ok():
+                    return True
+                # 旧线程还活着但 socket 已经没了：等它自己退出（传输重试最多几十秒），
+                # 退不掉就明确失败，绝不能假装“已就绪”
+                self._thread.join(timeout=20)
+                if self._thread and self._thread.is_alive():
+                    self._error = "旧 TFTP 线程未退出，拒绝复用（避免假运行）"
+                    logger.error(self._error)
+                    return False
             try:
-                self._sock.close()
-            except Exception:
-                pass
-        if self._thread:
-            self._thread.join(timeout=3)
-        self._sock = None
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((self._bind, self._port))
+                sock.settimeout(1.0)
+            except Exception as e:
+                self._error = f"TFTP 绑定 {self._bind}:{self._port} 失败: {e}"
+                logger.error(self._error)
+                return False
+            self._sock = sock
+            self._stop.clear()
+            self._error = ""
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="tftp-server")
+            self._thread.start()
+            self._emit({"type": "server_start", "bind": self._bind, "port": self._port,
+                        "root": str(self._root)})
+            return True
+
+    def stop(self) -> bool:
+        """停止服务；返回是否确认线程已退出（False 表示还在收尾）。"""
+        with self._life_lock:
+            self._stop.set()
+            sock = self._sock
+            self._sock = None
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            th = self._thread
+            if th:
+                th.join(timeout=20)
+                if th.is_alive():
+                    self._error = "TFTP 线程停止超时（仍在收尾）"
+                    logger.warning(self._error)
+                    return False
+                self._thread = None
+            return True
 
     @property
     def running(self) -> bool:
-        return bool(self._thread and self._thread.is_alive())
+        return bool(self._thread and self._thread.is_alive() and self._sock_ok())
 
     def set_root(self, root: str | Path) -> None:
         self._root = Path(root).resolve()
@@ -119,17 +152,29 @@ class TFTPServer:
 
     # ---------------------------------------------------------------- 主循环
     def _loop(self) -> None:
+        sock = self._sock
+        if sock is None:
+            self._error = "TFTP 启动时没有 socket"
+            logger.error(self._error)
+            return
         while not self._stop.is_set():
             try:
-                data, addr = self._sock.recvfrom(2048)
+                data, addr = sock.recvfrom(2048)
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as e:
+                if not self._stop.is_set():
+                    self._error = f"TFTP socket 异常: {e}"
+                    logger.warning(self._error)
+                break
+            except Exception as e:            # 线程绝不能静默死掉
+                self._error = f"TFTP 主循环异常: {e}"
+                logger.warning(self._error)
                 break
             try:
                 self._handle(data, addr)
             except Exception as e:      # 单个请求失败不能拖垮服务
-                logger.warning(f"TFTP 请求处理失败 {addr}: {e}")
+                logger.warning(f"TFTP 请求处理失败 {addr}: {e}", exc_info=True)
 
     def _handle(self, data: bytes, addr) -> None:
         if len(data) < 4:
@@ -150,6 +195,7 @@ class TFTPServer:
 
         path = self._resolve(filename)
         if not path:
+            logger.warning(f"TFTP 请求的文件无法解析: {filename} peer={addr[0]}:{addr[1]}")
             self._send_error(addr, 1, "文件不存在")
             self._emit({"type": "not_found", "file": filename, "peer": f"{addr[0]}:{addr[1]}"})
             return
@@ -317,9 +363,16 @@ class TFTPServer:
         return path if path.is_file() else None
 
     def _send_error(self, addr, code: int, msg: str) -> None:
+        pkt = struct.pack(">HH", OP_ERROR, code) + msg.encode() + b"\x00"
+        try:
+            if self._sock_ok():
+                self._sock.sendto(pkt, addr)   # 源端口 69，兼容性最好
+                return
+        except Exception:
+            pass
         try:
             tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            tmp.sendto(struct.pack(">HH", OP_ERROR, code) + msg.encode() + b"\x00", addr)
+            tmp.sendto(pkt, addr)
             tmp.close()
         except Exception:
             pass
