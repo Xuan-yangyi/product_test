@@ -71,8 +71,12 @@ CASE_TO_SECTION = {
     "i2c_rtc_check": "I2C_RTC",
     "sdcard_check": "SDCARD",
     "uart_loopback_check": "UART_LOOPBACK",
-    "audio_digital_loopback_check": "AUDIO_DIGITAL_LOOPBACK",
+    "can_loopback_check": "CAN_LOOPBACK",
     "fan_tach_check": "FAN_TACH",
+    "pcie_loopback_check": "PCIE_LOOPBACK",
+    "usb1_uart0_loopback_check": "USB1_UART0_LOOPBACK",
+    "usb0_rtc_uart_loopback_check": "USB0_RTC_UART_LOOPBACK",
+    "audio_digital_loopback_check": "AUDIO_DIGITAL_LOOPBACK",
 }
 
 

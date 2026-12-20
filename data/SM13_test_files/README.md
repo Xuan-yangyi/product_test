@@ -12,37 +12,56 @@
 | `check_emmc.sh` | eMMC 分区容量检查 | 复用 SE13（阈值待按 SM13 规格调整） |
 | `test_network.sh` | 以太网链路与连通性 | 复用 SE13 |
 | `test_usb.sh` | SE13 USB 控制器与存储读写（SM13 不再使用） | 复用 SE13 |
-| `test_usb_sm13.sh` | SM13 USB：USB0/USB1 都切 host，两个口各插 U 盘并检查自动挂载到 /media/storage-* | SM13 专属 |
+| `test_usb_sm13.sh` | SM13 USB：USB0 device/UVC 虚拟摄像头 + USB1 host；U 盘可选 | SM13 专属 |
 | `test_usb_uvc.sh` | 配置/检查 USB0 UVC gadget（640x480 YUYV 30fps） | SM13 专属 |
 | `test_sdcard.sh` | SD 卡检测/读写（挂载 FAT32 后 4MB 写入/回读 md5） | SM13 专属 |
 | `set_interface_flag.sh` | 写入接口标志 | 复用 SE13 |
-| `test_i2c_pmbus.sh` | I2C0 / PMBus 回环（0x20 JWH63782，J1703/J1704） | SM13 专属 |
-| `test_i2c_rtc.sh` | I2C1 / RTC_I2C 回环（0x4C，J1700/J1701） | SM13 专属 |
+| `check_audio_all.sh` / `check_audio_loopback.sh` | 音频片内回环（case_a + case_b） | 复用 SE13 |
+| `test_i2c_pmbus.sh` | IIC0 SCL↔SDA GPIO 回环 + PMBUS(DVFS) 电压检测 | SM13 专属（GPIO/电压判据版） |
+| `test_i2c_rtc.sh` | RTC_IIC ↔ IIC1 GPIO 电气回环（SCL/SDA 两对） | SM13 专属（GPIO 电平读写版） |
 | `test_uart_loopback.sh` | UART1 自回环（/dev/ttyS1，J1702） | SM13 专属 |
-| `test_audio_digital_loopback.sh` | I2S0 ↔ ADAU1372 数字回环（codec Serial Input→Serial Output，1kHz Goertzel 判据） | SM13 专属（无工装） |
+| `test_can_loopback.sh` | CAN0 TX/RX 回环（GPIO 电平读写，PWM2/PWM3 切 GPIO） | SM13 专属 |
 | `test_fan_tach.sh` | FAN0 tach 测速（读 pwm-fan hwmon fan1_input） | SM13 专属 |
+| `test_pcie_loopback.sh` | PCIE0/PCIE1 回环（读 RTC SRAM 0x05207FFC 结果字） | SM13 专属 |
+| `test_usb1_uart0_loopback.sh` | USB1 + UART0：USB1 host，CP210x(ttyUSB) 发送，UART0 控制台回显校验 | SM13 专属 |
+| `test_usb0_rtc_uart_loopback.sh` | USB0 + RTC UART：USB0 host，写 RTC UART 0x05022000 THR 发送，CP210x(ttyUSB) 接收校验 | SM13 专属 |
+| `test_audio_digital_loopback.sh` | I2S0 ↔ ADAU1372 数字回环（codec Serial Input→Serial Output，1kHz Goertzel 判据） | SM13 专属（无工装） |
+
+> 哨兵：SM13 专属脚本多数输出 `OK` / `FAIL`，在 `cfg/SM13_cfg/script_cmd_cfg.ini`
+> 中对应 `pass_flag = OK` / `fail_flag = FAIL`；`test_uart_loopback.sh` 和两个
+> USB-UART 回环脚本输出各自的 `QA_PASS_*` / `QA_FAIL_*`，配置时按脚本实际输出填写。
+> SE13 复用脚本保持 `QA_PASS_*` / `QA_FAIL_*`。
 
 ### 回环测试夹具要求
 
 | 测试项 | 工装 |
 |--------|------|
-| `test_i2c_pmbus.sh` | J1703、J1704 两处 1x2 座子**都接上** |
-| `test_i2c_rtc.sh` | J1700、J1701 两处 1x2 座子**都接上** |
+| `test_can_loopback.sh` | CAN0_TX/RX 物理短接（PWM2/PWM3 切 GPIO 电平读写） |
+| `test_usb_sm13.sh` / `test_usb_uvc.sh` | USB0 接 PC（UVC 枚举/出图）；不接时只验证 gadget 已绑定 |
+| `test_sdcard.sh` | 插入 SD 卡（FAT32，至少 8MB 可用空间） |
 | `test_uart_loopback.sh` | J1702 1x2 座子短接（TX↔RX 自回环） |
+| `test_usb1_uart0_loopback.sh` | UART0 的 USB-UART 桥插 USB1；UART0 控制台 getty/login 正常运行（提供回显） |
+| `test_usb0_rtc_uart_loopback.sh` | RTC UART 的 USB-UART 桥插 USB0；USB0 切 host；`/dev/mem` 可访问；C906/MCU 共用 RTC UART，脚本保存/恢复寄存器 |
+| `test_i2c_rtc.sh` | RTC_IIC_SCL↔IIC1_SCL、RTC_IIC_SDA↔IIC1_SDA 两对直连（调试插座） |
+| `test_i2c_pmbus.sh` | IIC0_SCL↔IIC0_SDA 短接 + PMBUS_SCL/SDA↔I2C0 直连（DVFS 电压验证） |
 | `test_audio_digital_loopback.sh` | 无（回环在 ADAU1372 codec 内部完成，不需要跳线/外部线缆） |
 
-| `test_usb_loopback.sh` | USB0(UVC) ↔ USB1(host) 公对公线，USB1 枚举到 UVC 设备 |
-| `test_usb_sm13.sh` | USB0、USB1 各插一个 U 盘（vfat/FAT32），检查 udev 自动挂载 |
-| `test_sdcard.sh` | 插入 SD 卡（FAT32，至少 8MB 可用空间） |
+> USB 角色：USB0 = `39170000.usb`（默认 device/UVC，可临时切 host），USB1 = `391f0000.usb`（host）。
+> `test_usb_uvc.sh` 负责配置 UVC gadget。旧的 USB0↔USB1 公对公回环已由下面两个
+> USB-UART 回环 case 取代。
+>
+> USB-UART 回环：
+> - UART0 的 USB-UART 桥接在 **USB1**，对应 `/dev/ttyUSB0`；`test_usb1_uart0_loopback.sh`
+>   通过 UART0 控制台行规程回显校验。
+> - RTC UART 的 USB-UART 桥接在 **USB0**，对应 `/dev/ttyUSB1`；`test_usb0_rtc_uart_loopback.sh`
+>   会临时把 USB0 切 host、写 RTC UART 寄存器发送，结束后恢复原 mode。
+> - RTC UART：base `0x05022000`，8N1，divisor=14；实测每字节前固定多两个 `0x00`，
+>   脚本在接收侧过滤 `0x00` 后校验有效数据序列。
 
-> USB 检查：USB0 = `39170000.usb`、USB1 = `391f0000.usb` 都切 host，两个口各插 U 盘，
-> 由 `/etc/udev/rules.d/98-hd-mount.rules` -> `/sbin/automount.sh` 自动挂载到
-> `/media/storage-hot-sdX1`。
-> UVC/ACM device-mode loopback 在 SM13 底板上不可用（USB0 device 模式硬件路径不支持），
-> 已关闭对应 case。
-
-> 任一座子未接，对应脚本会因器件无应答而判 FAIL。
-> 注意：PMBus（0x20）**不支持 SMBus 读**，禁止用 `i2cget`/`i2cdump` 探测，会把 I2C0 控制器读死，只能 `i2ctransfer`。
+> 引脚 → GPIO sysfs（CV84X6 实测）：
+> IIC0_SDA=475, IIC0_SCL=476, IIC1_SDA=477, IIC1_SCL=478,
+> RTC_IIC_SDA(PWR_GPIO14)=238, RTC_IIC_SCL(PWR_GPIO15)=239。
+> PMBUS 的 SCL/SDA 引脚无法切 GPIO（SoC 硬件限制），故 PMBUS 用 DVFS 电压间接验证。
 
 ## 老化
 

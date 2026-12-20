@@ -23,13 +23,15 @@ fi
 #       SOUT_CONTROL0；dw_i2s 支持播放+录音同时进行（见 build/linux 改动）。
 # ============================================================================
 
-CARD=0
+CARD=
 RATE=48000
 BITS=32
 CH=2
 CAP_SEC=2
 I2C_BUS=2
 CODEC_ADDR=0x3c
+KO_DIR=/mnt/system/ko
+ADAU_KOS="snd-soc-adau-utils snd-soc-adau1372 snd-soc-adau1372-i2c cv186x_adau1372"
 WORKDIR=/tmp/audio_digital_loopback
 TONE=$WORKDIR/tone_1k_48k_32.wav
 CAP=$WORKDIR/capture.wav
@@ -62,7 +64,40 @@ fail() {
     exit 1
 }
 
+# 四个 KO 由 product_test 自己检查/加载，不依赖 bmrt_loadko.sh 的定制
+ensure_adau_modules() {
+    for _ko in $ADAU_KOS; do
+        [ -f "$KO_DIR/$_ko.ko" ] || fail "missing KO: $KO_DIR/$_ko.ko"
+    done
+
+    for _ko in $ADAU_KOS; do
+        _mod=$(echo "$_ko" | tr '-' '_')
+        if lsmod | awk '{print $1}' | grep -qx "$_mod"; then
+            echo "module $_mod already loaded"
+            continue
+        fi
+        echo "insmod $KO_DIR/$_ko.ko"
+        insmod "$KO_DIR/$_ko.ko" || fail "insmod $KO_DIR/$_ko.ko failed"
+    done
+
+    _n=0
+    while [ "$_n" -lt 20 ]; do
+        if grep -q "cvi_cv186x_dw" /proc/asound/cards 2>/dev/null && \
+           [ -e /sys/bus/i2c/devices/2-003c ]; then
+            return 0
+        fi
+        sleep 0.25
+        _n=$((_n + 1))
+    done
+    fail "adau1372 card/i2c not ready after loading modules"
+}
+
 trap 'cleanup' INT TERM
+
+# 先确保模块已加载，再识别声卡编号
+ensure_adau_modules
+CARD=$(awk '/cvi_cv186x_dw/ {print $1; exit}' /proc/asound/cards 2>/dev/null)
+[ -n "$CARD" ] || fail "sound card cvi_cv186x_dw not found after loading modules"
 
 echo "=== SM13 I2S0 <-> ADAU1372 Digital Loopback Test ==="
 echo "card=$CARD rate=$RATE bits=$BITS ch=$CH capture=${CAP_SEC}s (no fixture required)"
