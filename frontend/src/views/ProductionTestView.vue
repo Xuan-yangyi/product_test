@@ -174,6 +174,31 @@
     <OemBurnDialog v-model="oemPickVisible" mode="select" :device-ip="form.device_ip"
                    :default-product-type="form.product_type" :default-module-type="form.module_type"
                    :default-dts-type="form.dts_type" @select="onOemPick" />
+
+    <!-- 流程结束弹窗：成功给出绑定 SN/MAC 并提示换板，失败指出卡在哪个阶段 -->
+    <el-dialog v-model="doneDialog.visible" width="480px" :close-on-click-modal="false"
+               :show-close="false">
+      <template #header>
+        <div class="done-head" :class="doneDialog.ok ? 'ok' : 'bad'">
+          {{ doneDialog.ok ? '测试完成' : '测试失败' }}
+        </div>
+      </template>
+      <div v-if="doneDialog.ok" class="done-body">
+        <div class="done-row">SN0：<b>{{ doneDialog.sn0 || '-' }}</b></div>
+        <div v-if="doneDialog.sn1" class="done-row">SN1：{{ doneDialog.sn1 }}</div>
+        <div class="done-row">MAC0：<b>{{ doneDialog.mac0 || '-' }}</b></div>
+        <div v-if="doneDialog.mac1" class="done-row">MAC1：{{ doneDialog.mac1 }}</div>
+        <div class="done-tip">已绑定上述 SN/MAC。请更换下一台设备，重新选择 SN/MAC 后开始测试。</div>
+      </div>
+      <div v-else class="done-body">
+        <div class="done-row">失败阶段：<b>{{ doneDialog.stageLabel }}</b></div>
+        <div v-if="doneDialog.error" class="done-row done-err">{{ doneDialog.error }}</div>
+        <div class="done-tip">请查看对应阶段日志后重试；设备可能已停在产测 DTS，必要时先恢复 DTS。</div>
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="doneDialog.visible = false">知道了</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -202,6 +227,34 @@ const flow = ref<any>(null)
 const testInfo = ref<any>(null)
 const starting = ref(false)
 let pollTimer: number | undefined
+let lastFlowStatus = ''   // 用于只在流程状态「刚刚变化」时弹一次结束弹窗
+
+// 流程结束弹窗
+const STAGE_LABEL: Record<string, string> = {
+  prepare: '准备（选号/校验固件）',
+  uboot: 'u-boot 烧录 OEM / TFTP 刷机',
+  booting: '启动检测（等 login）',
+  testing: '接口测试',
+  restore_dts: '恢复正式 DTS',
+}
+const doneDialog = reactive({
+  visible: false, ok: false, sn0: '', sn1: '', mac0: '', mac1: '',
+  stageLabel: '', error: '',
+})
+
+function showDoneDialog(status: string) {
+  const p = flow.value?.params || {}
+  const failed = (flow.value?.steps || []).find((s: any) => s.status === 'failed')
+  const stage = failed?.name || flow.value?.step || ''
+  doneDialog.ok = status === 'done'
+  doneDialog.sn0 = p.sn0 || selectedSn.value?.sn0 || ''
+  doneDialog.sn1 = p.sn1 || selectedSn.value?.sn1 || ''
+  doneDialog.mac0 = p.mac0 || selectedMac.value?.mac0 || ''
+  doneDialog.mac1 = p.mac1 || selectedMac.value?.mac1 || ''
+  doneDialog.stageLabel = STAGE_LABEL[stage] || stage || '-'
+  doneDialog.error = flow.value?.error || ''
+  doneDialog.visible = true
+}
 
 const LINE_DEFAULTS: Record<string, any> = {
   // SM13：产测用专用 dts（sm13f1_8G）烧 OEM，测试通过后再切回设备正式 dts；
@@ -358,6 +411,7 @@ async function startFlow() {
     const res: any = await http.post('/production/flow', { ...form, server_ip: '' }, { timeout: 30000 } as any)
     flow.value = res?.data || null
     testInfo.value = null        // 新流程：清掉上一次的接口测试进度
+    lastFlowStatus = ''          // 新流程：允许结束时再弹一次
     ElMessage.success('流程已启动')
     startPolling()
   } catch (e: any) {
@@ -384,6 +438,12 @@ async function loadFlow() {
   if (!flow.value?.flow_id) return
   try {
     flow.value = await http.get(`/production/flow/${flow.value.flow_id}`, { silent: true } as any)
+    // 状态刚变成终态时弹一次结束弹窗（成功给 SN/MAC，失败给阶段）
+    const st = flow.value?.status || ''
+    if (st !== lastFlowStatus) {
+      if (st === 'done' || st === 'failed' || st === 'aborted') showDoneDialog(st)
+      lastFlowStatus = st
+    }
     await loadTestInfo()
     if (flow.value?.status !== 'running') stopPolling()
   } catch (e: any) {
@@ -437,6 +497,13 @@ onBeforeUnmount(stopPolling)
 .sel-detail { margin-top: 4px; font-size: 12px; color: var(--text-secondary); line-height: 1.7; }
 .md5-line { margin-top: 12px; font-size: 12px; color: var(--text-secondary); }
 .test-head-actions { display: flex; align-items: center; gap: 10px; }
+.done-head { font-size: 16px; font-weight: 600; }
+.done-head.ok { color: #67c23a; }
+.done-head.bad { color: #f56c6c; }
+.done-body { font-size: 14px; line-height: 1.9; }
+.done-row { color: var(--text-primary); }
+.done-err { color: #f56c6c; word-break: break-all; }
+.done-tip { margin-top: 10px; font-size: 12px; color: var(--text-secondary); }
 .log-panel .log {
   max-height: 420px; overflow: auto; margin: 0; font-size: 12px;
   line-height: 1.5; white-space: pre-wrap; word-break: break-all;
