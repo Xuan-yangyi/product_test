@@ -293,6 +293,11 @@ class FlowManager:
             if not self._booting(flow, cfg):
                 return
             if not self._testing(flow, cfg):
+                # 测试失败/中止也要把 DTS 切回正式，避免设备停留在产测 dts
+                try:
+                    self._restore_dts(flow, cfg)
+                except Exception as e:
+                    self._log(flow, f"测试失败后恢复 DTS 异常（忽略）: {e}")
                 return
             if not self._restore_dts(flow, cfg):
                 return
@@ -613,6 +618,25 @@ class FlowManager:
                     return m.group(1)
         return ""
 
+    def _unpin_arp(self, flow: dict) -> None:
+        """撤销 _pin_arp 写的永久邻居项。"""
+        pinned = flow.get("_pinned_arp") or {}
+        ip = pinned.get("ip")
+        if not ip:
+            return
+        try:
+            import subprocess as _sp
+            dev = pinned.get("dev", "eth1")
+            _sp.run(["ip", "neigh", "del", ip, "dev", dev],
+                    capture_output=True, text=True, timeout=5)
+            _sp.run(["ip", "neigh", "flush", ip, "dev", dev],
+                    capture_output=True, text=True, timeout=5)
+            self._log(flow, f"已撤销 u-boot 阶段的静态 ARP: {ip} ({dev})")
+        except Exception as e:
+            self._log(flow, f"撤销静态 ARP 失败（忽略）: {e}")
+        finally:
+            flow["_pinned_arp"] = {}
+
     def _pin_arp(self, flow: dict, drv, ub: dict) -> None:
         """把板子的 IP→MAC 固定成静态 ARP。
 
@@ -718,6 +742,9 @@ class FlowManager:
             # OEM 已在 u-boot 写进 boot1，这里落一条绑定记录：
             # 1) OEM 页面/结果页能追溯；2) IDH 自动回填依赖 oem_bindings 判断 SN 属于哪个工单
             self._record_binding(flow, cfg)
+            # u-boot 阶段的静态 ARP 到此作废：板子进 Linux 后 eth1 的 MAC 可能不同，
+            # 永久表项不清会让盒子一直发往 u-boot 的旧 MAC（实测导致 booting 卡 900s）
+            self._unpin_arp(flow)
         except Exception as e:
             self._fail(flow, f"u-boot 阶段失败: {e}")
             return False
@@ -770,9 +797,12 @@ class FlowManager:
                     route = _sp.run(["ip", "route", "get", ip], capture_output=True, text=True, timeout=5).stdout
                     m = _re.search(r"\bdev\s+(\S+)", route)
                     if m:
-                        _sp.run(["ip", "neigh", "flush", ip, "dev", m.group(1)],
+                        dev = m.group(1)
+                        _sp.run(["ip", "neigh", "del", ip, "dev", dev],
                                 capture_output=True, text=True, timeout=5)
-                        self._log(flow, f"已清理 {ip} 的旧 ARP（{m.group(1)}），重新学习板子 MAC")
+                        _sp.run(["ip", "neigh", "flush", ip, "dev", dev],
+                                capture_output=True, text=True, timeout=5)
+                        self._log(flow, f"已清理 {ip} 的旧 ARP（{dev}），重新学习板子 MAC")
             except Exception as e:
                 self._log(flow, f"清理 ARP 失败（忽略）: {e}")
 

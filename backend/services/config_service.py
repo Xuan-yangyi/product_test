@@ -251,6 +251,26 @@ class ConfigService:
 
         script_runner = ScriptRunner(test_type=test_type)
         test_cases = self.get_test_cases(test_type)
+
+        # 配置管理里保存的「测试选项」是 profile 级模板：按 profile 覆盖 ini 的启停，
+        # 否则页面手动取消某个用例（如 usb_check）后，运行时仍会按 ini 执行
+        profile_name = ((task.get("params") or {}).get("profile") or "").strip()
+        if profile_name:
+            try:
+                opts = (self.get_profile(profile_name) or {}).get("test_options") or {}
+                if opts:
+                    for c in test_cases:
+                        if c["name"] == "hdmi_check":
+                            # HDMI 是合并开关：hdmi_check OR hdmi_camera_check
+                            c["enabled"] = (bool(opts.get("hdmi_check", c["enabled"]))
+                                            or bool(opts.get("hdmi_camera_check", False)))
+                        elif c["name"] in opts:
+                            c["enabled"] = bool(opts[c["name"]])
+                    logger.info(f"按 profile「{profile_name}」覆盖测试选项: "
+                                f"{sum(1 for c in test_cases if c['enabled'])} 项启用")
+            except Exception as e:
+                logger.warning(f"读取 profile「{profile_name}」测试选项失败（沿用 ini）: {e}")
+
         enabled_cases = [c for c in test_cases if c["enabled"]]
 
         # 如果启用了任何需要脚本的测试项，自动注入 upload_test_files 作为前置步骤
