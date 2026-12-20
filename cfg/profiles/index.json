@@ -55,7 +55,7 @@
   {
     "name": "SM13 S64-N3-83-10",
     "created_at": "2026-12-10T15:10:06",
-    "updated_at": "2026-12-10T15:10:06",
+    "updated_at": "2026-12-20T18:10:00",
     "test_options": {
       "chip_type_check": true,
       "ddr_size_check": false,
@@ -65,6 +65,7 @@
       "eth_check": true,
       "usb_check": true,
       "audio_check": true,
+      "audio_digital_loopback_check": true,
       "i2c_pmbus_check": true,
       "i2c_rtc_check": true,
       "uart_loopback_check": true,

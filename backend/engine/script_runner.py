@@ -70,6 +70,7 @@ CASE_TO_SECTION = {
     "i2c_pmbus_check": "I2C_PMBUS",
     "i2c_rtc_check": "I2C_RTC",
     "uart_loopback_check": "UART_LOOPBACK",
+    "audio_digital_loopback_check": "AUDIO_DIGITAL_LOOPBACK",
 }
 
 

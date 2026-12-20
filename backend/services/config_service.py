@@ -1800,6 +1800,7 @@ class ConfigService:
             "i2c_pmbus_check": "I2C回环（PMBus）",
             "i2c_rtc_check": "I2C回环（RTC）",
             "uart_loopback_check": "UART1自回环",
+            "audio_digital_loopback_check": "音频数字回环",
             "power_key_check": "电源键检查",
             "reset_key_check": "复位键检查",
             "rtc_cell_check": "RTC电池检查",

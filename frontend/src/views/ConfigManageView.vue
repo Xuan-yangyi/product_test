@@ -310,6 +310,7 @@ const caseLabelMap: Record<string, string> = {
   reset_key_check: '复位键检查',
   rtc_cell_check: 'RTC电池检查',
   audio_check: '音频检查',
+  audio_digital_loopback_check: '音频数字回环',
   usb_check: 'USB检查',
   drive_check: '硬盘检查',
   eth_check: '以太网检查',
@@ -380,7 +381,7 @@ const testEnabledCount = computed(() => Object.values(testOpts).filter(Boolean).
 const caseGroupDefs: { label: string; names: string[] }[] = [
   { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
-  { label: '外设自动检查', names: ['audio_check', 'usb_check', 'i2c_pmbus_check', 'i2c_rtc_check',
+  { label: '外设自动检查', names: ['audio_check', 'audio_digital_loopback_check', 'usb_check', 'i2c_pmbus_check', 'i2c_rtc_check',
                                    'uart_loopback_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
   { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
   { label: '网络检查', names: ['eth_check', '4g_check', '5g_check', 'wifi_check', 'bluetooth_check'] },
