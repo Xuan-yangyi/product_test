@@ -5,25 +5,21 @@ if [ "$(id -u)" -ne 0 ]; then
     exit $?
 fi
 
-# SM13 USB 接口测试
+# SM13 USB 检查（两个口都 host + U 盘自动挂载）
 #
-# SM13 的 USB 角色与 SE13 不同:
-#   USB0 = 39170000.usb -> device，配置为 UVC 虚拟摄像头
-#   USB1 = 391f0000.usb -> host，接 U 盘/键鼠等外设
+# USB0 = 39170000.usb -> host
+# USB1 = 391f0000.usb -> host
 #
-# 因此本脚本检查:
-#   1. USB0 处于 device 模式，UVC gadget 已配置并绑定 UDC
-#   2. USB1 处于 host 模式
-#   3. lsusb 控制器可用
-#   4. USB1 上枚举到的外设（没有外设时 SKIP，不再误判 FAIL）
-#   5. 如有 U 盘则做存储检测（没有 U 盘时 SKIP）
+# 判据:
+#   1. 两个 controller 都能切到 host
+#   2. USB0、USB1 各自枚举到一个 USB storage 设备
+#   3. 对应分区被 udev automount.sh 自动挂载到 /media/storage-*
+#
+# 自动挂载由 /etc/udev/rules.d/98-hd-mount.rules -> /sbin/automount.sh 完成。
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 USB0_ADDR=39170000.usb
 USB1_ADDR=391f0000.usb
 DEBUGFS_USB=/sys/kernel/debug/usb
-GADGET_DIR=/sys/kernel/config/usb_gadget/sm13_uvc
-VIDEO_NAME=dwc3-gadget
 TEST_MODULE=USB
 
 PASS_CNT=0
@@ -39,97 +35,103 @@ add_result() {
     esac
 }
 
-find_uvc_video() {
-    for n in /sys/class/video4linux/video*/name; do
-        [ -f "$n" ] || continue
-        if [ "$(cat "$n" 2>/dev/null)" = "$VIDEO_NAME" ]; then
-            echo "/dev/$(basename "$(dirname "$n")")"
-            return 0
-        fi
+set_host_mode() {
+    _addr="$1"
+    if [ ! -f "$DEBUGFS_USB/$_addr/mode" ]; then
+        add_result "$_addr host 模式" "FAIL" "debugfs mode 接口不存在"
+        return 1
+    fi
+    [ "$(cat "$DEBUGFS_USB/$_addr/mode" 2>/dev/null)" = "host" ] || \
+        echo host > "$DEBUGFS_USB/$_addr/mode" 2>/dev/null
+    if [ "$(cat "$DEBUGFS_USB/$_addr/mode" 2>/dev/null)" = "host" ]; then
+        add_result "$_addr host 模式" "PASS" ""
+        return 0
+    fi
+    add_result "$_addr host 模式" "FAIL" "无法切到 host"
+    return 1
+}
+
+# 找某个 controller 下已自动挂载的 USB 分区
+# 输出: "<sdX> <mountpoint>"；找到一个就返回 0
+find_mounted_usb_disk() {
+    _ctrl="$1"
+    for _d in /sys/block/sd*; do
+        [ -d "$_d" ] || continue
+        _dev=$(basename "$_d")
+        [ "$(lsblk -dno TRAN "/dev/$_dev" 2>/dev/null)" = "usb" ] || continue
+        _path=$(readlink -f "$_d/device" 2>/dev/null)
+        case "$_path" in
+            *"$_ctrl"*) ;;
+            *) continue ;;
+        esac
+        for _p in /dev/${_dev}*; do
+            [ -b "$_p" ] || continue
+            _mnt=$(findmnt -n -o TARGET -S "$_p" 2>/dev/null | head -1)
+            case "$_mnt" in
+                /media/storage-*) echo "$_dev $_mnt"; return 0 ;;
+            esac
+        done
     done
     return 1
 }
 
-echo "=== SM13 USB Test ==="
-echo "USB0=$USB0_ADDR (device/UVC)  USB1=$USB1_ADDR (host)"
+# 找某个 controller 下是否检测到 USB 盘（不一定已挂载）
+find_usb_disk() {
+    _ctrl="$1"
+    for _d in /sys/block/sd*; do
+        [ -d "$_d" ] || continue
+        _dev=$(basename "$_d")
+        [ "$(lsblk -dno TRAN "/dev/$_dev" 2>/dev/null)" = "usb" ] || continue
+        _path=$(readlink -f "$_d/device" 2>/dev/null)
+        case "$_path" in
+            *"$_ctrl"*) echo "$_dev"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+echo "=== SM13 USB Test (both host + U-disk auto-mount) ==="
+echo "USB0=$USB0_ADDR (host)  USB1=$USB1_ADDR (host)"
 echo
 
-# --- 1. USB0 device ---
-if [ ! -f "$DEBUGFS_USB/$USB0_ADDR/mode" ]; then
-    add_result "USB0 device 模式" "FAIL" "debugfs mode 接口不存在"
-else
-    [ "$(cat "$DEBUGFS_USB/$USB0_ADDR/mode" 2>/dev/null)" = "device" ] || \
-        echo device > "$DEBUGFS_USB/$USB0_ADDR/mode" 2>/dev/null
-    if [ "$(cat "$DEBUGFS_USB/$USB0_ADDR/mode" 2>/dev/null)" = "device" ]; then
-        add_result "USB0 device 模式" "PASS" ""
-    else
-        add_result "USB0 device 模式" "FAIL" "无法切到 device"
-    fi
-fi
+# 1. 两个口都切 host
+MODE0_OK=0; MODE1_OK=0
+set_host_mode "$USB0_ADDR" && MODE0_OK=1
+set_host_mode "$USB1_ADDR" && MODE1_OK=1
+sleep 1
 
-# --- 2. USB1 host ---
-if [ ! -f "$DEBUGFS_USB/$USB1_ADDR/mode" ]; then
-    add_result "USB1 host 模式" "FAIL" "debugfs mode 接口不存在"
-else
-    [ "$(cat "$DEBUGFS_USB/$USB1_ADDR/mode" 2>/dev/null)" = "host" ] || \
-        echo host > "$DEBUGFS_USB/$USB1_ADDR/mode" 2>/dev/null
-    if [ "$(cat "$DEBUGFS_USB/$USB1_ADDR/mode" 2>/dev/null)" = "host" ]; then
-        add_result "USB1 host 模式" "PASS" ""
-    else
-        add_result "USB1 host 模式" "FAIL" "无法切到 host"
-    fi
-fi
-
-# --- 3. UVC gadget ---
-if [ ! -d "$GADGET_DIR/functions/uvc.usb0" ] || \
-   [ "$(cat "$GADGET_DIR/UDC" 2>/dev/null)" != "$USB0_ADDR" ]; then
-    if [ -x "$SCRIPT_DIR/test_usb_uvc.sh" ]; then
-        sh "$SCRIPT_DIR/test_usb_uvc.sh" --quiet >/tmp/sm13_uvc_setup.log 2>&1
-    fi
-fi
-if [ -d "$GADGET_DIR/functions/uvc.usb0" ] && \
-   [ "$(cat "$GADGET_DIR/UDC" 2>/dev/null)" = "$USB0_ADDR" ]; then
-    UVC_VIDEO=$(find_uvc_video)
-    if [ -n "$UVC_VIDEO" ]; then
-        add_result "USB0 UVC gadget" "PASS" "$UVC_VIDEO"
-    else
-        add_result "USB0 UVC gadget" "FAIL" "UVC 已绑定但未生成 $VIDEO_NAME 视频节点"
-    fi
-else
-    add_result "USB0 UVC gadget" "FAIL" "UVC gadget 未配置或未绑定 UDC"
-fi
-
-# --- 4. 控制器 ---
-if lsusb >/dev/null 2>&1; then
-    add_result "USB 控制器" "PASS" ""
-else
-    add_result "USB 控制器" "FAIL" "lsusb 不可用"
-fi
-
-# --- 5. USB1 外设枚举 ---
-DEVS=$(lsusb 2>/dev/null | grep -v "root hub")
-if [ -n "$DEVS" ]; then
-    N=$(echo "$DEVS" | wc -l)
-    add_result "USB1 外设枚举" "PASS" "${N} 个设备"
-else
-    add_result "USB1 外设枚举" "SKIP" "未接 USB 外设（仅 root hub）"
-fi
-
-# --- 6. U 盘存储 ---
-REMOVABLE=
-for f in /sys/block/sd*/removable; do
-    [ -f "$f" ] || continue
-    [ "$(cat "$f" 2>/dev/null)" = "1" ] || continue
-    REMOVABLE=$(echo "$f" | cut -d'/' -f4)
-    break
+# 2. 等待两个 controller 各自出现已自动挂载的 USB 盘
+RES0=
+RES1=
+WAIT=0
+while [ "$WAIT" -lt 60 ]; do
+    [ -z "$RES0" ] && RES0=$(find_mounted_usb_disk "$USB0_ADDR")
+    [ -z "$RES1" ] && RES1=$(find_mounted_usb_disk "$USB1_ADDR")
+    [ -n "$RES0" ] && [ -n "$RES1" ] && break
+    sleep 0.5
+    WAIT=$((WAIT + 1))
 done
-if [ -n "$REMOVABLE" ]; then
-    add_result "USB 存储检测" "PASS" "/dev/$REMOVABLE"
-elif lsblk -o NAME,TYPE,TRAN 2>/dev/null | grep -qw usb; then
-    add_result "USB 存储检测" "PASS" "lsblk 检测到 usb 设备"
-else
-    add_result "USB 存储检测" "SKIP" "未插 U 盘"
-fi
+
+# 3. 判定每个口
+check_port() {
+    _addr="$1"; _res="$2"; _label="$3"
+    if [ -n "$_res" ]; then
+        set -- $_res
+        add_result "$_label U盘自动挂载" "PASS" "/dev/$1 -> $2"
+        return 0
+    fi
+    _dev=$(find_usb_disk "$_addr")
+    if [ -n "$_dev" ]; then
+        add_result "$_label U盘自动挂载" "FAIL" "检测到 /dev/$_dev 但未自动挂载到 /media/storage-*"
+    else
+        add_result "$_label U盘自动挂载" "FAIL" "未检测到 USB 存储设备"
+    fi
+    return 1
+}
+
+PORT0_OK=0; PORT1_OK=0
+check_port "$USB0_ADDR" "$RES0" "USB0" && PORT0_OK=1
+check_port "$USB1_ADDR" "$RES1" "USB1" && PORT1_OK=1
 
 echo
 echo "----------------------------------------------"

@@ -12,7 +12,7 @@
 | `check_emmc.sh` | eMMC 分区容量检查 | 复用 SE13（阈值待按 SM13 规格调整） |
 | `test_network.sh` | 以太网链路与连通性 | 复用 SE13 |
 | `test_usb.sh` | SE13 USB 控制器与存储读写（SM13 不再使用） | 复用 SE13 |
-| `test_usb_sm13.sh` | SM13 USB：USB0 device/UVC 虚拟摄像头 + USB1 host；U 盘可选 | SM13 专属 |
+| `test_usb_sm13.sh` | SM13 USB：USB0/USB1 都切 host，两个口各插 U 盘并检查自动挂载到 /media/storage-* | SM13 专属 |
 | `test_usb_uvc.sh` | 配置/检查 USB0 UVC gadget（640x480 YUYV 30fps） | SM13 专属 |
 | `test_sdcard.sh` | SD 卡检测/读写（挂载 FAT32 后 4MB 写入/回读 md5） | SM13 专属 |
 | `set_interface_flag.sh` | 写入接口标志 | 复用 SE13 |
@@ -32,12 +32,14 @@
 | `test_audio_digital_loopback.sh` | 无（回环在 ADAU1372 codec 内部完成，不需要跳线/外部线缆） |
 
 | `test_usb_loopback.sh` | USB0(UVC) ↔ USB1(host) 公对公线，USB1 枚举到 UVC 设备 |
-| `test_usb_sm13.sh` / `test_usb_uvc.sh` | USB0 接 PC（UVC 枚举/出图）；不接时只验证 gadget 已绑定 |
+| `test_usb_sm13.sh` | USB0、USB1 各插一个 U 盘（vfat/FAT32），检查 udev 自动挂载 |
 | `test_sdcard.sh` | 插入 SD 卡（FAT32，至少 8MB 可用空间） |
 
-> USB 角色：USB0 = `39170000.usb`（device，UVC 虚拟摄像头），USB1 = `391f0000.usb`（host）。
-> `test_usb_uvc.sh` 负责配置 UVC gadget；`test_usb_loopback.sh` 会临时改用 ACM gadget，
-> 测试结束自动恢复 UVC。
+> USB 检查：USB0 = `39170000.usb`、USB1 = `391f0000.usb` 都切 host，两个口各插 U 盘，
+> 由 `/etc/udev/rules.d/98-hd-mount.rules` -> `/sbin/automount.sh` 自动挂载到
+> `/media/storage-hot-sdX1`。
+> UVC/ACM device-mode loopback 在 SM13 底板上不可用（USB0 device 模式硬件路径不支持），
+> 已关闭对应 case。
 
 > 任一座子未接，对应脚本会因器件无应答而判 FAIL。
 > 注意：PMBus（0x20）**不支持 SMBus 读**，禁止用 `i2cget`/`i2cdump` 探测，会把 I2C0 控制器读死，只能 `i2ctransfer`。
