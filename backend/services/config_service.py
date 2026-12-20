@@ -1205,6 +1205,11 @@ class ConfigService:
 
                                 missing = sorted(set(local_map) - set(remote_map))
                                 extra = sorted(set(remote_map) - set(local_map))
+                                # DTS_TYPE.txt 由 DTS 切换步骤在设备端生成，不属于上传文件集合
+                                _KNOWN_REMOTE_EXTRA = {"DTS_TYPE.txt"}
+                                for fname in [f for f in extra if f in _KNOWN_REMOTE_EXTRA]:
+                                    _push_log(f"  忽略远端生成文件: {fname}")
+                                extra = [f for f in extra if f not in _KNOWN_REMOTE_EXTRA]
                                 mismatch = sorted(
                                     f for f in set(local_map) & set(remote_map)
                                     if local_map[f] != remote_map[f]
@@ -1443,6 +1448,10 @@ class ConfigService:
                                 detail = "; ".join(lines[-3:])
                             else:
                                 detail = "(无输出，可能是硬件未连接或脚本立即退出)"
+                            try:
+                                context.setdefault("_step_details", {})[name] = detail
+                            except Exception:
+                                pass
                             _push_log(f"失败: {label} — {detail}")
                         return ok
                     return execute
@@ -1800,9 +1809,13 @@ class ConfigService:
             "i2c_pmbus_check": "I2C回环（PMBus）",
             "i2c_rtc_check": "I2C回环（RTC）",
             "uart_loopback_check": "UART1自回环",
-            "audio_digital_loopback_check": "音频数字回环",
+            "can_loopback_check": "CAN回环",
             "fan_tach_check": "风扇转速",
             "sdcard_check": "SD卡检测",
+            "pcie_loopback_check": "PCIE回环",
+            "usb1_uart0_loopback_check": "USB1+UART0回环",
+            "usb0_rtc_uart_loopback_check": "USB0+RTC UART回环",
+            "audio_digital_loopback_check": "音频数字回环",
             "power_key_check": "电源键检查",
             "reset_key_check": "复位键检查",
             "rtc_cell_check": "RTC电池检查",
@@ -2117,6 +2130,25 @@ class ConfigService:
                     pdata["test_options"] = test_options
                     pdata["updated_at"] = now
                     self._write_profile_json(name, pdata)
+
+                    # 同步到 test_case_config.ini：生产流程/接口测试实际读取的是
+                    # 这里的 enabled 状态，只保存 profile 不会影响执行。
+                    test_type = pdata.get("test_type") or p.get("test_type")
+                    if test_type:
+                        synced = 0
+                        for case_name, enabled in (test_options or {}).items():
+                            try:
+                                self.update_test_case_enabled(
+                                    test_type, case_name, bool(enabled))
+                                synced += 1
+                            except ValueError:
+                                # profile 里有、但当前测试类型配置里没有的项，跳过
+                                pass
+                            except Exception as e:
+                                logger.warning(
+                                    f"同步测试项 {case_name} 失败: {e}")
+                        logger.info(
+                            f"Profile {name} 测试选项已同步到 {test_type}: {synced} 项")
 
                 logger.info(f"更新 Profile 测试选项: {name}, options={len(test_options)}")
                 return p

@@ -61,6 +61,7 @@ class TestInfo(BaseModel):
     device_ip: Optional[str]
     created_at: datetime
     current_step: int = 0
+    current_step_name: str = ""
     total_steps: int = 0
     steps: List[dict] = Field(default_factory=list)
 

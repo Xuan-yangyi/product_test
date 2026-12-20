@@ -90,6 +90,25 @@ class TestExecutor:
                     await self._notify("on_status_change", test_id, "running", "stopped")
                     return
 
+                # 已有失败项时，不执行 Set Interface Flag，标记为 SKIP（不是 FAIL）
+                if steps[i].name == "set_interface_flag" and context.get("_has_failure"):
+                    self._status[test_id]["current_step"] = i + 1
+                    await self._notify("on_step_start", test_id, i, steps[i].name)
+                    msg = "存在失败测试项，跳过设置接口标志"
+                    entry = {
+                        "step_index": i,
+                        "step_name": steps[i].name,
+                        "step_label": steps[i].label,
+                        "result": StepResultEnum.skip.value,
+                        "duration_ms": 0,
+                        "message": msg,
+                    }
+                    self._status[test_id]["results"].append(entry)
+                    await self._notify("on_step_complete", test_id, i,
+                                       StepResultEnum.skip.value, msg, 0)
+                    i += 1
+                    continue
+
                 # 连续的可并行步骤（自动检查阶段）打包成一组并发跑
                 if self._parallelizable(steps[i]):
                     end = i
@@ -104,8 +123,11 @@ class TestExecutor:
                     continue
 
                 result, duration = await self._run_step_report(test_id, i, steps[i], context, n)
+                detail = ""
+                if not result:
+                    detail = (context.get("_step_details") or {}).get(steps[i].name, "")
                 self._status[test_id]["results"].append(
-                    self._make_result_entry(i, steps[i], result, duration))
+                    self._make_result_entry(i, steps[i], result, duration, detail))
                 if steps[i].required and not result:
                     self._status[test_id]["status"] = "failed"
                     await self._notify("on_status_change", test_id, "running", "failed")
@@ -147,14 +169,18 @@ class TestExecutor:
         return True
 
     @staticmethod
-    def _make_result_entry(i: int, step, result: bool, duration: int) -> dict:
+    def _make_result_entry(i: int, step, result: bool, duration: int,
+                           detail: str = "") -> dict:
+        msg = f"步骤 {step.label} {'通过' if result else '失败'}"
+        if not result and detail:
+            msg = f"{msg}: {detail}"
         return {
             "step_index": i,
             "step_name": step.name,
             "step_label": step.label,
             "result": (StepResultEnum.pass_ if result else StepResultEnum.fail).value,
             "duration_ms": duration,
-            "message": f"步骤 {step.label} {'通过' if result else '失败'}",
+            "message": msg,
         }
 
     async def _run_step_report(self, test_id: str, i: int, step, context: dict, total: int):
@@ -177,7 +203,10 @@ class TestExecutor:
 
         if not result:
             context["_has_failure"] = True
-        entry = self._make_result_entry(i, step, result, duration)
+        detail = ""
+        if not result:
+            detail = (context.get("_step_details") or {}).get(step.name, "")
+        entry = self._make_result_entry(i, step, result, duration, detail)
         await self._notify("on_step_complete", test_id, i, entry["result"],
                            entry["message"], duration)
         await self._notify("on_log", test_id, "INFO" if result else "ERROR", step.name,
@@ -245,7 +274,10 @@ class TestExecutor:
                                            f"{type(e).__name__}: {e}")
                     if not result:
                         context["_has_failure"] = True
-                    entry = self._make_result_entry(idx, step, result, duration)
+                    detail = ""
+                    if not result:
+                        detail = (context.get("_step_details") or {}).get(step.name, "")
+                    entry = self._make_result_entry(idx, step, result, duration, detail)
                     finished.append((idx, entry))
                     await self._notify("on_step_complete", test_id, idx,
                                        entry["result"], entry["message"], duration)
