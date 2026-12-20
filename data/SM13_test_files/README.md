@@ -17,6 +17,7 @@
 | `test_i2c_rtc.sh` | I2C1 / RTC_I2C 回环（0x4C，J1700/J1701） | SM13 专属 |
 | `test_uart_loopback.sh` | UART1 自回环（/dev/ttyS1，J1702） | SM13 专属 |
 | `test_audio_digital_loopback.sh` | I2S0 ↔ ADAU1372 数字回环（codec Serial Input→Serial Output，1kHz Goertzel 判据） | SM13 专属（无工装） |
+| `test_fan_tach.sh` | FAN0 tach 测速（读 pwm-fan hwmon fan1_input） | SM13 专属 |
 
 ### 回环测试夹具要求
 
