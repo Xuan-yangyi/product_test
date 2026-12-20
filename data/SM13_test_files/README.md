@@ -11,7 +11,9 @@
 | `burn_oem.sh` | OEM / SN / MAC 烧录（选号弹窗调用） | 复用 SE13 |
 | `check_emmc.sh` | eMMC 分区容量检查 | 复用 SE13（阈值待按 SM13 规格调整） |
 | `test_network.sh` | 以太网链路与连通性 | 复用 SE13 |
-| `test_usb.sh` | USB 控制器与存储读写 | 复用 SE13 |
+| `test_usb.sh` | SE13 USB 控制器与存储读写（SM13 不再使用） | 复用 SE13 |
+| `test_usb_sm13.sh` | SM13 USB：USB0 device/UVC 虚拟摄像头 + USB1 host；U 盘可选 | SM13 专属 |
+| `test_usb_uvc.sh` | 配置/检查 USB0 UVC gadget（640x480 YUYV 30fps） | SM13 专属 |
 | `set_interface_flag.sh` | 写入接口标志 | 复用 SE13 |
 | `test_i2c_pmbus.sh` | I2C0 / PMBus 回环（0x20 JWH63782，J1703/J1704） | SM13 专属 |
 | `test_i2c_rtc.sh` | I2C1 / RTC_I2C 回环（0x4C，J1700/J1701） | SM13 专属 |
@@ -27,6 +29,13 @@
 | `test_i2c_rtc.sh` | J1700、J1701 两处 1x2 座子**都接上** |
 | `test_uart_loopback.sh` | J1702 1x2 座子短接（TX↔RX 自回环） |
 | `test_audio_digital_loopback.sh` | 无（回环在 ADAU1372 codec 内部完成，不需要跳线/外部线缆） |
+
+| `test_usb_loopback.sh` | USB0 ↔ USB1 公对公线连接（测试完恢复 UVC gadget） |
+| `test_usb_sm13.sh` / `test_usb_uvc.sh` | USB0 接 PC（UVC 枚举/出图）；不接时只验证 gadget 已绑定 |
+
+> USB 角色：USB0 = `39170000.usb`（device，UVC 虚拟摄像头），USB1 = `391f0000.usb`（host）。
+> `test_usb_uvc.sh` 负责配置 UVC gadget；`test_usb_loopback.sh` 会临时改用 ACM gadget，
+> 测试结束自动恢复 UVC。
 
 > 任一座子未接，对应脚本会因器件无应答而判 FAIL。
 > 注意：PMBus（0x20）**不支持 SMBus 读**，禁止用 `i2cget`/`i2cdump` 探测，会把 I2C0 控制器读死，只能 `i2ctransfer`。
