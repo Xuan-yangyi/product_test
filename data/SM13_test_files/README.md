@@ -14,6 +14,7 @@
 | `test_usb.sh` | SE13 USB 控制器与存储读写（SM13 不再使用） | 复用 SE13 |
 | `test_usb_sm13.sh` | SM13 USB：USB0 device/UVC 虚拟摄像头 + USB1 host；U 盘可选 | SM13 专属 |
 | `test_usb_uvc.sh` | 配置/检查 USB0 UVC gadget（640x480 YUYV 30fps） | SM13 专属 |
+| `test_sdcard.sh` | SD 卡检测/读写（挂载 FAT32 后 4MB 写入/回读 md5） | SM13 专属 |
 | `set_interface_flag.sh` | 写入接口标志 | 复用 SE13 |
 | `test_i2c_pmbus.sh` | I2C0 / PMBus 回环（0x20 JWH63782，J1703/J1704） | SM13 专属 |
 | `test_i2c_rtc.sh` | I2C1 / RTC_I2C 回环（0x4C，J1700/J1701） | SM13 专属 |
@@ -32,6 +33,7 @@
 
 | `test_usb_loopback.sh` | USB0 ↔ USB1 公对公线连接（测试完恢复 UVC gadget） |
 | `test_usb_sm13.sh` / `test_usb_uvc.sh` | USB0 接 PC（UVC 枚举/出图）；不接时只验证 gadget 已绑定 |
+| `test_sdcard.sh` | 插入 SD 卡（FAT32，至少 8MB 可用空间） |
 
 > USB 角色：USB0 = `39170000.usb`（device，UVC 虚拟摄像头），USB1 = `391f0000.usb`（host）。
 > `test_usb_uvc.sh` 负责配置 UVC gadget；`test_usb_loopback.sh` 会临时改用 ACM gadget，

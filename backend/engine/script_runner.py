@@ -69,6 +69,7 @@ CASE_TO_SECTION = {
     "se13_usb_4g_check": "SE13_USB_4G",
     "i2c_pmbus_check": "I2C_PMBUS",
     "i2c_rtc_check": "I2C_RTC",
+    "sdcard_check": "SDCARD",
     "uart_loopback_check": "UART_LOOPBACK",
     "audio_digital_loopback_check": "AUDIO_DIGITAL_LOOPBACK",
     "fan_tach_check": "FAN_TACH",

@@ -55,12 +55,13 @@
   {
     "name": "SM13 S64-N3-83-10",
     "created_at": "2026-12-10T15:10:06",
-    "updated_at": "2026-12-20T17:50:36",
+    "updated_at": "2026-12-20T21:17:48",
     "test_options": {
       "chip_type_check": true,
       "ddr_size_check": false,
       "firmware_version_check": true,
       "emmc_check": true,
+    "sdcard_check": true,
       "upload_test_files": true,
       "eth_check": true,
       "usb_check": true,

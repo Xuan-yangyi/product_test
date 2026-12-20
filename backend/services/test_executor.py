@@ -129,6 +129,7 @@ class TestExecutor:
     _EXCLUSIVE_STEPS = {
         "usb_check", "usb_flash_check", "drive_check", "eth_check", "audio_check",
         "audio_digital_loopback_check",
+        "sdcard_check",
         "phoenix_check", "can_check", "rs232_check", "rs485_check",
         "4g_check", "wifi_check", "bluetooth_check", "io_check",
     }
