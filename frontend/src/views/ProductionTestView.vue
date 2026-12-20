@@ -140,6 +140,25 @@
           </div>
         </el-card>
 
+        <el-card v-if="testInfo" shadow="never" class="panel">
+          <template #header>
+            <div class="card-head">
+              <span>接口测试进度</span>
+              <div class="test-head-actions">
+                <el-tag size="small" :type="testTagType">{{ testStatusText }}</el-tag>
+                <el-button size="small" type="primary" link @click="openTestDetail">查看详情</el-button>
+              </div>
+            </div>
+          </template>
+          <TestProgress
+            :current="testInfo.current_step || 0"
+            :total="testInfo.total_steps || 0"
+            :steps="testInfo.steps || []"
+            :status="testInfo.status || 'pending'"
+          />
+          <div class="tip">测试 ID：{{ testInfo.test_id }}</div>
+        </el-card>
+
         <el-card shadow="never" class="panel log-panel">
           <template #header>
             <div class="card-head">
@@ -161,9 +180,13 @@
 <script setup lang="ts">
 defineOptions({ name: 'ProductionTestView' })
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import http from '@/api/http'
 import OemBurnDialog from '@/components/OemBurnDialog.vue'
+import TestProgress from '@/components/TestProgress.vue'
+
+const router = useRouter()
 
 const cfg = ref<any>(null)
 const firmwareOptions = ref<any[]>([])
@@ -176,6 +199,7 @@ const oemPickVisible = ref(false)
 const pickedSn = ref<any>(null)
 const pickedMac = ref<any>(null)
 const flow = ref<any>(null)
+const testInfo = ref<any>(null)
 const starting = ref(false)
 let pollTimer: number | undefined
 
@@ -200,6 +224,27 @@ const statusType = computed(() => {
   const s = flow.value?.status
   return s === 'done' ? 'success' : s === 'failed' ? 'danger' : s === 'running' ? 'warning' : 'info'
 })
+
+// 接口测试进度卡片：状态文案与颜色，和接口测试详情页保持一致口径
+const TEST_STATUS_TEXT: Record<string, string> = {
+  pending: '待开始', running: '测试中', paused: '已暂停',
+  completed: '已完成', failed: '失败', stopped: '已停止',
+}
+const testStatusText = computed(() =>
+  TEST_STATUS_TEXT[testInfo.value?.status || ''] || testInfo.value?.status || '-')
+const testTagType = computed(() => {
+  const s = testInfo.value?.status
+  return s === 'completed' ? 'success' : (s === 'failed' || s === 'stopped') ? 'danger'
+    : s === 'running' ? 'warning' : 'info'
+})
+
+// 详情页就是普通接口测试的「测试执行」页；新开标签，避免离开生产流程页
+function openTestDetail() {
+  const id = testInfo.value?.test_id
+  if (!id) return
+  const href = router.resolve({ name: 'test-run', params: { id } }).href
+  window.open(href, '_blank')
+}
 
 // 选中的 SN/MAC 分两行显示（SN0/SN1、MAC0/MAC1）
 const selectedSn = computed(() =>
@@ -312,6 +357,7 @@ async function startFlow() {
   try {
     const res: any = await http.post('/production/flow', { ...form, server_ip: '' }, { timeout: 30000 } as any)
     flow.value = res?.data || null
+    testInfo.value = null        // 新流程：清掉上一次的接口测试进度
     ElMessage.success('流程已启动')
     startPolling()
   } catch (e: any) {
@@ -338,6 +384,7 @@ async function loadFlow() {
   if (!flow.value?.flow_id) return
   try {
     flow.value = await http.get(`/production/flow/${flow.value.flow_id}`, { silent: true } as any)
+    await loadTestInfo()
     if (flow.value?.status !== 'running') stopPolling()
   } catch (e: any) {
     // 后端重启/流程丢失（404）时要停下来，否则轮询永不结束、开始按钮一直禁用
@@ -347,6 +394,20 @@ async function loadFlow() {
       ElMessage.warning('流程已不存在（平台可能重启过），请重新开始')
       flow.value = { ...(flow.value || {}), status: 'unknown' }
     }
+  }
+}
+
+// 生产流跑到「接口测试」后，flow 里带上 test_id；同步拉一次详情用于进度卡片。
+// 失败只影响这张卡片，绝不能影响流程轮询本身。
+async function loadTestInfo() {
+  const id = flow.value?.test_id
+  if (!id) return
+  try {
+    testInfo.value = await http.get(`/tests/${id}`, { silent: true } as any)
+  } catch {
+    // 后端重启后内存里的测试已不存在（404），保留上一次进度，卡片仍可打开详情页
+    if (!testInfo.value) testInfo.value = { test_id: id, status: 'pending', current_step: 0,
+      total_steps: 0, steps: [] }
   }
 }
 
@@ -375,6 +436,7 @@ onBeforeUnmount(stopPolling)
 .opt-sub { line-height: 1.2; font-size: 12px; color: var(--text-secondary); }
 .sel-detail { margin-top: 4px; font-size: 12px; color: var(--text-secondary); line-height: 1.7; }
 .md5-line { margin-top: 12px; font-size: 12px; color: var(--text-secondary); }
+.test-head-actions { display: flex; align-items: center; gap: 10px; }
 .log-panel .log {
   max-height: 420px; overflow: auto; margin: 0; font-size: 12px;
   line-height: 1.5; white-space: pre-wrap; word-break: break-all;
