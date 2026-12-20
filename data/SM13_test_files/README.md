@@ -31,7 +31,7 @@
 | `test_uart_loopback.sh` | J1702 1x2 座子短接（TX↔RX 自回环） |
 | `test_audio_digital_loopback.sh` | 无（回环在 ADAU1372 codec 内部完成，不需要跳线/外部线缆） |
 
-| `test_usb_loopback.sh` | USB0 ↔ USB1 公对公线连接（测试完恢复 UVC gadget） |
+| `test_usb_loopback.sh` | USB0(UVC) ↔ USB1(host) 公对公线，USB1 枚举到 UVC 设备 |
 | `test_usb_sm13.sh` / `test_usb_uvc.sh` | USB0 接 PC（UVC 枚举/出图）；不接时只验证 gadget 已绑定 |
 | `test_sdcard.sh` | 插入 SD 卡（FAT32，至少 8MB 可用空间） |
 
