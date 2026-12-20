@@ -152,13 +152,20 @@
 
       <div class="actions">
         <el-button @click="clearSelection">清空选择</el-button>
-        <el-button v-if="canSkipBurn" type="success" plain @click="skipBurn">
-          跳过烧录，仅做接口测试
-        </el-button>
-        <el-button type="primary" :loading="burning"
-                   :disabled="!canBurn" @click="burn">
-          确认绑定并烧录
-        </el-button>
+        <template v-if="props.mode === 'select'">
+          <el-button type="primary" :disabled="!selectedSn || !selectedMac" @click="confirmSelect">
+            确定选择
+          </el-button>
+        </template>
+        <template v-else>
+          <el-button v-if="canSkipBurn" type="success" plain @click="skipBurn">
+            跳过烧录，仅做接口测试
+          </el-button>
+          <el-button type="primary" :loading="burning"
+                     :disabled="!canBurn" @click="burn">
+            确认绑定并烧录
+          </el-button>
+        </template>
       </div>
 
       <div v-if="result" class="result-box">
@@ -193,8 +200,11 @@ const props = defineProps<{
   defaultProductType?: string
   defaultModuleType?: string
   defaultDtsType?: string
+  // select：只从号池选 SN/MAC 返回给调用方，不执行烧录（生产测试页用）
+  mode?: 'burn' | 'select'
 }>()
-const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'done', payload?: any): void }>()
+const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void;
+  (e: 'done', payload?: any): void; (e: 'select', payload: any): void }>()
 
 const rules = ref<any>({})
 const productTypes = computed<any[]>(() => rules.value.product_types || [])
@@ -303,8 +313,8 @@ async function onOpen() {
     onProductTypeChange(form.product_type, false)
     if (props.defaultModuleType) form.module_type = props.defaultModuleType
   } catch (e) {}
-  // 烧录前读取板上已有 SN，已有则默认拦截
-  if (props.deviceIp) {
+  // 烧录前读取板上已有 SN，已有则默认拦截；仅选号模式不读设备（板子可能还在 u-boot）
+  if (props.deviceIp && props.mode !== 'select') {
     try {
       existingOem.value = await http.get('/oem/device-info',
         { params: { device_ip: props.deviceIp }, silent: true } as any)
@@ -315,6 +325,15 @@ async function onOpen() {
   await checkExistingBinding()
   loadPool('sn')
   loadPool('mac')
+}
+
+function confirmSelect() {
+  if (!selectedSn.value || !selectedMac.value) return
+  emit('select', {
+    sn: selectedSn.value, mac: selectedMac.value,
+    product_type: form.product_type, module_type: form.module_type, dts_type: form.dts_type,
+  })
+  emit('update:modelValue', false)
 }
 
 function onProductTypeChange(code: string, clear = true) {

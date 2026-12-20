@@ -28,6 +28,12 @@
           <el-form-item label="系统 IP">
             <el-input v-model="form.device_ip" placeholder="SSH/接口测试用，如 192.168.150.1 或 10.80.40.24" />
           </el-form-item>
+          <el-form-item label="测试配置">
+            <el-select v-model="form.profile" filterable style="width: 100%"
+                       placeholder="配置管理中的接口测试模板">
+              <el-option v-for="p in profileOptions" :key="p" :label="p" :value="p" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="SN">
             <el-select v-model="form.sn_id" filterable style="width: 100%" placeholder="从号池选择">
               <el-option v-for="s in snOptions" :key="s.id" :value="s.id">
@@ -61,6 +67,10 @@
               SM13 号池没有未使用的 MAC：请先到「OEM 数据」导入
               <el-button size="small" text @click="$router.push('/oem')">去 OEM 数据</el-button>
             </div>
+          </el-form-item>
+          <el-form-item label="号池选号">
+            <el-button @click="oemPickVisible = true">打开号池选择（SN/MAC）</el-button>
+            <span class="tip">与接口测试同一弹窗：按状态/批次筛选，已使用/占用中的号不可选</span>
           </el-form-item>
           <el-form-item label="固件">
             <el-select v-model="form.firmware" style="width: 100%" placeholder="data/Firmware 下的固件包">
@@ -141,6 +151,10 @@
         </el-card>
       </div>
     </div>
+
+    <OemBurnDialog v-model="oemPickVisible" mode="select" :device-ip="form.device_ip"
+                   :default-product-type="form.product_type" :default-module-type="form.module_type"
+                   :default-dts-type="form.dts_type" @select="onOemPick" />
   </div>
 </template>
 
@@ -149,6 +163,7 @@ defineOptions({ name: 'ProductionTestView' })
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import http from '@/api/http'
+import OemBurnDialog from '@/components/OemBurnDialog.vue'
 
 const cfg = ref<any>(null)
 const firmwareOptions = ref<any[]>([])
@@ -156,6 +171,10 @@ const snOptions = ref<any[]>([])
 const macOptions = ref<any[]>([])
 const otherLineHint = ref('')
 const restoreDtsOptions = ref<string[]>([])
+const profileOptions = ref<string[]>([])
+const oemPickVisible = ref(false)
+const pickedSn = ref<any>(null)
+const pickedMac = ref<any>(null)
 const flow = ref<any>(null)
 const starting = ref(false)
 let pollTimer: number | undefined
@@ -183,8 +202,23 @@ const statusType = computed(() => {
 })
 
 // 选中的 SN/MAC 分两行显示（SN0/SN1、MAC0/MAC1）
-const selectedSn = computed(() => snOptions.value.find((s: any) => s.id === form.sn_id) || null)
-const selectedMac = computed(() => macOptions.value.find((m: any) => m.id === form.mac_id) || null)
+const selectedSn = computed(() =>
+  (pickedSn.value && pickedSn.value.id === form.sn_id) ? pickedSn.value
+    : (snOptions.value.find((s: any) => s.id === form.sn_id) || null))
+const selectedMac = computed(() =>
+  (pickedMac.value && pickedMac.value.id === form.mac_id) ? pickedMac.value
+    : (macOptions.value.find((m: any) => m.id === form.mac_id) || null))
+
+function onOemPick(payload: any) {
+  pickedSn.value = payload?.sn || null
+  pickedMac.value = payload?.mac || null
+  form.sn_id = payload?.sn?.id ?? null
+  form.mac_id = payload?.mac?.id ?? null
+  if (payload?.product_type) form.product_type = payload.product_type
+  if (payload?.module_type) form.module_type = payload.module_type
+  if (payload?.dts_type && !form.dts_type) form.dts_type = payload.dts_type
+  if (payload?.sn) ElMessage.success(`已选择 SN ${payload.sn.sn0} / MAC ${payload.mac?.mac0 || '-'}`)
+}
 
 // 刷机耗时预估：TFTP 实测约 3.7 MiB/s（49.5MB/12.8s），再加重启与写盘余量
 const flashRate = computed(() => Number(cfg.value?.tftp?.rate_mibps || 3.7))
@@ -213,6 +247,8 @@ function onLineChange(line: string) {
   // 换产品线必须清掉已选号，否则会拿别的线的号去跑
   form.sn_id = null
   form.mac_id = null
+  pickedSn.value = null
+  pickedMac.value = null
   loadPool()
 }
 
@@ -221,6 +257,11 @@ async function loadAll() {
   await loadPool()
   try {
     cfg.value = await http.get('/production/config', { silent: true } as any)
+  } catch (e: any) { /* 忽略 */ }
+  try {
+    const pr: any = await http.get('/config/profiles', { silent: true } as any)
+    profileOptions.value = (pr?.profiles || []).map((p: any) => p.name).filter((n: string) => n.includes('SM13'))
+    if (!form.profile && profileOptions.value.length) form.profile = profileOptions.value[0]
   } catch (e: any) { /* 忽略 */ }
   try {
     // 恢复 DTS 的可选项：sm13f1 是产测 dts，sm13v1 是正式设备 dts（16/24/32/64G）
