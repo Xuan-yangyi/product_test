@@ -254,7 +254,9 @@ class ConfigService:
 
         # 配置管理里保存的「测试选项」是 profile 级模板：按 profile 覆盖 ini 的启停，
         # 否则页面手动取消某个用例（如 usb_check）后，运行时仍会按 ini 执行
-        profile_name = ((task.get("params") or {}).get("profile") or "").strip()
+        _params = task.get("params") or {}
+        # 生产流程用 profile；接口测试（cluster）用 oem_profile，两者都当模板处理
+        profile_name = (_params.get("profile") or _params.get("oem_profile") or "").strip()
         if profile_name:
             try:
                 opts = (self.get_profile(profile_name) or {}).get("test_options") or {}
