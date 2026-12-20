@@ -14,16 +14,17 @@
       "setenv netmask 255.255.255.0",
       "setenv tftpblocksize ${tftp_blocksize}",
       "setenv tftpwindowsize ${tftp_windowsize}",
-      "setenv ota_path ${ota_path}",
+      "setenv ota_path ''",
       "setenv reset_after 1",
       "tftp ${ramdisk_addr_r} ${oem_file}",
       "cvi_oem_write ${ramdisk_addr_r} 0x200",
-      "tftp ${scriptaddr} /${ota_path}/boot.scr",
+      "tftp ${scriptaddr} /boot.scr",
       "source ${scriptaddr}"
     ],
     "cmd_timeout": 3600,
     "expect_marker": "",
-    "idle_timeout": 180
+    "idle_timeout": 180,
+    "auto_tftp": true
   },
   "boot": {
     "ready_regex": "(login:|sophon.*#|Buildroot.*#)",
@@ -36,7 +37,9 @@
     "port": 69,
     "blocksize": 1468,
     "rate_mibps": 3.7,
-    "windowsize": 1
+    "windowsize": 1,
+    "root": "/data/product_test/data/Firmware/cv84x6/tftp",
+    "external": true
   },
   "firmware": {
     "dir": "data/Firmware/cv84x6",

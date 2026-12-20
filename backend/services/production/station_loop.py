@@ -1,0 +1,744 @@
+"""多工位循环产测任务。
+
+每个工位一个 StationTask，最多 10 个；任务持久化到 results.db，支持：
+- 创建/列表/详情/删除（取消）
+- 暂停（默认当前设备测完再停）/恢复
+- 记录每轮 SN/MAC/结果/test_id
+- 服务重启后恢复 running 任务
+
+TFTP 只使用一个共享根目录；每工位的 OEM 文件名按 IP 区分：
+  ipaddr=192.168.1.4 -> oem_192_168_1_4.bin
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from ...config import Config
+from .. import storage_service
+from .flow_manager import get_flow_manager, load_config
+
+logger = logging.getLogger(__name__)
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _db():
+    con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=20)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _log_dir() -> Path:
+    p = storage_service.logs_dir() / "production" / "tasks"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def ensure_task_tables() -> None:
+    con = _db()
+    try:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS station_tasks (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                station_ip TEXT UNIQUE,
+                line TEXT,
+                server_ip TEXT,
+                firmware TEXT,
+                profile TEXT,
+                product_type TEXT,
+                module_type TEXT,
+                product TEXT,
+                chip TEXT,
+                hw_version TEXT,
+                test_timeout INTEGER DEFAULT 3600,
+                dts_type TEXT,
+                restore_dts TEXT,
+                test_type TEXT,
+                max_cycles INTEGER DEFAULT 0,
+                max_consecutive_failures INTEGER DEFAULT 3,
+                wait_down_timeout INTEGER DEFAULT 600,
+                status TEXT DEFAULT 'running',
+                hidden INTEGER DEFAULT 0,
+                pause_requested INTEGER DEFAULT 0,
+                current_cycle INTEGER DEFAULT 0,
+                current_sn TEXT,
+                current_mac TEXT,
+                current_sn_id INTEGER,
+                current_mac_id INTEGER,
+                current_flow_id TEXT,
+                current_step TEXT,
+                message TEXT,
+                consecutive_failures INTEGER DEFAULT 0,
+                total_pass INTEGER DEFAULT 0,
+                total_fail INTEGER DEFAULT 0,
+                last_result TEXT,
+                test_step TEXT,
+                test_passed INTEGER DEFAULT 0,
+                test_failed INTEGER DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT,
+                started_at TEXT,
+                finished_at TEXT,
+                last_error TEXT
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS station_task_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT,
+                cycle INTEGER,
+                sn0 TEXT, sn1 TEXT,
+                mac0 TEXT, mac1 TEXT,
+                device_ip TEXT,
+                dts_type TEXT,
+                flow_id TEXT,
+                test_id TEXT,
+                result TEXT,
+                error TEXT,
+                started_at TEXT,
+                finished_at TEXT
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_task_runs_task "
+                    "ON station_task_runs(task_id, id)")
+        cols = {r[1] for r in con.execute("PRAGMA table_info(station_tasks)")}
+        for col, typ in (("server_ip", "TEXT"), ("product", "TEXT"),
+                         ("chip", "TEXT"), ("hw_version", "TEXT"),
+                         ("test_timeout", "INTEGER DEFAULT 3600"),
+                         ("last_result", "TEXT"), ("test_step", "TEXT"),
+                         ("test_passed", "INTEGER DEFAULT 0"),
+                         ("test_failed", "INTEGER DEFAULT 0"),
+                         ("hidden", "INTEGER DEFAULT 0")):
+            if col not in cols:
+                con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
+        con.commit()
+    finally:
+        con.close()
+
+
+class StationTask:
+    def __init__(self, manager: "StationTaskManager", task_id: str, cfg: dict):
+        self.manager = manager
+        self.task_id = task_id
+        self.cfg = dict(cfg)
+        self._stop = threading.Event()
+        self._pause = threading.Event()
+        self._resume = threading.Event()
+        self._resume.set()
+        self._thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
+        self._current_flow_id = ""
+        self._consecutive = int(cfg.get("consecutive_failures") or 0)
+        self._cycle = int(cfg.get("current_cycle") or 0)
+
+    # ------------------------------------------------------------------ 控制
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name=f"station-task-{self.task_id}")
+        self._thread.start()
+
+    def pause(self) -> dict:
+        self._pause.set()
+        self._resume.clear()
+        fid = self._current_flow_id
+        step = ""
+        if fid:
+            try:
+                step = (get_flow_manager().get(fid) or {}).get("step", "")
+            except Exception:
+                step = ""
+        if fid and step == "testing":
+            # 接口测试期间暂停：立即中止当前测试，进入 paused
+            try:
+                get_flow_manager().abort(fid)
+            except Exception:
+                pass
+            status, msg = "pausing", "正在暂停接口测试…"
+        elif fid:
+            status, msg = "pausing", "当前阶段完成后暂停"
+        else:
+            status, msg = "paused", "已暂停"
+        self._update(pause_requested=1, status=status, message=msg)
+        self._log("收到暂停请求" + (f"，{msg}" if status == "pausing" else ""))
+        return self.manager.get(self.task_id)
+
+    def resume(self) -> dict:
+        self._pause.clear()
+        self._resume.set()
+        # 恢复/继续时清空上一轮测试用例结果
+        reset = {"pause_requested": 0, "status": "running", "message": "已恢复",
+                 "test_step": "", "test_passed": 0, "test_failed": 0,
+                 "last_result": "", "last_error": ""}
+        if not self._thread or not self._thread.is_alive():
+            reset["current_step"] = "waiting_power_off"
+            self._update(**reset)
+            self.start()
+        else:
+            self._update(**reset)
+        self._log("任务已恢复")
+        return self.manager.get(self.task_id)
+
+    def cancel(self) -> dict:
+        self._stop.set()
+        self._resume.set()
+        fid = self._current_flow_id
+        if fid:
+            try:
+                get_flow_manager().abort(fid)
+            except Exception:
+                pass
+        self._update(status="stopping", hidden=1, message="正在取消…")
+        self._log("收到取消请求")
+        # 任务可能处于 paused 且没有存活线程（例如服务重启后），直接收尾
+        if not self._thread or not self._thread.is_alive():
+            self._release_claims()
+            self._update(status="stopped", hidden=1, message="已取消",
+                         finished_at=_now(), current_step="stopped",
+                         current_flow_id="")
+        return self.manager.get(self.task_id)
+
+    # ------------------------------------------------------------------ DB
+    def _update(self, **kw) -> None:
+        kw["updated_at"] = _now()
+        with self._state_lock:
+            self.cfg.update(kw)
+            sets = ",".join(f"{k}=?" for k in kw)
+            vals = list(kw.values()) + [self.task_id]
+            con = _db()
+            try:
+                con.execute(f"UPDATE station_tasks SET {sets} WHERE id=?", vals)
+                con.commit()
+            finally:
+                con.close()
+
+    def _log(self, msg: str) -> None:
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        logger.info("[%s] %s", self.task_id, msg)
+        try:
+            with open(_log_dir() / f"{self.task_id}.log", "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ SSH
+    @staticmethod
+    def _ssh_ok(ip: str) -> bool:
+        if not ip:
+            return False
+        out = get_flow_manager()._ssh_cmd(ip, "echo station-ready")
+        return bool(out) and not out.startswith("[ssh 失败]")
+
+    def _wait_ssh(self, ip: str, up: bool, timeout: float) -> bool:
+        deadline = time.time() + max(1.0, timeout)
+        while time.time() < deadline:
+            if self._stop.is_set():
+                return False
+            if not up and self._pause.is_set():
+                return False
+            if self._ssh_ok(ip) == up:
+                return True
+            time.sleep(3)
+        return False
+
+    def _clean_marker(self, ip: str) -> None:
+        if not self._ssh_ok(ip):
+            return
+        try:
+            get_flow_manager()._ssh_cmd(
+                ip, "rm -f /mnt/sd/auto_tftp.done; sync")
+            self._log("已清理 SD 标记 auto_tftp.done")
+        except Exception as e:
+            self._log(f"清理 SD 标记失败（忽略）: {e}")
+
+    def _release_claims(self) -> None:
+        """任务取消/服务重启时，释放本轮可能占用的号。"""
+        sna = self.cfg.get("current_sn_id")
+        maca = self.cfg.get("current_mac_id")
+        if not sna and not maca:
+            return
+        con = _db()
+        try:
+            for table, rid in (("oem_sn_pool", sna), ("oem_mac_pool", maca)):
+                if rid:
+                    con.execute(
+                        f"UPDATE {table} SET status='unused', reserve_token=NULL, "
+                        f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning')",
+                        (rid,))
+            con.commit()
+        finally:
+            con.close()
+
+    # ------------------------------------------------------------------ 循环
+    def _wait_if_paused(self) -> bool:
+        if not self._pause.is_set():
+            return not self._stop.is_set()
+        self._update(status="paused", message="已暂停", current_step="paused")
+        self._log("任务暂停，等待恢复")
+        self._resume.wait()
+        if self._stop.is_set():
+            return False
+        self._update(status="running", message="已恢复")
+        self._log("任务恢复")
+        return True
+
+    def _flow_params(self, sn: dict, mac: dict) -> dict:
+        p = {
+            "line": self.cfg.get("line") or "SM13",
+            "product_type": self.cfg.get("product_type", ""),
+            "module_type": self.cfg.get("module_type", ""),
+            "dts_type": self.cfg.get("dts_type", ""),
+            "restore_dts": self.cfg.get("restore_dts", ""),
+            "product": self.cfg.get("product", ""),
+            "chip": self.cfg.get("chip", "CV84X6"),
+            "hw_version": self.cfg.get("hw_version", "V1"),
+            "test_type": self.cfg.get("test_type", ""),
+            "profile": self.cfg.get("profile", ""),
+            "test_timeout": int(self.cfg.get("test_timeout") or 3600),
+            "firmware": self.cfg.get("firmware", ""),
+            "device_ip": self.cfg.get("station_ip", ""),
+            "server_ip": self.cfg.get("server_ip", ""),
+            "sn_id": sn["id"],
+            "mac_id": mac["id"],
+            "station_id": self.cfg.get("station_ip", ""),
+            "loop_cycle": True,
+        }
+        return p
+
+    @staticmethod
+    def _pick_next(line: str):
+        con = _db()
+        try:
+            sn = con.execute(
+                "SELECT * FROM oem_sn_pool WHERE line=? AND status='unused' "
+                "ORDER BY id LIMIT 1", (line,)).fetchone()
+            mac = con.execute(
+                "SELECT * FROM oem_mac_pool WHERE line=? AND status='unused' "
+                "ORDER BY id LIMIT 1", (line,)).fetchone()
+            if not sn or not mac:
+                return None, None
+            return dict(sn), dict(mac)
+        finally:
+            con.close()
+
+    def _insert_run(self, flow: dict | None, result: str, error: str) -> None:
+        p = flow.get("params", {}) if flow else {}
+        con = _db()
+        try:
+            con.execute(
+                "INSERT INTO station_task_runs(task_id,cycle,sn0,sn1,mac0,mac1,"
+                "device_ip,dts_type,flow_id,test_id,result,error,started_at,finished_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (self.task_id, self._cycle,
+                 p.get("sn0", self.cfg.get("current_sn", "")),
+                 p.get("sn1", ""),
+                 p.get("mac0", self.cfg.get("current_mac", "")),
+                 p.get("mac1", ""),
+                 self.cfg.get("station_ip", ""),
+                 self.cfg.get("dts_type", ""),
+                 (flow or {}).get("flow_id", ""),
+                 (flow or {}).get("test_id", ""),
+                 result, error, _now(), _now()))
+            con.commit()
+        finally:
+            con.close()
+
+    def _run(self) -> None:
+        fm = get_flow_manager()
+        ip = str(self.cfg.get("station_ip") or "")
+        line = str(self.cfg.get("line") or "SM13")
+        max_cycles = int(self.cfg.get("max_cycles") or 0)
+        max_consecutive = int(self.cfg.get("max_consecutive_failures") or 3)
+        self._log(f"任务启动 station_ip={ip} line={line}")
+        status = "stopped"
+        try:
+            while not self._stop.is_set():
+                if not self._wait_if_paused():
+                    break
+
+                # 2) 自动取号（无串口，不等断电；先准备 OEM，SSH 探测在 _booting 里延时 20s）
+                sn, mac = self._pick_next(line)
+                if not sn or not mac:
+                    raise RuntimeError(f"号池 {line} 没有可用的 unused SN/MAC")
+                self._cycle += 1
+                self._update(current_cycle=self._cycle, current_sn=sn["sn0"],
+                             current_mac=mac["mac0"], current_sn_id=sn["id"],
+                             current_mac_id=mac["id"], current_flow_id="",
+                             current_step="preparing", last_error="",
+                             last_result="", test_step="", test_passed=0,
+                             test_failed=0, message="正在准备本轮 OEM")
+                self._log(f"第 {self._cycle} 轮取号 SN id={sn['id']} {sn['sn0']} / "
+                          f"MAC id={mac['id']} {mac['mac0']}")
+
+                # 3) 启动 flow；等 prepare 完成后再提示上电
+                flow = fm.start(self._flow_params(sn, mac))
+                fid = flow["flow_id"]
+                self._current_flow_id = fid
+                self._update(current_flow_id=fid, status="running",
+                             current_step="preparing")
+                while not self._stop.is_set():
+                    cur = fm.get(fid) or {}
+                    if cur.get("status") != "running" or cur.get("step") != "prepare":
+                        break
+                    time.sleep(0.5)
+                if not self._stop.is_set():
+                    self._update(current_step="booting",
+                                 message="请给新模组上电（20s 后开始每 5s SSH 探测）")
+                    self._log(f"流程 {fid} 准备完成，等待操作员上电；20s 后开始 SSH 探测")
+
+                # 4) 等 flow 结束，并把接口测试 case 进展同步到任务
+                cur = {}
+                while True:
+                    if self._stop.is_set():
+                        fm.abort(fid)
+                    cur = fm.get(fid) or {}
+                    st = cur.get("status", "running")
+                    step = cur.get("step", "")
+                    prog = cur.get("progress") or {}
+                    if prog:
+                        last_step = prog.get("last_step") or prog.get("step") or ""
+                        last_res = prog.get("last_result") or ""
+                        if last_step and last_res:
+                            msg = f"{last_step} {last_res.upper()}"
+                        elif last_step:
+                            msg = f"接口测试中: {last_step}"
+                        else:
+                            msg = "接口测试中"
+                        self._update(
+                            current_step=prog.get("step") or step or self.cfg.get("current_step", "testing"),
+                            test_step=last_step,
+                            test_passed=int(prog.get("passed") or 0),
+                            test_failed=int(prog.get("failed") or 0),
+                            last_result=last_res or self.cfg.get("last_result", ""),
+                            last_error=prog.get("error") or self.cfg.get("last_error", ""),
+                            message=msg,
+                        )
+                    elif step and step != self.cfg.get("current_step"):
+                        self._update(current_step=step)
+                    if st != "running":
+                        break
+                    time.sleep(2)
+                self._current_flow_id = ""
+                raw_status = cur.get("status", "")
+                result = ("aborted" if raw_status == "aborted"
+                          else "pass" if raw_status == "done" else "fail")
+                err = cur.get("error", "")
+                prog = cur.get("progress") or {}
+                self._insert_run(cur, result, err)
+                if result == "aborted":
+                    self._update(current_flow_id="", current_step="idle",
+                                 last_error="" if self._pause.is_set() else err,
+                                 message="已暂停" if self._pause.is_set() else "已中止")
+                    self._log("本轮因暂停/中止结束")
+                elif result == "pass":
+                    self._consecutive = 0
+                    total_pass = int(self.cfg.get("total_pass") or 0) + 1
+                    self._update(consecutive_failures=0, total_pass=total_pass,
+                                 current_flow_id="", current_step="idle",
+                                 last_result="pass",
+                                 test_step=prog.get("last_step") or self.cfg.get("test_step", ""),
+                                 test_passed=int(prog.get("passed") or 0),
+                                 test_failed=int(prog.get("failed") or 0),
+                                 message="本轮通过")
+                    self._log(f"第 {self._cycle} 轮通过")
+                else:
+                    self._consecutive += 1
+                    total_fail = int(self.cfg.get("total_fail") or 0) + 1
+                    fail_cnt = int(prog.get("failed") or 0)
+                    self._update(consecutive_failures=self._consecutive,
+                                 total_fail=total_fail, current_flow_id="",
+                                 current_step="idle", last_error=err,
+                                 last_result="fail",
+                                 test_step=prog.get("last_step") or self.cfg.get("test_step", ""),
+                                 test_passed=int(prog.get("passed") or 0),
+                                 test_failed=fail_cnt,
+                                 message=f"本轮失败: {fail_cnt} 项失败" if fail_cnt else "本轮失败")
+                    self._log(f"第 {self._cycle} 轮失败（连续 {self._consecutive}）: {err}")
+
+                # 接口测试失败：立即停止整个任务，避免同一工位反复重试/死循环
+                if result == "fail" and (cur.get("step") == "testing" or "接口测试失败" in err):
+                    self._clean_marker(ip)
+                    self._log("接口测试失败，任务立即停止（避免重复测试）")
+                    raise RuntimeError(err or "接口测试失败")
+
+                # 5) 清 SD 标记
+                self._clean_marker(ip)
+
+                if self._stop.is_set():
+                    break
+                if self._pause.is_set():
+                    if not self._wait_if_paused():
+                        break
+                if max_cycles and self._cycle >= max_cycles:
+                    status = "stopped"
+                    self._update(status="stopped", message=f"达到计划数量 {max_cycles}",
+                                 finished_at=_now(), current_step="done")
+                    break
+                if self._consecutive >= max_consecutive:
+                    raise RuntimeError(f"连续失败 {self._consecutive} 轮，任务停机")
+            if self._stop.is_set():
+                status = "stopped"
+                self._release_claims()
+                self._update(status="stopped", message="已取消", finished_at=_now(),
+                             current_step="stopped", current_flow_id="")
+                self._log("任务已取消")
+        except Exception as e:
+            logger.exception("工位任务异常")
+            self._log(f"任务异常: {e}")
+            status = "failed"
+            self._release_claims()
+            msg = str(e)
+            short = "接口测试失败，详见错误与测试用例" if "接口测试失败" in msg else msg
+            self._update(status="failed", message=short, last_error=msg,
+                         finished_at=_now(), current_step="failed", current_flow_id="")
+        finally:
+            self._current_flow_id = ""
+
+
+class StationTaskManager:
+    MAX_TASKS = 10
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tasks: dict[str, StationTask] = {}
+        ensure_task_tables()
+        self._recover()
+
+    # ------------------------------------------------------------------ 查询
+    def list(self) -> list[dict]:
+        con = _db()
+        try:
+            rows = con.execute(
+                "SELECT * FROM station_tasks WHERE COALESCE(hidden,0)=0 "
+                "ORDER BY created_at DESC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            con.close()
+
+    def get(self, task_id: str) -> dict | None:
+        con = _db()
+        try:
+            row = con.execute("SELECT * FROM station_tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+        finally:
+            con.close()
+        try:
+            p = _log_dir() / f"{task_id}.log"
+            if p.exists():
+                lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                d["logs"] = lines[-200:]
+            else:
+                d["logs"] = []
+        except Exception:
+            d["logs"] = []
+        return d
+
+    def runs(self, task_id: str, page: int = 1, page_size: int = 50) -> dict:
+        page = max(1, int(page or 1))
+        page_size = min(500, max(1, int(page_size or 50)))
+        con = _db()
+        try:
+            total = con.execute(
+                "SELECT COUNT(*) FROM station_task_runs WHERE task_id=?",
+                (task_id,)).fetchone()[0]
+            rows = con.execute(
+                "SELECT * FROM station_task_runs WHERE task_id=? "
+                "ORDER BY id DESC LIMIT ? OFFSET ?",
+                (task_id, page_size, (page - 1) * page_size)).fetchall()
+            return {"total": total, "page": page, "page_size": page_size,
+                    "items": [dict(r) for r in rows]}
+        finally:
+            con.close()
+
+    # ------------------------------------------------------------------ 创建
+    def create(self, cfg: dict) -> dict:
+        ip = str(cfg.get("station_ip") or "").strip()
+        if not ip:
+            raise ValueError("station_ip 不能为空")
+        if (cfg.get("line") or "SM13") != "SM13":
+            raise ValueError("生产测试任务仅支持 SM13")
+        if not cfg.get("firmware"):
+            raise ValueError("固件不能为空")
+        if cfg.get("server_ip") in ("", "127.0.0.1", "localhost"):
+            raise ValueError("server_ip 不可用")
+        con = _db()
+        try:
+            exists = con.execute(
+                "SELECT * FROM station_tasks WHERE station_ip=?", (ip,)).fetchone()
+            now = _now()
+            fields = {
+                "name": cfg.get("name") or ip,
+                "station_ip": ip,
+                "line": cfg.get("line") or "SM13",
+                "server_ip": cfg.get("server_ip", ""),
+                "firmware": cfg.get("firmware", ""),
+                "profile": cfg.get("profile", ""),
+                "product_type": cfg.get("product_type", ""),
+                "module_type": cfg.get("module_type", ""),
+                "product": cfg.get("product", ""),
+                "chip": cfg.get("chip", "CV84X6"),
+                "hw_version": cfg.get("hw_version", "V1"),
+                "test_timeout": int(cfg.get("test_timeout") or 3600),
+                "dts_type": cfg.get("dts_type", ""),
+                "restore_dts": cfg.get("restore_dts", ""),
+                "test_type": cfg.get("test_type", ""),
+                "max_cycles": int(cfg.get("max_cycles") or 0),
+                "max_consecutive_failures": int(cfg.get("max_consecutive_failures") or 3),
+                "wait_down_timeout": int(cfg.get("wait_down_timeout") or 600),
+                "status": "running",
+                "hidden": 0,
+                "pause_requested": 0,
+                "current_cycle": 0,
+                "current_sn": None,
+                "current_mac": None,
+                "current_sn_id": None,
+                "current_mac_id": None,
+                "current_flow_id": "",
+                "consecutive_failures": 0,
+                "total_pass": 0,
+                "total_fail": 0,
+                "last_result": "",
+                "test_step": "",
+                "test_passed": 0,
+                "test_failed": 0,
+                "created_at": now,
+                "updated_at": now,
+                "started_at": now,
+                "finished_at": None,
+                "last_error": "",
+                "message": "任务已创建，等待设备断电",
+                "current_step": "waiting_power_off",
+            }
+            if exists:
+                if exists["status"] not in ("stopped", "failed"):
+                    raise ValueError(f"工位 {ip} 已有任务（{exists['id']}，{exists['status']}）")
+                # 同一工位停止/失败后再建任务：复用行，保留历史 runs，重新开始
+                task_id = exists["id"]
+                with self._lock:
+                    old = self._tasks.pop(task_id, None)
+                if old:
+                    old.cancel()
+                sets = ",".join(f"{k}=?" for k in fields)
+                con.execute(f"UPDATE station_tasks SET {sets} WHERE id=?",
+                            list(fields.values()) + [task_id])
+            else:
+                active = con.execute(
+                    "SELECT COUNT(*) FROM station_tasks WHERE status IN "
+                    "('running','pausing','paused','interrupted')").fetchone()[0]
+                if active >= self.MAX_TASKS:
+                    raise ValueError(f"最多同时运行 {self.MAX_TASKS} 个工位任务")
+                task_id = uuid.uuid4().hex[:12]
+                all_fields = {"id": task_id, **fields}
+                cols = ",".join(all_fields.keys())
+                marks = ",".join("?" for _ in all_fields)
+                con.execute(f"INSERT INTO station_tasks({cols}) VALUES({marks})",
+                            list(all_fields.values()))
+            con.commit()
+            row = dict(con.execute("SELECT * FROM station_tasks WHERE id=?",
+                                   (task_id,)).fetchone())
+        finally:
+            con.close()
+        task = StationTask(self, task_id, row)
+        with self._lock:
+            self._tasks[task_id] = task
+        task.start()
+        return self.get(task_id)
+
+    # ------------------------------------------------------------------ 控制
+    def _task(self, task_id: str) -> StationTask | None:
+        with self._lock:
+            t = self._tasks.get(task_id)
+        if t:
+            return t
+        con = _db()
+        try:
+            row = con.execute("SELECT * FROM station_tasks WHERE id=?",
+                              (task_id,)).fetchone()
+            if not row:
+                return None
+            t = StationTask(self, task_id, dict(row))
+        finally:
+            con.close()
+        with self._lock:
+            self._tasks[task_id] = t
+        return t
+
+    def pause(self, task_id: str) -> dict | None:
+        t = self._task(task_id)
+        if not t:
+            return None
+        return t.pause()
+
+    def resume(self, task_id: str) -> dict | None:
+        t = self._task(task_id)
+        if not t:
+            return None
+        return t.resume()
+
+    def cancel(self, task_id: str) -> dict | None:
+        t = self._task(task_id)
+        if not t:
+            return None
+        return t.cancel()
+
+    # ------------------------------------------------------------------ 恢复
+    def _recover(self) -> None:
+        con = _db()
+        try:
+            rows = con.execute(
+                "SELECT * FROM station_tasks WHERE status IN "
+                "('running','pausing','interrupted') "
+                "AND COALESCE(hidden,0)=0").fetchall()
+        finally:
+            con.close()
+        for row in rows:
+            d = dict(row)
+            # 释放上次进程遗留的 reserved/burning 号
+            sid, mid = d.get("current_sn_id"), d.get("current_mac_id")
+            con = _db()
+            try:
+                for table, rid in (("oem_sn_pool", sid), ("oem_mac_pool", mid)):
+                    if rid:
+                        con.execute(
+                            f"UPDATE {table} SET status='unused', reserve_token=NULL, "
+                            f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning')",
+                            (rid,))
+                con.commit()
+            finally:
+                con.close()
+            con = _db()
+            try:
+                con.execute(
+                    "UPDATE station_tasks SET status='running', pause_requested=0, "
+                    "current_flow_id='', current_step='waiting_power_off', "
+                    "message='服务重启，任务恢复', updated_at=? WHERE id=?",
+                    (_now(), d["id"]))
+                con.commit()
+                row2 = con.execute("SELECT * FROM station_tasks WHERE id=?",
+                                   (d["id"],)).fetchone()
+            finally:
+                con.close()
+            task = StationTask(self, d["id"], dict(row2))
+            with self._lock:
+                self._tasks[d["id"]] = task
+            task.start()
+
+
+_manager = StationTaskManager()
+
+
+def get_station_task_manager() -> StationTaskManager:
+    return _manager
