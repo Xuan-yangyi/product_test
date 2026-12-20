@@ -19,6 +19,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # === 内联公共函数库 (原 lib/test_common.sh) ===
 set -o pipefail
 VERBOSE=0
+# eth0 固定 IP：设置后 eth0 不再走 DHCP/默认网关，直接配这个地址并 ping 对端
+ETH0_STATIC_IP=""
+# ping 目标（留空时 eth0 用默认网关、eth1 用 192.168.150.223，保持原行为）
+PING_PEER=""
 TEST_START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 log_info()  { echo -e "${CYAN}[INFO]${NC}  $(date '+%H:%M:%S') $*"; }
@@ -61,6 +65,8 @@ parse_args() {
     while [ $# -gt 0 ]; do case "$1" in
         --help|-h) usage; exit 0 ;;
         --verbose|-v) VERBOSE=1 ;;
+        --eth0-static-ip) ETH0_STATIC_IP="$2"; shift ;;
+        --peer) PING_PEER="$2"; shift ;;
         *) echo "未知参数: $1"; usage; exit 1 ;;
     esac; shift; done
 }
@@ -86,11 +92,24 @@ usage() {
     echo "用法: $0 [选项]"
     echo "  SE13 网络接口测试"
     echo "选项:"
-    echo "  --help, -h         显示帮助"
-    echo "  --verbose, -v      详细输出"
+    echo "  --help, -h             显示帮助"
+    echo "  --verbose, -v          详细输出"
+    echo "  --eth0-static-ip IP    给 eth0 配固定 IP（/24），不再依赖 DHCP 与默认网关"
+    echo "                         例: --eth0-static-ip 192.168.150.2"
+    echo "  --peer IP              ping 的目标（默认 eth1 用 192.168.150.223）"
 }
 
 # --- 基本功能 ---
+
+# 刚开机时交换机端口可能还没开始转发，单包 ping 会偶发误判；重试 3 次（间隔 2s）
+ping_with_retry() {
+    local eth="$1" target="$2" i
+    for i in 1 2 3; do
+        ping -c 1 -W 2 -I "$eth" "$target" >/dev/null 2>&1 && return 0
+        [ "$i" -lt 3 ] && sleep 2
+    done
+    return 1
+}
 
 test_eth_basic() {
     log_info "=== 1.1 以太网连通性测试 ==="
@@ -120,10 +139,22 @@ test_eth_basic() {
         eth_found=1
         log_info "测试 $eth ..."
 
-        # Ping 连通性 (eth1直连PC 192.168.150.223, eth0走网关)
+        # Ping 连通性：
+        #   eth1 直连盒子 192.168.150.223；
+        #   eth0 默认走默认网关；给了 --eth0-static-ip 时改成固定 IP 再 ping 对端
+        #   （产线 eth0 与 eth1 接同一台测试交换机，现场没有 DHCP，不能依赖网关）
         local ping_target="$gateway"
-        [ "$eth" = "eth1" ] && ping_target="192.168.150.223"
-        if ping -c 1 -W 2 -I "$eth" "$ping_target" >/dev/null 2>&1; then
+        if [ "$eth" = "eth1" ]; then
+            ping_target="${PING_PEER:-192.168.150.223}"
+        elif [ -n "$ETH0_STATIC_IP" ]; then
+            run_sudo ip addr flush dev "$eth" scope global 2>/dev/null
+            run_sudo ip addr add "${ETH0_STATIC_IP}/24" dev "$eth" 2>/dev/null
+            run_sudo ip link set "$eth" up
+            sleep 1
+            log_info "$eth: 已配置静态 IP ${ETH0_STATIC_IP}/24（不依赖 DHCP/网关）"
+            ping_target="${PING_PEER:-192.168.150.223}"
+        fi
+        if ping_with_retry "$eth" "$ping_target"; then
             log_pass "$eth: ping $ping_target OK"
 
             # 速率检查
@@ -194,6 +225,9 @@ test_eth_exception() {
 
 main() {
     parse_args "$@"
+    # 测试用的静态 IP 只是运行期临时地址，测完移除并恢复 DHCP，
+    # 避免把产测网段地址留在出货设备上
+    [ -n "$ETH0_STATIC_IP" ] && trap 'run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; run_sudo networkctl reconfigure eth0 >/dev/null 2>&1' EXIT
     log_info "SE13 网络接口测试开始"
 
     test_eth_basic
