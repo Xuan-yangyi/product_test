@@ -28,7 +28,8 @@ fail() { echo "FAIL: $*"; exit 1; }
 
 # 设置 USB0=device / USB1=host
 [ -f "$DEBUGFS_USB/$USB0_ADDR/mode" ] || fail "USB0 mode interface not found"
-echo device > "$DEBUGFS_USB/$USB0_ADDR/mode" 2>/dev/null
+[ "$(cat "$DEBUGFS_USB/$USB0_ADDR/mode" 2>/dev/null)" = "device" ] || \
+    echo device > "$DEBUGFS_USB/$USB0_ADDR/mode" 2>/dev/null
 [ "$(cat "$DEBUGFS_USB/$USB0_ADDR/mode" 2>/dev/null)" = "device" ] || \
     fail "failed to switch USB0 to device"
 
@@ -40,6 +41,7 @@ fi
 # 释放当前占用 USB0 UDC 的 gadget（可能是 USB 回环测试的 ACM gadget）
 for g in /sys/kernel/config/usb_gadget/*; do
     [ -d "$g" ] || continue
+    [ "$g" = "$GADGET_DIR" ] && continue
     [ "$(cat "$g/UDC" 2>/dev/null)" = "$USB0_ADDR" ] && echo "" > "$g/UDC" 2>/dev/null
 done
 
@@ -115,7 +117,9 @@ else
     ln -s functions/uvc.usb0 configs/c.1/
 fi
 
-echo "$USB0_ADDR" > "$GADGET_DIR/UDC" 2>/dev/null || fail "failed to bind UVC gadget to $USB0_ADDR"
+if [ "$(cat "$GADGET_DIR/UDC" 2>/dev/null)" != "$USB0_ADDR" ]; then
+    echo "$USB0_ADDR" > "$GADGET_DIR/UDC" 2>/dev/null || fail "failed to bind UVC gadget to $USB0_ADDR"
+fi
 sleep 1
 
 [ -d "$GADGET_DIR/functions/uvc.usb0" ] || fail "UVC function missing"
