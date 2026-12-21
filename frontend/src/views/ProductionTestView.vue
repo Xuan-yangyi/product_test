@@ -101,9 +101,13 @@
           <el-form-item>
             <el-button type="primary" :loading="starting" :disabled="flow?.status === 'running'"
                        @click="startFlow">开始生产流程</el-button>
+            <el-button type="success" @click="openTaskCreate">新建循环任务</el-button>
             <el-button @click="loadAll">刷新</el-button>
           </el-form-item>
         </el-form>
+        <div class="tip" style="margin-top: 6px">
+          循环产测会自动按 id 取第一个 unused 的 SN/MAC，不需要在上方选择；每轮换板请断电后再上电。
+        </div>
         <div class="tip" style="margin-top: 6px">
           串口：SOC {{ cfg?.serial?.soc }} / MCU {{ cfg?.serial?.mcu }}（当前在线：
           {{ (cfg?._serial_ports?.available || []).join(', ') || '无' }}）
@@ -115,6 +119,62 @@
 
       <!-- 右：流程 + 日志 -->
       <div class="right-col">
+        <el-card shadow="never" class="panel">
+          <template #header>
+            <div class="card-head">
+              <span>工位循环任务（{{ tasks.length }}/10）</span>
+              <div>
+                <el-button size="small" @click="loadTasks">刷新</el-button>
+                <el-button type="success" size="small" @click="openTaskCreate">新建循环任务</el-button>
+              </div>
+            </div>
+          </template>
+          <el-table :data="tasks" size="small" height="260" empty-text="暂无循环任务">
+            <el-table-column label="工位" min-width="150">
+              <template #default="{ row }">
+                <div>{{ row.name || row.station_ip }}</div>
+                <div class="tip">{{ row.station_ip }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="100">
+              <template #default="{ row }">
+                <el-tag size="small"
+                        :type="row.last_result === 'fail' || row.status === 'failed' ? 'danger' : taskStatusType(row.status)"
+                        :class="{ 'status-fail-blink': row.status === 'failed' }">
+                  {{ row.last_result === 'fail' && row.status === 'running' ? 'FAIL' : taskStatusText(row.status) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="轮次" width="70" prop="current_cycle" />
+            <el-table-column label="当前 SN" min-width="160" prop="current_sn" show-overflow-tooltip />
+            <el-table-column label="当前 MAC" min-width="150" prop="current_mac" show-overflow-tooltip />
+            <el-table-column label="测试进度" min-width="190">
+              <template #default="{ row }">
+                <div>{{ (row.status === 'paused' ? row.message : (row.test_step || row.message)) || '-' }}</div>
+                <div style="display: flex; gap: 6px; margin-top: 2px">
+                  <el-tag type="success" size="small">PASS {{ row.test_passed || 0 }}</el-tag>
+                  <el-tag type="danger" size="small">FAIL {{ row.test_failed || 0 }}</el-tag>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="当前步骤" min-width="120" prop="current_step" show-overflow-tooltip />
+            <el-table-column label="成功/失败" width="90">
+              <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="200" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" @click="openTaskDetail(row)">详情</el-button>
+                <el-button v-if="row.status === 'running'" link type="warning"
+                           @click="pauseTask(row)">暂停</el-button>
+                <el-button v-if="row.status === 'paused' || row.status === 'pausing'" link type="success"
+                           @click="resumeTask(row)">恢复</el-button>
+                <el-button v-if="!['stopped', 'failed'].includes(row.status)" link type="danger"
+                           @click="cancelTask(row)">取消</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </el-card>
+
         <el-card shadow="never" class="panel">
           <template #header>
             <div class="card-head">
@@ -130,6 +190,11 @@
             <el-step title="恢复 DTS" :description="stepDesc('restore_dts')" />
             <el-step title="完成" :description="stepDesc('done')" />
           </el-steps>
+          <div v-if="flow?.progress?.step" class="loop-line" style="margin-top: 8px">
+            <span>测试进度：<b>{{ flow.progress.step }}</b></span>
+            <span>PASS <b>{{ flow.progress.passed || 0 }}</b></span>
+            <span>FAIL <b style="color: var(--el-color-danger)">{{ flow.progress.failed || 0 }}</b></span>
+          </div>
           <el-alert v-if="flow?.error" :title="flow.error" type="error" :closable="false" style="margin-top: 12px" />
           <div v-if="flow?.md5" class="md5-line">
             固件 md5：{{ flow.md5.firmware || '-' }}
@@ -199,6 +264,137 @@
         <el-button type="primary" @click="doneDialog.visible = false">知道了</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="taskCreateVisible" title="新建工位循环任务" width="560px">
+      <el-form :model="taskForm" label-width="120px" size="small">
+        <el-form-item label="工位名称">
+          <el-input v-model="taskForm.name" placeholder="例如 SM13-工位-01" />
+        </el-form-item>
+        <el-form-item label="工位设备 IP">
+          <el-input v-model="taskForm.device_ip" placeholder="u-boot 会把它设为 ipaddr" />
+        </el-form-item>
+        <el-form-item label="固件">
+          <el-select v-model="taskForm.firmware" style="width: 100%" placeholder="选择固件包">
+            <el-option v-for="f in firmwareOptions" :key="f.name" :label="f.name" :value="f.name" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="Profile">
+          <el-input v-model="taskForm.profile" placeholder="可选" />
+        </el-form-item>
+        <el-form-item label="DTS_TYPE">
+          <el-input v-model="taskForm.dts_type" />
+        </el-form-item>
+        <el-form-item label="恢复 DTS">
+          <el-select v-model="taskForm.restore_dts" filterable allow-create clearable style="width: 100%">
+            <el-option v-for="d in restoreDtsOptions" :key="d" :label="d" :value="d" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="最大轮次">
+          <el-input-number v-model="taskForm.max_cycles" :min="0" :max="100000" />
+          <span class="tip">0 = 不限</span>
+        </el-form-item>
+        <el-form-item label="连续失败停机">
+          <el-input-number v-model="taskForm.max_consecutive_failures" :min="1" :max="100" />
+        </el-form-item>
+        <el-form-item label="SSH 探测">
+          <span class="tip">任务准备完成后 20 秒开始，每 5 秒连接一次</span>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="taskCreateVisible = false">取消</el-button>
+        <el-button type="primary" :loading="taskCreating" @click="createTask">创建任务</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="taskDetailVisible" title="循环任务详情" width="92%" top="3vh"
+               class="task-detail-dialog" :close-on-click-modal="false">
+      <div v-if="taskDetail">
+        <el-descriptions :column="3" border size="small">
+          <el-descriptions-item label="工位">{{ taskDetail.name || taskDetail.station_ip }}</el-descriptions-item>
+          <el-descriptions-item label="IP">{{ taskDetail.station_ip }}</el-descriptions-item>
+          <el-descriptions-item label="状态">
+            <el-tag size="small"
+                    :type="taskDetail.status === 'failed' ? 'danger' : taskDetail.status === 'running' ? 'warning' : 'info'"
+                    :class="{ 'status-fail-blink': taskDetail.status === 'failed' }">{{ taskStatusText(taskDetail.status) }}</el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="轮次">{{ taskDetail.current_cycle || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="当前 SN">{{ taskDetail.current_sn || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="当前 MAC">{{ taskDetail.current_mac || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="当前步骤">{{ taskDetail.current_step || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="测试进度">{{ taskDetail.test_step || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="用例 PASS/FAIL">{{ taskDetail.test_passed || 0 }} / {{ taskDetail.test_failed || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="最近结果">
+            <el-tag v-if="taskDetail.last_result" size="small"
+                    :type="taskDetail.last_result === 'pass' ? 'success' : 'danger'">
+              {{ taskDetail.last_result }}
+            </el-tag>
+            <span v-else>-</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="成功/失败">{{ taskDetail.total_pass || 0 }} / {{ taskDetail.total_fail || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="连续失败">{{ taskDetail.consecutive_failures || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="消息" :span="3">{{ taskDetail.message || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="错误" :span="3">
+            <div style="color: var(--el-color-danger); white-space: pre-line; max-height: 160px; overflow-y: auto">
+              {{ taskDetail.last_error || '-' }}
+            </div>
+          </el-descriptions-item>
+        </el-descriptions>
+        <div style="margin: 12px 0 6px"><b>测试用例</b></div>
+        <div class="test-summary">
+          <el-tag type="success" size="small">PASS {{ testPassed }}</el-tag>
+          <el-tag type="danger" size="small">FAIL {{ testFailed }}</el-tag>
+          <el-tag type="info" size="small">SKIP {{ testSkipped }}</el-tag>
+          <span class="tip">共 {{ testSteps.length }} 项</span>
+        </div>
+        <el-table :data="testSteps" size="small" height="300" row-key="step_index"
+                  empty-text="暂无测试用例结果" :row-class-name="testRowClass">
+          <el-table-column type="index" label="#" width="50" />
+          <el-table-column label="用例" min-width="170">
+            <template #default="{ row }">{{ caseLabel(row) }}</template>
+          </el-table-column>
+          <el-table-column prop="step_name" label="内部名" min-width="190" show-overflow-tooltip />
+          <el-table-column label="结果" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.result === 'pass' ? 'success' : row.result === 'fail' ? 'danger' : 'info'">
+                {{ String(row.result || '').toUpperCase() }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="耗时" width="90">
+            <template #default="{ row }">{{ row.duration_ms || 0 }}ms</template>
+          </el-table-column>
+          <el-table-column prop="message" label="详情" min-width="320" show-overflow-tooltip />
+        </el-table>
+
+        <div style="margin: 12px 0 6px"><b>已完成设备（{{ taskRuns.length }}）</b></div>
+        <el-table :data="taskRuns" size="small" height="380" row-key="id" empty-text="暂无完成记录">
+          <el-table-column prop="cycle" label="轮次" width="70" />
+          <el-table-column prop="sn0" label="SN0" min-width="160" />
+          <el-table-column prop="sn1" label="SN1" min-width="160" />
+          <el-table-column prop="mac0" label="MAC0" min-width="140" />
+          <el-table-column prop="mac1" label="MAC1" min-width="140" />
+          <el-table-column label="结果" width="80">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.result === 'pass' ? 'success' : 'danger'">{{ row.result }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="finished_at" label="时间" width="160" />
+          <el-table-column prop="error" label="错误" min-width="160" show-overflow-tooltip />
+        </el-table>
+        <div style="margin: 12px 0 6px"><b>日志</b></div>
+        <pre class="log" style="max-height: 360px">{{ (taskDetail.logs || []).join('\n') || '暂无日志' }}</pre>
+      </div>
+      <template #footer>
+        <el-button v-if="taskDetail && taskDetail.status === 'running'"
+                   type="warning" @click="pauseTask(taskDetail)">暂停</el-button>
+        <el-button v-if="taskDetail && (taskDetail.status === 'paused' || taskDetail.status === 'pausing')"
+                   type="success" @click="resumeTask(taskDetail)">恢复</el-button>
+        <el-button v-if="taskDetail && !['stopped', 'failed'].includes(taskDetail.status)"
+                   type="danger" @click="cancelTask(taskDetail)">取消任务</el-button>
+        <el-button @click="taskDetailVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+    <InteractDialog :request="currentInteraction" @response="onTaskInteraction" />
   </div>
 </template>
 
@@ -210,6 +406,7 @@ import { ElMessage } from 'element-plus'
 import http from '@/api/http'
 import OemBurnDialog from '@/components/OemBurnDialog.vue'
 import TestProgress from '@/components/TestProgress.vue'
+import InteractDialog from '@/components/InteractDialog.vue'
 
 const router = useRouter()
 
@@ -256,11 +453,30 @@ function showDoneDialog(status: string) {
   doneDialog.visible = true
 }
 
+const tasks = ref<any[]>([])
+const taskCreateVisible = ref(false)
+const taskCreating = ref(false)
+const taskDetailVisible = ref(false)
+const taskDetail = ref<any>(null)
+const taskRuns = ref<any[]>([])
+const testSteps = ref<any[]>([])
+const testStepsTestId = ref('')
+const testStepsCycle = ref(-1)
+let taskTimer: number | undefined
+const currentInteraction = ref<any>(null)
+let interactionTimer: number | undefined
+const taskForm = reactive<any>({
+  name: '', device_ip: '', firmware: '', profile: '',
+  dts_type: '', restore_dts: '', product_type: '', module_type: '',
+  product: 'SM13', chip: 'CV84X6', hw_version: 'V1', test_type: '',
+  max_cycles: 0, max_consecutive_failures: 3, wait_down_timeout: 600,
+})
+
 const LINE_DEFAULTS: Record<string, any> = {
-  // SM13：产测用专用 dts（sm13f1_8G）烧 OEM，测试通过后再切回设备正式 dts；
+  // SM13：产测直接使用设备正式 dts；
   // 刷机后系统 eth1 固定 192.168.150.1（u-boot 与 Linux 共用这个地址）
   SM13: { test_type: 'sm13_interface_test', product_type: '0x16', module_type: 'S64-N3-83-10',
-          dts_type: 'cv84x6_sm13f1_8G', restore_dts: 'cv84x6_sm13v1_32G',
+          dts_type: 'cv84x6_sm13v1_32G', restore_dts: 'cv84x6_sm13v1_32G',
           product: 'SM13', chip: 'CV84X6', device_ip: '192.168.150.1', uboot_ip: '192.168.150.1' },
   SE13: { test_type: 'se13_interface_test', product_type: '0x01', module_type: 'S64-A0-A3-10',
           dts_type: 'cv84x6_se13v1_32G', restore_dts: '',
@@ -362,7 +578,7 @@ async function loadAll() {
     if (!form.profile && profileOptions.value.length) form.profile = profileOptions.value[0]
   } catch (e: any) { /* 忽略 */ }
   try {
-    // 恢复 DTS 的可选项：sm13f1 是产测 dts，sm13v1 是正式设备 dts（16/24/32/64G）
+    // 恢复 DTS 的可选项：sm13v1 是正式设备 dts（16/24/32/64G）
     const rules: any = await http.get('/oem/rules', { silent: true } as any)
     const groups = rules?.dts_groups || {}
     restoreDtsOptions.value = [...(groups.sm13v1 || []), ...(groups.sm13v2 || [])]
@@ -429,6 +645,247 @@ async function abortFlow() {
   } catch (e: any) { ElMessage.error(e?.message || '中止失败') }
 }
 
+function taskStatusType(s: string) {
+  return s === 'running' || s === 'waiting_sn' ? 'warning'
+    : s === 'paused' || s === 'pausing' ? 'info'
+    : s === 'failed' ? 'danger' : 'success'
+}
+
+function taskStatusText(s: string) {
+  return s === 'waiting_sn' ? '等待补号' : s
+}
+
+const testPassed = computed(() => testSteps.value.filter((s: any) => s.result === 'pass').length)
+const testFailed = computed(() => testSteps.value.filter((s: any) => s.result === 'fail').length)
+const testSkipped = computed(() => testSteps.value.filter((s: any) => s.result === 'skip').length)
+
+function testRowClass({ row }: any) {
+  return row.result === 'fail' ? 'case-fail' : row.result === 'pass' ? 'case-pass' : 'case-skip'
+}
+
+// 轮询时只替换真正变化的行，未变化的行保持原对象，避免表格整体重绘闪烁
+function mergeRows(oldRows: any[], newRows: any[], key: string) {
+  const oldMap = new Map(oldRows.map((r: any) => [String(r[key]), r]))
+  let changed = oldRows.length !== newRows.length
+  const merged = newRows.map((r: any) => {
+    const old = oldMap.get(String(r[key]))
+    if (old && JSON.stringify(old) === JSON.stringify(r)) return old
+    changed = true
+    return r
+  })
+  return changed ? merged : oldRows
+}
+
+function caseLabel(row: any) {
+  let s = row.step_label || row.step_name || ''
+  // 历史结果库把 message 存进了 step_label（如“步骤 USB检测 失败”），这里还原成用例名
+  if (s.startsWith('步骤 ')) s = s.slice(3)
+  s = s.replace(/[ ]*(通过|失败)$/, '')
+  return s || row.step_name || '-'
+}
+
+function openTaskCreate() {
+  Object.assign(taskForm, {
+    name: form.device_ip ? `工位 ${form.device_ip}` : '',
+    device_ip: form.device_ip,
+    firmware: form.firmware,
+    profile: form.profile,
+    dts_type: form.dts_type || 'cv84x6_sm13v1_32G',
+    restore_dts: form.restore_dts || 'cv84x6_sm13v1_32G',
+    product_type: form.product_type,
+    module_type: form.module_type,
+    product: form.product || 'SM13',
+    chip: form.chip || 'CV84X6',
+    hw_version: form.hw_version || 'V1',
+    test_type: form.test_type,
+    max_cycles: 0,
+    max_consecutive_failures: 3,
+    wait_down_timeout: 600,
+  })
+  taskCreateVisible.value = true
+}
+
+async function createTask() {
+  if (!taskForm.device_ip) { ElMessage.warning('请填写工位设备 IP'); return }
+  if (!taskForm.firmware) { ElMessage.warning('请选择固件'); return }
+  taskCreating.value = true
+  try {
+    await http.post('/production/loop/tasks', { ...taskForm, server_ip: '' },
+      { timeout: 30000 } as any)
+    ElMessage.success('循环任务已创建')
+    taskCreateVisible.value = false
+    await loadTasks()
+    startTaskPolling()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '创建任务失败')
+  } finally {
+    taskCreating.value = false
+  }
+}
+
+async function loadTasks() {
+  try {
+    const res: any = await http.get('/production/loop/tasks', { silent: true } as any)
+    tasks.value = res?.items || []
+    if (taskDetailVisible.value && taskDetail.value?.id) {
+      await refreshTaskDetail()
+    }
+  } catch { /* 忽略 */ }
+}
+
+async function refreshTaskDetail() {
+  if (!taskDetail.value?.id) return
+  try {
+    const detail: any = await http.get(`/production/loop/tasks/${taskDetail.value.id}`,
+      { silent: true } as any)
+    const prev = taskDetail.value || {}
+    if (JSON.stringify(prev) !== JSON.stringify(detail)) {
+      taskDetail.value = detail
+    }
+    // 进入新一轮/任务继续时，清空上一轮用例结果
+    const cyc = Number(detail.current_cycle || 0)
+    if (cyc !== testStepsCycle.value) {
+      testStepsCycle.value = cyc
+      testSteps.value = []
+      testStepsTestId.value = ''
+    }
+    const r: any = await http.get(`/production/loop/tasks/${detail.id}/runs?page=1&page_size=500`,
+      { silent: true } as any)
+    taskRuns.value = mergeRows(taskRuns.value, r?.items || [], 'id')
+    // 用例明细：只取当前 cycle、且属于本次任务 session 的记录；
+    // 不能回退到上一轮/上一次任务的 test_id，否则会显示旧用例结果。
+    const curCycle = String(detail.current_cycle || 0)
+    const sessionStart = detail.started_at || ''
+    let tid = ''
+    for (const run of taskRuns.value) {
+      if (!run.test_id) continue
+      if (String(run.cycle ?? '') !== curCycle) continue
+      if (sessionStart && run.started_at && run.started_at < sessionStart) continue
+      tid = run.test_id
+      break
+    }
+    if (!tid && detail.current_flow_id) {
+      try {
+        const f: any = await http.get(`/production/flow/${detail.current_flow_id}`,
+          { silent: true } as any)
+        tid = f?.test_id || ''
+      } catch { /* ignore */ }
+    }
+    // 切换 test_id 时才清空；普通轮询不清空、不整体重绘
+    if (tid && tid !== testStepsTestId.value) {
+      testStepsTestId.value = tid
+      testSteps.value = []
+    }
+    if (tid) {
+      let steps: any[] = []
+      try {
+        const t: any = await http.get(`/tests/${tid}`, { silent: true } as any)
+        steps = t?.steps || []
+      } catch { /* 运行中的测试可能已丢失，回退到历史结果库 */ }
+      if (!steps.length) {
+        try {
+          const h: any = await http.get(`/results/${tid}`, { silent: true } as any)
+          steps = h?.steps || []
+        } catch { /* ignore */ }
+      }
+      steps = steps.slice().sort((a: any, b: any) => (a.step_index ?? 0) - (b.step_index ?? 0))
+      testSteps.value = mergeRows(testSteps.value, steps, 'step_index')
+    }
+  } catch { /* 忽略 */ }
+}
+
+async function openTaskDetail(row: any) {
+  taskDetail.value = row
+  taskRuns.value = []
+  testSteps.value = []
+  testStepsTestId.value = ''
+  testStepsCycle.value = -1
+  taskDetailVisible.value = true
+  await refreshTaskDetail()
+}
+
+async function pauseTask(row: any) {
+  try {
+    await http.post(`/production/loop/tasks/${row.id}/pause`, {})
+    ElMessage.info('已请求暂停（当前设备完成后暂停）')
+    await loadTasks()
+  } catch (e: any) { ElMessage.error(e?.message || '暂停失败') }
+}
+
+async function resumeTask(row: any) {
+  try {
+    await http.post(`/production/loop/tasks/${row.id}/resume`, {})
+    testSteps.value = []
+    testStepsTestId.value = ''
+    testStepsCycle.value = -1
+    ElMessage.success('任务已恢复，测试用例已重置')
+    await loadTasks()
+  } catch (e: any) { ElMessage.error(e?.message || '恢复失败') }
+}
+
+async function cancelTask(row: any) {
+  try {
+    await http.post(`/production/loop/tasks/${row.id}/cancel`, {})
+    if (taskDetailVisible.value && taskDetail.value?.id === row.id) {
+      taskDetailVisible.value = false
+    }
+    ElMessage.info('任务已取消并从列表移除')
+    await loadTasks()
+  } catch (e: any) { ElMessage.error(e?.message || '取消失败') }
+}
+
+function startTaskPolling() {
+  stopTaskPolling()
+  taskTimer = window.setInterval(loadTasks, 3000)
+}
+
+function stopTaskPolling() {
+  if (taskTimer) { window.clearInterval(taskTimer); taskTimer = undefined }
+}
+
+async function pollTaskInteractions() {
+  if (currentInteraction.value) return
+  try {
+    const res: any = await http.get('/tests/interactions/pending', { silent: true } as any)
+    for (const it of (res?.interactions || [])) {
+      const task = tasks.value.find((t: any) =>
+        t.current_test_id && t.current_test_id === it.test_id)
+      if (task) {
+        const label = task.name || task.station_ip
+        currentInteraction.value = {
+          ...it,
+          message: `工位 ${label}（${task.station_ip}）：${it.message}`,
+        }
+        break
+      }
+    }
+  } catch { /* 忽略 */ }
+}
+
+async function onTaskInteraction(action: string, value?: string) {
+  const req = currentInteraction.value
+  currentInteraction.value = null
+  if (!req) return
+  try {
+    await http.post(`/tests/${req.test_id}/interact`, { action, value })
+  } catch (e: any) {
+    ElMessage.error(e?.message || '人工确认提交失败')
+  }
+  setTimeout(pollTaskInteractions, 500)
+}
+
+function startInteractionPolling() {
+  stopInteractionPolling()
+  interactionTimer = window.setInterval(pollTaskInteractions, 2000)
+}
+
+function stopInteractionPolling() {
+  if (interactionTimer) {
+    window.clearInterval(interactionTimer)
+    interactionTimer = undefined
+  }
+}
+
 function startPolling() {
   stopPolling()
   pollTimer = window.setInterval(loadFlow, 3000)
@@ -478,9 +935,15 @@ function stopPolling() {
 onMounted(() => {
   Object.assign(form, LINE_DEFAULTS[form.line])
   loadAll()
+  loadTasks().then(() => startTaskPolling())
+  startInteractionPolling()
 })
 
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  stopPolling()
+  stopTaskPolling()
+  stopInteractionPolling()
+})
 </script>
 
 <style scoped>
@@ -493,6 +956,35 @@ onBeforeUnmount(stopPolling)
 .card-head { display: flex; align-items: center; justify-content: space-between; }
 .tip { color: var(--text-secondary); font-size: 12px; margin-left: 6px; }
 .opt-main { line-height: 1.5; }
+.loop-line { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size: 13px; margin-bottom: 6px; }
+.loop-log { margin-top: 8px; max-height: 150px; overflow: auto; font-size: 12px;
+  color: var(--text-secondary); background: rgba(0,0,0,0.12); padding: 6px 8px; border-radius: 4px; }
+.test-summary { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.status-fail-blink { font-weight: 700; animation: statusFailBlink 1s infinite; }
+@keyframes statusFailBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.2; }
+}
+:deep(.case-fail) { color: var(--el-color-danger); }
+:deep(.case-pass) { color: var(--el-color-success); }
+:deep(.case-skip) { color: var(--el-color-info); }
+pre.log {
+  max-height: 320px;
+  overflow-y: auto;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--bg-secondary);
+  padding: 10px;
+  border-radius: 4px;
+}
+:deep(.task-detail-dialog .el-dialog__body) {
+  max-height: 70vh;
+  overflow-y: auto;
+}
 .opt-sub { line-height: 1.2; font-size: 12px; color: var(--text-secondary); }
 .sel-detail { margin-top: 4px; font-size: 12px; color: var(--text-secondary); line-height: 1.7; }
 .md5-line { margin-top: 12px; font-size: 12px; color: var(--text-secondary); }

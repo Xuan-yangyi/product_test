@@ -527,6 +527,7 @@ class TestManager:
             result["current_step"] = exec_status["current_step"]
             result["status"] = exec_status["status"]
             result["steps"] = exec_status.get("results", [])
+        result["current_step_name"] = task.get("_current_step_name", "")
         return result
 
     def _clean_task(self, task: dict) -> dict:
@@ -567,13 +568,17 @@ class TestManager:
         })
         # 更新 current_step 和当前步骤名
         if test_id in self._tests:
-            self._tests[test_id]["current_step"] = step_index + 1
-            self._tests[test_id]["_current_step_name"] = step_name
+            task = self._tests[test_id]
+            task["current_step"] = step_index + 1
+            task["_current_step_name"] = step_name
+            task.setdefault("_step_names", {})[step_index] = step_name
 
     async def _on_step_complete(self, test_id, step_index, result, message, duration):
-        # 获取步骤名
+        # 并行步骤下 _current_step_name 可能被后启动的步骤覆盖；
+        # 用 step_index -> step_name 映射，保证写库的 step_name 正确
         task = self._tests.get(test_id, {})
-        step_name = task.get("_current_step_name", "")
+        step_name = (task.get("_step_names") or {}).get(
+            step_index, task.get("_current_step_name", ""))
         self.result_service.save_step_result(
             test_id, step_index, step_name, result, message, duration
         )
@@ -630,6 +635,25 @@ class TestManager:
             context = task.get("_context", {})
             ssh_client = context.get("ssh_client")
             if ssh_client:
+                # 不管接口测试成功/失败/停止，都恢复设备原始 netplan 配置
+                try:
+                    restore_cmd = (
+                        "cp -f /etc/netplan/01-netcfg.yaml.bak "
+                        "/etc/netplan/01-netcfg.yaml"
+                    )
+                    import asyncio as _asyncio
+                    out, err, code = await _asyncio.to_thread(
+                        ssh_client.exec_cmd, restore_cmd, 20, True, "linaro")
+                    if code == 0:
+                        logger.info(f"[{test_id}] netplan 已恢复 01-netcfg.yaml")
+                        await self._on_log(test_id, "INFO", "netplan",
+                                           "已恢复 /etc/netplan/01-netcfg.yaml")
+                    else:
+                        logger.warning(f"[{test_id}] netplan 恢复失败: {out} {err}")
+                        await self._on_log(test_id, "WARNING", "netplan",
+                                           f"netplan 恢复失败: {err or out}")
+                except Exception as _e:
+                    logger.warning(f"[{test_id}] netplan 恢复异常: {_e}")
                 ssh_client.close()
             if task.get("serial_port"):
                 self.resource_pool.release_serial(task["serial_port"])

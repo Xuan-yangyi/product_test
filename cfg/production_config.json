@@ -25,20 +25,24 @@
     "cmd_timeout": 3600,
     "expect_marker": "",
     "idle_timeout": 180,
-    "ethact": "ethernet@290e0000"
+    "ethact": "ethernet@290e0000",
+    "auto_tftp": true
   },
   "boot": {
     "ready_regex": "(login:|Buildroot.*login:)",
     "timeout": 900,
     "fatal_regex": "(Kernel panic|can't get kernel image|Could not find configuration node|ERROR: can't get kernel image|watchdog reset)",
-    "idle_timeout": 180
+    "idle_timeout": 180,
+    "ssh_delay_seconds": 20
   },
   "tftp": {
     "bind": "0.0.0.0",
     "port": 69,
     "blocksize": 1468,
     "rate_mibps": 3.7,
-    "windowsize": 1
+    "windowsize": 1,
+    "root": "/data/product_test/data/Firmware/cv84x6/tftp",
+    "external": true
   },
   "firmware": {
     "dir": "data/Firmware/cv84x6",

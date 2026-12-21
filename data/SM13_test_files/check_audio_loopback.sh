@@ -13,8 +13,15 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORKDIR=${SCRIPT_DIR}/audio_test/ref
 TX=$WORKDIR/promise_16k_32bit_8ch_12s.wav
-RX=$WORKDIR/test_v218.wav
+RX=/tmp/test_v218.wav
 TMP=/tmp/loopback_test
+
+# Resolve the loopback card by driver name: adding the ADAU1372 card shifts
+# the legacy card0/card1 indices, so fixed numbers are no longer reliable.
+card_index() {
+    awk -v n="$1" '$0 ~ n {gsub(/^[ \t]+/,""); split($0,a," "); print a[1]; exit}' \
+        /proc/asound/cards
+}
 
 MEMBERSHIP_THRESH=0.90
 TX_DATA_OFF=102
@@ -26,15 +33,17 @@ CASE="${1:-case_b}"
 
 case "$CASE" in
     case_a)
-        PLAY_CARD=0
+        PLAY_CARD=$(card_index group1_loopback)
+        [ -n "$PLAY_CARD" ] || { echo "FAIL: group1_loopback card not found"; exit 1; }
         PLAY_DEV=0
-        CAP_CARD=0
+        CAP_CARD=$PLAY_CARD
         CAP_DEV=1
         ;;
     case_b)
-        PLAY_CARD=1
+        PLAY_CARD=$(card_index group2_loopback)
+        [ -n "$PLAY_CARD" ] || { echo "FAIL: group2_loopback card not found"; exit 1; }
         PLAY_DEV=0
-        CAP_CARD=1
+        CAP_CARD=$PLAY_CARD
         CAP_DEV=1
         ;;
     *)

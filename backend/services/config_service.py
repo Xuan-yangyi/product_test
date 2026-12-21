@@ -98,25 +98,6 @@ class ConfigService:
                     "enabled": value.strip() == "1",
                 })
 
-        # HDMI 合并：hdmi_check（原「人工检查」）与 hdmi_camera_check（原「摄像头自动检测」）
-        # 本就是一件事，拆成两个互不联动的开关会让现场只取消其中一个、另一个照旧执行。
-        # 这里合成一个 hdmi_check：任一为 1 即视为启用；配置里带 hdmi_camera_check 的产线
-        # 标记 camera=True（执行时相机优先、不可达转人工）。
-        _by_name = {c["name"]: c for c in cases}
-        _cam = _by_name.get("hdmi_camera_check")
-        _man = _by_name.get("hdmi_check")
-        if _cam is not None:
-            if _man is None:
-                _man = {"name": "hdmi_check",
-                        "label": self._get_case_label("hdmi_check"),
-                        "enabled": False}
-                _pos = [c["name"] for c in cases].index("hdmi_camera_check")
-                cases.insert(_pos, _man)
-            _man["enabled"] = bool(_man.get("enabled")) or bool(_cam.get("enabled"))
-            _man["camera"] = True
-            cases = [c for c in cases if c["name"] != "hdmi_camera_check"]
-        elif _man is not None:
-            _man["camera"] = False
         return cases
 
     def update_test_case_enabled(self, test_type: str, case_name: str, enabled: bool) -> dict:
@@ -159,15 +140,8 @@ class ConfigService:
             raise ValueError(f"测试用例不存在: {case_name} (section={matched_section})")
 
         new_value = "1" if enabled else "0"
-        # HDMI 是合并后的一个开关：配置里同时存在 hdmi_check 与 hdmi_camera_check 时，
-        # 只写其中一个会让另一个继续生效（前端取消勾选后仍然抓帧）。两个键一起写。
-        _HDMI_ALIASES = ("hdmi_check", "hdmi_camera_check")
-        if case_name in _HDMI_ALIASES:
-            for alias in _HDMI_ALIASES:
-                if alias in parser[matched_section]:
-                    parser.set(matched_section, alias, new_value)
-        else:
-            parser.set(matched_section, case_name, new_value)
+        # HDMI 自动识别(hdmi_camera_check)和人工检查(hdmi_check)是独立测试项
+        parser.set(matched_section, case_name, new_value)
 
         with open(cfg_path, "w", encoding="utf-8") as f:
             parser.write(f)
@@ -262,11 +236,7 @@ class ConfigService:
                 opts = (self.get_profile(profile_name) or {}).get("test_options") or {}
                 if opts:
                     for c in test_cases:
-                        if c["name"] == "hdmi_check":
-                            # HDMI 是合并开关：hdmi_check OR hdmi_camera_check
-                            c["enabled"] = (bool(opts.get("hdmi_check", c["enabled"]))
-                                            or bool(opts.get("hdmi_camera_check", False)))
-                        elif c["name"] in opts:
+                        if c["name"] in opts:
                             c["enabled"] = bool(opts[c["name"]])
                     logger.info(f"按 profile「{profile_name}」覆盖测试选项: "
                                 f"{sum(1 for c in test_cases if c['enabled'])} 项启用")
@@ -331,7 +301,7 @@ class ConfigService:
 
         # 按执行阶段排序（同阶段内保持配置顺序）：
         # 0 上传 → 1 烧录 → 2 自动测试 → 3 人工确认 → 4 接口标志 → 5 清理
-        _MANUAL_CASES = {"led_check", "power_key_check", "reset_key_check", "rtc_cell_check"}
+        _MANUAL_CASES = {"led_check", "power_key_check", "reset_key_check", "rtc_cell_check", "hdmi_check"}
 
         def _phase(n: str) -> int:
             if n == "upload_test_files":
@@ -981,104 +951,97 @@ class ConfigService:
                     required=True,
                 )
             elif name == "hdmi_check":
-                # HDMI 检查（合并项，见 get_test_cases 的合并逻辑）：
-                #   * 有相机能力的产线：先 ping 相机 5 次探活；不通 / 抓帧失败 → 返回人工兜底哨兵，
-                #     由执行器弹确认窗（现场常常不接屏幕相机，不能让 ffmpeg 干等 60s）。
-                #   * 无相机能力的产线：维持原「人工确认」行为。
-                if not case.get("camera"):
-                    step = TestStep(
-                        name=name,
-                        label=case["label"],
-                        execute=(lambda _ctx: True),
-                        timeout=900,
-                        required=False,
-                        interaction={
-                            "message": _MANUAL_HINTS.get(name, f"请检查设备：{case['label']} 是否正常")
-                                       + "（确认=正常 / 取消=异常）",
-                            "dialog_type": "confirm",
-                            "timeout": 900,
-                        },
-                    )
-                else:
-                    def make_hdmi_check(case_name):
-                        def execute(context):
-                            from .hdmi_camera_service import (
-                                wait_for_screen, check_once,
-                                load_config as _hdmi_cfg, probe_camera, camera_host)
-                            test_id = context.get("test_id", "")
-                            on_log = context.get("_on_log_callback")
-                            import os as _os_hdmi
-                            from ..config import Config as _Config_hdmi
-                            _syslog_path = str(_Config_hdmi.LOG_DIR / f"syslog_{test_id}.log")
+                # 外设人工检查：HDMI 人工确认，执行到这里弹窗
+                step = TestStep(
+                    name=name,
+                    label=case["label"],
+                    execute=(lambda _ctx: True),
+                    timeout=900,
+                    required=False,
+                    interaction={
+                        "message": _MANUAL_HINTS.get(name, f"请检查设备：{case['label']} 是否正常")
+                                   + "（确认=正常 / 取消=异常）",
+                        "dialog_type": "confirm",
+                        "timeout": 900,
+                    },
+                )
+            elif name == "hdmi_camera_check":
+                # 外设自动检查：HDMI 相机自动识别，不转人工
+                def make_hdmi_camera(case_name):
+                    def execute(context):
+                        from .hdmi_camera_service import (
+                            wait_for_screen, check_once,
+                            load_config as _hdmi_cfg, probe_camera, camera_host)
+                        test_id = context.get("test_id", "")
+                        on_log = context.get("_on_log_callback")
+                        import os as _os_hdmi
+                        from ..config import Config as _Config_hdmi
+                        _syslog_path = str(_Config_hdmi.LOG_DIR / f"syslog_{test_id}.log")
 
-                            def _push_log(msg):
-                                ts = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                                if on_log:
-                                    on_log(test_id, "INFO", "syslog", msg)
-                                try:
-                                    _os_hdmi.makedirs(_os_hdmi.path.dirname(_syslog_path), exist_ok=True)
-                                    with open(_syslog_path, "a") as _lf:
-                                        _lf.write(f"[{ts}] {msg}\n")
-                                except Exception:
-                                    pass
+                        def _push_log(msg):
+                            ts = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            if on_log:
+                                on_log(test_id, "INFO", "syslog", msg)
+                            try:
+                                _os_hdmi.makedirs(_os_hdmi.path.dirname(_syslog_path), exist_ok=True)
+                                with open(_syslog_path, "a") as _lf:
+                                    _lf.write(f"[{ts}] {msg}\n")
+                            except Exception:
+                                pass
 
-                            def _manual(reason: str):
-                                """自动判定不可用时转人工确认（执行器识别哨兵后弹窗）。"""
-                                msg = (f"HDMI检查：{reason}，请人工确认 HDMI 是否正常"
-                                       f"（确认=正常 / 取消=异常）")
-                                _push_log(msg)
-                                return {"_manual_confirm": True, "message": msg, "timeout": 900}
-
-                            try:
-                                cfg = _hdmi_cfg()["screen"]
-                            except Exception as e:
-                                return _manual(f"读取相机配置失败({e})")
-                            rtsp = (cfg.get("rtsp") or "").strip()
-                            if not rtsp:
-                                return _manual("未配置屏幕相机")
-                            host = camera_host(rtsp)
-                            _push_log(f"HDMI检查：屏幕相机 {rtsp}，先 ping 探活 {host}（最多 5 次）")
-                            if not probe_camera(rtsp, attempts=5):
-                                return _manual(f"屏幕相机 {host} ping 5 次不可达")
-                            _push_log(f"HDMI检查：相机 {host} 可达，开始抓帧判屏")
-                            try:
-                                first = check_once()
-                            except Exception as e:
-                                # ping 通但抓不到帧：相机/RTSP 链路异常，直接交人工，不再重试 60s
-                                return _manual(f"抓帧失败({e})")
-                            if first.get("pass"):
-                                _push_log(f"HDMI检查通过: max={first.get('max')} "
-                                          f"ratio={float(first.get('bright_ratio', 0)) * 100:.2f}%")
-                                return True
-                            _push_log(f"HDMI检查：相机正常但屏幕暂未出现画面（max={first.get('max')} "
-                                      f"ratio={float(first.get('bright_ratio', 0)) * 100:.2f}%），继续等待...")
-                            try:
-                                res = wait_for_screen(log=_push_log)
-                            except Exception as e:
-                                return _manual(f"抓帧异常({e})")
-                            if res.get("pass"):
-                                _push_log(f"HDMI检查通过: max={res.get('max')} "
-                                          f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
-                                return True
-                            if "error" in res:
-                                return _manual(f"抓帧失败({res['error']})")
-                            _push_log(f"HDMI检查超时: 屏幕未出现画面，最后 max={res.get('max')} "
-                                      f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
+                        def _fail(reason: str):
+                            _push_log(f"HDMI自动识别失败: {reason}")
                             return False
-                        return execute
 
-                    try:
-                        from .hdmi_camera_service import load_config as _hdmi_load
-                        _t = int(_hdmi_load()["screen"].get("timeout_seconds", 60))
-                    except Exception:
-                        _t = 60
-                    step = TestStep(
-                        name=name,
-                        label=case["label"],
-                        execute=make_hdmi_check(name),
-                        timeout=_t + 60,     # 额外留出 ping 5 次的余量
-                        required=False,
-                    )
+                        try:
+                            cfg = _hdmi_cfg()["screen"]
+                        except Exception as e:
+                            return _fail(f"读取相机配置失败({e})")
+                        rtsp = (cfg.get("rtsp") or "").strip()
+                        if not rtsp:
+                            return _fail("未配置屏幕相机")
+                        host = camera_host(rtsp)
+                        _push_log(f"HDMI自动识别：屏幕相机 {rtsp}，先 ping 探活 {host}（最多 5 次）")
+                        if not probe_camera(rtsp, attempts=5):
+                            return _fail(f"屏幕相机 {host} ping 5 次不可达")
+                        _push_log(f"HDMI自动识别：相机 {host} 可达，开始抓帧判屏")
+                        try:
+                            first = check_once()
+                        except Exception as e:
+                            return _fail(f"抓帧失败({e})")
+                        if first.get("pass"):
+                            _push_log(f"HDMI自动识别通过: max={first.get('max')} "
+                                      f"ratio={float(first.get('bright_ratio', 0)) * 100:.2f}%")
+                            return True
+                        _push_log(f"HDMI自动识别：相机正常但屏幕暂未出现画面（max={first.get('max')} "
+                                  f"ratio={float(first.get('bright_ratio', 0)) * 100:.2f}%），继续等待...")
+                        try:
+                            res = wait_for_screen(log=_push_log)
+                        except Exception as e:
+                            return _fail(f"抓帧异常({e})")
+                        if res.get("pass"):
+                            _push_log(f"HDMI自动识别通过: max={res.get('max')} "
+                                      f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
+                            return True
+                        if "error" in res:
+                            return _fail(f"抓帧失败({res['error']})")
+                        _push_log(f"HDMI自动识别超时: 屏幕未出现画面，最后 max={res.get('max')} "
+                                  f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
+                        return False
+                    return execute
+
+                try:
+                    from .hdmi_camera_service import load_config as _hdmi_load
+                    _t = int(_hdmi_load()["screen"].get("timeout_seconds", 60))
+                except Exception:
+                    _t = 60
+                step = TestStep(
+                    name=name,
+                    label=case["label"],
+                    execute=make_hdmi_camera(name),
+                    timeout=_t + 60,
+                    required=False,
+                )
             elif name in ("led_check", "power_key_check", "reset_key_check", "rtc_cell_check"):
                 # 人工检查：由执行器发起 interaction，前端为每一项单独弹窗确认
                 step = TestStep(
@@ -1227,6 +1190,11 @@ class ConfigService:
 
                                 missing = sorted(set(local_map) - set(remote_map))
                                 extra = sorted(set(remote_map) - set(local_map))
+                                # DTS_TYPE.txt 由 DTS 切换步骤在设备端生成，不属于上传文件集合
+                                _KNOWN_REMOTE_EXTRA = {"DTS_TYPE.txt"}
+                                for fname in [f for f in extra if f in _KNOWN_REMOTE_EXTRA]:
+                                    _push_log(f"  忽略远端生成文件: {fname}")
+                                extra = [f for f in extra if f not in _KNOWN_REMOTE_EXTRA]
                                 mismatch = sorted(
                                     f for f in set(local_map) & set(remote_map)
                                     if local_map[f] != remote_map[f]
@@ -1465,6 +1433,10 @@ class ConfigService:
                                 detail = "; ".join(lines[-3:])
                             else:
                                 detail = "(无输出，可能是硬件未连接或脚本立即退出)"
+                            try:
+                                context.setdefault("_step_details", {})[name] = detail
+                            except Exception:
+                                pass
                             _push_log(f"失败: {label} — {detail}")
                         return ok
                     return execute
@@ -1818,10 +1790,17 @@ class ConfigService:
             "ddr_size_check": "DDR容量检查",
             "led_check": "LED检查",
             "hdmi_check": "HDMI检查",
-            "hdmi_camera_check": "HDMI检测（摄像头）",
+            "hdmi_camera_check": "HDMI自动识别",
             "i2c_pmbus_check": "I2C回环（PMBus）",
             "i2c_rtc_check": "I2C回环（RTC）",
             "uart_loopback_check": "UART1自回环",
+            "can_loopback_check": "CAN回环",
+            "fan_tach_check": "风扇转速",
+            "sdcard_check": "SD卡检测",
+            "pcie_loopback_check": "PCIE回环",
+            "usb1_uart0_loopback_check": "USB1+UART0回环",
+            "usb0_rtc_uart_loopback_check": "USB0+RTC UART回环",
+            "audio_digital_loopback_check": "音频数字回环",
             "power_key_check": "电源键检查",
             "reset_key_check": "复位键检查",
             "rtc_cell_check": "RTC电池检查",
@@ -2136,6 +2115,25 @@ class ConfigService:
                     pdata["test_options"] = test_options
                     pdata["updated_at"] = now
                     self._write_profile_json(name, pdata)
+
+                    # 同步到 test_case_config.ini：生产流程/接口测试实际读取的是
+                    # 这里的 enabled 状态，只保存 profile 不会影响执行。
+                    test_type = pdata.get("test_type") or p.get("test_type")
+                    if test_type:
+                        synced = 0
+                        for case_name, enabled in (test_options or {}).items():
+                            try:
+                                self.update_test_case_enabled(
+                                    test_type, case_name, bool(enabled))
+                                synced += 1
+                            except ValueError:
+                                # profile 里有、但当前测试类型配置里没有的项，跳过
+                                pass
+                            except Exception as e:
+                                logger.warning(
+                                    f"同步测试项 {case_name} 失败: {e}")
+                        logger.info(
+                            f"Profile {name} 测试选项已同步到 {test_type}: {synced} 项")
 
                 logger.info(f"更新 Profile 测试选项: {name}, options={len(test_options)}")
                 return p

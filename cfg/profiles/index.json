@@ -55,25 +55,29 @@
   {
     "name": "SM13 S64-N3-83-10",
     "created_at": "2026-12-10T15:10:06",
-    "updated_at": "2026-12-10T15:10:06",
+    "updated_at": "2026-12-20T21:17:48",
     "test_options": {
       "chip_type_check": true,
       "ddr_size_check": false,
       "firmware_version_check": true,
       "emmc_check": true,
+      "sdcard_check": true,
       "upload_test_files": true,
       "eth_check": true,
-      "usb_check": true,
       "audio_check": true,
+      "audio_digital_loopback_check": true,
+      "fan_tach_check": true,
       "i2c_pmbus_check": true,
       "i2c_rtc_check": true,
       "uart_loopback_check": true,
+      "usb1_uart0_loopback_check": true,
+      "usb0_rtc_uart_loopback_check": true,
       "set_interface_flag": true,
       "remove_test_files": true,
       "burn_oem": true,
       "led_check": false,
-      "hdmi_check": false,
-      "hdmi_camera_check": true
+      "hdmi_check": true,
+      "hdmi_camera_check": false
     }
   }
 ]

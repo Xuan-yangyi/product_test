@@ -1,130 +1,98 @@
-#!/bin/bash
-
+#!/bin/sh
 # 平台通过 SSH 以 linaro 身份执行；需要 root 的脚本自动提权（sudo 密码固定 linaro）
 if [ "$(id -u)" -ne 0 ]; then
-    printf 'linaro\n' | sudo -S -p '' bash "$0" "$@"
+    printf 'linaro\n' | sudo -S -p '' sh "$0" "$@"
     exit $?
 fi
 # ============================================================================
-# SM13 I2C1 / RTC_I2C 回环测试
-#   I2C1 -> J1700/J1701（1x2 座子），两处均需接上，测试才算有效
-#   器件：RTC @ 0x4C（地址与 SE13 底板一致）
+# SM13 RTC_IIC <-> IIC1 GPIO 电气回环测试
 #
-# 判据（全部满足才 PASS）：
-#   1. 0x4C 应答（总线连通 + 两颗座子都通）
-#   2. 连续两次读寄存器块（间隔 1s）均成功
-#   3. 返回值不是全 0x00 / 全 0xFF（排除浮空/短路假应答）
+# 硬件连接（产线调试插座，图片 image-20261219-101729.png）：
+#   RTC_IIC_SCL 与 IIC1_SCL 直连  -> 一对回环
+#   RTC_IIC_SDA 与 IIC1_SDA 直连  -> 一对回环
 #
-# 现状说明：实测该器件 0x00~0x7F 寄存器在多次读取间不变化，无法用「走时」做判据，
-#           因此默认只判连通 + 数据有效。若后续确认走时寄存器布局，用 --expect-change
-#           打开「必须变化」的严格判据。
+# 测法：不改 DTS，用 cvi_pinmux 把两端引脚都切到 GPIO，一端输出、另一端输入，
+#       电平高低读写验证物理连通（纯电气属性）。
 #
-# 用法：
-#   bash test_i2c_rtc.sh                 # 默认 i2c-1 / 0x4C：连通 + 数据有效
-#   bash test_i2c_rtc.sh --expect-change # 严格：1s 内寄存器块必须变化（走时）
-#   bash test_i2c_rtc.sh --dump          # 打印 0x00~0x1F 原始寄存器块
-#   bash test_i2c_rtc.sh --bus 1 --addr 0x4c --timeout 3   # 自定义总线/地址/超时
+# 引脚与 GPIO sysfs 编号（CV84X6 实测）：
+#   IIC1_SDA    = GPIO61   -> sysfs 477  (portb base=448)
+#   IIC1_SCL    = GPIO62   -> sysfs 478
+#   RTC_IIC_SDA = PWR_GPIO14 -> sysfs 238 (5021000.gpio base=224)
+#   RTC_IIC_SCL = PWR_GPIO15 -> sysfs 239
 # ============================================================================
 
-BUS=1
-ADDR=0x4c
-XFER_TIMEOUT=3
-EXPECT_CHANGE=0
-DUMP=0
+echo "=== SM13 RTC_IIC <-> IIC1 GPIO Loopback Test ==="
 
-# 参数只能用命令行传：脚本会 sudo 提权重入，sudo 默认清除环境变量
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --bus)  BUS="$2";  shift 2 ;;
-        --addr) ADDR="$2"; shift 2 ;;
-        --timeout) XFER_TIMEOUT="$2"; shift 2 ;;
-        --expect-change) EXPECT_CHANGE=1; shift ;;
-        --dump) DUMP=1;    shift ;;
-        *) echo "未知参数: $1"; exit 2 ;;
-    esac
-done
+overall_ok=1
 
-PASS_FLAG="QA_PASS_I2C_RTC"
-FAIL_FLAG="QA_FAIL_I2C_RTC"
+# 测一对：out 端输出，in 端输入，电平往返
+test_pair() {
+    local name=$1 out_gpio=$2 in_gpio=$3
 
-info() { echo "[INFO] $*"; }
-ok()   { echo "[PASS] $*"; }
-bad()  { echo "[FAIL] $*"; }
+    echo "--- $name (out=sysfs$out_gpio -> in=sysfs$in_gpio) ---"
 
-norm() { echo "$1" | tr 'A-F' 'a-f' | sed 's/0x//g' | tr -s ' ' | sed 's/^ //;s/ $//'; }
+    # export（已导出则忽略错误）
+    echo $out_gpio > /sys/class/gpio/export 2>/dev/null
+    echo $in_gpio  > /sys/class/gpio/export 2>/dev/null
 
-# 从寄存器 reg 起读 len 字节
-rtc_read() {
-    local reg="$1" len="$2"
-    timeout "$XFER_TIMEOUT" i2ctransfer -y -f "$BUS" "w1@$ADDR" "$reg" "r$len" 2>&1
-}
-
-is_invalid() {
-    local resp="$1"
-    [ -z "$resp" ] && return 0
-    echo "$resp" | grep -qiE "error|failed|timeout" && return 0
-    local n; n=$(norm "$resp")
-    [ -z "$n" ] && return 0
-    echo "$n" | grep -qE '^00( 00)*$' && return 0
-    echo "$n" | grep -qE '^ff( ff)*$' && return 0
-    return 1
-}
-
-echo "============================================"
-echo "  SM13 I2C1 / RTC_I2C 回环测试"
-echo "  总线: i2c-$BUS   器件: $ADDR   接口: J1700/J1701"
-echo "  时间: $(date '+%Y-%m-%d %H:%M:%S')"
-echo "============================================"
-
-if ! command -v i2ctransfer >/dev/null 2>&1; then
-    bad "i2ctransfer 不存在（缺少 i2c-tools）"
-    echo "$FAIL_FLAG"; exit 1
-fi
-
-LEN=16
-FAIL=0
-
-# --- 1. 第一次读 ---
-R1=$(rtc_read 0x00 "$LEN")
-if is_invalid "$R1"; then
-    bad "器件 $ADDR 无有效应答: $R1"
-    bad "检查 J1700/J1701 是否都接好，或板子是否需上电复位"
-    echo "$FAIL_FLAG"; exit 1
-fi
-B1=$(norm "$R1")
-ok "首读 0x00~0x$(printf '%02x' $((LEN - 1))): $B1"
-
-# --- 2. 间隔 1s 再读一次 ---
-sleep 1
-R2=$(rtc_read 0x00 "$LEN")
-if is_invalid "$R2"; then
-    bad "第二次读失败: $R2"
-    echo "$FAIL_FLAG"; exit 1
-fi
-B2=$(norm "$R2")
-info "再读: $B2"
-
-if [ "$B1" = "$B2" ]; then
-    info "两次读数一致（该器件未观察到走时变化）"
-    if [ "$EXPECT_CHANGE" = "1" ]; then
-        bad "严格模式要求寄存器变化，但读数完全一致"
-        FAIL=1
+    if [ ! -d /sys/class/gpio/gpio$out_gpio ] || [ ! -d /sys/class/gpio/gpio$in_gpio ]; then
+        echo "FAIL: GPIO export 失败 (out=$out_gpio, in=$in_gpio)"
+        return 1
     fi
+
+    echo out > /sys/class/gpio/gpio$out_gpio/direction
+    echo in  > /sys/class/gpio/gpio$in_gpio/direction
+
+    echo 1 > /sys/class/gpio/gpio$out_gpio/value
+    local in_high=$(cat /sys/class/gpio/gpio$in_gpio/value)
+
+    echo 0 > /sys/class/gpio/gpio$out_gpio/value
+    local in_low=$(cat /sys/class/gpio/gpio$in_gpio/value)
+
+    echo "  TX=1 -> RX=$in_high (期望 1)"
+    echo "  TX=0 -> RX=$in_low  (期望 0)"
+
+    # 清理
+    echo $out_gpio > /sys/class/gpio/unexport 2>/dev/null
+    echo $in_gpio  > /sys/class/gpio/unexport 2>/dev/null
+
+    if [ "$in_high" = "1" ] && [ "$in_low" = "0" ]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# --- 切引脚到 GPIO ---
+# IIC1 端
+cvi_pinmux -w IIC1_SDA/GPIO61 >/dev/null 2>&1
+cvi_pinmux -w IIC1_SCL/GPIO62 >/dev/null 2>&1
+# RTC_IIC 端
+cvi_pinmux -w PWR_IIC_SDA/PWR_GPIO14 >/dev/null 2>&1
+cvi_pinmux -w PWR_IIC_SCL/PWR_GPIO15 >/dev/null 2>&1
+
+# --- 测两对回环 ---
+# 对 1：SCL（IIC1_SCL 输出 -> RTC_IIC_SCL 输入）
+if ! test_pair "SCL: IIC1_SCL -> RTC_IIC_SCL" 478 239; then
+    overall_ok=0
+fi
+
+# 对 2：SDA（IIC1_SDA 输出 -> RTC_IIC_SDA 输入）
+if ! test_pair "SDA: IIC1_SDA -> RTC_IIC_SDA" 477 238; then
+    overall_ok=0
+fi
+
+# --- 恢复 I2C 功能 ---
+cvi_pinmux -w IIC1_SDA/IIC1_SDA >/dev/null 2>&1
+cvi_pinmux -w IIC1_SCL/IIC1_SCL >/dev/null 2>&1
+cvi_pinmux -w PWR_IIC_SDA/PWR_IIC_SDA >/dev/null 2>&1
+cvi_pinmux -w PWR_IIC_SCL/PWR_IIC_SCL >/dev/null 2>&1
+
+echo ""
+if [ "$overall_ok" -eq 1 ]; then
+    echo "OK"
+    exit 0
 else
-    ok "两次读数不同（检测到寄存器变化/走时）"
+    echo "FAIL"
+    exit 1
 fi
-
-# --- 3. 可选：打印更多寄存器 ---
-if [ "$DUMP" = "1" ]; then
-    R=$(rtc_read 0x00 32)
-    info "0x00~0x1F: $(norm "$R")"
-fi
-
-echo "============================================"
-if [ "$FAIL" -ne 0 ]; then
-    echo "  结果: FAIL"
-    echo "$FAIL_FLAG"; exit 1
-fi
-echo "  结果: PASS"
-echo "$PASS_FLAG"
-exit 0
