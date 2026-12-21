@@ -426,9 +426,9 @@ const caseGroupDefs: { label: string; names: string[] }[] = [
   { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
   { label: '外设自动检查', names: ['audio_check', 'audio_digital_loopback_check', 'usb_check', 'sdcard_check', 'hdmi_camera_check', 'i2c_pmbus_check', 'i2c_rtc_check', 'uart_loopback_check', 'can_loopback_check', 'fan_tach_check', 'pcie_loopback_check', 'usb1_uart0_loopback_check', 'usb0_rtc_uart_loopback_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
-  { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
   { label: '网络检查', names: ['eth_check', '4g_check', '5g_check', 'wifi_check', 'bluetooth_check'] },
   { label: '存储/文件', names: ['drive_check', 'upload_test_files', 'remove_test_files'] },
+  { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
 ]
 
 const caseGroups = computed(() => {
@@ -1036,7 +1036,7 @@ const caseLabelMap: Record<string, string> = {
   burn_oem: '烧录OEM',
   led_check: 'LED检查',
   hdmi_check: 'HDMI检查',
-  hdmi_camera_check: 'HDMI检测（摄像头）',
+  hdmi_camera_check: 'HDMI自动识别',
   i2c_pmbus_check: 'I2C回环（PMBus）',
   i2c_rtc_check: 'I2C回环（RTC）',
   uart_loopback_check: 'UART1自回环',

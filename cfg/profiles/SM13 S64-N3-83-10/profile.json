@@ -27,7 +27,7 @@
     "remove_test_files": true,
     "burn_oem": true,
     "led_check": false,
-    "hdmi_check": false,
-    "hdmi_camera_check": true
+    "hdmi_check": true,
+    "hdmi_camera_check": false
   }
 }
