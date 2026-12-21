@@ -425,10 +425,10 @@ const enabledCount = computed(() => testCases.value.filter((c: any) => c.enabled
 const caseGroupDefs: { label: string; names: string[] }[] = [
   { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'set_interface_flag'] },
   { label: '基础检查', names: ['chip_type_check', 'ddr_size_check', 'firmware_version_check', 'emmc_check'] },
-  { label: '外设自动检查', names: ['audio_check', 'audio_digital_loopback_check', 'usb_check', 'sdcard_check', 'hdmi_camera_check', 'i2c_pmbus_check', 'i2c_rtc_check', 'uart_loopback_check', 'can_loopback_check', 'fan_tach_check', 'pcie_loopback_check', 'usb1_uart0_loopback_check', 'usb0_rtc_uart_loopback_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
+  { label: '外设自动检查', names: ['audio_check', 'audio_digital_loopback_check', 'usb_check', 'sdcard_check', 'hdmi_check', 'i2c_pmbus_check', 'i2c_rtc_check', 'uart_loopback_check', 'can_loopback_check', 'fan_tach_check', 'pcie_loopback_check', 'usb1_uart0_loopback_check', 'usb0_rtc_uart_loopback_check', 'can_check', 'rs232_check', 'rs485_check', 'io_check'] },
   { label: '网络检查', names: ['eth_check', '4g_check', '5g_check', 'wifi_check', 'bluetooth_check'] },
   { label: '存储/文件', names: ['drive_check', 'upload_test_files', 'remove_test_files'] },
-  { label: '外设人工检查', names: ['led_check', 'hdmi_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
+  { label: '外设人工检查', names: ['led_check', 'power_key_check', 'reset_key_check', 'rtc_cell_check'] },
 ]
 
 const caseGroups = computed(() => {
@@ -1036,7 +1036,6 @@ const caseLabelMap: Record<string, string> = {
   burn_oem: '烧录OEM',
   led_check: 'LED检查',
   hdmi_check: 'HDMI检查',
-  hdmi_camera_check: 'HDMI自动识别',
   i2c_pmbus_check: 'I2C回环（PMBus）',
   i2c_rtc_check: 'I2C回环（RTC）',
   uart_loopback_check: 'UART1自回环',
@@ -1134,7 +1133,10 @@ async function onProfileSelect(name: string) {
     }
     // 将 profile 的测试选项应用到 UI checkbox，并持久化到后端
     for (const c of testCases.value) {
-      const enabled = opts.hasOwnProperty(c.name) ? !!opts[c.name] : false
+      // HDMI 已合并成一个开关：历史 profile 可能只有 hdmi_camera_check，任一为真即启用
+      const enabled = c.name === 'hdmi_check'
+        ? !!(opts.hdmi_check || opts.hdmi_camera_check)
+        : (opts.hasOwnProperty(c.name) ? !!opts[c.name] : false)
       if (c.enabled !== enabled) {
         c.enabled = enabled
         await http.put(`/test-types/${currentTestType.value}/cases/${c.name}`, { enabled })

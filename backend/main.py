@@ -17,7 +17,7 @@ import os as _os
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.1.16")
+app = FastAPI(title="Athena2 Product Test", version="2.1.17")
 
 # 安全加固（默认不改变原有可用性）：
 # - PT_CORS_ORIGINS：逗号分隔的白名单；不设置时仅同源可用（前端与 API 同端口，无需 CORS）
