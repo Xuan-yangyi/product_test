@@ -75,6 +75,7 @@ def ensure_task_tables() -> None:
                 current_sn_id INTEGER,
                 current_mac_id INTEGER,
                 current_flow_id TEXT,
+                current_test_id TEXT,
                 current_step TEXT,
                 message TEXT,
                 consecutive_failures INTEGER DEFAULT 0,
@@ -117,7 +118,8 @@ def ensure_task_tables() -> None:
                          ("last_result", "TEXT"), ("test_step", "TEXT"),
                          ("test_passed", "INTEGER DEFAULT 0"),
                          ("test_failed", "INTEGER DEFAULT 0"),
-                         ("hidden", "INTEGER DEFAULT 0")):
+                         ("hidden", "INTEGER DEFAULT 0"),
+                         ("current_test_id", "TEXT")):
             if col not in cols:
                 con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
         con.commit()
@@ -180,7 +182,7 @@ class StationTask:
         # 恢复/继续时清空上一轮测试用例结果
         reset = {"pause_requested": 0, "status": "running", "message": "已恢复",
                  "test_step": "", "test_passed": 0, "test_failed": 0,
-                 "last_result": "", "last_error": ""}
+                 "last_result": "", "last_error": "", "current_test_id": ""}
         if not self._thread or not self._thread.is_alive():
             reset["current_step"] = "waiting_power_off"
             self._update(**reset)
@@ -332,6 +334,27 @@ class StationTask:
         finally:
             con.close()
 
+    def _wait_for_next_ids(self, line: str):
+        """号池耗尽时暂停任务，等待人工补号后恢复。"""
+        while not self._stop.is_set():
+            sn, mac = self._pick_next(line)
+            if sn and mac:
+                return sn, mac
+            # 进入暂停状态，不再把任务判失败
+            self._pause.set()
+            self._resume.clear()
+            self._update(status="paused", pause_requested=1,
+                         current_step="paused",
+                         message="SN和MAC资源用完，任务暂停，请检查")
+            self._log("SN和MAC资源用完，任务暂停，请检查")
+            self._resume.wait()
+            if self._stop.is_set():
+                return None, None
+            self._pause.clear()
+            self._update(status="running", message="已恢复，检查号池")
+            self._log("任务已恢复，重新检查号池")
+        return None, None
+
     def _insert_run(self, flow: dict | None, result: str, error: str) -> None:
         p = flow.get("params", {}) if flow else {}
         con = _db()
@@ -370,12 +393,14 @@ class StationTask:
                 # 2) 自动取号（无串口，不等断电；先准备 OEM，SSH 探测在 _booting 里延时 20s）
                 sn, mac = self._pick_next(line)
                 if not sn or not mac:
-                    raise RuntimeError(f"号池 {line} 没有可用的 unused SN/MAC")
+                    sn, mac = self._wait_for_next_ids(line)
+                if not sn or not mac:
+                    break
                 self._cycle += 1
                 self._update(current_cycle=self._cycle, current_sn=sn["sn0"],
                              current_mac=mac["mac0"], current_sn_id=sn["id"],
                              current_mac_id=mac["id"], current_flow_id="",
-                             current_step="preparing", last_error="",
+                             current_test_id="", current_step="preparing", last_error="",
                              last_result="", test_step="", test_passed=0,
                              test_failed=0, message="正在准备本轮 OEM")
                 self._log(f"第 {self._cycle} 轮取号 SN id={sn['id']} {sn['sn0']} / "
@@ -405,6 +430,9 @@ class StationTask:
                     cur = fm.get(fid) or {}
                     st = cur.get("status", "running")
                     step = cur.get("step", "")
+                    tid = cur.get("test_id") or ""
+                    if tid and tid != self.cfg.get("current_test_id"):
+                        self._update(current_test_id=tid)
                     prog = cur.get("progress") or {}
                     if prog:
                         last_step = prog.get("last_step") or prog.get("step") or ""
@@ -607,6 +635,7 @@ class StationTaskManager:
                 "current_sn_id": None,
                 "current_mac_id": None,
                 "current_flow_id": "",
+                "current_test_id": "",
                 "consecutive_failures": 0,
                 "total_pass": 0,
                 "total_fail": 0,
@@ -637,7 +666,7 @@ class StationTaskManager:
             else:
                 active = con.execute(
                     "SELECT COUNT(*) FROM station_tasks WHERE status IN "
-                    "('running','pausing','paused','interrupted')").fetchone()[0]
+                    "('running','pausing','paused','waiting_sn','interrupted')").fetchone()[0]
                 if active >= self.MAX_TASKS:
                     raise ValueError(f"最多同时运行 {self.MAX_TASKS} 个工位任务")
                 task_id = uuid.uuid4().hex[:12]
@@ -700,7 +729,7 @@ class StationTaskManager:
         try:
             rows = con.execute(
                 "SELECT * FROM station_tasks WHERE status IN "
-                "('running','pausing','interrupted') "
+                "('running','pausing','waiting_sn','interrupted') "
                 "AND COALESCE(hidden,0)=0").fetchall()
         finally:
             con.close()

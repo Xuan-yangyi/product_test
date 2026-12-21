@@ -128,7 +128,7 @@
                 <el-tag size="small"
                         :type="row.last_result === 'fail' || row.status === 'failed' ? 'danger' : taskStatusType(row.status)"
                         :class="{ 'status-fail-blink': row.status === 'failed' }">
-                  {{ row.last_result === 'fail' && row.status === 'running' ? 'FAIL' : row.status }}
+                  {{ row.last_result === 'fail' && row.status === 'running' ? 'FAIL' : taskStatusText(row.status) }}
                 </el-tag>
               </template>
             </el-table-column>
@@ -137,7 +137,7 @@
             <el-table-column label="当前 MAC" min-width="150" prop="current_mac" show-overflow-tooltip />
             <el-table-column label="测试进度" min-width="190">
               <template #default="{ row }">
-                <div>{{ row.test_step || row.message || '-' }}</div>
+                <div>{{ (row.status === 'paused' ? row.message : (row.test_step || row.message)) || '-' }}</div>
                 <div style="display: flex; gap: 6px; margin-top: 2px">
                   <el-tag type="success" size="small">PASS {{ row.test_passed || 0 }}</el-tag>
                   <el-tag type="danger" size="small">FAIL {{ row.test_failed || 0 }}</el-tag>
@@ -254,7 +254,7 @@
           <el-descriptions-item label="状态">
             <el-tag size="small"
                     :type="taskDetail.status === 'failed' ? 'danger' : taskDetail.status === 'running' ? 'warning' : 'info'"
-                    :class="{ 'status-fail-blink': taskDetail.status === 'failed' }">{{ taskDetail.status }}</el-tag>
+                    :class="{ 'status-fail-blink': taskDetail.status === 'failed' }">{{ taskStatusText(taskDetail.status) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="轮次">{{ taskDetail.current_cycle || 0 }}</el-descriptions-item>
           <el-descriptions-item label="当前 SN">{{ taskDetail.current_sn || '-' }}</el-descriptions-item>
@@ -333,6 +333,7 @@
         <el-button @click="taskDetailVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+    <InteractDialog :request="currentInteraction" @response="onTaskInteraction" />
   </div>
 </template>
 
@@ -341,6 +342,7 @@ defineOptions({ name: 'ProductionTestView' })
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import http from '@/api/http'
+import InteractDialog from '@/components/InteractDialog.vue'
 
 const cfg = ref<any>(null)
 const firmwareOptions = ref<any[]>([])
@@ -362,6 +364,8 @@ const testSteps = ref<any[]>([])
 const testStepsTestId = ref('')
 const testStepsCycle = ref(-1)
 let taskTimer: number | undefined
+const currentInteraction = ref<any>(null)
+let interactionTimer: number | undefined
 const taskForm = reactive<any>({
   name: '', device_ip: '', firmware: '', profile: '',
   dts_type: '', restore_dts: '', product_type: '', module_type: '',
@@ -498,8 +502,13 @@ async function abortFlow() {
 }
 
 function taskStatusType(s: string) {
-  return s === 'running' ? 'warning' : s === 'paused' || s === 'pausing' ? 'info'
+  return s === 'running' || s === 'waiting_sn' ? 'warning'
+    : s === 'paused' || s === 'pausing' ? 'info'
     : s === 'failed' ? 'danger' : 'success'
+}
+
+function taskStatusText(s: string) {
+  return s === 'waiting_sn' ? '等待补号' : s
 }
 
 const testPassed = computed(() => testSteps.value.filter((s: any) => s.result === 'pass').length)
@@ -690,6 +699,49 @@ function stopTaskPolling() {
   if (taskTimer) { window.clearInterval(taskTimer); taskTimer = undefined }
 }
 
+async function pollTaskInteractions() {
+  if (currentInteraction.value) return
+  try {
+    const res: any = await http.get('/tests/interactions/pending', { silent: true } as any)
+    for (const it of (res?.interactions || [])) {
+      const task = tasks.value.find((t: any) =>
+        t.current_test_id && t.current_test_id === it.test_id)
+      if (task) {
+        const label = task.name || task.station_ip
+        currentInteraction.value = {
+          ...it,
+          message: `工位 ${label}（${task.station_ip}）：${it.message}`,
+        }
+        break
+      }
+    }
+  } catch { /* 忽略 */ }
+}
+
+async function onTaskInteraction(action: string, value?: string) {
+  const req = currentInteraction.value
+  currentInteraction.value = null
+  if (!req) return
+  try {
+    await http.post(`/tests/${req.test_id}/interact`, { action, value })
+  } catch (e: any) {
+    ElMessage.error(e?.message || '人工确认提交失败')
+  }
+  setTimeout(pollTaskInteractions, 500)
+}
+
+function startInteractionPolling() {
+  stopInteractionPolling()
+  interactionTimer = window.setInterval(pollTaskInteractions, 2000)
+}
+
+function stopInteractionPolling() {
+  if (interactionTimer) {
+    window.clearInterval(interactionTimer)
+    interactionTimer = undefined
+  }
+}
+
 function startPolling() {
   stopPolling()
   pollTimer = window.setInterval(loadFlow, 3000)
@@ -719,11 +771,13 @@ onMounted(() => {
   Object.assign(form, LINE_DEFAULTS[form.line])
   loadAll()
   loadTasks().then(() => startTaskPolling())
+  startInteractionPolling()
 })
 
 onBeforeUnmount(() => {
   stopPolling()
   stopTaskPolling()
+  stopInteractionPolling()
 })
 </script>
 
