@@ -43,6 +43,45 @@ def _log_dir() -> Path:
     return p
 
 
+def _work_order_sns(con, wo_no: str, test_code: str) -> set[str]:
+    """取任务工单下的全部 SN（历史工单快照优先，其次号池/烧录绑定）。"""
+    sns: set[str] = set()
+    code = str(test_code or "").strip().upper()
+    if code:
+        try:
+            row = con.execute(
+                "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+                (code,)).fetchone()
+            if row:
+                data = json.loads(row["payload_json"] or "{}")
+                for item in data.get("items") or []:
+                    sn = str(item.get("sn") or "").strip()
+                    if sn:
+                        sns.add(sn)
+                for sn in data.get("sn_list") or []:
+                    sn = str(sn or "").strip()
+                    if sn:
+                        sns.add(sn)
+        except Exception:
+            pass
+    wo = str(wo_no or "").strip()
+    if not sns and wo:
+        for table in ("oem_sn_pool", "oem_bindings"):
+            try:
+                rows = con.execute(
+                    f"SELECT sn0,sn1 FROM {table} WHERE batch=?", (f"IDH-{wo}",))
+                for r in rows:
+                    for sn in (r["sn0"], r["sn1"]):
+                        sn = str(sn or "").strip()
+                        if sn:
+                            sns.add(sn)
+            except Exception:
+                continue
+            if sns:
+                break
+    return sns
+
+
 def ensure_task_tables() -> None:
     con = _db()
     try:
@@ -621,13 +660,30 @@ class StationTaskManager:
         page_size = min(500, max(1, int(page_size or 50)))
         con = _db()
         try:
+            task = con.execute(
+                "SELECT wo_no,test_code,started_at FROM station_tasks WHERE id=?",
+                (task_id,)).fetchone()
+            where = "task_id=?"
+            args: list = [task_id]
+            # 工位任务可能被后续工单复用；只显示本工单 SN，避免把上一单的设备记录带出来。
+            # 没有工单号的手工任务则只显示本次启动之后的记录。
+            sns = _work_order_sns(con, task["wo_no"], task["test_code"]) if task else set()
+            if sns:
+                # 工单 SN 可能很多，走临时表避免 SQLite 变量个数上限
+                con.execute("CREATE TEMP TABLE IF NOT EXISTS _wo_sns(sn TEXT PRIMARY KEY)")
+                con.execute("DELETE FROM _wo_sns")
+                con.executemany("INSERT OR IGNORE INTO _wo_sns(sn) VALUES(?)",
+                                [(s,) for s in sns])
+                where += " AND sn0 IN (SELECT sn FROM _wo_sns)"
+            elif task and task["started_at"]:
+                where += " AND (started_at IS NULL OR started_at >= ?)"
+                args.append(task["started_at"])
             total = con.execute(
-                "SELECT COUNT(*) FROM station_task_runs WHERE task_id=?",
-                (task_id,)).fetchone()[0]
+                f"SELECT COUNT(*) FROM station_task_runs WHERE {where}", args).fetchone()[0]
             rows = con.execute(
-                "SELECT * FROM station_task_runs WHERE task_id=? "
-                "ORDER BY id DESC LIMIT ? OFFSET ?",
-                (task_id, page_size, (page - 1) * page_size)).fetchall()
+                f"SELECT * FROM station_task_runs WHERE {where} "
+                f"ORDER BY id DESC LIMIT ? OFFSET ?",
+                args + [page_size, (page - 1) * page_size]).fetchall()
             return {"total": total, "page": page, "page_size": page_size,
                     "items": [dict(r) for r in rows]}
         finally:
