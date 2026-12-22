@@ -201,18 +201,18 @@
             </el-table-column>
           </el-table>
 
-          <div v-if="tftpStations.length" class="tftp-panel">
+          <div v-if="tftpOrders.length" class="tftp-panel">
             <div class="tftp-head">
-              <span>TFTP 升级进度</span>
-              <el-tag size="small" type="warning">{{ tftpStations.length }} 台升级中</el-tag>
+              <span>TFTP 升级进度（按工单）</span>
+              <el-tag size="small" type="warning">{{ tftpOrders.length }} 个工单升级中</el-tag>
             </div>
-            <div v-for="(t, i) in tftpStations" :key="t.peer_ip || i" class="tftp-row">
-              <span class="tftp-station">{{ t.station_name }}</span>
-              <span class="tftp-ip">{{ t.peer_ip }}</span>
-              <el-progress :percentage="Math.min(100, t.percent || 0)" :stroke-width="10"
+            <div v-for="(o, i) in tftpOrders" :key="o.wo_no || i" class="tftp-row">
+              <span class="tftp-station" :title="o.station_names">{{ o.wo_no }}</span>
+              <span class="tftp-ip" :title="o.station_names">{{ o.station_names }}</span>
+              <el-progress :percentage="Math.min(100, o.percent || 0)" :stroke-width="10"
                            style="flex: 1; min-width: 140px" />
               <span class="tftp-meta">
-                {{ t.sent_mb }} / {{ t.size_mb }} MB · {{ t.speed_mibps }} MiB/s
+                {{ o.station_count }} 台 · {{ o.sent_mb }} / {{ o.size_mb }} MB · {{ o.speed_mibps }} MiB/s
               </span>
             </div>
           </div>
@@ -526,7 +526,7 @@ function showDoneDialog(status: string) {
 }
 
 const tasks = ref<any[]>([])
-const tftpStations = ref<any[]>([])
+const tftpOrders = ref<any[]>([])
 const taskCreateVisible = ref(false)
 const taskCreating = ref(false)
 const taskDetailVisible = ref(false)
@@ -812,8 +812,8 @@ async function loadTasks() {
 async function loadTftp() {
   try {
     const res: any = await http.get('/production/tftp/status', { silent: true } as any)
-    tftpStations.value = res?.stations || []
-  } catch { tftpStations.value = [] }
+    tftpOrders.value = res?.orders || []
+  } catch { tftpOrders.value = [] }
 }
 
 async function refreshTaskDetail() {
@@ -1059,8 +1059,8 @@ onBeforeUnmount(() => {
 .tftp-panel { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-secondary); }
 .tftp-head { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; }
 .tftp-row { display: flex; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; }
-.tftp-station { min-width: 110px; font-weight: 600; }
-.tftp-ip { min-width: 110px; color: var(--text-secondary); }
+.tftp-station { min-width: 170px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tftp-ip { min-width: 140px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .tftp-meta { min-width: 190px; text-align: right; color: var(--text-secondary); }
 @keyframes statusFailBlink {
   0%, 100% { opacity: 1; }

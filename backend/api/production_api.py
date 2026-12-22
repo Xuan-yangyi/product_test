@@ -300,7 +300,8 @@ def tftp_status():
         if t.get("status") not in ("running", "pausing", "paused", "interrupted"):
             continue
         info = {"station_no": t.get("station_no"), "station_name": t.get("name"),
-                "task_id": t.get("id"), "wo_no": t.get("wo_no") or ""}
+                "task_id": t.get("id"), "wo_no": t.get("wo_no") or "",
+                "test_code": t.get("test_code") or ""}
         for k in ("station_ip", "device_ip"):
             ip = str(t.get(k) or "").strip()
             if ip:
@@ -339,6 +340,7 @@ def tftp_status():
             "station_name": info.get("station_name") or "未匹配工位",
             "task_id": info.get("task_id") or "",
             "wo_no": info.get("wo_no") or "",
+            "test_code": info.get("test_code") or "",
             "percent": round(sent * 100.0 / size, 1) if size else 0,
             "sent_mb": round(sent / 1048576, 1),
             "size_mb": round(size / 1048576, 1),
@@ -354,6 +356,7 @@ def tftp_status():
             "station_name": t.get("station_name"),
             "task_id": t.get("task_id"),
             "wo_no": t.get("wo_no"),
+            "test_code": t.get("test_code"),
             "files": 0, "sent": 0, "size": 0, "started": 0,
         })
         g["files"] += 1
@@ -373,6 +376,7 @@ def tftp_status():
             "station_name": g["station_name"],
             "task_id": g["task_id"],
             "wo_no": g["wo_no"],
+            "test_code": g["test_code"],
             "files": g["files"],
             "percent": round(sent * 100.0 / size, 1) if size else 0,
             "sent_mb": round(sent / 1048576, 1),
@@ -380,6 +384,41 @@ def tftp_status():
             "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
         })
     stations.sort(key=lambda x: (x["station_no"] is None, x["station_no"] or 0, x["peer_ip"]))
+
+    # 再按工单聚合：一个工单一段升级进展，多工单同时生产时互不混淆
+    order_map: dict[str, dict] = {}
+    for t in transfers:
+        key = t.get("wo_no") or t.get("test_code") or "__unknown__"
+        o = order_map.setdefault(key, {
+            "wo_no": t.get("wo_no") or "",
+            "test_code": t.get("test_code") or "",
+            "stations": {},
+            "files": 0, "sent": 0, "size": 0, "started": 0,
+        })
+        name = t.get("station_name") or t.get("peer_ip")
+        o["stations"][t.get("peer_ip")] = name
+        o["files"] += 1
+        o["sent"] += int(t.get("sent") or 0)
+        o["size"] += int(t.get("size") or 0)
+        started = float(t.get("started") or 0)
+        if started and (not o["started"] or started < o["started"]):
+            o["started"] = started
+    orders = []
+    for o in order_map.values():
+        size, sent = o["size"], o["sent"]
+        elapsed = max(0.1, now - o["started"]) if o["started"] else 0
+        orders.append({
+            "wo_no": o["wo_no"] or "未关联工单",
+            "test_code": o["test_code"],
+            "station_count": len(o["stations"]),
+            "station_names": "、".join(sorted(o["stations"].values())),
+            "files": o["files"],
+            "percent": round(sent * 100.0 / size, 1) if size else 0,
+            "sent_mb": round(sent / 1048576, 1),
+            "size_mb": round(size / 1048576, 1),
+            "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
+        })
+    orders.sort(key=lambda x: x["wo_no"])
     return {
         "running": st.get("running"),
         "bind": st.get("bind"),
@@ -387,6 +426,7 @@ def tftp_status():
         "max_concurrent": st.get("max_concurrent"),
         "transfers": transfers,
         "stations": stations,
+        "orders": orders,
     }
 
 
