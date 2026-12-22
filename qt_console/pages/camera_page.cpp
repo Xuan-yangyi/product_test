@@ -1534,8 +1534,9 @@ void CameraPage::Impl::startScreenLive() {
 
   auto source = std::make_unique<BmcvVideoSource>();
   QString error;
-  const int liveWidth = 800;
-  const int liveHeight = 450;
+  // Match the half-width card at 2560x1440 (logical ~833 x 469).
+  const int liveWidth = 1120;
+  const int liveHeight = 630;
   if (!source->startFrames(
           screenRtsp, liveWidth, liveHeight,
           [this](const QImage &image) {
@@ -1965,8 +1966,11 @@ void CameraPage::Impl::startDrmPreview(const QString &rtspUrl) {
   QScreen *screen = QGuiApplication::primaryScreen();
   const QSize screenSize =
       screen ? screen->geometry().size() : QSize(1920, 1080);
-  int width = screenSize.width() & ~7;
-  int height = screenSize.height() & ~1;
+  // geometry() is in logical pixels; the DRM overlay works in physical
+  // pixels, so a 1.3333 scale factor needs the multiplication.
+  const qreal dpr = screen ? screen->devicePixelRatio() : 1.0;
+  int width = qRound(screenSize.width() * dpr) & ~7;
+  int height = qRound(screenSize.height() * dpr) & ~1;
   if (width < 8 || height < 2) {
     Toast::show(owner, QStringLiteral("屏幕尺寸无效，无法启动 DRM 预览"),
                 true);
