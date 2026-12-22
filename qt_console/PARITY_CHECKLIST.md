@@ -65,6 +65,18 @@ aarch64 + BMCV 构建产物用于部署。
 7. 设备资源池接口只返回串口资源，没有 TPU/内存/磁盘字段，页面按真实结构展示并注明。
 8. 配置管理：后端无 `GET .../test-options`、无 DTS 读取接口，页面从 profile 详情与 `oem/rules` 读取；AI 开关映射到 `auto_analyze_on_complete/error`。
 
+## 构建与部署
+
+- aarch64 构建：`pt-qtbuilder:arm64`（Ubuntu 22.04 + Qt 5.15 + libdrm + SDK
+  libsophon 0.4.16 / sophon-ffmpeg），`PT_WITH_BMCV=ON`，产物 1,923,872 字节，
+  md5 `84372b62ba4e0614114e63d4b12e71ed`。
+- 部署：2026-12-22 17:46 覆盖 `/data/product_test/qt_console/build/product-test-console`，
+  备份 `product-test-console.bak-20261222-1746`（旧文件 256,072 字节）。
+- 服务：`product-test-console.service` `active`，`NRestarts=0`，CPU ~20%，内存 7.1%；
+  `~/.config/product-test/qt-console.conf` 已写入 `last_route=production`，
+  说明新 MainWindow 壳层已实际运行。
+- 回滚：`cp product-test-console.bak-20261222-1746 product-test-console && sudo systemctl restart product-test-console.service`。
+
 ## 5 分钟无闪烁验证步骤
 
 1. 接好前/后相机，确认 `curl http://<board>:8099/api/v1/camera/snapshot?cam=front&res=720p` 返回 JPEG。
