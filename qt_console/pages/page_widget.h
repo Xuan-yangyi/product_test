@@ -3,6 +3,8 @@
 #include <QJsonObject>
 #include <QWidget>
 
+#include "ui/product_line.h"
+
 class ApiClient;
 
 // Routes mirror the main Vue router.  ResultDetail/AiReport/ProductModel are
@@ -39,6 +41,8 @@ class PageWidget : public QWidget {
   virtual void deactivate() {}
   // Optional route parameters (e.g. result id, ai report id).
   virtual void setParams(const QJsonObject &params) { Q_UNUSED(params) }
+  // Called when the operator switches product line in the navigation menu.
+  virtual void onProductLineChanged(ProductLine line) { Q_UNUSED(line) }
 
  signals:
   void statusMessage(const QString &text, bool error);

@@ -118,6 +118,9 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
 void MainWindow::applyProductLine(ProductLine line) {
   m_productLine = line;
   m_nav->setProductLine(line);
+  if (auto *page = m_pages.value(static_cast<int>(m_current))) {
+    page->onProductLineChanged(line);
+  }
   if (line != ProductLine::SM13 && m_current == Route::Production) {
     goTo(Route::InterfaceTest);
   }
