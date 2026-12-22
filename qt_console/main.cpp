@@ -122,8 +122,11 @@ int main(int argc, char *argv[]) {
     heartbeat->start(20);
   }
   const QString autoPage = qEnvironmentVariable("PT_AUTO_PAGE");
+  bool autoDelayOk = false;
+  int autoDelay = qEnvironmentVariableIntValue("PT_AUTO_DELAY_MS", &autoDelayOk);
+  if (!autoDelayOk || autoDelay <= 0) autoDelay = 4000;
   if (!autoPage.isEmpty()) {
-    QTimer::singleShot(4000, &window, [&window, autoPage]() {
+    QTimer::singleShot(autoDelay, &window, [&window, autoPage]() {
       for (int value = static_cast<int>(Route::Production);
            value <= static_cast<int>(Route::AiReport); ++value) {
         const Route route = static_cast<Route>(value);

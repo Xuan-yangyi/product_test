@@ -1532,7 +1532,12 @@ void CameraPage::Impl::fetchScreenConfig() {
                                       .toObject()
                                       .value(QStringLiteral("rtsp"))
                                       .toString();
-             if (!rtsp.isEmpty() && rtsp != screenRtsp) {
+             // PT_CAMERA_SCREEN_RTSP is an explicit operator override (also
+             // used to exercise alternate cameras); do not replace it with
+             // the backend config.
+             const bool overridden =
+                 !qEnvironmentVariable("PT_CAMERA_SCREEN_RTSP").trimmed().isEmpty();
+             if (!overridden && !rtsp.isEmpty() && rtsp != screenRtsp) {
                screenRtsp = rtsp;
                if (screenLive) startScreenLive();
              }
