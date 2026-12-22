@@ -22,6 +22,7 @@ Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
 Environment=QT_QPA_EGLFS_HIDECURSOR=0
 Environment=MESA_LOADER_DRIVER_OVERRIDE=swrast
 Environment=LIBGL_ALWAYS_SOFTWARE=1
+Environment=LD_LIBRARY_PATH=/opt/sophon/libsophon-current/lib:/opt/sophon/sophon-ffmpeg-latest/lib
 Environment=QTWEBENGINE_DISABLE_SANDBOX=1
 
 ExecStart=/data/product_test/qt_console/build/product-test-console

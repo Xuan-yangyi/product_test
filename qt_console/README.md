@@ -35,8 +35,9 @@ Do not compile on SE9.  The server uses an arm64 Ubuntu 22.04 container:
 
 ```bash
 cd qt_console
-chmod +x build_aarch64.sh
-./build_aarch64.sh
+chmod +x build_aarch64.sh build_aarch64_bmcv.sh
+./build_aarch64.sh          # UI only, BMCV OFF
+./build_aarch64_bmcv.sh     # UI + BMCV/DRM video
 ```
 
 Output:
