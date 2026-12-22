@@ -89,24 +89,45 @@ def _station_num(station_no: str) -> int:
         return 0
 
 
-def _fail_item(flow: dict) -> str:
-    """从流程进度中提取失败项关键词。"""
+def _fail_items(flow: dict) -> list[str]:
+    """从流程进度中提取所有失败项关键词（去重、保持出现顺序）。"""
     prog = flow.get("progress") or {}
     err = str(prog.get("error") or "")
-    # 失败详情形如：USB检测(usb_check): ...
-    m = re.search(r"\(([A-Za-z0-9_]+)\)", err)
-    if m and m.group(1) in _STEP_TO_ITEM:
-        return _STEP_TO_ITEM[m.group(1)]
-    label = str(prog.get("last_step") or "")
-    if prog.get("last_result") == "fail" or not m:
+    items: list[str] = []
+
+    def add(key: str) -> None:
+        if key and key not in items:
+            items.append(key)
+
+    for line in err.splitlines():
+        m = re.search(r"\(([A-Za-z0-9_]+)\)", line)
+        if m and m.group(1) in _STEP_TO_ITEM:
+            add(_STEP_TO_ITEM[m.group(1)])
+            continue
+        for hint, key in _LABEL_HINTS:
+            if hint.lower() in line.lower():
+                add(key)
+                break
+
+    if not items:
+        label = str(prog.get("last_step") or "")
         for hint, key in _LABEL_HINTS:
             if hint.lower() in label.lower():
-                return key
-    first = err.splitlines()[0] if err else ""
-    for hint, key in _LABEL_HINTS:
-        if hint.lower() in first.lower():
-            return key
-    return ""
+                add(key)
+                break
+    if not items and err:
+        first = err.splitlines()[0]
+        for hint, key in _LABEL_HINTS:
+            if hint.lower() in first.lower():
+                add(key)
+                break
+    return items
+
+
+def _fail_item(flow: dict) -> str:
+    """兼容旧调用：返回第一个失败项关键词。"""
+    items = _fail_items(flow)
+    return items[0] if items else ""
 
 
 def _file(d: Path, name: str) -> Path | None:
@@ -115,30 +136,52 @@ def _file(d: Path, name: str) -> Path | None:
 
 
 def _pick_files(cfg: dict, ok: bool, station_no: str, item: str) -> list[Path]:
-    """返回要播放的 WAV 列表（失败项由 工位前缀 + 失败项 拼接）。"""
+    """返回要播放的 WAV 列表（失败项由 工位前缀 + 失败项 拼接）。
+
+    item 支持逗号分隔多个失败项，按顺序拼接为一个提示。
+    """
     d = _audio_dir(cfg)
     n = _station_num(station_no)
+    items = [x for x in str(item or "").split(",") if x]
     parts: list[Path] = []
     if 1 <= n <= 16:
         if ok:
             f = _file(d, f"st{n:02d}_ok.wav")
             return [f] if f else []
-        if item:
-            full = _file(d, f"st{n:02d}_{item}.wav")   # 预制的整句：工位N + 失败项
+        if len(items) > 1:
+            # 多项失败：优先拼每个失败项的整句；否则前缀只播一次 + 各项短语
+            prefix = _file(d, f"st{n:02d}_prefix.wav")
+            prefix_added = False
+            for it in items:
+                full = _file(d, f"st{n:02d}_{it}.wav")
+                if full:
+                    parts.append(full)
+                    continue
+                item_f = _file(d, f"item_{it}.wav")
+                if item_f:
+                    if prefix and not prefix_added:
+                        parts.append(prefix)
+                        prefix_added = True
+                    parts.append(item_f)
+            if parts:
+                return parts
+        if items:
+            it = items[0]
+            full = _file(d, f"st{n:02d}_{it}.wav")   # 预制的整句：工位N + 失败项
             if full:
                 return [full]
         prefix = _file(d, f"st{n:02d}_prefix.wav")
-        if item:
-            item_f = _file(d, f"item_{item}.wav")
+        if items:
+            item_f = _file(d, f"item_{items[0]}.wav")
             if item_f:
                 return ([prefix] if prefix else []) + [item_f]
         f = _file(d, f"st{n:02d}_fail.wav")
         if f:
             return [f]
-    elif item:
-        item_f = _file(d, f"item_{item}.wav")
-        if item_f:
-            return [item_f]
+    elif items:
+        item_files = [x for x in (_file(d, f"item_{it}.wav") for it in items) if x]
+        if item_files:
+            return item_files
     f = _file(d, "ok.wav" if ok else "fail.wav")
     return [f] if f else []
 
@@ -317,7 +360,8 @@ def play_result(flow: dict, ok: bool) -> None:
         if not cfg.get("enabled", True):
             return
         station_no = _station_no(flow)
-        item = "" if ok else _fail_item(flow)
+        items = [] if ok else _fail_items(flow)
+        item = ",".join(items)
         _ensure_worker()
         try:
             _queue.put_nowait((ok, station_no, item))
