@@ -125,6 +125,7 @@
               <template v-if="row.production">
                 <el-tag size="small" :type="tagType(row.production.state)">{{ row.production.state }}</el-tag>
                 <div class="res-time">{{ row.production.finished_at || '-' }}</div>
+                <div v-if="row.production.error" class="res-fail">{{ row.production.error }}</div>
               </template>
               <span v-else class="res-time">-</span>
             </template>
@@ -134,6 +135,9 @@
               <template v-if="row.interface">
                 <el-tag size="small" :type="tagType(row.interface.state)">{{ row.interface.state }}</el-tag>
                 <div class="res-time">{{ row.interface.time || '-' }}</div>
+                <div v-if="row.interface.fail_items?.length" class="res-fail">
+                  {{ row.interface.fail_items.join('；') }}
+                </div>
               </template>
               <span v-else class="res-time">-</span>
             </template>
@@ -143,6 +147,9 @@
               <template v-if="row.aging">
                 <el-tag size="small" :type="tagType(row.aging.state)">{{ row.aging.state }}</el-tag>
                 <div class="res-time">{{ row.aging.time || '-' }}</div>
+                <div v-if="row.aging.fail_items?.length" class="res-fail">
+                  {{ row.aging.fail_items.join('；') }}
+                </div>
               </template>
               <span v-else class="res-time">-</span>
             </template>
@@ -598,4 +605,5 @@ onMounted(() => {
 .station-list { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .station-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
 .res-time { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+.res-fail { font-size: 11px; color: var(--danger, #f56c6c); margin-top: 2px; word-break: break-all; }
 </style>

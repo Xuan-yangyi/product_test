@@ -330,15 +330,48 @@ def _ensure_work_orders_table(con) -> None:
 
 
 def save_work_order(data: dict) -> None:
-    """保存/更新产测码对应的工单快照（同产测码覆盖工单信息，测试记录另存历史）。"""
+    """保存/更新产测码对应的工单快照（同产测码覆盖工单信息，测试记录另存历史）。
+
+    IDH 拉取接口只返回「待测」SN；同一工单回填后 SN 会从列表消失。
+    因此这里与旧快照按 SN 合并，保留已经测过的 SN，避免历史工单丢行。
+    """
     code = normalize_test_code(data.get("test_code") or "")
     if not code:
         return
     now = datetime.now().isoformat(timespec="seconds")
-    payload = json.dumps(data, ensure_ascii=False)
     con = _results_db()
     try:
         _ensure_work_orders_table(con)
+        old = con.execute(
+            "SELECT payload_json FROM idh_work_orders WHERE test_code=?", (code,)).fetchone()
+        merged = dict(data)
+        if old:
+            try:
+                prev = json.loads(old["payload_json"] or "{}")
+            except Exception:
+                prev = {}
+            new_items = [i for i in (data.get("items") or []) if i.get("sn")]
+            new_by_sn = {i["sn"]: i for i in new_items}
+            items, seen = [], set()
+            for item in (prev.get("items") or []):
+                sn = str(item.get("sn") or "")
+                if not sn or sn in seen:
+                    continue
+                items.append(new_by_sn.pop(sn, item))
+                seen.add(sn)
+            for sn, item in new_by_sn.items():
+                if sn not in seen:
+                    items.append(item)
+                    seen.add(sn)
+            merged["items"] = items
+            merged["sn_list"] = [i["sn"] for i in items]
+            merged["sn_count"] = len(items)
+            for key in ("oem_config", "test_items", "test_options", "wo_no", "wo_id",
+                        "product_model", "production_qty", "idh_id", "customer_id",
+                        "bom_ver", "firmware_ver", "production_notes", "lines"):
+                if not merged.get(key) and prev.get(key):
+                    merged[key] = prev[key]
+        payload = json.dumps(merged, ensure_ascii=False)
         con.execute(
             "INSERT INTO idh_work_orders(test_code,wo_no,wo_id,product_model,sn_count,"
             "payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) "
@@ -346,9 +379,10 @@ def save_work_order(data: dict) -> None:
             "wo_id=excluded.wo_id, product_model=excluded.product_model, "
             "sn_count=excluded.sn_count, payload_json=excluded.payload_json, "
             "updated_at=excluded.updated_at",
-            (code, str(data.get("wo_no") or ""), str(data.get("wo_id") or ""),
-             str(data.get("product_model") or (data.get("oem_config") or {}).get("product") or ""),
-             int(data.get("sn_count") or 0), payload, now, now))
+            (code, str(merged.get("wo_no") or ""), str(merged.get("wo_id") or ""),
+             str(merged.get("product_model")
+                 or (merged.get("oem_config") or {}).get("product") or ""),
+             int(merged.get("sn_count") or 0), payload, now, now))
         con.commit()
     finally:
         con.close()
@@ -397,6 +431,7 @@ def get_work_order_detail(test_code: str) -> dict:
     con = _results_db()
     try:
         _ensure_work_orders_table(con)
+        _ensure_fill_history(con)
         row = con.execute(
             "SELECT * FROM idh_work_orders WHERE test_code=?", (code,)).fetchone()
         if not row:
@@ -437,6 +472,24 @@ def get_work_order_detail(test_code: str) -> dict:
                 iface = {**iface,
                          "state": _result_state(iface.get("status", "")),
                          "time": iface.get("finished_at") or iface.get("created_at") or ""}
+            else:
+                fill_if = _latest_record(con,
+                    "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
+                    "WHERE test_code=? AND sn=? AND test_type!='aging' "
+                    "ORDER BY id DESC LIMIT 1", (code, sn))
+                if fill_if:
+                    try:
+                        fi = json.loads(fill_if["fail_items"] or "[]")
+                    except Exception:
+                        fi = []
+                    iface = {
+                        "status": "completed" if fill_if["passed"] else "failed",
+                        "state": "PASS" if fill_if["passed"] else "FAIL",
+                        "test_type": fill_if["test_type"],
+                        "time": fill_if["filled_at"] or "",
+                        "fail_items": fi,
+                        "source": "idh_fill",
+                    }
 
             aging = _latest_record(con,
                 "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
@@ -447,6 +500,24 @@ def get_work_order_detail(test_code: str) -> dict:
                 aging = {**aging,
                          "state": _result_state(aging.get("status", "")),
                          "time": aging.get("finished_at") or aging.get("created_at") or ""}
+            else:
+                fill_age = _latest_record(con,
+                    "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
+                    "WHERE test_code=? AND sn=? AND test_type='aging' "
+                    "ORDER BY id DESC LIMIT 1", (code, sn))
+                if fill_age:
+                    try:
+                        fa = json.loads(fill_age["fail_items"] or "[]")
+                    except Exception:
+                        fa = []
+                    aging = {
+                        "status": "completed" if fill_age["passed"] else "failed",
+                        "state": "PASS" if fill_age["passed"] else "FAIL",
+                        "test_type": fill_age["test_type"],
+                        "time": fill_age["filled_at"] or "",
+                        "fail_items": fa,
+                        "source": "idh_fill",
+                    }
 
             results.append({
                 "sn": sn,
@@ -528,6 +599,40 @@ def create_test_task(test_code: str = "") -> dict:
     return data
 
 
+def _ensure_fill_history(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_fill_history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            test_code TEXT,
+            wo_no TEXT,
+            sn TEXT,
+            passed INTEGER,
+            fail_items TEXT,
+            test_type TEXT,
+            result_json TEXT,
+            filled_at TEXT
+        )
+    """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_idh_fill_sn "
+                "ON idh_fill_history(test_code, sn, test_type)")
+
+
+def _save_fill_history(con, code: str, wo: str, items: List[dict],
+                       batch_type: str) -> None:
+    """记录本机向 IDH 回填的结果，供工单历史在没有本地测试记录时兜底展示。"""
+    now = datetime.now().isoformat(timespec="seconds")
+    _ensure_fill_history(con)
+    for item in items:
+        con.execute(
+            "INSERT INTO idh_fill_history(test_code,wo_no,sn,passed,fail_items,"
+            "test_type,result_json,filled_at) VALUES(?,?,?,?,?,?,?,?)",
+            (code, wo, item.get("sn", ""), 1 if item.get("passed") else 0,
+             json.dumps(item.get("fail_items") or [], ensure_ascii=False),
+             item.get("test_type") or batch_type or "interface",
+             json.dumps(item.get("result") or {}, ensure_ascii=False), now))
+    con.commit()
+
+
 def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
                  test_type: str = "") -> dict:
     """回填 SN 测试结果（批量）。
@@ -570,6 +675,15 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
     res = _request(cfg, "POST", path, payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "回填失败")
+    try:
+        con = _results_db()
+        try:
+            _save_fill_history(con, code, wo or (res.get("data") or {}).get("wo_no", ""),
+                               items, batch_type or "interface")
+        finally:
+            con.close()
+    except Exception as e:
+        logger.warning(f"保存回填历史失败（忽略）: {e}")
     d = res.get("data") or {}
     return {"updated": d.get("updated", len(items)),
             "wo_id": d.get("wo_id", ""), "wo_no": d.get("wo_no", ""),
