@@ -10,6 +10,9 @@ aarch64 + BMCV 构建产物用于部署。
 ## 功能 checklist
 
 - [x] 左侧导航 200px、状态栏 36px、内容 padding 20px、卡片圆角 4px
+- [x] 生产/接口页布局对齐 main：生产 16px padding + 18px 标题 + 420px 准备列
+      + 14px 表单行距；接口 24px 标题 + 1400px 居中 + 4 列用例网格；卡片
+      body padding 20px、控件高度 ~32px；未扫描/未选设备时隐藏对应卡片
 - [x] 分辨率自适应：`run_console.sh` 读取显示器首选模式并计算 Qt scale
       （1080p→1.0、1440p→1.333、4K→2.0，小屏保持 1.0），逻辑布局始终
       1920x1080，按面板物理像素渲染；`cursor.json` 不再强制模式
