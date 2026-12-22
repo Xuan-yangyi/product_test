@@ -8,7 +8,7 @@
 - 只响应 RRQ（读请求），不提供写；
 - 支持 `blksize` / `tsize` 协商（u-boot 会用），否则 1GB 固件包按 512B/块传输不可用；
 - 根目录可切换：每次生产流程把 OEM.txt + 固件软链放进会话目录，避免暴露整个固件目录；
-- 同一时刻只允许一个传输，状态对外可查（进度、是否完成、md5 由调用方比对）。
+- 同一时刻允许多个并发传输（每个 RRQ 一个线程），支持多工位同时刷机；
 """
 from __future__ import annotations
 
@@ -55,7 +55,10 @@ class TFTPServer:
         # 生命周期锁：start/stop 必须互斥，否则「传输中 stop → start 复用旧线程但不重新 bind」
         # 会留下一个没有监听 socket 的假运行状态（69 端口静默无响应）
         self._life_lock = threading.RLock()
-        self._transfer = {"active": False}
+        self._transfer = {"active": False}   # 最近一次传输（兼容旧状态字段）
+        self._transfers: dict[int, dict] = {}  # 正在进行的并发传输
+        self._xfer_seq = 0
+        self._max_concurrent = 32            # 多工位上电时的并发上限
         self._error = ""
         # 允许额外放行的目录：会话目录里的 tftp/ 是指向固件包目录的软链，
         # 解析后落在 root 之外，必须显式登记才能提供（只放行固件包这一层）。
@@ -141,13 +144,18 @@ class TFTPServer:
         self._port = int(port)
 
     def status(self) -> dict:
+        with self._lock:
+            last = dict(self._transfer)
+            active = [dict(t) for t in self._transfers.values()]
         return {
             "running": self.running,
             "bind": self._bind,
             "port": self._port,
             "root": str(self._root),
             "error": self._error,
-            "transfer": dict(self._transfer),
+            "transfer": last,
+            "transfers": active,
+            "max_concurrent": self._max_concurrent,
         }
 
     # ---------------------------------------------------------------- 主循环
@@ -171,10 +179,28 @@ class TFTPServer:
                 self._error = f"TFTP 主循环异常: {e}"
                 logger.warning(self._error)
                 break
+            if len(data) < 2:
+                continue
+            if struct.unpack(">H", data[:2])[0] != OP_RRQ:
+                self._send_error(addr, 4, "只支持读请求")
+                continue
+            with self._lock:
+                busy = len(self._transfers) >= self._max_concurrent
+            if busy:
+                self._send_error(addr, 0, "服务忙，稍后重试")
+                continue
             try:
-                self._handle(data, addr)
-            except Exception as e:      # 单个请求失败不能拖垮服务
-                logger.warning(f"TFTP 请求处理失败 {addr}: {e}", exc_info=True)
+                threading.Thread(target=self._run_request, args=(data, addr),
+                                 daemon=True, name="tftp-xfer").start()
+            except Exception as e:
+                logger.warning(f"TFTP 请求线程创建失败 {addr}: {e}")
+
+    def _run_request(self, data: bytes, addr) -> None:
+        """每个 RRQ 独立线程，多工位可并发拉固件。"""
+        try:
+            self._handle(data, addr)
+        except Exception as e:      # 单个请求失败不能拖垮服务
+            logger.warning(f"TFTP 请求处理失败 {addr}: {e}", exc_info=True)
 
     def _handle(self, data: bytes, addr) -> None:
         if len(data) < 4:
@@ -222,9 +248,13 @@ class TFTPServer:
 
         size = os.path.getsize(path)
         with self._lock:
-            self._transfer = {"active": True, "file": filename, "size": size,
-                              "sent": 0, "started": time.time(), "done": False,
-                              "peer": f"{addr[0]}:{addr[1]}", "error": ""}
+            self._xfer_seq += 1
+            xfer_id = self._xfer_seq
+            xfer = {"id": xfer_id, "active": True, "file": filename, "size": size,
+                    "sent": 0, "started": time.time(), "done": False,
+                    "peer": f"{addr[0]}:{addr[1]}", "error": ""}
+            self._transfers[xfer_id] = xfer
+            self._transfer = xfer
         self._emit({"type": "transfer_start", "file": filename, "size": size,
                     "peer": f"{addr[0]}:{addr[1]}", "blksize": blksize,
                     "windowsize": windowsize})
@@ -233,20 +263,27 @@ class TFTPServer:
         sock.settimeout(ACK_TIMEOUT)
         try:
             sock.bind((self._bind, 0))
-            self._serve(sock, addr, f, filename, size, blksize, options, windowsize)
+            self._serve(sock, addr, f, filename, size, blksize, options, windowsize, xfer)
         except Exception as e:
             with self._lock:
-                self._transfer.update({"active": False, "error": str(e)})
+                xfer.update({"active": False, "error": str(e)})
             self._emit({"type": "transfer_error", "file": filename, "error": str(e)})
         finally:
             try:
                 f.close()
             except Exception:
                 pass
-            sock.close()
+            try:
+                sock.close()
+            except Exception:
+                pass
+            with self._lock:
+                self._transfers.pop(xfer_id, None)
 
     def _serve(self, sock, addr, f, filename, size, blksize, options,
-               windowsize: int = 1) -> None:
+               windowsize: int = 1, xfer: Optional[dict] = None) -> None:
+        if xfer is None:
+            xfer = self._transfer
         expected_ack = 0
         # 只回客户端请求过的选项，不硬塞
         oack = {}
@@ -267,6 +304,8 @@ class TFTPServer:
         sent_total = 0
         finished = False
         while not finished:
+            if self._stop.is_set():
+                raise RuntimeError("服务已停止")
             # 按窗口读一批块；遇到短块（含 0 字节 EOF 块）表示文件结束
             window = []
             for _ in range(windowsize):
@@ -281,14 +320,14 @@ class TFTPServer:
                 raise RuntimeError(f"块 {last_block} 无 ACK（已发送 {sent_total} 字节）")
             sent_total += sum(len(c) for _, c in window)
             with self._lock:
-                self._transfer["sent"] = sent_total
+                xfer["sent"] = sent_total
 
         with self._lock:
-            self._transfer.update({"active": False, "done": True, "sent": sent_total,
-                                   "finished": time.time()})
+            xfer.update({"active": False, "done": True, "sent": sent_total,
+                         "finished": time.time()})
         self._emit({"type": "transfer_done", "file": filename, "size": size,
                     "sent": sent_total, "ok": sent_total == size,
-                    "seconds": round(time.time() - self._transfer.get("started", time.time()), 1)})
+                    "seconds": round(time.time() - xfer.get("started", time.time()), 1)})
 
     def _send_window(self, sock, addr, window, last_block: int) -> bool:
         """连发一个窗口的 DATA 块，只等窗口末尾块的 ACK（RFC 7440）。

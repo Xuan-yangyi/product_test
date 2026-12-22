@@ -22,7 +22,7 @@
 | `test_uart_loopback.sh` | UART1 自回环（/dev/ttyS1，J1702） | SM13 专属 |
 | `test_can_loopback.sh` | CAN0 TX/RX 回环（GPIO 电平读写，PWM2/PWM3 切 GPIO） | SM13 专属 |
 | `test_fan_tach.sh` | FAN0 tach 测速（读 pwm-fan hwmon fan1_input） | SM13 专属 |
-| `test_pcie_loopback.sh` | PCIE0/PCIE1 回环（读 RTC SRAM 0x05207FFC 结果字） | SM13 专属 |
+| `test_pcie_loopback.sh` | PCIE 回环（直接读写 SII/DBI 寄存器，live LTSSM 判定；按 ss_mode 自动选端口：1→ctrl0/2，2→ctrl0/1） | SM13 专属 |
 | `test_usb1_uart0_loopback.sh` | USB1 + UART0：USB1 host，CP210x(ttyUSB) 发送，UART0 控制台回显校验 | SM13 专属 |
 | `test_usb0_rtc_uart_loopback.sh` | USB0 + RTC UART：USB0 host，写 RTC UART 0x05022000 THR 发送，CP210x(ttyUSB) 接收校验 | SM13 专属 |
 | `test_audio_digital_loopback.sh` | I2S0 ↔ ADAU1372 数字回环（codec Serial Input→Serial Output，1kHz Goertzel 判据） | SM13 专属（无工装） |
@@ -45,6 +45,7 @@
 | `test_i2c_rtc.sh` | RTC_IIC_SCL↔IIC1_SCL、RTC_IIC_SDA↔IIC1_SDA 两对直连（调试插座） |
 | `test_i2c_pmbus.sh` | IIC0_SCL↔IIC0_SDA 短接 + PMBUS_SCL/SDA↔I2C0 直连（DVFS 电压验证） |
 | `test_audio_digital_loopback.sh` | 无（回环在 ADAU1372 codec 内部完成，不需要跳线/外部线缆） |
+| `test_pcie_loopback.sh` | `external` 模式：PCIE0/PCIE1 外部短接（产测夹具）；`internal` 模式无工装 |
 
 > USB 角色：USB0 = `39170000.usb`（默认 device/UVC，可临时切 host），USB1 = `391f0000.usb`（host）。
 > `test_usb_uvc.sh` 负责配置 UVC gadget。旧的 USB0↔USB1 公对公回环已由下面两个

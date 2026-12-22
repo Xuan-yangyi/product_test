@@ -11,6 +11,7 @@ TFTP 只使用一个共享根目录；每工位的 OEM 文件名按 IP 区分：
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -53,6 +54,9 @@ def ensure_task_tables() -> None:
                 line TEXT,
                 server_ip TEXT,
                 firmware TEXT,
+                tftp_root TEXT,
+                station_no TEXT,
+                test_options TEXT,
                 profile TEXT,
                 product_type TEXT,
                 module_type TEXT,
@@ -119,7 +123,8 @@ def ensure_task_tables() -> None:
                          ("test_passed", "INTEGER DEFAULT 0"),
                          ("test_failed", "INTEGER DEFAULT 0"),
                          ("hidden", "INTEGER DEFAULT 0"),
-                         ("current_test_id", "TEXT")):
+                         ("current_test_id", "TEXT"), ("tftp_root", "TEXT"),
+                         ("station_no", "TEXT"), ("test_options", "TEXT")):
             if col not in cols:
                 con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
         con.commit()
@@ -296,6 +301,12 @@ class StationTask:
         return True
 
     def _flow_params(self, sn: dict, mac: dict) -> dict:
+        opts = self.cfg.get("test_options") or {}
+        if isinstance(opts, str):
+            try:
+                opts = json.loads(opts)
+            except Exception:
+                opts = {}
         p = {
             "line": self.cfg.get("line") or "SM13",
             "product_type": self.cfg.get("product_type", ""),
@@ -309,6 +320,9 @@ class StationTask:
             "profile": self.cfg.get("profile", ""),
             "test_timeout": int(self.cfg.get("test_timeout") or 3600),
             "firmware": self.cfg.get("firmware", ""),
+            "tftp_root": self.cfg.get("tftp_root", ""),
+            "station_no": self.cfg.get("station_no", ""),
+            "test_options": opts if isinstance(opts, dict) else {},
             "device_ip": self.cfg.get("station_ip", ""),
             "server_ip": self.cfg.get("server_ip", ""),
             "sn_id": sn["id"],
@@ -325,10 +339,25 @@ class StationTask:
             sn = con.execute(
                 "SELECT * FROM oem_sn_pool WHERE line=? AND status='unused' "
                 "ORDER BY id LIMIT 1", (line,)).fetchone()
-            mac = con.execute(
-                "SELECT * FROM oem_mac_pool WHERE line=? AND status='unused' "
-                "ORDER BY id LIMIT 1", (line,)).fetchone()
-            if not sn or not mac:
+            if not sn:
+                return None, None
+            # 优先用 IDH 下发的 SN↔MAC 配对；没有配对再取本线第一个未使用 MAC
+            mac = None
+            try:
+                pair = con.execute(
+                    "SELECT mac0 FROM idh_pairs WHERE line=? AND sn0=?",
+                    (line, sn["sn0"])).fetchone()
+            except sqlite3.OperationalError:
+                pair = None
+            if pair:
+                mac = con.execute(
+                    "SELECT * FROM oem_mac_pool WHERE line=? AND mac0=? AND status='unused'",
+                    (line, pair["mac0"])).fetchone()
+            if not mac:
+                mac = con.execute(
+                    "SELECT * FROM oem_mac_pool WHERE line=? AND status='unused' "
+                    "ORDER BY id LIMIT 1", (line,)).fetchone()
+            if not mac:
                 return None, None
             return dict(sn), dict(mac)
         finally:
@@ -613,6 +642,9 @@ class StationTaskManager:
                 "line": cfg.get("line") or "SM13",
                 "server_ip": cfg.get("server_ip", ""),
                 "firmware": cfg.get("firmware", ""),
+                "tftp_root": cfg.get("tftp_root", ""),
+                "station_no": cfg.get("station_no", ""),
+                "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
                 "profile": cfg.get("profile", ""),
                 "product_type": cfg.get("product_type", ""),
                 "module_type": cfg.get("module_type", ""),

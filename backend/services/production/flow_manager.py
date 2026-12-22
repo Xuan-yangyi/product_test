@@ -25,7 +25,7 @@ import yaml
 
 from ...config import Config
 from .. import storage_service
-from . import firmware_service, oem_bin, oem_text
+from . import audio_prompt, firmware_service, oem_bin, oem_text
 from .boot_watcher import McuRecorder, wait_ready
 from .tftp_server import get_tftp_server
 from .uboot_driver import UbootDriver, UbootError
@@ -50,7 +50,8 @@ DEFAULT_CONFIG = {
               "command_sequence": [], "cmd_timeout": 600},
     "boot": {"ready_regex": "(login:|Buildroot.*login:)", "timeout": 900, "idle_timeout": 180,
              "ssh_delay_seconds": 20},
-    "tftp": {"bind": "0.0.0.0", "port": 69},
+    "tftp": {"bind": "0.0.0.0", "port": 69, "blocksize": 1468,
+             "windowsize": 16, "external": False, "root": ""},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
@@ -300,6 +301,8 @@ class FlowManager:
         self._step_done(flow, ok=False, detail=error)
         self._log(flow, f"流程{'已中止' if aborted else '失败'}: {error}")
         self._persist(flow)
+        if not aborted:
+            audio_prompt.play_result(flow, False)
 
     # -- 主流程 ---------------------------------------------------------
     def _run(self, flow: dict) -> None:
@@ -326,6 +329,7 @@ class FlowManager:
             self._step_done(flow)
             self._persist(flow)
             self._commit_claims(flow, ok=True)
+            audio_prompt.play_result(flow, True)
         except Exception as e:
             logger.exception("生产流程异常")
             self._fail(flow, f"异常: {e}")
@@ -366,6 +370,20 @@ class FlowManager:
 
     def _should_stop(self, flow: dict) -> bool:
         return flow["abort"].is_set()
+
+    @staticmethod
+    def _resolve_task_tftp_root(raw: str) -> Path | None:
+        """任务级 TFTP root：绝对路径或相对 ATHENA2_ROOT；留空返回 None。"""
+        raw = str(raw or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            p = Config.ATHENA2_ROOT / p
+        p = p.resolve()
+        if not p.is_dir():
+            raise ValueError(f"任务 TFTP root 不存在或不是目录: {p}")
+        return p
 
     def _prepare(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "prepare")
@@ -471,6 +489,12 @@ class FlowManager:
             except Exception:
                 pass
 
+            # 4.55) 任务级 TFTP root：优先于全局 tftp.root（external=false 时生效）
+            task_tftp_root = self._resolve_task_tftp_root(params.get("tftp_root"))
+            if task_tftp_root:
+                flow["tftp_root"] = str(task_tftp_root)
+                self._log(flow, f"任务指定 TFTP root: {task_tftp_root}")
+
             # 4.6) 额外落一份到产线 TFTP 共享目录 /data/tftp；
             # 同时再落一份到配置的固件包目录（.../Firmware/cv84x6/tftp）
             # 多工位：文件名按工位 IP 区分，避免并发互相覆盖。
@@ -483,6 +507,10 @@ class FlowManager:
                     _oem_targets.append(("固件目录", _pkg_dir))
             except Exception:
                 pass
+            if task_tftp_root:
+                _known = {p.resolve() for _, p in _oem_targets}
+                if task_tftp_root not in _known:
+                    _oem_targets.append(("任务TFTP目录", task_tftp_root))
             for _label, _dir in _oem_targets:
                 try:
                     if not _dir.is_dir():
@@ -522,9 +550,12 @@ class FlowManager:
                     self._log(flow, f"TFTP 使用系统服务（dnsmasq），root={_root_path}")
                 else:
                     self._log(flow, "TFTP 使用系统服务（dnsmasq），跳过内置 TFTP 启动")
+                if flow.get("tftp_root"):
+                    self._log(flow, f"⚠ 任务指定 TFTP root={flow['tftp_root']}，但 external=true "
+                                    f"使用系统 TFTP，root 由服务配置固定；如需按任务生效请设 tftp.external=false")
             else:
                 self._tftp.configure(tftp_cfg.get("bind", "0.0.0.0"), int(tftp_cfg.get("port", 69)))
-                _tftp_root = str(tftp_cfg.get("root") or "").strip()
+                _tftp_root = flow.get("tftp_root") or str(tftp_cfg.get("root") or "").strip()
                 if _tftp_root:
                     _root_path = Path(_tftp_root)
                     if not _root_path.is_absolute():
@@ -538,8 +569,18 @@ class FlowManager:
                         raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
                     _root_display = str(_root_path)
                 else:
-                    self._tftp.set_root(session)
-                    _root_display = str(session)
+                    # 未显式配置 root 时：auto_tftp 用固件包目录（boot*.scr + 分片都在里面），
+                    # 非 auto_tftp 用会话目录（oem.bin + 固件软链）。
+                    if cfg.get("uboot", {}).get("auto_tftp") and fw_path.is_dir():
+                        _root_path = fw_path
+                        _oem_name = flow.get("oem_file") or "oem.bin"
+                        if not (_root_path / _oem_name).is_file():
+                            raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
+                        self._tftp.set_root(_root_path)
+                        _root_display = str(_root_path)
+                    else:
+                        self._tftp.set_root(session)
+                        _root_display = str(session)
                 if not self._tftp.start():
                     raise RuntimeError(self._tftp.status().get("error") or "TFTP 启动失败")
                 self._log(flow, f"TFTP 就绪 {self._tftp.status()['bind']}:{self._tftp.status()['port']} -> {_root_display}")

@@ -25,7 +25,7 @@
     "cmd_timeout": 3600,
     "expect_marker": "",
     "idle_timeout": 180,
-    "ethact": "ethernet@290e0000",
+    "ethact": "ethernet@290d0000",
     "auto_tftp": true
   },
   "boot": {
@@ -40,9 +40,23 @@
     "port": 69,
     "blocksize": 1468,
     "rate_mibps": 3.7,
-    "windowsize": 1,
-    "root": "/data/product_test/data/Firmware/cv84x6/tftp",
-    "external": true
+    "windowsize": 16,
+    "root": "",
+    "external": false
+  },
+  "audio": {
+    "enabled": true,
+    "dir": "data/audio",
+    "devices": [
+      "hw:1,1"
+    ],
+    "tinyplay": {
+      "bin": "data/audio/tinyplay",
+      "card": 1,
+      "device": 1,
+      "period": 320,
+      "periods": 4
+    }
   },
   "firmware": {
     "dir": "data/Firmware/cv84x6",

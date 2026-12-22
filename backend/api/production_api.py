@@ -6,7 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ..services.production import firmware_service
+from ..services.production import firmware_service, station_config
 from ..services.production.flow_manager import get_flow_manager, load_config, save_config
 from ..services.production.station_loop import get_station_task_manager
 
@@ -29,9 +29,12 @@ class FlowRequest(BaseModel):
     ethact: str = ""             # u-boot 网卡，如 ethernet@290e0000 / ethernet@290d0000
     server_ip: str = ""
     firmware: str = ""
+    tftp_root: str = ""          # 任务级 TFTP root；留空用 tftp.root/固件包目录
+    station_no: str = ""         # 工位号（语音提示用）；留空按设备 IP 末段推断
     test_type: str = ""
     profile: str = ""
     test_timeout: int = 3600
+    test_options: dict = {}      # 任务级测试选项（产测码接口下发）
 
 
 class LoopRequest(FlowRequest):
@@ -39,6 +42,34 @@ class LoopRequest(FlowRequest):
     max_cycles: int = 0                 # 0 = 不限，直到手动停止/号池耗尽/连续失败停机
     max_consecutive_failures: int = 3
     wait_down_timeout: int = 600        # 等操作员断电的秒数
+
+
+class StationsReq(BaseModel):
+    stations: list[dict] = []
+
+
+class BatchTasksRequest(BaseModel):
+    """按工位号批量创建循环任务（工位 IP 来自 station_config.json）。"""
+    station_nos: list[int] = []
+    line: str = "SM13"
+    product_type: str = "0x16"
+    module_type: str = "S64-N3-83-10"
+    dts_type: str = "cv84x6_sm13v1_32G"
+    restore_dts: str = "cv84x6_sm13v1_32G"
+    product: str = "SM13"
+    chip: str = "CV84X6"
+    hw_version: str = "V1"
+    firmware: str = ""
+    tftp_root: str = ""
+    test_type: str = ""
+    profile: str = ""
+    test_timeout: int = 3600
+    max_cycles: int = 0
+    max_consecutive_failures: int = 3
+    wait_down_timeout: int = 600
+    wo_no: str = ""
+    test_options: dict = {}
+    dry_run: bool = False        # 只解析工位/IP/参数，不真正建任务
 
 
 @router.get("/config")
@@ -238,3 +269,108 @@ def stop_loop():
 @router.get("/loop/status")
 def loop_status():
     return {"tasks": get_station_task_manager().list()}
+
+
+# --------------------------------------------------------------------------
+# 工位配置
+# --------------------------------------------------------------------------
+@router.get("/stations")
+def get_stations():
+    return station_config.load()
+
+
+@router.put("/stations")
+def put_stations(req: StationsReq):
+    try:
+        return station_config.save(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# --------------------------------------------------------------------------
+# 按工位号批量建任务
+# --------------------------------------------------------------------------
+@router.post("/loop/tasks/batch")
+def create_loop_tasks_batch(req: BatchTasksRequest):
+    nos = []
+    for n in req.station_nos:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= station_config.MAX_STATIONS and n not in nos:
+            nos.append(n)
+    if not nos:
+        raise HTTPException(status_code=400, detail="请选择至少一个有效工位（1~10）")
+
+    cfg = load_config()
+    base = {
+        "line": req.line or "SM13",
+        "product_type": req.product_type,
+        "module_type": req.module_type,
+        "dts_type": req.dts_type,
+        "restore_dts": req.restore_dts,
+        "product": req.product,
+        "chip": req.chip,
+        "hw_version": req.hw_version,
+        "firmware": req.firmware or (cfg.get("firmware") or {}).get("file", ""),
+        "tftp_root": req.tftp_root,
+        "test_type": req.test_type or (cfg.get("test") or {}).get("test_type", ""),
+        "profile": req.profile or (cfg.get("test") or {}).get("profile", ""),
+        "test_timeout": int(req.test_timeout or 3600),
+        "max_cycles": int(req.max_cycles or 0),
+        "max_consecutive_failures": int(req.max_consecutive_failures or 3),
+        "wait_down_timeout": int(req.wait_down_timeout or 600),
+    }
+    opts = req.test_options or {}
+    if not opts and req.wo_no:
+        try:
+            from ..services import idh_service
+            opts = idh_service.get_batch_test_options(req.wo_no)
+        except Exception:
+            opts = {}
+    base["test_options"] = opts if isinstance(opts, dict) else {}
+
+    from ..services.network_service import get_ip_for_peer
+    mgr = get_station_task_manager()
+    items, errors = [], []
+    for no in nos:
+        st = station_config.get_station(no)
+        if not st:
+            errors.append({"station_no": no, "error": "工位未配置"})
+            continue
+        if not st.get("enabled"):
+            errors.append({"station_no": no, "error": "工位已禁用"})
+            continue
+        ip = st["ip"]
+        try:
+            server_ip = get_ip_for_peer(ip)
+        except Exception:
+            server_ip = ""
+        if server_ip in ("", "127.0.0.1", "localhost"):
+            errors.append({"station_no": no, "error": f"无法确定到 {ip} 的本机地址"})
+            continue
+        # u-boot 只能同网段 ARP：本机地址必须和工位 IP 在同一 /24
+        if ".".join(server_ip.split(".")[:3]) != ".".join(ip.split(".")[:3]):
+            errors.append({"station_no": no,
+                           "error": f"本机地址 {server_ip} 与工位 IP {ip} 不在同一网段"})
+            continue
+        params = dict(base)
+        params.update({
+            "name": st.get("name") or f"工位{no}",
+            "station_no": str(no),
+            "device_ip": ip,
+            "station_ip": ip,
+            "station_id": ip,
+            "server_ip": server_ip,
+        })
+        if req.dry_run:
+            items.append({"station_no": no, "station_ip": ip,
+                          "name": params["name"], "server_ip": server_ip,
+                          "test_options": base.get("test_options") or {}})
+            continue
+        try:
+            items.append(mgr.create(params))
+        except Exception as e:
+            errors.append({"station_no": no, "station_ip": ip, "error": str(e)})
+    return {"code": 0, "data": {"items": items, "errors": errors}}

@@ -97,6 +97,14 @@ async def startup_event():
     except Exception:
         pass
 
+    # 生产测试运行时：目录 + config.txt 模板（幂等，失败不影响主服务）
+    try:
+        from .services.production.startup import ensure_production_runtime
+        _info = ensure_production_runtime()
+        _logging.getLogger("uvicorn").info(f"production runtime: {_info}")
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"生产运行时初始化失败: {e}")
+
     # IDH 待回传队列：断网时排队的回填报文，由后台定时补传
     global _outbox_task
     try:

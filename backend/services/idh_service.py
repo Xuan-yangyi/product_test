@@ -206,6 +206,96 @@ def update_config(payload: dict) -> dict:
     return public_config()
 
 
+def _canonical_items(data: dict) -> List[dict]:
+    """把平台返回的 sn_list / devices / items 统一成 [{sn,device_sn,mac0,mac1}]。"""
+    raw = data.get("devices") or data.get("items") or data.get("sn_list") or []
+    out: List[dict] = []
+    seen: set[str] = set()
+    for x in raw:
+        if isinstance(x, str):
+            item = {"sn": x.strip(), "device_sn": "", "mac0": "", "mac1": ""}
+        elif isinstance(x, dict):
+            item = {k: str(x.get(k) or "").strip()
+                    for k in ("sn", "device_sn", "mac0", "mac1")}
+        else:
+            continue
+        if not item["sn"] or item["sn"] in seen:
+            continue
+        seen.add(item["sn"])
+        out.append(item)
+    return out
+
+
+def _canonical_test_options(raw) -> dict:
+    """test_options 统一成 {case_name: bool}；数组形式也兼容。"""
+    if isinstance(raw, dict):
+        return {str(k).strip(): bool(v) for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        out = {}
+        for v in raw:
+            if isinstance(v, str) and v.strip():
+                out[v.strip()] = True
+            elif isinstance(v, dict):
+                name = v.get("name") or v.get("case") or v.get("key")
+                if name:
+                    out[str(name).strip()] = bool(v.get("enabled", v.get("value", True)))
+        return out
+    return {}
+
+
+def _results_db():
+    con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=10)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _ensure_batch_table(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_batches(
+            wo_no TEXT PRIMARY KEY,
+            batch TEXT,
+            test_options TEXT,
+            updated_at TEXT
+        )
+    """)
+
+
+def save_batch_options(wo_no: str, test_options: dict) -> None:
+    wo_no = (wo_no or "").strip()
+    if not wo_no:
+        return
+    con = _results_db()
+    try:
+        _ensure_batch_table(con)
+        con.execute(
+            "INSERT INTO idh_batches(wo_no,batch,test_options,updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(wo_no) DO UPDATE SET batch=excluded.batch, "
+            "test_options=excluded.test_options, updated_at=excluded.updated_at",
+            (wo_no, f"IDH-{wo_no}", json.dumps(test_options or {}, ensure_ascii=False),
+             datetime.now().isoformat(timespec="seconds")))
+        con.commit()
+    finally:
+        con.close()
+
+
+def get_batch_test_options(wo_no: str) -> dict:
+    wo_no = (wo_no or "").strip()
+    if not wo_no:
+        return {}
+    con = _results_db()
+    try:
+        _ensure_batch_table(con)
+        row = con.execute("SELECT test_options FROM idh_batches WHERE wo_no=?",
+                          (wo_no,)).fetchone()
+        if row and row["test_options"]:
+            return _canonical_test_options(json.loads(row["test_options"]))
+        return {}
+    except Exception:
+        return {}
+    finally:
+        con.close()
+
+
 def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
     """拉取工单信息 + 待测 SN 列表。"""
     cfg = _load()
@@ -222,8 +312,15 @@ def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "拉取工单失败")
     data = res.get("data") or {}
-    data["sn_list"] = [str(s).strip() for s in (data.get("sn_list") or []) if str(s).strip()]
-    data["sn_count"] = len(data["sn_list"])
+    # 兼容：sn_list 里的字符串/对象、独立的 devices 数组、test_options 布尔对象或数组
+    data["items"] = _canonical_items(data)
+    data["sn_list"] = [i["sn"] for i in data["items"]]
+    data["sn_count"] = len(data["items"])
+    data["test_options"] = _canonical_test_options(data.get("test_options"))
+    try:
+        save_batch_options(data.get("wo_no") or wo_no, data["test_options"])
+    except Exception as e:
+        logger.warning(f"保存工单测试选项失败（忽略）: {e}")
     return data
 
 
@@ -292,7 +389,17 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
     svc.ensure_tables()
     con = svc._db()
     inserted, skipped, errors = 0, 0, []
+    mac_inserted, mac_skipped = 0, 0
+    items = data.get("items") or [{"sn": s} for s in sn_list]
+    item_by_sn = {i["sn"]: i for i in items}
     try:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS idh_pairs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                line TEXT, sn0 TEXT, mac0 TEXT, mac1 TEXT, batch TEXT,
+                UNIQUE(line, sn0)
+            )
+        """)
         for sn in picked:
             # 与 CSV 导入同一套跨产品线判定：他线已用/占用中的号不能再进本线，
             # 否则同一 SN 会被两台设备各烧一次
@@ -310,6 +417,53 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
             except sqlite3.IntegrityError:
                 # 唯一约束冲突 = 该 SN 已在本线号池
                 skipped += 1
+                continue
+
+            # 平台下发的 MAC：写入 MAC 号池，并记录 SN↔MAC 配对（循环任务按配对取号）
+            item = item_by_sn.get(sn) or {}
+            m0_raw = str(item.get("mac0") or "").strip()
+            if not m0_raw:
+                continue
+            try:
+                m0 = svc._normalize_mac(m0_raw)
+                m1 = svc._normalize_mac(str(item.get("mac1") or m0_raw))
+            except Exception as e:
+                mac_skipped += 1
+                if len(errors) < 50:
+                    errors.append({"sn": sn, "reason": f"MAC 非法: {e}"})
+                continue
+            if not re.fullmatch(r"[0-9A-F]{12}", m0) or not re.fullmatch(r"[0-9A-F]{12}", m1):
+                mac_skipped += 1
+                if len(errors) < 50:
+                    errors.append({"sn": sn, "reason": f"MAC 需 12 位十六进制: {m0}/{m1}"})
+                continue
+            existing = con.execute(
+                "SELECT status FROM oem_mac_pool WHERE line=? AND mac0=?",
+                (line, m0)).fetchone()
+            if existing:
+                if existing["status"] != "unused":
+                    mac_skipped += 1
+                    if len(errors) < 50:
+                        errors.append({"sn": sn, "reason": f"MAC {m0} 已被使用"})
+                    continue
+            else:
+                ma, md = svc._pool_conflict(con, "oem_mac_pool", "mac0", line, m0)
+                if ma != "ok":
+                    mac_skipped += 1
+                    if len(errors) < 50:
+                        errors.append({"sn": sn, "reason": f"MAC {md}"})
+                    continue
+                try:
+                    con.execute(
+                        "INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
+                        "VALUES(?,?,?,'unused',?)", (line, m0, m1, batch))
+                    mac_inserted += 1
+                except sqlite3.IntegrityError:
+                    mac_skipped += 1
+                    continue
+            con.execute(
+                "INSERT OR REPLACE INTO idh_pairs(line,sn0,mac0,mac1,batch) VALUES(?,?,?,?,?)",
+                (line, sn, m0, m1, batch))
         con.execute(
             "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
             "VALUES(?,?,?,?,?,?,?,?)",
@@ -319,11 +473,14 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
     finally:
         con.close()
     msg = f"导入 {inserted} 个 SN（跳过 {skipped} 个）"
+    if mac_inserted or mac_skipped:
+        msg += f"，MAC {mac_inserted} 个（跳过 {mac_skipped} 个）"
     if slice_info["enabled"]:
         rng = slice_info.get("range")
         where = f"尾号 {rng[0]}~{rng[1]}" if rng else f"哈希分片 {slice_info['index']}/{slice_info['total']}"
         msg += f"；本机第 {slice_info['index']}/{slice_info['total']} 台，{where}"
     return {"inserted": inserted, "skipped": skipped, "total": len(picked),
+            "mac_inserted": mac_inserted, "mac_skipped": mac_skipped,
             "pending_total": len(sn_list),
             "batch": batch, "line": line, "wo_no": wo,
             "errors": errors, "slice": slice_info,

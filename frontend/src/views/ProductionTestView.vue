@@ -28,6 +28,9 @@
           <el-form-item label="系统 IP">
             <el-input v-model="form.device_ip" placeholder="SSH/接口测试用，如 192.168.150.1 或 10.80.40.24" />
           </el-form-item>
+          <el-form-item label="工位号">
+            <el-input v-model="form.station_no" placeholder="语音播报用，如 1；留空按 IP 末段" style="width: 200px" />
+          </el-form-item>
           <el-form-item label="测试配置">
             <el-select v-model="form.profile" filterable style="width: 100%"
                        placeholder="配置管理中的接口测试模板">
@@ -84,6 +87,11 @@
                 </span>
               </el-option>
             </el-select>
+          </el-form-item>
+          <el-form-item label="TFTP Root">
+            <el-input v-model="form.tftp_root"
+              placeholder="留空=固件包目录，如 /data/product_test/data/Firmware/cv84x6/tftp" />
+            <span class="tip">任务级 TFTP root（external=false 的内置 TFTP 生效）</span>
           </el-form-item>
           <el-form-item label="PRODUCT_TYPE">
             <el-input v-model="form.product_type" style="width: 120px" />
@@ -273,10 +281,18 @@
         <el-form-item label="工位设备 IP">
           <el-input v-model="taskForm.device_ip" placeholder="u-boot 会把它设为 ipaddr" />
         </el-form-item>
+        <el-form-item label="工位号">
+          <el-input v-model="taskForm.station_no" placeholder="如 1；留空按 IP 末段" />
+        </el-form-item>
         <el-form-item label="固件">
           <el-select v-model="taskForm.firmware" style="width: 100%" placeholder="选择固件包">
             <el-option v-for="f in firmwareOptions" :key="f.name" :label="f.name" :value="f.name" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="TFTP Root">
+          <el-input v-model="taskForm.tftp_root"
+            placeholder="留空=固件包目录，如 /data/product_test/data/Firmware/cv84x6/tftp" />
+          <span class="tip">按任务设置 TFTP root（external=false 的内置 TFTP 生效）</span>
         </el-form-item>
         <el-form-item label="Profile">
           <el-input v-model="taskForm.profile" placeholder="可选" />
@@ -466,7 +482,7 @@ let taskTimer: number | undefined
 const currentInteraction = ref<any>(null)
 let interactionTimer: number | undefined
 const taskForm = reactive<any>({
-  name: '', device_ip: '', firmware: '', profile: '',
+  name: '', device_ip: '', firmware: '', tftp_root: '', station_no: '', profile: '',
   dts_type: '', restore_dts: '', product_type: '', module_type: '',
   product: 'SM13', chip: 'CV84X6', hw_version: 'V1', test_type: '',
   max_cycles: 0, max_consecutive_failures: 3, wait_down_timeout: 600,
@@ -487,6 +503,7 @@ const form = reactive<any>({
   line: 'SM13', test_type: '', product_type: '', module_type: '', dts_type: '', restore_dts: '',
   product: '', chip: 'BM1688', hw_version: 'V1',
   sn_id: null, mac_id: null, device_ip: '', uboot_ip: '', firmware: '', profile: '',
+  tftp_root: '', station_no: '',
 })
 
 const statusType = computed(() => {
@@ -689,6 +706,8 @@ function openTaskCreate() {
     name: form.device_ip ? `工位 ${form.device_ip}` : '',
     device_ip: form.device_ip,
     firmware: form.firmware,
+    tftp_root: form.tftp_root,
+    station_no: form.station_no || (form.device_ip ? form.device_ip.split('.').pop() : ''),
     profile: form.profile,
     dts_type: form.dts_type || 'cv84x6_sm13v1_32G',
     restore_dts: form.restore_dts || 'cv84x6_sm13v1_32G',

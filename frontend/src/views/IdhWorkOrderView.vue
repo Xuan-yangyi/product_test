@@ -133,9 +133,64 @@
         <el-table :data="snRows" size="small" height="320">
           <el-table-column type="index" label="#" width="60" />
           <el-table-column prop="sn" label="SN" min-width="200" />
+          <el-table-column v-if="hasItems" prop="device_sn" label="Device SN" min-width="180" />
+          <el-table-column v-if="hasItems" prop="mac0" label="MAC0" min-width="150" />
+          <el-table-column v-if="hasItems" prop="mac1" label="MAC1" min-width="150" />
         </el-table>
+
+        <div class="station-bar">
+          <span class="station-title">工位任务：</span>
+          <el-checkbox-group v-model="selectedStations">
+            <el-checkbox v-for="s in enabledStations" :key="s.no" :label="s.no">
+              {{ s.name }}（{{ s.ip }}）
+            </el-checkbox>
+          </el-checkbox-group>
+          <el-button type="primary" size="small" :loading="creating"
+                     :disabled="!selectedStations.length" @click="createStationTasks">
+            创建任务（{{ selectedStations.length }} 个工位）
+          </el-button>
+          <el-button size="small" @click="openStationDialog">配置工位</el-button>
+        </div>
+
+        <div v-if="order.test_options && Object.keys(order.test_options).length" class="opts">
+          <span class="station-title">测试选项：</span>
+          <el-tag v-for="(v, k) in order.test_options" :key="k" size="small"
+                  :type="v ? 'success' : 'info'" class="opt-tag">
+            {{ k }}: {{ v ? '开' : '关' }}
+          </el-tag>
+        </div>
       </template>
     </el-card>
+
+    <!-- 工位配置 -->
+    <el-dialog v-model="stationDialog" title="工位号 ↔ 固定 IP 配置" width="620px">
+      <el-table :data="stationForm" size="small">
+        <el-table-column label="工位号" width="100">
+          <template #default="{ row }">
+            <el-input-number v-model="row.no" :min="1" :max="10" size="small" />
+          </template>
+        </el-table-column>
+        <el-table-column label="名称" min-width="120">
+          <template #default="{ row }"><el-input v-model="row.name" size="small" /></template>
+        </el-table-column>
+        <el-table-column label="固定 IP" min-width="160">
+          <template #default="{ row }"><el-input v-model="row.ip" size="small" placeholder="192.168.150.11" /></template>
+        </el-table-column>
+        <el-table-column label="启用" width="80">
+          <template #default="{ row }"><el-switch v-model="row.enabled" /></template>
+        </el-table-column>
+        <el-table-column width="60">
+          <template #default="{ $index }">
+            <el-button text type="danger" size="small" @click="stationForm.splice($index, 1)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-button size="small" class="add-station" @click="addStationRow">添加工位</el-button>
+      <template #footer>
+        <el-button @click="stationDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingStations" @click="saveStations">保存</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 回填结果预览 -->
     <el-card v-if="fillResult" shadow="never" class="section-card">
@@ -206,6 +261,14 @@ const filling = ref(false)
 const previewing = ref(false)
 const releasing = ref(false)
 const order = ref<any>(null)
+// 工位号 ↔ 固定 IP 配置 / 批量建任务
+const stations = ref<any[]>([])
+const selectedStations = ref<number[]>([])
+const creating = ref(false)
+const stationDialog = ref(false)
+const stationForm = ref<any[]>([])
+const savingStations = ref(false)
+const prodCfg = ref<any>({})
 const segment = ref<any>(null)
 const fillResult = ref<any>(null)
 
@@ -213,7 +276,13 @@ const fillResult = ref<any>(null)
 const outbox = reactive<any>({ pending: 0, sent: 0, items: [] })
 const retrying = ref(false)
 
-const snRows = computed(() => (order.value?.sn_list || []).map((sn: string) => ({ sn })))
+const enabledStations = computed(() => stations.value.filter((s: any) => s.enabled))
+const hasItems = computed(() => Array.isArray(order.value?.items) && order.value.items.length > 0)
+const snRows = computed(() => {
+  const items = order.value?.items
+  if (Array.isArray(items) && items.length) return items
+  return (order.value?.sn_list || []).map((sn: string) => ({ sn }))
+})
 
 // 统一取后端 detail：axios 错误体在 error.response.data.detail
 function errMsg(e: any, fallback: string) {
@@ -389,9 +458,89 @@ function copySns() {
   )
 }
 
+async function loadStations() {
+  try {
+    const r: any = await http.get('/production/stations', { silent: true } as any)
+    stations.value = r?.stations || []
+    selectedStations.value = stations.value.filter((s: any) => s.enabled).map((s: any) => s.no)
+  } catch {
+    stations.value = []
+  }
+}
+
+async function loadProdConfig() {
+  try {
+    prodCfg.value = await http.get('/production/config', { silent: true } as any)
+  } catch {
+    prodCfg.value = {}
+  }
+}
+
+function addStationRow() {
+  const used = stationForm.value.map((r: any) => r.no)
+  let no = 1
+  while (used.includes(no) && no <= 10) no++
+  stationForm.value.push({ no: Math.min(no, 10), name: `工位${no}`, ip: '', enabled: true })
+}
+
+function openStationDialog() {
+  stationForm.value = JSON.parse(JSON.stringify(stations.value))
+  if (!stationForm.value.length) addStationRow()
+  stationDialog.value = true
+}
+
+async function saveStations() {
+  savingStations.value = true
+  try {
+    const r: any = await http.put('/production/stations', { stations: stationForm.value },
+      { timeout: 15000 } as any)
+    stations.value = r?.stations || []
+    selectedStations.value = stations.value.filter((s: any) => s.enabled).map((s: any) => s.no)
+    stationDialog.value = false
+    ElMessage.success('工位配置已保存')
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '保存工位配置失败'))
+  } finally {
+    savingStations.value = false
+  }
+}
+
+async function createStationTasks() {
+  if (!order.value) { ElMessage.warning('请先拉取工单'); return }
+  if (!selectedStations.value.length) { ElMessage.warning('请选择工位'); return }
+  creating.value = true
+  try {
+    const body: any = {
+      station_nos: selectedStations.value,
+      wo_no: order.value.wo_no || '',
+      test_options: order.value.test_options || {},
+      firmware: prodCfg.value?.firmware?.file || '',
+      profile: prodCfg.value?.test?.profile || '',
+      test_type: prodCfg.value?.test?.test_type || '',
+    }
+    const r: any = await http.post('/production/loop/tasks/batch', body,
+      { timeout: 60000 } as any)
+    const d = r?.data || {}
+    const items = d.items || []
+    const errors = d.errors || []
+    if (errors.length) {
+      ElMessage.warning(`创建 ${items.length} 个任务，失败 ${errors.length} 个：` +
+        errors.map((e: any) => `工位${e.station_no} ${e.error}`).join('；'))
+    } else {
+      ElMessage.success(`已创建 ${items.length} 个工位任务`)
+    }
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '创建工位任务失败'))
+  } finally {
+    creating.value = false
+  }
+}
+
 onMounted(() => {
   loadConfig()
   loadOutbox()
+  loadStations()
+  loadProdConfig()
 })
 </script>
 
