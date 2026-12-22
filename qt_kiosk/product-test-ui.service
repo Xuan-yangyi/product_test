@@ -34,6 +34,12 @@ Environment=QTWEBENGINE_DISABLE_SANDBOX=1
 #   Environment=QT_QPA_FB_DRM=1
 #   Environment=QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/aarch64-linux-gnu/qt5/plugins
 
+# SE9's current Mesa stack has no cvitek_dri.so, so EGLFS falls back to
+# LLVMpipe.  Without these flags Chromium's GPU process fails to create a
+# command buffer and the page never loads.  Remove them on a target with a
+# working GPU/DRI driver.
+Environment="QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu --disable-gpu-compositing"
+
 ExecStart=/data/product_test/qt_kiosk/build/product-test-ui
 
 Restart=always

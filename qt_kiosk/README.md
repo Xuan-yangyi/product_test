@@ -47,9 +47,17 @@ export QT_QPA_PLATFORM=eglfs
 export QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 export QT_QPA_EGLFS_KMS_CONFIG="$PWD/cursor.json"
 export QTWEBENGINE_DISABLE_SANDBOX=1
+export QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --disable-gpu-compositing"
 
 ./build/product-test-ui --windowed
 ```
+
+On the current SE9 image Mesa has no `cvitek_dri.so`; EGLFS uses LLVMpipe
+(software rasterizer).  Without the two `QTWEBENGINE_CHROMIUM_FLAGS` above,
+Chromium's GPU process fails with `Failed to send GpuChannelMsg_CreateCommandBuffer`
+and the page does not load.  These flags force software compositing.  Remove
+them only after verifying that the target has a working DRM/GPU driver.
+
 
 If the page appears but is not full-screen, remove `--windowed`.
 
