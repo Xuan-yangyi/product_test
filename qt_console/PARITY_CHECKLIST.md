@@ -1,0 +1,74 @@
+# Qt 控制台 main 对齐验收清单
+
+分支：`feature/qt-main-parity`（基线 `feature/qt-native-console-v2` + main 参考 `product_test_main@182b2ab`）
+
+验收时间：2026-12-22
+验收环境：x86 Qt 5.15.3 容器（`QT_QPA_PLATFORM=offscreen`）渲染 1920×1080 截图；
+接口契约对 SE9 `10.80.40.31:8099`（后端 2.1.17）只读验证；
+aarch64 + BMCV 构建产物用于部署。
+
+## 功能 checklist
+
+- [x] 左侧导航 200px、状态栏 36px、内容 padding 20px、卡片圆角 4px
+- [x] 导航项与 main 一致（SM13 时 9 项：生产/老化/接口/结果/OEM/SN 抓拍/调机预览/IDH/配置）
+- [x] 产品线切换（Athena2 / SE13 / SM13），QSettings 持久化；非 SM13 隐藏生产测试并回退接口测试
+- [x] 生产测试：工位准备、循环任务表、6 步流程状态、接口测试进度、实时日志、新建/暂停/恢复/取消、人工交互、完成弹窗
+- [x] 接口测试：IP 段扫描、设备表、用例勾选（19/23）、DTS 配置、自动测试队列、启动/停止、进度/日志
+- [x] 老化测试：IP 段扫描、设备表、老化参数、集群启动/停止/恢复、节点卡、温度/轮耗时曲线
+- [x] 测试结果：统计卡、筛选、分页、跨页勾选、CSV 导出、详情跳转
+- [x] 测试详情：概览、步骤表、老化日志/系统日志/AI 分析 tab、404 空状态
+- [x] AI 报告：Markdown 渲染、返回/刷新、过期 404 空状态
+- [x] OEM 数据：SN/MAC 号池、CSV 导入、固定名导入、绑定查询/导出
+- [x] SN 抓拍：SN/日期查询、正反面配对、缩略图缓存、大图缩放
+- [x] IDH 工单：配置保存、拉单/号段/导入/释放/回填、待回传 outbox
+- [x] 配置管理：Profile 列表/新建/删除、DTS、OEM 替换、测试选项、AI 配置、网络、存储
+- [x] 设备管理：串口/网络/资源池/设备详情、新建产品型号入口
+- [x] 新建产品型号：模板/测试类型/用例配置、POST product-models
+- [x] 调机预览：前/后 MJPEG 流 + 快照回退、屏幕相机、黑屏检查、亮度/对比度、最近抓拍、DRM 全屏
+- [ ] 相机预览连续 5 分钟无闪烁：代码已双缓冲并通过 arm64 编译，**未做真机肉眼/采集验证**
+      （板上 `camera/status` 显示前后相机 `source_ok=false`，快照接口 503，无可用画面源）
+
+## 后端契约（只读）
+
+| 接口 | 状态 |
+|---|---|
+| `production/config` / `production/firmware` / `production/loop/tasks` | 200 |
+| `test-types` / `test-types/sm13_interface_test/cases` / `show-config` | 200 |
+| `config/profiles` / `config/network` / `config/storage` / `ai/config` | 200 |
+| `devices/serials` / `resource-pool/status` | 200 |
+| `results` / `results/statistics` / `result-batches` | 200 |
+| `oem/rules` / `oem/pool/{sn,mac}` / `oem/bindings` | 200 |
+| `captures` / `idh/config` / `idh/outbox` | 200 |
+| `product-models` / `product-models/templates` | 200 |
+| `camera/status` / `camera/latest-capture` / `camera/screen` | 200 |
+| `ai/summary/report/<不存在>` | 404（页面显示“报告不存在或已过期”） |
+
+没有出现 405/500；后端业务逻辑未修改。
+
+## UI 对照
+
+11 个主页面用 `--screenshot` 在 1920×1080 offscreen 渲染并逐张检查：
+导航宽度、状态栏高度、卡片/表格/按钮/tag 颜色与 main token 一致；
+无横向滚动、无重叠。已修复：
+- 生产工位单元格 item 文本与 cell widget 重复绘制；
+- OEM SN0/SN1 列过窄被省略；
+- 生产任务表行高与工位列宽。
+
+## 已知偏差（平台限制 / 范围裁剪）
+
+1. main 的 WebRTC 预览在 Qt 中改为 MJPEG 流 + 快照回退；前/后相机后端未暴露 RTSP，DRM 全屏只对屏幕相机可用。
+2. ECharts 图表改为 QPainter 折线（温度、轮耗时）。
+3. 接口测试采用扁平 `tests` 队列，未复刻 main 的接口集群卡片、节点详情、syslog 弹窗与 OEM 烧录前置流程。
+4. 老化页未实现节点详情弹窗、模块日志、AI 分析 tab；终态集群保留在页面供查看。
+5. 生产详情用页面下方卡片（流程/进度/日志），未复刻 main 的宽幅模态框、用例明细表和 runs 表。
+6. OEM“导入所选（目录文件列表）”未实现；上传 CSV 与固定名导入已实现。
+7. 设备资源池接口只返回串口资源，没有 TPU/内存/磁盘字段，页面按真实结构展示并注明。
+8. 配置管理：后端无 `GET .../test-options`、无 DTS 读取接口，页面从 profile 详情与 `oem/rules` 读取；AI 开关映射到 `auto_analyze_on_complete/error`。
+
+## 5 分钟无闪烁验证步骤
+
+1. 接好前/后相机，确认 `curl http://<board>:8099/api/v1/camera/snapshot?cam=front&res=720p` 返回 JPEG。
+2. 打开“调机预览 → DRM 全屏”，保持 5 分钟，观察画面无黑闪/撕裂/斜切。
+3. 同时 `tail -f /data/product_test/log/product-test-console.log`，不应出现
+   `bm_memcpy_s2d_partial failed` / `present failed` / `double-buffer presenters`。
+4. `Esc` 停止后再启动一次，确认 overlay 正常释放并重新显示。
