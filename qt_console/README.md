@@ -114,6 +114,14 @@ The pre-parity MVP binary is also kept on the board as
 use it if the full console cannot start on a board without the matching Qt /
 libsophon runtime.
 
+## Display mode
+
+SE9 drives a 2560x1440 (Dell P2723D) panel.  `cursor.json` selects
+`2560x1440@60` and the unit sets `QT_SCALE_FACTOR=1.333333` (with
+`QT_ENABLE_HIGHDPI_SCALING=1`), so the logical layout stays 1920x1080 while
+text and vector UI are rendered at the panel's native pixels.  On a 1080p
+panel, set the mode back to `1920x1080@60` and remove the scale factor.
+
 ## Display ownership
 
 Only one client may own HDMI at a time:
