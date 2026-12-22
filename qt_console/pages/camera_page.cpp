@@ -1,25 +1,1903 @@
 #include "pages/camera_page.h"
 
+#include "api_client.h"
+#include "ui/theme.h"
 #include "ui/widgets.h"
+#include "video/bmcv_video_source.h"
 
+#include <QApplication>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDebug>
+#include <QDialog>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QJsonValue>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QPainter>
+#include <QPointer>
+#include <QPushButton>
+#include <QResizeEvent>
+#include <QScreen>
+#include <QScrollArea>
+#include <QShortcut>
+#include <QSlider>
+#include <QTimer>
 #include <QVBoxLayout>
 
-CameraPage::CameraPage(ApiClient *api, QWidget *parent)
-    : PageWidget(api, parent) {
-  auto *layout = new QVBoxLayout(this);
-  layout->setContentsMargins(20, 20, 20, 20);
-  layout->setSpacing(16);
-  layout->addWidget(new PageHeader(QStringLiteral("调机预览"), this));
+#include <algorithm>
+#include <cmath>
+#include <functional>
 
-  auto *card = new Card(QStringLiteral("开发中"), this);
-  m_content = card;
-  card->addWidget(
-      new EmptyState(QStringLiteral("该页面正在迁移 main 主线功能"), card));
-  layout->addWidget(card, 1);
+namespace {
+
+// Brightness/contrast are display-only (the backend camera API has no such
+// endpoint).  Apply them through a 256-entry LUT on a private ARGB32 copy so
+// the original frame can be re-toned cheaply when a slider moves.
+QImage applyTone(const QImage &source, qreal brightness, qreal contrast) {
+  if (qFuzzyCompare(brightness, 1.0) && qFuzzyCompare(contrast, 1.0))
+    return source;
+  QImage image = source.convertToFormat(QImage::Format_ARGB32);
+  if (image.isNull()) return source;
+  image.detach();
+
+  uchar lut[256];
+  for (int i = 0; i < 256; ++i) {
+    // CSS filter order: brightness() then contrast().
+    qreal value = i * brightness;
+    value = (value - 128.0) * contrast + 128.0;
+    lut[i] = static_cast<uchar>(qBound(0, qRound(value), 255));
+  }
+
+  for (int y = 0; y < image.height(); ++y) {
+    QRgb *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+    for (int x = 0; x < image.width(); ++x) {
+      const QRgb pixel = line[x];
+      line[x] = qRgba(lut[qRed(pixel)], lut[qGreen(pixel)], lut[qBlue(pixel)],
+                      qAlpha(pixel));
+    }
+  }
+  return image;
 }
 
-void CameraPage::activate() { refresh(); }
+bool startsWithJpeg(const QByteArray &data) {
+  return data.size() >= 2 && static_cast<uchar>(data.at(0)) == 0xff &&
+         static_cast<uchar>(data.at(1)) == 0xd8;
+}
 
-void CameraPage::deactivate() {}
+int findJpegStart(const QByteArray &data) {
+  for (int i = 0; i + 2 < data.size(); ++i) {
+    if (static_cast<uchar>(data.at(i)) == 0xff &&
+        static_cast<uchar>(data.at(i + 1)) == 0xd8 &&
+        static_cast<uchar>(data.at(i + 2)) == 0xff) {
+      return i;
+    }
+  }
+  return -1;
+}
 
-void CameraPage::refresh() {}
+QByteArray extractJpeg(const QByteArray &body) {
+  if (startsWithJpeg(body)) return body;
+  const int start = findJpegStart(body);
+  if (start >= 0) return body.mid(start);
+  return QByteArray();
+}
+
+// The relay normally forwards image/jpeg, but some board releases or proxies
+// wrap a base64 JPEG in JSON.  Accept both forms.
+QImage decodeImagePayload(const QByteArray &body) {
+  const QByteArray jpeg = extractJpeg(body);
+  if (!jpeg.isEmpty()) {
+    QImage image;
+    if (image.loadFromData(jpeg)) return image;
+  }
+
+  QJsonParseError parseError{};
+  const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+  if (parseError.error == QJsonParseError::NoError) {
+    QJsonObject object;
+    if (doc.isObject()) {
+      object = doc.object();
+    } else if (doc.isArray() && !doc.array().isEmpty()) {
+      object = doc.array().first().toObject();
+    }
+    const char *keys[] = {"image", "data", "jpeg", "base64", "snapshot"};
+    for (const char *key : keys) {
+      const QJsonValue value = object.value(QLatin1String(key));
+      if (!value.isString()) continue;
+      QString text = value.toString();
+      if (text.startsWith(QStringLiteral("data:"), Qt::CaseInsensitive)) {
+        const int comma = text.indexOf(QLatin1Char(','));
+        if (comma >= 0) text = text.mid(comma + 1);
+      }
+      const QByteArray decoded = QByteArray::fromBase64(text.toLatin1());
+      const QByteArray nested = extractJpeg(decoded);
+      if (!nested.isEmpty()) {
+        QImage image;
+        if (image.loadFromData(nested)) return image;
+      }
+    }
+  }
+
+  // A few servers return the raw base64 text without a JSON envelope.
+  const QByteArray decoded = QByteArray::fromBase64(body.trimmed());
+  const QByteArray nested = extractJpeg(decoded);
+  if (!nested.isEmpty()) {
+    QImage image;
+    if (image.loadFromData(nested)) return image;
+  }
+  return QImage();
+}
+
+int findPartHeaderEnd(const QByteArray &buffer, int from, int *separator) {
+  const int crlf = buffer.indexOf("\r\n\r\n", from);
+  const int lf = buffer.indexOf("\n\n", from);
+  if (crlf < 0 && lf < 0) return -1;
+  if (crlf >= 0 && (lf < 0 || crlf <= lf)) {
+    *separator = 4;
+    return crlf;
+  }
+  *separator = 2;
+  return lf;
+}
+
+QString resolutionText(const QString &value) {
+  if (value.compare(QStringLiteral("4k"), Qt::CaseInsensitive) == 0)
+    return QStringLiteral("4K");
+  return value;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// VideoWidget: QPainter double-buffered frame view.
+//
+// A QLabel::setPixmap() forces a full label relayout on every frame and can
+// visibly flash on EGLFS.  This widget keeps a QPixmap and draws it in
+// paintEvent(); Qt double-buffers the backing store, and WA_OpaquePaintEvent
+// stops the background from being erased before each repaint.
+// ---------------------------------------------------------------------------
+class QResizeEvent;
+
+class VideoWidget : public QWidget {
+ public:
+  explicit VideoWidget(QWidget *parent = nullptr);
+  ~VideoWidget() override = default;
+
+  void setSource(const QImage &image);
+  void clearSource();
+  void setPlaceholder(const QString &text, bool error = false);
+  void setAdjustments(qreal brightness, qreal contrast);
+  bool hasFrame() const { return !m_source.isNull(); }
+
+  std::function<void()> onClicked;
+
+  QSize sizeHint() const override { return QSize(640, 360); }
+  int heightForWidth(int width) const override {
+    return qMax(1, width * 9 / 16);
+  }
+  bool hasHeightForWidth() const override { return true; }
+
+ protected:
+  void paintEvent(QPaintEvent *event) override;
+  void mouseReleaseEvent(QMouseEvent *event) override;
+  void resizeEvent(QResizeEvent *event) override;
+
+ private:
+  void rebuild();
+
+  QImage m_source;
+  QPixmap m_pixmap;
+  QString m_placeholder = QStringLiteral("等待画面…");
+  bool m_error = false;
+  qreal m_brightness = 1.0;
+  qreal m_contrast = 1.0;
+};
+
+VideoWidget::VideoWidget(QWidget *parent) : QWidget(parent) {
+  setAttribute(Qt::WA_OpaquePaintEvent);
+  setAttribute(Qt::WA_NoSystemBackground);
+  setAutoFillBackground(false);
+  setCursor(Qt::PointingHandCursor);
+  setMinimumSize(240, 135);
+  QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+  policy.setHeightForWidth(true);
+  setSizePolicy(policy);
+}
+
+void VideoWidget::setSource(const QImage &image) {
+  if (image.isNull()) return;
+  m_source = image;
+  m_placeholder.clear();
+  m_error = false;
+  rebuild();
+}
+
+void VideoWidget::clearSource() {
+  m_source = QImage();
+  m_pixmap = QPixmap();
+  update();
+}
+
+void VideoWidget::setPlaceholder(const QString &text, bool error) {
+  m_placeholder = text;
+  m_error = error;
+  if (m_pixmap.isNull()) update();
+}
+
+void VideoWidget::setAdjustments(qreal brightness, qreal contrast) {
+  if (qFuzzyCompare(m_brightness, brightness) &&
+      qFuzzyCompare(m_contrast, contrast)) {
+    return;
+  }
+  m_brightness = brightness;
+  m_contrast = contrast;
+  rebuild();
+}
+
+void VideoWidget::rebuild() {
+  if (m_source.isNull()) {
+    m_pixmap = QPixmap();
+    update();
+    return;
+  }
+
+  // Apply the tone LUT after downscaling to the widget's on-screen size.  At
+  // 4K/1080p this cuts the per-frame pixel work by an order of magnitude and
+  // loses nothing visible: the widget never shows more pixels than this.
+  QImage display = m_source;
+  const QSize available = size();
+  if (available.width() > 0 && available.height() > 0) {
+    const QSize target =
+        m_source.size().scaled(available, Qt::KeepAspectRatio);
+    if (target.isValid() && target.width() < m_source.width()) {
+      display = m_source.scaled(target, Qt::KeepAspectRatio,
+                                Qt::SmoothTransformation);
+    }
+  }
+  m_pixmap =
+      QPixmap::fromImage(applyTone(display, m_brightness, m_contrast));
+  update();
+}
+
+void VideoWidget::paintEvent(QPaintEvent *) {
+  QPainter painter(this);
+  painter.fillRect(rect(), Qt::black);
+  painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+  if (!m_pixmap.isNull()) {
+    const QSize target =
+        m_pixmap.size().scaled(size(), Qt::KeepAspectRatio);
+    const QRect destination(QPoint((width() - target.width()) / 2,
+                                   (height() - target.height()) / 2),
+                            target);
+    painter.drawPixmap(destination, m_pixmap);
+    return;
+  }
+
+  painter.setPen(QColor(QString::fromLatin1(
+      m_error ? Theme::Danger : Theme::TextSecondary)));
+  painter.drawText(
+      rect().adjusted(12, 12, -12, -12),
+      Qt::AlignCenter | Qt::TextWordWrap,
+      m_placeholder.isEmpty() ? QStringLiteral("等待画面…") : m_placeholder);
+}
+
+void VideoWidget::mouseReleaseEvent(QMouseEvent *event) {
+  if (event->button() == Qt::LeftButton && onClicked) onClicked();
+  QWidget::mouseReleaseEvent(event);
+}
+
+void VideoWidget::resizeEvent(QResizeEvent *event) {
+  QWidget::resizeEvent(event);
+  // Re-tones and pre-scales the cached frame for the new widget size.  The
+  // next incoming frame would do this anyway; this avoids showing a blurry
+  // upscaled pixmap while no new frame arrives (e.g. paused/offline).
+  if (!m_source.isNull()) rebuild();
+}
+
+// ---------------------------------------------------------------------------
+// CameraPage::Impl
+// ---------------------------------------------------------------------------
+struct CameraPage::Impl {
+  enum CamIndex { Front = 0, Back = 1, Screen = 2, CamCount = 3 };
+
+  struct CamRuntime {
+    QString name;  // "front" / "back"
+    VideoWidget *view = nullptr;
+    StatusTag *tag = nullptr;
+    QLabel *mode = nullptr;
+    QNetworkReply *stream = nullptr;
+    QByteArray buffer;
+    QByteArray boundary;
+    QTimer *snapshotTimer = nullptr;
+    QNetworkReply *snapshotReply = nullptr;
+    bool useSnapshot = false;
+    bool streamOk = false;
+    bool sourceOk = false;
+    int snapshotFailures = 0;
+    int decodeFailures = 0;
+    qint64 lastDecodeMs = -1000;
+  };
+
+  Impl(CameraPage *owner, ApiClient *api);
+  ~Impl() = default;
+
+  void buildUi();
+  void buildTimers();
+
+  void activate();
+  void deactivate();
+  void beginSession();
+  void startActivityTimers();
+  void stopActivityTimers();
+  void goOffline();
+  void reconnect();
+
+  VideoWidget *viewFor(int index) const;
+  void applyAdjustments();
+  void setFrame(int index, const QImage &image);
+  void deliverJpeg(int index, const QByteArray &jpeg);
+  void updateCamTag(int index);
+  void updateCamMode(int index);
+
+  void startStream(int index);
+  void stopStream(int index);
+  void onStreamReady(int index, QNetworkReply *reply);
+  void ensureBoundary(int index, QNetworkReply *reply);
+  void parseMultipart(int index);
+  void fallbackToSnapshot(int index, const QString &reason);
+  void requestSnapshot(int index);
+  void onSnapshotFinished(int index, QNetworkReply *reply);
+
+  void pollStatus();
+  void onStatus(const QJsonDocument &doc, bool ok, const QString &error);
+  void pollCapture();
+  void onLatestCapture(const QJsonDocument &doc, bool ok,
+                       const QString &error);
+  void fetchCaptureImage();
+  void onCaptureImage(QNetworkReply *reply);
+
+  void fetchScreenConfig();
+  void requestScreenSnapshot();
+  void onScreenSnapshot(QNetworkReply *reply);
+  void requestScreenCheck();
+  void applyScreenResult(const QJsonObject &object);
+
+  void onResolutionChanged(const QString &resolution);
+  void updateStats();
+  int systemCpuPercent();
+
+  void openFullscreen(int index, const QString &title);
+  void closeFullscreens();
+  void showHelp();
+
+  void requestDrmPreview();
+  void startDrmPreview(const QString &rtspUrl);
+  void stopDrmPreview();
+
+  void abortReply(QNetworkReply *&reply);
+  void releaseReply(QNetworkReply *reply, bool abortIfRunning);
+
+  CameraPage *owner = nullptr;
+  ApiClient *api = nullptr;
+  QNetworkAccessManager *nam = nullptr;
+  QElapsedTimer clock;
+  int session = 0;
+  bool active = false;
+  bool offline = false;
+  int pollFails = 0;
+
+  QString resolution = QStringLiteral("720p");
+  QString screenRtsp;
+
+  CamRuntime cams[2];
+
+  QSlider *brightnessSlider = nullptr;
+  QSlider *contrastSlider = nullptr;
+  QLabel *brightnessValue = nullptr;
+  QLabel *contrastValue = nullptr;
+  QComboBox *resolutionCombo = nullptr;
+  QLabel *statsLabel = nullptr;
+
+  StatusTag *boardTag = nullptr;
+  QPushButton *reconnectButton = nullptr;
+  QPushButton *helpButton = nullptr;
+
+  VideoWidget *screenView = nullptr;
+  StatusTag *screenTag = nullptr;
+  QLabel *screenMeta = nullptr;
+  QPushButton *drmButton = nullptr;
+
+  QLabel *captureThumb = nullptr;
+  QLabel *captureSn = nullptr;
+  QLabel *captureMeta = nullptr;
+  QLabel *captureNote = nullptr;
+  QString captureKey;
+
+  QTimer *statusTimer = nullptr;
+  QTimer *captureTimer = nullptr;
+  QTimer *screenSnapshotTimer = nullptr;
+  QTimer *screenCheckTimer = nullptr;
+  QTimer *uiTimer = nullptr;
+
+  bool statusInFlight = false;
+  bool captureInFlight = false;
+  bool screenCheckInFlight = false;
+  QNetworkReply *captureImageReply = nullptr;
+  QNetworkReply *screenSnapshotReply = nullptr;
+
+  QImage lastFrames[CamCount];
+  QPointer<VideoWidget> fullViews[CamCount];
+  QPointer<QDialog> fullDialogs[CamCount];
+
+  qreal brightness = 0.90;
+  qreal contrast = 1.05;
+
+  int frameCounter = 0;
+  int fpsCap = 0;
+  double previewFps = 0.0;
+  int cpuPercent = -1;
+  qint64 previousCpuTotal = 0;
+  qint64 previousCpuIdle = 0;
+
+  std::unique_ptr<BmcvVideoSource> drmSource;
+  QShortcut *drmEscape = nullptr;
+  QTimer *drmStopTimer = nullptr;
+};
+
+CameraPage::Impl::Impl(CameraPage *page, ApiClient *client)
+    : owner(page), api(client), nam(new QNetworkAccessManager(page)) {
+  clock.start();
+  cams[Front].name = QStringLiteral("front");
+  cams[Back].name = QStringLiteral("back");
+  buildUi();
+  buildTimers();
+}
+
+void CameraPage::Impl::buildUi() {
+  auto *root = new QVBoxLayout(owner);
+  root->setContentsMargins(Theme::ContentPadding, Theme::ContentPadding,
+                           Theme::ContentPadding, Theme::ContentPadding);
+  root->setSpacing(16);
+
+  auto *header = new PageHeader(QStringLiteral("调机预览"), owner);
+  boardTag = new StatusTag(StatusTag::Info, QStringLiteral("检测中"), header);
+  reconnectButton = new QPushButton(QStringLiteral("重连板子"), header);
+  reconnectButton->setObjectName(QStringLiteral("warning"));
+  helpButton = new QPushButton(QStringLiteral("调节帮助"), header);
+  helpButton->setObjectName(QStringLiteral("success"));
+  header->addAction(boardTag);
+  header->addAction(reconnectButton);
+  header->addAction(helpButton);
+  root->addWidget(header);
+
+  auto *scroll = new QScrollArea(owner);
+  scroll->setWidgetResizable(true);
+  scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  root->addWidget(scroll, 1);
+
+  auto *content = new QWidget(scroll);
+  auto *contentLayout = new QVBoxLayout(content);
+  contentLayout->setContentsMargins(0, 0, 0, 0);
+  contentLayout->setSpacing(14);
+  scroll->setWidget(content);
+
+  // --- toolbar: display tone + resolution + live stats -------------------
+  auto *toolbar = new QWidget(content);
+  auto *toolbarLayout = new QHBoxLayout(toolbar);
+  toolbarLayout->setContentsMargins(0, 0, 0, 0);
+  toolbarLayout->setSpacing(8);
+
+  toolbarLayout->addWidget(mutedLabel(QStringLiteral("亮度"), toolbar));
+  brightnessSlider = new QSlider(Qt::Horizontal, toolbar);
+  brightnessSlider->setRange(50, 150);
+  brightnessSlider->setValue(90);
+  brightnessSlider->setFixedWidth(110);
+  brightnessSlider->setToolTip(QStringLiteral("仅调节本页显示，不改相机参数"));
+  toolbarLayout->addWidget(brightnessSlider);
+  brightnessValue = new QLabel(QStringLiteral("0.90"), toolbar);
+  brightnessValue->setObjectName(QStringLiteral("subtle"));
+  brightnessValue->setMinimumWidth(34);
+  toolbarLayout->addWidget(brightnessValue);
+
+  toolbarLayout->addWidget(mutedLabel(QStringLiteral("对比度"), toolbar));
+  contrastSlider = new QSlider(Qt::Horizontal, toolbar);
+  contrastSlider->setRange(50, 150);
+  contrastSlider->setValue(105);
+  contrastSlider->setFixedWidth(110);
+  contrastSlider->setToolTip(QStringLiteral("仅调节本页显示，不改相机参数"));
+  toolbarLayout->addWidget(contrastSlider);
+  contrastValue = new QLabel(QStringLiteral("1.05"), toolbar);
+  contrastValue->setObjectName(QStringLiteral("subtle"));
+  contrastValue->setMinimumWidth(34);
+  toolbarLayout->addWidget(contrastValue);
+
+  toolbarLayout->addSpacing(10);
+  toolbarLayout->addWidget(mutedLabel(QStringLiteral("档位"), toolbar));
+  resolutionCombo = new QComboBox(toolbar);
+  resolutionCombo->addItem(QStringLiteral("4K 全幅"), QStringLiteral("4k"));
+  resolutionCombo->addItem(QStringLiteral("1080p"), QStringLiteral("1080p"));
+  resolutionCombo->addItem(QStringLiteral("720p"), QStringLiteral("720p"));
+  resolutionCombo->addItem(QStringLiteral("360p"), QStringLiteral("360p"));
+  resolutionCombo->setCurrentIndex(2);  // 720p: lower CPU than 4K/1080p
+  resolutionCombo->setFixedWidth(120);
+  toolbarLayout->addWidget(resolutionCombo);
+  toolbarLayout->addStretch(1);
+
+  statsLabel = new QLabel(QStringLiteral("预览 -- fps"), toolbar);
+  statsLabel->setObjectName(QStringLiteral("subtle"));
+  statsLabel->setToolTip(
+      QStringLiteral("CPU 为整机占用（/proc/stat）。若持续偏高，可切到 "
+                     "360p/720p，或离开本页停止取流。"));
+  toolbarLayout->addWidget(statsLabel);
+
+  contentLayout->addWidget(toolbar);
+
+  // --- front/back boards ------------------------------------------------
+  auto *boards = new QWidget(content);
+  auto *boardsLayout = new QHBoxLayout(boards);
+  boardsLayout->setContentsMargins(0, 0, 0, 0);
+  boardsLayout->setSpacing(14);
+
+  for (int index = Front; index <= Back; ++index) {
+    CamRuntime &cam = cams[index];
+    auto *card = new Card(QString(), boards);
+    auto *titleRow = new QWidget(card);
+    auto *titleLayout = new QHBoxLayout(titleRow);
+    titleLayout->setContentsMargins(0, 0, 0, 0);
+    titleLayout->setSpacing(8);
+
+    auto *title = new QLabel(index == Front ? QStringLiteral("正面")
+                                            : QStringLiteral("背面"),
+                             titleRow);
+    title->setObjectName(QStringLiteral("cardTitle"));
+    cam.tag = new StatusTag(StatusTag::Info, QStringLiteral("未就绪"),
+                            titleRow);
+    auto *hint = new QLabel(QStringLiteral("点击画面全屏"), titleRow);
+    hint->setObjectName(QStringLiteral("subtle"));
+    titleLayout->addWidget(title);
+    titleLayout->addWidget(cam.tag);
+    titleLayout->addStretch(1);
+    titleLayout->addWidget(hint);
+    card->addWidget(titleRow);
+
+    cam.view = new VideoWidget(card);
+    cam.view->onClicked = [this, index]() {
+      openFullscreen(index, index == Front ? QStringLiteral("正面")
+                                           : QStringLiteral("背面"));
+    };
+    card->body()->addWidget(cam.view, 1);
+
+    cam.mode = new QLabel(QStringLiteral("720p · 连接中…"), card);
+    cam.mode->setObjectName(QStringLiteral("subtle"));
+    card->addWidget(cam.mode);
+
+    boardsLayout->addWidget(card, 1);
+  }
+  contentLayout->addWidget(boards);
+
+  // --- screen (HDMI) board: same half-width grid cell as the Vue page ----
+  auto *screenRow = new QWidget(content);
+  auto *screenLayout = new QHBoxLayout(screenRow);
+  screenLayout->setContentsMargins(0, 0, 0, 0);
+  screenLayout->setSpacing(14);
+
+  auto *screenCard = new Card(QString(), screenRow);
+  auto *screenTitleRow = new QWidget(screenCard);
+  auto *screenTitleLayout = new QHBoxLayout(screenTitleRow);
+  screenTitleLayout->setContentsMargins(0, 0, 0, 0);
+  screenTitleLayout->setSpacing(8);
+  auto *screenTitle = new QLabel(QStringLiteral("屏幕（HDMI）"), screenTitleRow);
+  screenTitle->setObjectName(QStringLiteral("cardTitle"));
+  screenTag = new StatusTag(StatusTag::Info, QStringLiteral("等待画面"),
+                            screenTitleRow);
+  drmButton = new QPushButton(QStringLiteral("DRM 全屏"), screenTitleRow);
+  drmButton->setObjectName(QStringLiteral("linkButton"));
+  if (!BmcvVideoSource::available()) {
+    drmButton->setEnabled(false);
+    drmButton->setToolTip(QStringLiteral("当前构建未启用 BMCV"));
+  } else {
+    drmButton->setToolTip(
+        QStringLiteral("用 BMCV/DRM overlay 播放屏幕相机 RTSP；按 Esc 停止"));
+  }
+  auto *screenHint = new QLabel(QStringLiteral("点击画面全屏"), screenTitleRow);
+  screenHint->setObjectName(QStringLiteral("subtle"));
+  screenTitleLayout->addWidget(screenTitle);
+  screenTitleLayout->addWidget(screenTag);
+  screenTitleLayout->addStretch(1);
+  screenTitleLayout->addWidget(drmButton);
+  screenTitleLayout->addWidget(screenHint);
+  screenCard->addWidget(screenTitleRow);
+
+  screenView = new VideoWidget(screenCard);
+  screenView->setPlaceholder(QStringLiteral("等待屏幕画面…"));
+  screenView->onClicked = [this]() {
+    openFullscreen(Screen, QStringLiteral("屏幕（HDMI）"));
+  };
+  screenCard->body()->addWidget(screenView, 1);
+
+  screenMeta = new QLabel(QStringLiteral("等待画面 · 每 4s 抓帧"), screenCard);
+  screenMeta->setObjectName(QStringLiteral("subtle"));
+  screenMeta->setWordWrap(true);
+  screenCard->addWidget(screenMeta);
+
+  screenLayout->addWidget(screenCard, 1);
+  screenLayout->addStretch(1);
+  contentLayout->addWidget(screenRow);
+
+  // --- latest capture ---------------------------------------------------
+  auto *captureCard = new Card(QString(), content);
+  auto *captureRow = new QWidget(captureCard);
+  auto *captureLayout = new QHBoxLayout(captureRow);
+  captureLayout->setContentsMargins(0, 0, 0, 0);
+  captureLayout->setSpacing(14);
+
+  auto *captureLabel = new QLabel(QStringLiteral("最近抓拍"), captureRow);
+  captureLabel->setObjectName(QStringLiteral("cardTitle"));
+  captureLayout->addWidget(captureLabel);
+
+  captureThumb = new QLabel(QStringLiteral("暂无"), captureRow);
+  captureThumb->setFixedSize(142, 80);
+  captureThumb->setAlignment(Qt::AlignCenter);
+  captureThumb->setStyleSheet(
+      QStringLiteral("background:#000000; border:1px solid %1; "
+                     "border-radius:4px; color:%2; font-size:12px;")
+          .arg(QString::fromLatin1(Theme::Border),
+               QString::fromLatin1(Theme::Info)));
+  captureLayout->addWidget(captureThumb);
+
+  auto *captureText = new QWidget(captureRow);
+  auto *captureTextLayout = new QVBoxLayout(captureText);
+  captureTextLayout->setContentsMargins(0, 0, 0, 0);
+  captureTextLayout->setSpacing(2);
+  captureSn = new QLabel(QStringLiteral("暂无抓拍"), captureText);
+  captureSn->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  captureSn->setStyleSheet(
+      QStringLiteral("color:#ffffff; font-size:15px; font-weight:bold; "
+                     "font-family: monospace; letter-spacing:0.3px;"));
+  captureMeta = new QLabel(QString(), captureText);
+  captureMeta->setObjectName(QStringLiteral("subtle"));
+  captureNote = new QLabel(
+      QStringLiteral("镜头调好后识别到 SN 会自动出现在这里"), captureText);
+  captureNote->setObjectName(QStringLiteral("subtle"));
+  captureNote->setWordWrap(true);
+  captureTextLayout->addWidget(captureSn);
+  captureTextLayout->addWidget(captureMeta);
+  captureTextLayout->addWidget(captureNote);
+  captureLayout->addWidget(captureText);
+
+  captureLayout->addStretch(1);
+  auto *captureHint = new QLabel(QStringLiteral("每 2s 自动刷新 · 只读"),
+                                 captureRow);
+  captureHint->setObjectName(QStringLiteral("subtle"));
+  captureLayout->addWidget(captureHint);
+  captureCard->addWidget(captureRow);
+  contentLayout->addWidget(captureCard);
+
+  contentLayout->addStretch(1);
+
+  connect(brightnessSlider, &QSlider::valueChanged, owner, [this](int value) {
+    brightnessValue->setText(QString::number(value / 100.0, 'f', 2));
+    applyAdjustments();
+  });
+  connect(contrastSlider, &QSlider::valueChanged, owner, [this](int value) {
+    contrastValue->setText(QString::number(value / 100.0, 'f', 2));
+    applyAdjustments();
+  });
+  connect(resolutionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+          owner,
+          [this](int index) {
+            const QString value = resolutionCombo->itemData(index).toString();
+            onResolutionChanged(value);
+          });
+  connect(reconnectButton, &QPushButton::clicked, owner,
+          [this]() { reconnect(); });
+  connect(helpButton, &QPushButton::clicked, owner, [this]() { showHelp(); });
+  connect(drmButton, &QPushButton::clicked, owner,
+          [this]() { requestDrmPreview(); });
+
+  // The sliders start at 0.90/1.05 (same as CameraPreviewView.vue); apply
+  // those values to the widgets now instead of waiting for the first move.
+  applyAdjustments();
+}
+
+void CameraPage::Impl::buildTimers() {
+  statusTimer = new QTimer(owner);
+  statusTimer->setInterval(2000);
+  connect(statusTimer, &QTimer::timeout, owner, [this]() { pollStatus(); });
+
+  captureTimer = new QTimer(owner);
+  captureTimer->setInterval(2000);
+  connect(captureTimer, &QTimer::timeout, owner, [this]() { pollCapture(); });
+
+  screenSnapshotTimer = new QTimer(owner);
+  screenSnapshotTimer->setInterval(4000);
+  connect(screenSnapshotTimer, &QTimer::timeout, owner,
+          [this]() { requestScreenSnapshot(); });
+
+  screenCheckTimer = new QTimer(owner);
+  screenCheckTimer->setInterval(12000);
+  connect(screenCheckTimer, &QTimer::timeout, owner,
+          [this]() { requestScreenCheck(); });
+
+  uiTimer = new QTimer(owner);
+  uiTimer->setInterval(1000);
+  connect(uiTimer, &QTimer::timeout, owner, [this]() { updateStats(); });
+
+  for (int index = Front; index <= Back; ++index) {
+    CamRuntime &cam = cams[index];
+    cam.snapshotTimer = new QTimer(owner);
+    cam.snapshotTimer->setInterval(200);
+    connect(cam.snapshotTimer, &QTimer::timeout, owner,
+            [this, index]() { requestSnapshot(index); });
+  }
+
+  drmStopTimer = new QTimer(owner);
+  drmStopTimer->setSingleShot(true);
+  drmStopTimer->setInterval(60000);
+  connect(drmStopTimer, &QTimer::timeout, owner,
+          [this]() { stopDrmPreview(); });
+
+  drmEscape = new QShortcut(QKeySequence(Qt::Key_Escape), owner);
+  drmEscape->setContext(Qt::ApplicationShortcut);
+  drmEscape->setEnabled(false);
+  connect(drmEscape, &QShortcut::activated, owner,
+          [this]() { stopDrmPreview(); });
+}
+
+void CameraPage::Impl::activate() {
+  if (active) return;
+  active = true;
+  ++session;
+  beginSession();
+}
+
+void CameraPage::Impl::deactivate() {
+  if (!active) return;
+  active = false;
+  ++session;
+  stopActivityTimers();
+
+  for (int index = Front; index <= Back; ++index) {
+    CamRuntime &cam = cams[index];
+    stopStream(index);
+    cam.snapshotTimer->stop();
+    abortReply(cam.snapshotReply);
+    cam.useSnapshot = false;
+    cam.streamOk = false;
+    cam.sourceOk = false;
+  }
+  abortReply(captureImageReply);
+  abortReply(screenSnapshotReply);
+  statusInFlight = false;
+  captureInFlight = false;
+  screenCheckInFlight = false;
+
+  closeFullscreens();
+  stopDrmPreview();
+  if (statsLabel) statsLabel->setText(QStringLiteral("预览已暂停"));
+}
+
+void CameraPage::Impl::beginSession() {
+  offline = false;
+  pollFails = 0;
+  statusInFlight = false;
+  captureInFlight = false;
+  screenCheckInFlight = false;
+  boardTag->setTextAndKind(QStringLiteral("检测中"), StatusTag::Info);
+  statsLabel->setText(QStringLiteral("正在连接板子…"));
+
+  for (int index = Front; index <= Back; ++index) {
+    CamRuntime &cam = cams[index];
+    cam.sourceOk = false;
+    cam.useSnapshot = false;
+    cam.streamOk = false;
+    updateCamTag(index);
+    updateCamMode(index);
+    startStream(index);
+  }
+
+  screenTag->setTextAndKind(QStringLiteral("等待画面"), StatusTag::Info);
+  screenMeta->setText(QStringLiteral("正在连接屏幕相机…"));
+  if (lastFrames[Screen].isNull())
+    screenView->setPlaceholder(QStringLiteral("正在连接屏幕相机…"));
+  captureThumb->setPixmap(QPixmap());
+  captureThumb->setText(QStringLiteral("加载中…"));
+  captureSn->setText(QStringLiteral("读取中…"));
+  captureMeta->clear();
+  captureNote->setText(QStringLiteral("正在读取板子上的最近抓拍…"));
+
+  startActivityTimers();
+  pollStatus();
+  pollCapture();
+  fetchScreenConfig();
+  requestScreenSnapshot();
+
+  const int generation = session;
+  QTimer::singleShot(5000, owner, [this, generation]() {
+    if (generation != session) return;
+    if (!active || offline) return;
+    requestScreenCheck();
+  });
+}
+
+void CameraPage::Impl::startActivityTimers() {
+  statusTimer->start();
+  captureTimer->start();
+  screenSnapshotTimer->start();
+  screenCheckTimer->start();
+  uiTimer->start();
+}
+
+void CameraPage::Impl::stopActivityTimers() {
+  statusTimer->stop();
+  captureTimer->stop();
+  screenSnapshotTimer->stop();
+  screenCheckTimer->stop();
+  uiTimer->stop();
+}
+
+void CameraPage::Impl::goOffline() {
+  if (offline) return;
+  offline = true;
+  stopActivityTimers();
+  boardTag->setTextAndKind(QStringLiteral("板子离线"), StatusTag::Danger);
+
+  for (int index = Front; index <= Back; ++index) {
+    CamRuntime &cam = cams[index];
+    stopStream(index);
+    cam.snapshotTimer->stop();
+    abortReply(cam.snapshotReply);
+    cam.useSnapshot = false;
+    cam.streamOk = false;
+    cam.sourceOk = false;
+    cam.tag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
+    cam.mode->setText(QStringLiteral("离线"));
+    cam.view->clearSource();
+    cam.view->setPlaceholder(
+        QStringLiteral("板子未连接\n请点击上方「重连板子」"));
+    lastFrames[index] = QImage();
+  }
+
+  abortReply(captureImageReply);
+  abortReply(screenSnapshotReply);
+  statusInFlight = false;
+  captureInFlight = false;
+  screenCheckInFlight = false;
+
+  screenTag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
+  screenMeta->setText(QStringLiteral("板子未连接"));
+  screenView->clearSource();
+  screenView->setPlaceholder(QStringLiteral("板子未连接"));
+  lastFrames[Screen] = QImage();
+
+  captureThumb->setPixmap(QPixmap());
+  captureThumb->setText(QStringLiteral("离线"));
+  captureSn->setText(QStringLiteral("板子未连接"));
+  captureMeta->clear();
+  captureNote->setText(QStringLiteral("点击「重连板子」后恢复"));
+  statsLabel->setText(QStringLiteral("预览已停止（板子离线）"));
+
+  closeFullscreens();
+  stopDrmPreview();
+  qWarning() << "CameraPage: board marked offline, polling stopped";
+}
+
+void CameraPage::Impl::reconnect() {
+  if (!active) return;
+  ++session;
+  stopActivityTimers();
+  for (int index = Front; index <= Back; ++index) {
+    stopStream(index);
+    cams[index].snapshotTimer->stop();
+    abortReply(cams[index].snapshotReply);
+  }
+  abortReply(captureImageReply);
+  abortReply(screenSnapshotReply);
+  offline = false;
+  pollFails = 0;
+  beginSession();
+}
+
+VideoWidget *CameraPage::Impl::viewFor(int index) const {
+  return index == Screen ? screenView : cams[index].view;
+}
+
+void CameraPage::Impl::applyAdjustments() {
+  brightness = brightnessSlider->value() / 100.0;
+  contrast = contrastSlider->value() / 100.0;
+  for (int index = 0; index < CamCount; ++index) {
+    if (VideoWidget *view = viewFor(index))
+      view->setAdjustments(brightness, contrast);
+    if (fullViews[index]) fullViews[index]->setAdjustments(brightness, contrast);
+  }
+}
+
+void CameraPage::Impl::setFrame(int index, const QImage &image) {
+  if (image.isNull()) return;
+  lastFrames[index] = image;
+  ++frameCounter;
+  if (VideoWidget *view = viewFor(index)) view->setSource(image);
+  if (fullViews[index]) fullViews[index]->setSource(image);
+}
+
+void CameraPage::Impl::deliverJpeg(int index, const QByteArray &jpeg) {
+  CamRuntime &cam = cams[index];
+  const qint64 now = clock.elapsed();
+  // Network chunks can arrive faster than the operator preview needs; cap the
+  // expensive JPEG decode at ~12 fps to keep CPU away from 100%.
+  if (now - cam.lastDecodeMs < 80) return;
+  cam.lastDecodeMs = now;
+
+  QImage image;
+  if (!image.loadFromData(jpeg)) {
+    if (++cam.decodeFailures == 10 && lastFrames[index].isNull()) {
+      cam.view->setPlaceholder(
+          QStringLiteral("无法解码 JPEG\n（检查 Qt 的 imageformats 插件）"),
+          true);
+    }
+    return;
+  }
+  cam.decodeFailures = 0;
+  setFrame(index, image);
+  updateCamMode(index);
+  updateCamTag(index);
+}
+
+void CameraPage::Impl::updateCamTag(int index) {
+  CamRuntime &cam = cams[index];
+  if (offline) {
+    cam.tag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
+    return;
+  }
+  if (cam.sourceOk) {
+    cam.tag->setTextAndKind(index == Front ? QStringLiteral("识别中")
+                                           : QStringLiteral("预览中"),
+                            StatusTag::Success);
+  } else if (cam.useSnapshot) {
+    cam.tag->setTextAndKind(QStringLiteral("快照预览"), StatusTag::Info);
+  } else if (cam.streamOk) {
+    cam.tag->setTextAndKind(QStringLiteral("预览中"), StatusTag::Info);
+  } else {
+    cam.tag->setTextAndKind(QStringLiteral("未就绪"), StatusTag::Info);
+  }
+}
+
+void CameraPage::Impl::updateCamMode(int index) {
+  CamRuntime &cam = cams[index];
+  QString text;
+  if (offline) {
+    text = QStringLiteral("离线");
+  } else if (cam.useSnapshot) {
+    text = QStringLiteral("%1 · 快照回退").arg(resolutionText(resolution));
+  } else if (cam.streamOk) {
+    text = QStringLiteral("%1 · MJPEG").arg(resolutionText(resolution));
+  } else {
+    text = QStringLiteral("%1 · 连接中…").arg(resolutionText(resolution));
+  }
+  cam.mode->setText(text);
+}
+
+void CameraPage::Impl::startStream(int index) {
+  if (!active || offline) return;
+  CamRuntime &cam = cams[index];
+  stopStream(index);
+  cam.snapshotTimer->stop();
+  cam.useSnapshot = false;
+  cam.streamOk = false;
+  updateCamMode(index);
+  updateCamTag(index);
+  if (lastFrames[index].isNull())
+    cam.view->setPlaceholder(QStringLiteral("正在连接摄像头…"));
+
+  const QString path =
+      QStringLiteral("/camera/stream?cam=%1&res=%2&_t=%3")
+          .arg(cam.name, resolution)
+          .arg(QDateTime::currentMSecsSinceEpoch());
+  QNetworkRequest request(api->resolve(path));
+  request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                       QNetworkRequest::AlwaysNetwork);
+  request.setRawHeader("Cache-Control", "no-cache");
+  request.setRawHeader("Pragma", "no-cache");
+  request.setRawHeader("Accept", "multipart/x-mixed-replace");
+
+  QNetworkReply *reply = nam->get(request);
+  cam.stream = reply;
+
+  const int generation = session;
+  QTimer::singleShot(4000, owner, [this, generation, index, reply]() {
+    if (generation != session) return;
+    if (!active || offline) return;
+    CamRuntime &current = cams[index];
+    if (current.stream != reply) return;
+    if (!current.streamOk)
+      fallbackToSnapshot(index, QStringLiteral("MJPEG 首帧超时"));
+  });
+
+  connect(reply, &QNetworkReply::readyRead, owner,
+          [this, index, reply]() { onStreamReady(index, reply); });
+  connect(reply, &QNetworkReply::finished, owner, [this, index, reply]() {
+    CamRuntime &current = cams[index];
+    if (current.stream != reply) return;  // stopStream() already scheduled it
+    current.stream = nullptr;
+    reply->deleteLater();
+    if (!active || offline) return;
+    fallbackToSnapshot(index, current.streamOk
+                                  ? QStringLiteral("MJPEG 流结束")
+                                  : QStringLiteral("MJPEG 连接失败"));
+  });
+}
+
+void CameraPage::Impl::releaseReply(QNetworkReply *reply, bool abortIfRunning) {
+  if (!reply) return;
+  if (reply->isFinished()) {
+    reply->deleteLater();
+    return;
+  }
+  // Only a clean, still-running MJPEG reply is aborted (it is a long-lived
+  // connection that must be torn down).  Short snapshot/capture requests and
+  // replies that already carry an error are allowed to finish: aborting them
+  // after the network stack reported an error makes Qt log
+  // "QNetworkReplyImplPrivate::error ... only be called once".
+  if (abortIfRunning && reply->error() == QNetworkReply::NoError) {
+    reply->abort();
+    reply->deleteLater();
+    return;
+  }
+  QObject::connect(reply, &QNetworkReply::finished, reply,
+                   &QObject::deleteLater);
+}
+
+void CameraPage::Impl::stopStream(int index) {
+  CamRuntime &cam = cams[index];
+  if (cam.stream) {
+    QNetworkReply *reply = cam.stream;
+    cam.stream = nullptr;
+    releaseReply(reply, true);
+  }
+  cam.buffer.clear();
+  cam.boundary.clear();
+  cam.streamOk = false;
+}
+
+void CameraPage::Impl::ensureBoundary(int index, QNetworkReply *reply) {
+  CamRuntime &cam = cams[index];
+  if (!cam.boundary.isEmpty()) return;
+  const QString contentType =
+      reply->header(QNetworkRequest::ContentTypeHeader).toString();
+  const int position =
+      contentType.indexOf(QStringLiteral("boundary="), 0, Qt::CaseInsensitive);
+  if (position < 0) return;
+  QString boundary = contentType.mid(position + 9).trimmed();
+  const int semicolon = boundary.indexOf(QLatin1Char(';'));
+  if (semicolon >= 0) boundary = boundary.left(semicolon);
+  if (boundary.startsWith(QLatin1Char('"'))) {
+    boundary.remove(0, 1);
+    if (boundary.endsWith(QLatin1Char('"')))
+      boundary.chop(1);
+  }
+  if (boundary.startsWith(QStringLiteral("--"))) boundary.remove(0, 2);
+  cam.boundary = boundary.toLatin1();
+}
+
+void CameraPage::Impl::onStreamReady(int index, QNetworkReply *reply) {
+  CamRuntime &cam = cams[index];
+  if (cam.stream != reply) {
+    reply->readAll();
+    return;
+  }
+  QByteArray chunk = reply->readAll();
+  if (chunk.isEmpty()) return;
+  cam.buffer.append(chunk);
+  if (!active || offline) return;
+
+  ensureBoundary(index, reply);
+  if (cam.boundary.isEmpty()) {
+    // Some middleboxes strip the boundary parameter; sniff it from the body.
+    const int start = cam.buffer.startsWith("--")
+                          ? 0
+                          : (cam.buffer.startsWith("\r\n--") ? 2 : -1);
+    if (start >= 0) {
+      const int end = cam.buffer.indexOf("\r\n", start);
+      if (end > start + 2)
+        cam.boundary = cam.buffer.mid(start + 2, end - start - 2);
+    }
+  }
+
+  if (cam.boundary.isEmpty()) {
+    const QString contentType = reply->header(QNetworkRequest::ContentTypeHeader)
+                                    .toString()
+                                    .toLower();
+    if (contentType.startsWith(QStringLiteral("image/"))) {
+      const int end = cam.buffer.indexOf("\xff\xd9");
+      if (end > 0) {
+        const QByteArray jpeg = cam.buffer.left(end + 2);
+        cam.buffer.clear();
+        cam.streamOk = true;
+        deliverJpeg(index, jpeg);
+        fallbackToSnapshot(index, QStringLiteral("响应是单帧图片"));
+      }
+    } else if (contentType.contains(QStringLiteral("json"))) {
+      const QImage image = decodeImagePayload(cam.buffer);
+      if (!image.isNull()) {
+        cam.streamOk = true;
+        setFrame(index, image);
+      }
+      fallbackToSnapshot(index, QStringLiteral("响应是 JSON 图片"));
+    } else if (cam.buffer.size() > 8 * 1024 * 1024) {
+      cam.buffer.clear();
+    }
+    return;
+  }
+
+  parseMultipart(index);
+}
+
+void CameraPage::Impl::parseMultipart(int index) {
+  CamRuntime &cam = cams[index];
+  if (cam.boundary.isEmpty()) return;
+  const QByteArray delimiter = "--" + cam.boundary;
+
+  for (;;) {
+    const int position = cam.buffer.indexOf(delimiter);
+    if (position < 0) return;
+    if (position > 0) cam.buffer.remove(0, position);
+
+    const int after = delimiter.size();
+    if (cam.buffer.size() >= after + 2 &&
+        cam.buffer.mid(after, 2) == "--") {
+      cam.buffer.remove(0, after + 2);
+      return;
+    }
+
+    int separator = 0;
+    const int headerEnd = findPartHeaderEnd(cam.buffer, after, &separator);
+    if (headerEnd < 0) {
+      if (cam.buffer.size() > 8 * 1024 * 1024)
+        cam.buffer = cam.buffer.right(1024 * 1024);
+      return;
+    }
+    const int dataStart = headerEnd + separator;
+    const int next = cam.buffer.indexOf(delimiter, dataStart);
+    if (next < 0) {
+      if (cam.buffer.size() > 8 * 1024 * 1024)
+        cam.buffer = cam.buffer.right(1024 * 1024);
+      return;
+    }
+
+    int dataEnd = next;
+    while (dataEnd > dataStart &&
+           (cam.buffer.at(dataEnd - 1) == '\r' ||
+            cam.buffer.at(dataEnd - 1) == '\n')) {
+      --dataEnd;
+    }
+    QByteArray part = cam.buffer.mid(dataStart, dataEnd - dataStart);
+    const int jpegStart = findJpegStart(part);
+    if (jpegStart > 0) part.remove(0, jpegStart);
+    if (startsWithJpeg(part)) {
+      cam.streamOk = true;
+      deliverJpeg(index, part);
+    }
+    cam.buffer.remove(0, next);
+  }
+}
+
+void CameraPage::Impl::fallbackToSnapshot(int index, const QString &reason) {
+  if (!active || offline) return;
+  CamRuntime &cam = cams[index];
+  if (cam.useSnapshot && cam.snapshotTimer->isActive()) return;
+  qWarning() << "CameraPage:" << cam.name << "MJPEG fallback:" << reason;
+  cam.useSnapshot = true;
+  stopStream(index);
+  cam.snapshotTimer->setInterval(200);
+  cam.snapshotTimer->start();
+  updateCamMode(index);
+  updateCamTag(index);
+  if (lastFrames[index].isNull())
+    cam.view->setPlaceholder(
+        QStringLiteral("实时流不可用，正在使用快照…"));
+  requestSnapshot(index);
+}
+
+void CameraPage::Impl::requestSnapshot(int index) {
+  if (!active || offline) return;
+  CamRuntime &cam = cams[index];
+  if (cam.snapshotReply) return;
+
+  const QString path =
+      QStringLiteral("/camera/snapshot?cam=%1&res=%2&_t=%3")
+          .arg(cam.name, resolution)
+          .arg(QDateTime::currentMSecsSinceEpoch());
+  QNetworkRequest request(api->resolve(path));
+  request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                       QNetworkRequest::AlwaysNetwork);
+  request.setRawHeader("Cache-Control", "no-cache");
+  request.setRawHeader("Pragma", "no-cache");
+
+  QNetworkReply *reply = nam->get(request);
+  cam.snapshotReply = reply;
+  connect(reply, &QNetworkReply::finished, owner,
+          [this, index, reply]() { onSnapshotFinished(index, reply); });
+  if (reply->isFinished()) onSnapshotFinished(index, reply);
+}
+
+void CameraPage::Impl::onSnapshotFinished(int index, QNetworkReply *reply) {
+  CamRuntime &cam = cams[index];
+  if (cam.snapshotReply != reply) return;
+  cam.snapshotReply = nullptr;
+
+  const bool transportOk = reply->error() == QNetworkReply::NoError;
+  const int http =
+      reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+  const QByteArray body = reply->readAll();
+  QString errorText;
+  if (!transportOk) {
+    errorText = reply->errorString();
+  } else if (http >= 400) {
+    errorText = QStringLiteral("HTTP %1").arg(http);
+  } else {
+    errorText = QStringLiteral("返回内容不是图片");
+  }
+  reply->deleteLater();
+  if (!active || offline) return;
+
+  const QImage image = transportOk && (http == 0 || http < 400)
+                           ? decodeImagePayload(body)
+                           : QImage();
+  if (!image.isNull()) {
+    cam.decodeFailures = 0;
+    cam.snapshotFailures = 0;
+    if (cam.snapshotTimer->interval() != 200)
+      cam.snapshotTimer->setInterval(200);
+    setFrame(index, image);
+    updateCamMode(index);
+    updateCamTag(index);
+    return;
+  }
+
+  ++cam.snapshotFailures;
+  if (cam.snapshotTimer->interval() < 1000)
+    cam.snapshotTimer->setInterval(1000);
+  if (lastFrames[index].isNull()) {
+    cam.view->setPlaceholder(
+        QStringLiteral("快照不可用\n%1").arg(errorText.left(160)), true);
+  }
+}
+
+void CameraPage::Impl::pollStatus() {
+  if (!active || offline || statusInFlight) return;
+  statusInFlight = true;
+  const int generation = session;
+  QPointer<CameraPage> guard(owner);
+  api->get(QStringLiteral("camera/status"),
+           [this, guard, generation](const QJsonDocument &doc, bool ok,
+                                     const QString &error) {
+             if (!guard || generation != session) return;
+             statusInFlight = false;
+             if (!active || offline) return;
+             onStatus(doc, ok, error);
+           });
+}
+
+void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
+                                const QString &error) {
+  Q_UNUSED(error);
+  if (!ok) {
+    if (++pollFails >= 3) goOffline();
+    return;
+  }
+  pollFails = 0;
+  boardTag->setTextAndKind(QStringLiteral("板子在线"), StatusTag::Success);
+
+  const QJsonObject root = doc.object();
+  fpsCap = qRound(root.value(QStringLiteral("fps_cap")).toDouble(0.0));
+
+  const QJsonArray cameras = root.value(QStringLiteral("cameras")).toArray();
+  for (const QJsonValue &value : cameras) {
+    const QJsonObject camera = value.toObject();
+    const QString name = camera.value(QStringLiteral("name")).toString();
+    const int index = name == QStringLiteral("front")
+                          ? Front
+                          : (name == QStringLiteral("back") ? Back : -1);
+    if (index < 0) continue;
+    CamRuntime &cam = cams[index];
+    cam.sourceOk =
+        camera.value(QStringLiteral("source_ok")).toBool(false);
+    const QString cameraError = camera.value(QStringLiteral("err")).toString();
+    if (!cam.sourceOk && !cameraError.isEmpty() &&
+        lastFrames[index].isNull()) {
+      cam.view->setPlaceholder(
+          QStringLiteral("相机未就绪\n%1").arg(cameraError.left(200)), true);
+    }
+    updateCamTag(index);
+  }
+}
+
+void CameraPage::Impl::pollCapture() {
+  if (!active || offline || captureInFlight) return;
+  captureInFlight = true;
+  const int generation = session;
+  QPointer<CameraPage> guard(owner);
+  api->get(QStringLiteral("camera/latest-capture"),
+           [this, guard, generation](const QJsonDocument &doc, bool ok,
+                                     const QString &error) {
+             if (!guard || generation != session) return;
+             captureInFlight = false;
+             if (!active || offline) return;
+             onLatestCapture(doc, ok, error);
+           });
+}
+
+void CameraPage::Impl::onLatestCapture(const QJsonDocument &doc, bool ok,
+                                       const QString &error) {
+  Q_UNUSED(error);
+  if (!ok) {
+    captureNote->setText(QStringLiteral("抓拍信息读取失败，2s 后重试"));
+    return;
+  }
+  const QJsonObject object = doc.object();
+  const bool has = object.value(QStringLiteral("has")).toBool(false);
+  if (!has) {
+    captureKey.clear();
+    captureThumb->setPixmap(QPixmap());
+    captureThumb->setText(QStringLiteral("暂无"));
+    captureSn->setText(QStringLiteral("暂无抓拍"));
+    captureMeta->clear();
+    captureNote->setText(
+        QStringLiteral("板子上还没有已配对的抓拍图 · "
+                       "镜头调好后识别到 SN 会自动出现在这里"));
+    return;
+  }
+
+  const QString sn = object.value(QStringLiteral("sn")).toString();
+  const QString ts = object.value(QStringLiteral("ts")).toString();
+  const QJsonValue score = object.value(QStringLiteral("score"));
+  QString meta = ts.isEmpty() ? QStringLiteral("时间未知") : ts;
+  if (!score.isNull() && !score.isUndefined()) {
+    meta += QStringLiteral(" · 分 %1").arg(score.toDouble(), 0, 'f', 3);
+  }
+  captureSn->setText(sn.isEmpty() ? QStringLiteral("SN 未知")
+                                   : QStringLiteral("SN: %1").arg(sn));
+  captureMeta->setText(meta);
+  captureNote->setText(QStringLiteral("已存板子，待上传产测系统"));
+
+  const QString key =
+      sn + QLatin1Char('|') + ts + QLatin1Char('|') +
+      QString::number(object.value(QStringLiteral("mtime")).toDouble(), 'f', 0);
+  if (key != captureKey) {
+    captureKey = key;
+    fetchCaptureImage();
+  }
+}
+
+void CameraPage::Impl::fetchCaptureImage() {
+  if (!active || offline) return;
+  abortReply(captureImageReply);
+  captureThumb->setPixmap(QPixmap());
+  captureThumb->setText(QStringLiteral("加载中…"));
+
+  const QString path =
+      QStringLiteral("/camera/latest-capture/image?_t=%1")
+          .arg(QDateTime::currentMSecsSinceEpoch());
+  QNetworkRequest request(api->resolve(path));
+  request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                       QNetworkRequest::AlwaysNetwork);
+  request.setRawHeader("Cache-Control", "no-cache");
+  QNetworkReply *reply = nam->get(request);
+  captureImageReply = reply;
+  connect(reply, &QNetworkReply::finished, owner,
+          [this, reply]() { onCaptureImage(reply); });
+  if (reply->isFinished()) onCaptureImage(reply);
+}
+
+void CameraPage::Impl::onCaptureImage(QNetworkReply *reply) {
+  if (captureImageReply != reply) return;
+  captureImageReply = nullptr;
+
+  const bool transportOk = reply->error() == QNetworkReply::NoError;
+  const int http =
+      reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+  const QByteArray body = reply->readAll();
+  reply->deleteLater();
+  if (!active || offline) return;
+
+  const QImage image = transportOk && (http == 0 || http < 400)
+                           ? decodeImagePayload(body)
+                           : QImage();
+  if (image.isNull()) {
+    captureThumb->setPixmap(QPixmap());
+    captureThumb->setText(QStringLiteral("取图失败"));
+    // If the image endpoint failed transiently, forget the de-duplication key
+    // so the next 2 s metadata poll retries the image once.
+    captureKey.clear();
+    return;
+  }
+  const QPixmap pixmap = QPixmap::fromImage(image);
+  captureThumb->setPixmap(pixmap.scaled(
+      captureThumb->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+  captureThumb->setText(QString());
+}
+
+void CameraPage::Impl::fetchScreenConfig() {
+  if (!active || offline) return;
+  const int generation = session;
+  QPointer<CameraPage> guard(owner);
+  api->get(QStringLiteral("camera/screen"),
+           [this, guard, generation](const QJsonDocument &doc, bool ok,
+                                     const QString &error) {
+             Q_UNUSED(error);
+             if (!guard || generation != session) return;
+             if (!active || offline || !ok) return;
+             const QJsonObject root = doc.object();
+             const QString rtsp = root.value(QStringLiteral("config"))
+                                      .toObject()
+                                      .value(QStringLiteral("rtsp"))
+                                      .toString();
+             if (!rtsp.isEmpty()) screenRtsp = rtsp;
+             const QJsonObject last =
+                 root.value(QStringLiteral("last")).toObject();
+             if (!last.isEmpty()) applyScreenResult(last);
+           });
+}
+
+void CameraPage::Impl::requestScreenSnapshot() {
+  if (!active || offline || screenSnapshotReply || screenCheckInFlight)
+    return;
+
+  const QString path =
+      QStringLiteral("/camera/screen/snapshot?_t=%1")
+          .arg(QDateTime::currentMSecsSinceEpoch());
+  QNetworkRequest request(api->resolve(path));
+  request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                       QNetworkRequest::AlwaysNetwork);
+  request.setRawHeader("Cache-Control", "no-cache");
+  QNetworkReply *reply = nam->get(request);
+  screenSnapshotReply = reply;
+  connect(reply, &QNetworkReply::finished, owner,
+          [this, reply]() { onScreenSnapshot(reply); });
+  if (reply->isFinished()) onScreenSnapshot(reply);
+}
+
+void CameraPage::Impl::onScreenSnapshot(QNetworkReply *reply) {
+  if (screenSnapshotReply != reply) return;
+  screenSnapshotReply = nullptr;
+
+  const bool transportOk = reply->error() == QNetworkReply::NoError;
+  const int http =
+      reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+  const QByteArray body = reply->readAll();
+  QString errorText;
+  if (!transportOk)
+    errorText = reply->errorString();
+  else if (http >= 400)
+    errorText = QStringLiteral("HTTP %1").arg(http);
+  else
+    errorText = QStringLiteral("返回内容不是图片");
+  reply->deleteLater();
+  if (!active || offline) return;
+
+  const QImage image = transportOk && (http == 0 || http < 400)
+                           ? decodeImagePayload(body)
+                           : QImage();
+  if (image.isNull()) {
+    if (lastFrames[Screen].isNull()) {
+      screenView->setPlaceholder(
+          QStringLiteral("屏幕画面不可用\n%1").arg(errorText.left(160)), true);
+    }
+    return;
+  }
+  setFrame(Screen, image);
+}
+
+void CameraPage::Impl::requestScreenCheck() {
+  if (!active || offline || screenCheckInFlight || screenSnapshotReply) return;
+  screenCheckInFlight = true;
+  const int generation = session;
+  QPointer<CameraPage> guard(owner);
+  api->post(QStringLiteral("camera/screen/check"), QJsonObject(),
+            [this, guard, generation](const QJsonDocument &doc, bool ok,
+                                      const QString &error) {
+              if (!guard || generation != session) return;
+              screenCheckInFlight = false;
+              if (!active || offline) return;
+              if (!ok) {
+                screenTag->setTextAndKind(QStringLiteral("检测失败"),
+                                          StatusTag::Warning);
+                screenMeta->setText(
+                    QStringLiteral("屏幕检测失败：%1").arg(error.left(160)));
+                return;
+              }
+              applyScreenResult(doc.object());
+            });
+}
+
+void CameraPage::Impl::applyScreenResult(const QJsonObject &object) {
+  const QString objectError =
+      object.value(QStringLiteral("error")).toString();
+  if (!objectError.isEmpty()) {
+    screenTag->setTextAndKind(QStringLiteral("检测失败"),
+                              StatusTag::Warning);
+    screenMeta->setText(
+        QStringLiteral("屏幕检测失败：%1").arg(objectError.left(160)));
+    return;
+  }
+
+  const int maximum = object.value(QStringLiteral("max")).toInt(-1);
+  double ratio = object.value(QStringLiteral("bright_ratio")).toDouble(-1.0);
+  if (ratio < 0.0)
+    ratio = object.value(QStringLiteral("ratio")).toDouble(-1.0);
+  const double mean = object.value(QStringLiteral("mean")).toDouble(-1.0);
+  if (maximum < 0 && ratio < 0.0 && mean < 0.0) return;
+
+  const bool pass =
+      object.contains(QStringLiteral("pass"))
+          ? object.value(QStringLiteral("pass")).toBool(false)
+          : (maximum >= 200 && ratio >= 0.005);
+  screenTag->setTextAndKind(pass ? QStringLiteral("有画面")
+                                 : QStringLiteral("黑屏"),
+                            pass ? StatusTag::Success : StatusTag::Danger);
+
+  QString text;
+  text += maximum >= 0 ? QStringLiteral("max=%1").arg(maximum)
+                       : QStringLiteral("max=--");
+  text += ratio >= 0.0
+              ? QStringLiteral(" · 亮像素占比 %1%").arg(ratio * 100.0, 0, 'f', 2)
+              : QStringLiteral(" · 亮像素占比 --");
+  text += mean >= 0.0 ? QStringLiteral(" · 均值 %1").arg(mean, 0, 'f', 1)
+                      : QStringLiteral(" · 均值 --");
+  const QString source = object.value(QStringLiteral("source")).toString();
+  if (!source.isEmpty()) text += QStringLiteral(" · %1").arg(source);
+  screenMeta->setText(text);
+
+  const QString rtsp = object.value(QStringLiteral("rtsp")).toString();
+  if (!rtsp.isEmpty()) screenRtsp = rtsp;
+}
+
+void CameraPage::Impl::onResolutionChanged(const QString &newResolution) {
+  if (!active) return;
+  if (!resolutionCombo->isEnabled()) return;
+  if (newResolution == resolution) return;
+  resolutionCombo->setEnabled(false);
+
+  const int generation = session;
+  QPointer<CameraPage> guard(owner);
+  const QString previous = resolution;
+  api->get(QStringLiteral("camera/resolution?res=%1").arg(newResolution),
+           [this, guard, generation, newResolution,
+            previous](const QJsonDocument &, bool ok, const QString &error) {
+             if (!guard) return;
+             resolutionCombo->setEnabled(true);
+             if (generation != session) return;
+             if (!active) return;
+             if (!ok) {
+               Toast::show(
+                   owner,
+                   QStringLiteral("档位切换失败：%1").arg(error.left(160)),
+                   true);
+               resolutionCombo->blockSignals(true);
+               const int index = resolutionCombo->findData(previous);
+               if (index >= 0) resolutionCombo->setCurrentIndex(index);
+               resolutionCombo->blockSignals(false);
+               return;
+             }
+             resolution = newResolution;
+             Toast::show(owner,
+                         QStringLiteral("档位已切换，画面重连中"));
+             for (int index = Front; index <= Back; ++index) {
+               cams[index].useSnapshot = false;
+               startStream(index);
+             }
+           });
+}
+
+void CameraPage::Impl::updateStats() {
+  previewFps = frameCounter;
+  frameCounter = 0;
+  cpuPercent = systemCpuPercent();
+
+  QString text = QStringLiteral("预览 %1 fps").arg(previewFps, 0, 'f', 1);
+  if (fpsCap > 0)
+    text += QStringLiteral(" · 编码上限 %1 fps").arg(fpsCap);
+  if (cpuPercent >= 0)
+    text += QStringLiteral(" · CPU %1%").arg(cpuPercent);
+  statsLabel->setText(text);
+}
+
+int CameraPage::Impl::systemCpuPercent() {
+  QFile file(QStringLiteral("/proc/stat"));
+  if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return -1;
+  const QByteArray line = file.readLine();
+  const QList<QByteArray> parts = line.simplified().split(' ');
+  if (parts.size() < 5 || parts.at(0) != "cpu") return -1;
+
+  qint64 total = 0;
+  for (int i = 1; i < parts.size(); ++i) total += parts.at(i).toLongLong();
+  qint64 idle = parts.at(4).toLongLong();
+  if (parts.size() > 5) idle += parts.at(5).toLongLong();  // iowait
+
+  if (previousCpuTotal == 0) {
+    // First sample only establishes the baseline; otherwise the first label
+    // would show the average CPU since boot, which is misleading.
+    previousCpuTotal = total;
+    previousCpuIdle = idle;
+    return -1;
+  }
+  const qint64 deltaTotal = total - previousCpuTotal;
+  const qint64 deltaIdle = idle - previousCpuIdle;
+  previousCpuTotal = total;
+  previousCpuIdle = idle;
+  if (deltaTotal <= 0) return -1;
+  const int percent =
+      qRound(100.0 * (1.0 - static_cast<double>(deltaIdle) / deltaTotal));
+  return qBound(0, percent, 100);
+}
+
+void CameraPage::Impl::openFullscreen(int index, const QString &title) {
+  if (index < 0 || index >= CamCount) return;
+  if (fullDialogs[index]) {
+    fullDialogs[index]->raise();
+    fullDialogs[index]->activateWindow();
+    return;
+  }
+
+  auto *dialog = new QDialog(owner);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(title);
+  dialog->setStyleSheet(QStringLiteral("QDialog{background:#000000;}"));
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(0);
+
+  auto *view = new VideoWidget(dialog);
+  view->setAdjustments(brightness, contrast);
+  if (!lastFrames[index].isNull())
+    view->setSource(lastFrames[index]);
+  else
+    view->setPlaceholder(QStringLiteral("等待画面…"));
+  view->onClicked = [dialog]() { dialog->close(); };
+  layout->addWidget(view, 1);
+
+  auto *hint = new QLabel(QStringLiteral("点击画面或按 Esc 退出全屏"), dialog);
+  hint->setAlignment(Qt::AlignCenter);
+  hint->setStyleSheet(
+      QStringLiteral("color:#b9c6de; font-size:12px; padding:6px; "
+                     "background:#000000;"));
+  layout->addWidget(hint, 0);
+
+  fullDialogs[index] = dialog;
+  fullViews[index] = view;
+  QPointer<CameraPage> guard(owner);
+  connect(dialog, &QDialog::finished, owner, [this, guard, index, dialog]() {
+    if (!guard) return;
+    if (fullDialogs[index] == dialog) {
+      fullDialogs[index] = nullptr;
+      fullViews[index] = nullptr;
+    }
+  });
+  dialog->showFullScreen();
+  dialog->raise();
+  dialog->activateWindow();
+}
+
+void CameraPage::Impl::closeFullscreens() {
+  for (int index = 0; index < CamCount; ++index) {
+    if (fullDialogs[index]) {
+      QDialog *dialog = fullDialogs[index];
+      fullDialogs[index] = nullptr;
+      fullViews[index] = nullptr;
+      dialog->close();
+    }
+  }
+}
+
+void CameraPage::Impl::showHelp() {
+  QDialog dialog(owner);
+  dialog.setWindowTitle(QStringLiteral("调节帮助"));
+  dialog.setMinimumWidth(580);
+  auto *layout = new QVBoxLayout(&dialog);
+  layout->setSpacing(12);
+
+  auto *title = new QLabel(QStringLiteral("预览与识别互不影响"), &dialog);
+  title->setObjectName(QStringLiteral("cardTitle"));
+  layout->addWidget(title);
+
+  auto *body = new QLabel(
+      QStringLiteral(
+          "<p>V3.0 的预览与识别在板子的同一个进程里，共享同一路相机解码，"
+          "调镜头时识别照常在跑。本页只是通过 REST/MJPEG 读取画面，"
+          "不会占用第二条相机连接。</p>"
+          "<p><b>① 亮度 / 对比度</b><br>只影响本机页面显示，"
+          "不修改相机或后端参数；重进页面会恢复默认值。</p>"
+          "<p><b>② 分辨率档位</b><br>切换会调用板子的 "
+          "<code>/camera/resolution</code> 并重连前/后两路画面。"
+          "4K 细节最好但延迟和 CPU 最高，调位置建议 720p。</p>"
+          "<p><b>③ 点击画面</b><br>任意前/后/屏幕画面都能点开全屏，"
+          "再点一次或按 Esc 退出。</p>"
+          "<p><b>④ 屏幕（HDMI）</b><br>每 4s 抓一帧判黑屏；"
+          "tag 显示「有画面 / 黑屏」，下方给出 max、亮像素占比、均值。</p>"
+          "<p><b>⑤ 板子离线</b><br>连续 3 次状态请求失败即停止所有取流，"
+          "点右上角「重连板子」恢复。</p>"),
+      &dialog);
+  body->setTextFormat(Qt::RichText);
+  body->setWordWrap(true);
+  layout->addWidget(body);
+
+  auto *note = new QLabel(
+      QStringLiteral("提示：预览优先使用 MJPEG；若 MJPEG 不可用会自动回退到"
+                     "每 200ms 一张快照。顶部会显示页面帧率与整机 CPU。"),
+      &dialog);
+  note->setObjectName(QStringLiteral("subtle"));
+  note->setWordWrap(true);
+  layout->addWidget(note);
+
+  auto *buttons = new QWidget(&dialog);
+  auto *buttonLayout = new QHBoxLayout(buttons);
+  buttonLayout->setContentsMargins(0, 0, 0, 0);
+  buttonLayout->addStretch(1);
+  auto *back = new QPushButton(QStringLiteral("返回继续调机"), buttons);
+  auto *goSn = new QPushButton(QStringLiteral("去「SN 抓拍」"), buttons);
+  goSn->setObjectName(QStringLiteral("primary"));
+  buttonLayout->addWidget(back);
+  buttonLayout->addWidget(goSn);
+  layout->addWidget(buttons);
+
+  connect(back, &QPushButton::clicked, &dialog, [&dialog]() { dialog.accept(); });
+  connect(goSn, &QPushButton::clicked, &dialog, [this, &dialog]() {
+    dialog.accept();
+    emit owner->navigate(Route::SnCapture, QJsonObject());
+  });
+  dialog.exec();
+}
+
+void CameraPage::Impl::requestDrmPreview() {
+  if (drmSource && drmSource->isRunning()) {
+    stopDrmPreview();
+    return;
+  }
+  if (!BmcvVideoSource::available()) {
+    Toast::show(owner,
+                QStringLiteral("当前构建未启用 BMCV（PT_WITH_BMCV=OFF）"),
+                true);
+    return;
+  }
+  if (!screenRtsp.isEmpty()) {
+    startDrmPreview(screenRtsp);
+    return;
+  }
+
+  Toast::show(owner, QStringLiteral("正在读取屏幕相机 RTSP 地址…"));
+  const int generation = session;
+  QPointer<CameraPage> guard(owner);
+  api->get(QStringLiteral("camera/screen"),
+           [this, guard, generation](const QJsonDocument &doc, bool ok,
+                                     const QString &error) {
+             if (!guard || generation != session) return;
+             if (!active) return;
+             if (!ok) {
+               Toast::show(
+                   owner,
+                   QStringLiteral("读取屏幕相机配置失败：%1").arg(error.left(160)),
+                   true);
+               return;
+             }
+             const QString rtsp = doc.object()
+                                      .value(QStringLiteral("config"))
+                                      .toObject()
+                                      .value(QStringLiteral("rtsp"))
+                                      .toString();
+             if (rtsp.isEmpty()) {
+               Toast::show(owner,
+                           QStringLiteral("未配置屏幕相机 RTSP，无法全屏预览"),
+                           true);
+               return;
+             }
+             screenRtsp = rtsp;
+             startDrmPreview(rtsp);
+           });
+}
+
+void CameraPage::Impl::startDrmPreview(const QString &rtspUrl) {
+  if (!BmcvVideoSource::available()) {
+    Toast::show(owner, QStringLiteral("当前构建未启用 BMCV"), true);
+    return;
+  }
+  if (rtspUrl.trimmed().isEmpty()) {
+    Toast::show(owner, QStringLiteral("RTSP 地址为空"), true);
+    return;
+  }
+  // The screen snapshot/check endpoints each spawn an ffmpeg session on the
+  // same camera.  Do not open a second session concurrently; the check is a
+  // short APIClient request with no abort handle, so ask the operator to
+  // retry instead of racing it.
+  if (screenCheckInFlight) {
+    Toast::show(owner,
+                QStringLiteral("屏幕检测进行中，请稍后再试"), true);
+    return;
+  }
+
+  QScreen *screen = QGuiApplication::primaryScreen();
+  const QSize screenSize =
+      screen ? screen->geometry().size() : QSize(1920, 1080);
+  int width = screenSize.width() & ~7;
+  int height = screenSize.height() & ~1;
+  if (width < 8 || height < 2) {
+    Toast::show(owner, QStringLiteral("屏幕尺寸无效，无法启动 DRM 预览"),
+                true);
+    return;
+  }
+
+  if (!drmSource) drmSource.reset(new BmcvVideoSource());
+  QString error;
+  if (!drmSource->start(rtspUrl, 0, 0, width, height, &error)) {
+    if (error.isEmpty()) error = drmSource->lastError();
+    Toast::show(owner,
+                QStringLiteral("DRM 全屏预览启动失败：%1").arg(error.left(200)),
+                true, 4000);
+    return;
+  }
+  // The DRM overlay covers the page, and its RTSP session uses the same
+  // screen camera as the snapshot/check endpoints.  Pause those two timers
+  // while it runs to save CPU and avoid competing sessions.
+  screenSnapshotTimer->stop();
+  screenCheckTimer->stop();
+  abortReply(screenSnapshotReply);
+
+  drmEscape->setEnabled(true);
+  drmStopTimer->start();
+  Toast::show(owner,
+              QStringLiteral("DRM 全屏预览已启动（60s，按 Esc 停止）"), false,
+              4000);
+}
+
+void CameraPage::Impl::stopDrmPreview() {
+  const bool wasRunning = drmSource && drmSource->isRunning();
+  if (drmSource) drmSource->stop();
+  if (drmStopTimer) drmStopTimer->stop();
+  if (drmEscape) drmEscape->setEnabled(false);
+  if (active && !offline) {
+    // Resume the screen sampling that startDrmPreview() paused.
+    screenSnapshotTimer->start();
+    screenCheckTimer->start();
+    const int generation = session;
+    QTimer::singleShot(1000, owner, [this, generation]() {
+      if (generation != session) return;
+      if (!active || offline) return;
+      if (drmSource && drmSource->isRunning()) return;
+      requestScreenSnapshot();
+    });
+  }
+  if (wasRunning && active)
+    Toast::show(owner, QStringLiteral("DRM 预览已停止"));
+}
+
+void CameraPage::Impl::abortReply(QNetworkReply *&reply) {
+  if (!reply) return;
+  QNetworkReply *target = reply;
+  reply = nullptr;
+  releaseReply(target, false);
+}
+
+// ---------------------------------------------------------------------------
+// CameraPage
+// ---------------------------------------------------------------------------
+CameraPage::CameraPage(ApiClient *api, QWidget *parent)
+    : PageWidget(api, parent), m_impl(new Impl(this, api)) {}
+
+CameraPage::~CameraPage() { deactivate(); }
+
+void CameraPage::activate() { m_impl->activate(); }
+
+void CameraPage::deactivate() { m_impl->deactivate(); }

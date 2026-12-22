@@ -36,6 +36,10 @@ uint64_t planeType(int fd, uint32_t planeId) {
   drmModeFreeObjectProperties(props);
   return type;
 }
+
+uint32_t alignUp(uint32_t value, uint32_t alignment) {
+  return (value + alignment - 1u) & ~(alignment - 1u);
+}
 }  // namespace
 
 DrmBmcvPresenter::~DrmBmcvPresenter() { close(); }
@@ -48,8 +52,13 @@ bool DrmBmcvPresenter::init(int x, int y, int width, int height,
   m_w = width;
   m_h = height;
   m_bmHandle = bmHandle;
-  if (m_w <= 0 || m_h <= 0 || (m_w & 1) || (m_h & 1)) {
-    setError(error, QStringLiteral("video size must be positive even pixels"));
+  // Width must be a multiple of 8: BMCV's ARGB path and swscale's BGRA rows
+  // both assume that alignment, and keeping it here also makes the DRM pitch
+  // match the bytes BmcvVideoSource copies per row.
+  if (m_w < 8 || m_h < 2 || (m_w & 7) || (m_h & 1)) {
+    setError(error,
+             QStringLiteral(
+                 "video size must have a multiple-of-8 width and even height"));
     return false;
   }
   if (!ensureFd(error) || !ensurePlane(error) || !ensureBuffer(error)) {
@@ -168,13 +177,15 @@ bool DrmBmcvPresenter::ensurePlane(QString *error) {
     m_y &= ~1;
     if (m_w > maxW - m_x) m_w = maxW - m_x;
     if (m_h > maxH - m_y) m_h = maxH - m_y;
-    m_w &= ~1;
+    // Clamp to the alignment the buffer pitch is built from; otherwise the
+    // caller's sws destination stride would not match the DRM row pitch.
+    m_w &= ~7;
     m_h &= ~1;
     qWarning() << "DrmBmcvPresenter: crtc" << m_crtcId << "mode" << maxW << "x"
                << maxH << "dest" << m_x << m_y << m_w << m_h;
     drmModeFreeCrtc(crtc);
   }
-  if (m_w < 2 || m_h < 2) {
+  if (m_w < 8 || m_h < 2) {
     setError(error,
              QStringLiteral("video rectangle is outside the display mode"));
     return false;
@@ -187,13 +198,17 @@ bool DrmBmcvPresenter::ensureBuffer(QString *error) {
 
   const bool rgb = (m_drmFormat == DRM_FORMAT_ARGB8888);
   m_planeCount = rgb ? 1 : 3;
+  // Match av_image_alloc(..., 32) in BmcvVideoSource: FFmpeg pads every plane
+  // row to 32 bytes, so the DRM pitch must use the same alignment.  If it did
+  // not, bm_memcpy_s2d_partial would copy a wider source stride into a
+  // narrower destination pitch and the picture would skew.
   const uint32_t pitch = rgb ? static_cast<uint32_t>(m_w) * 4u
-                             : static_cast<uint32_t>(m_w);
+                             : alignUp(static_cast<uint32_t>(m_w), 32u);
+  const uint32_t uvPitch = rgb ? 0u : alignUp(pitch / 2u, 32u);
   unsigned int sizes[3] = {0, 0, 0};
   if (rgb) {
     sizes[0] = pitch * static_cast<uint32_t>(m_h);
   } else {
-    const uint32_t uvPitch = pitch / 2u;
     sizes[0] = pitch * static_cast<uint32_t>(m_h);
     sizes[1] = uvPitch * static_cast<uint32_t>(m_h) / 2u;
     sizes[2] = sizes[1];
@@ -221,7 +236,7 @@ bool DrmBmcvPresenter::ensureBuffer(QString *error) {
       return false;
     }
     handles[i] = m_gemHandles[i];
-    pitches[i] = (i == 0) ? pitch : pitch / 2u;
+    pitches[i] = (i == 0) ? pitch : uvPitch;
     offsets[i] = 0;
     m_planeBytes[i] = sizes[i];
   }
