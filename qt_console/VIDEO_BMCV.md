@@ -56,33 +56,50 @@ paths and verify with `ldd build/product-test-console`.
 ## Current data flow
 
 ```text
-FFmpeg RTSP decode (software)
-  -> sws_scale to YUV420P at the requested size
-  -> bm_memcpy_s2d_partial into DRM YUV420 dumb-buffer device memory
-  -> bm_image_attach(bm_image, drm_device_mem)
+FFmpeg RTSP decode (h264_bm on SE9)
+  -> sws_scale to BGRA at the requested size
+  -> bm_memcpy_s2d_partial into BMCV-allocated device memory
+  -> bm_image_attach(bm_image, bm_device_mem)
+  -> bm_malloc_device_byte() exports a dma-buf
+  -> drmPrimeFDToHandle() imports it as a DRM framebuffer
   -> drmModeSetPlane(overlay plane)
 ```
 
-The DRM side is zero-copy: the `bm_image` is attached directly to the buffer
-that the display plane scans out.  There is no framebuffer copy in
-`DrmBmcvPresenter::present()`.
+The display side is zero-copy: the `bm_image` is attached directly to the
+BMCV device memory that DRM imports and the overlay plane scans out.  There is
+no framebuffer copy in `DrmBmcvPresenter::present()`.
 
-**Remaining TODO for full zero-copy:** replace the software FFmpeg decode and
-`bm_memcpy_s2d_partial` upload with the SDK's hardware video decoder
-(`bmcv_vdec` / FFmpeg `h264_bm`) so decoded frames already live in device
-memory.  The presenter API is already shaped for that change: pass the
-hardware-produced `bm_image` to `attach()`/`present()` without touching the
-DRM buffer layout.
+The HDMI overlay planes on the current SE9 kernel expose only ARGB/RGB
+formats (`AR24`, `AR12`, `AR15`), not YUV420.  The presenter therefore detects
+the plane's formats and falls back to `DRM_FORMAT_ARGB8888`; YUV420 is still
+used automatically when a plane advertises it.
+
+> Do not use `bm_mem_from_device(drm_dma_buf_fd, size)` as the old 1688player
+> sample does.  `bm_mem_from_device()` stores its argument as a device
+> address; an fd such as 21 becomes address 0x15, so the copy succeeds but
+> writes to the wrong place (the overlay stays black).  The working path is to
+> let BMCV allocate the memory and import its exported dma-buf into DRM.
+
+**Remaining TODO for full decode-to-display zero-copy:** feed the RTSP stream
+to `bmcv_vdec` (or use the decoder's device-memory output) so the decoded
+`bm_image` is already in the attached display buffer.  This also removes the
+`sws_scale` + `bm_memcpy_s2d_partial` CPU cost.  The presenter API is already
+shaped for that: pass the hardware-produced `bm_image` to
+`attach()`/`present()` without changing the DRM buffer layout.
 
 ## DRM details
 
 - Reuses the DRM fd already opened by Qt EGLFS in `/proc/self/fd`.
 - Enumerates the connected connector, its CRTC, and a free overlay plane at
-  runtime; no hard-coded plane/crtc IDs.
-- Uses one YUV420 dumb buffer with three plane offsets, the same layout as
-  1688player's `VideoConsole`.
+  runtime; no hard-coded plane/crtc IDs.  On SE9 the HDMI overlay is plane 80
+  (ARGB8888 only), CRTC 101.
+- Allocates the scanout buffer with `bm_malloc_device_byte()` and imports the
+  returned dma-buf with `drmPrimeFDToHandle()`; ARGB uses one plane, YUV420
+  would use three independently imported planes.
 - The overlay plane is independent of the Qt primary plane, so the UI can
   keep drawing around the video rectangle.
+- Destination x/y are rounded to even values and the rectangle is clamped to
+  the active CRTC mode; otherwise some DRM drivers return `EINVAL`.
 
 ## Why not copy 1688player directly
 

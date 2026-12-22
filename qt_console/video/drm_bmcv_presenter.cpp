@@ -2,6 +2,7 @@
 
 #ifdef PT_WITH_BMCV
 
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
 
@@ -40,12 +41,13 @@ uint64_t planeType(int fd, uint32_t planeId) {
 DrmBmcvPresenter::~DrmBmcvPresenter() { close(); }
 
 bool DrmBmcvPresenter::init(int x, int y, int width, int height,
-                            QString *error) {
+                            bm_handle_t bmHandle, QString *error) {
   close();
   m_x = x;
   m_y = y;
   m_w = width;
   m_h = height;
+  m_bmHandle = bmHandle;
   if (m_w <= 0 || m_h <= 0 || (m_w & 1) || (m_h & 1)) {
     setError(error, QStringLiteral("video size must be positive even pixels"));
     return false;
@@ -126,14 +128,55 @@ bool DrmBmcvPresenter::ensurePlane(QString *error) {
     if (!plane) continue;
     const bool usable = (plane->possible_crtcs & (1u << crtcIndex)) != 0;
     const uint64_t type = planeType(m_fd, id);
-    drmModeFreePlane(plane);
-    if (usable && type == 0) {  // DRM_PLANE_TYPE_OVERLAY
+    bool hasYuv420 = false;
+    bool hasArgb8888 = false;
+    for (uint32_t f = 0; f < plane->count_formats; ++f) {
+      if (plane->formats[f] == DRM_FORMAT_YUV420) hasYuv420 = true;
+      if (plane->formats[f] == DRM_FORMAT_ARGB8888) hasArgb8888 = true;
+    }
+    if (usable && type == 0 && (hasYuv420 || hasArgb8888)) {
       m_planeId = id;
+      // The HDMI overlay planes on this kernel expose only ARGB/RGB formats.
+      m_drmFormat = hasYuv420 ? DRM_FORMAT_YUV420 : DRM_FORMAT_ARGB8888;
+      m_planeCount = hasYuv420 ? 3 : 1;
+      qWarning() << "DrmBmcvPresenter: plane" << id << "type" << type
+                 << "format" << (hasYuv420 ? "YUV420" : "ARGB8888")
+                 << "possible_crtcs" << Qt::hex << plane->possible_crtcs;
+      drmModeFreePlane(plane);
       break;
     }
+    drmModeFreePlane(plane);
   }
   if (m_planeId == 0) {
-    setError(error, QStringLiteral("no usable DRM overlay plane"));
+    setError(error,
+             QStringLiteral("no usable DRM overlay plane with ARGB/YUV420"));
+    return false;
+  }
+
+  // Keep the overlay inside the active HDMI mode.  Several DRM drivers reject
+  // odd destination coordinates or a rectangle that is partly off-screen
+  // with EINVAL before looking at the format.
+  drmModeCrtc *crtc = drmModeGetCrtc(m_fd, m_crtcId);
+  if (crtc) {
+    const int maxW = static_cast<int>(crtc->mode.hdisplay);
+    const int maxH = static_cast<int>(crtc->mode.vdisplay);
+    if (m_x < 0) m_x = 0;
+    if (m_y < 0) m_y = 0;
+    if (m_x >= maxW) m_x = 0;
+    if (m_y >= maxH) m_y = 0;
+    m_x &= ~1;
+    m_y &= ~1;
+    if (m_w > maxW - m_x) m_w = maxW - m_x;
+    if (m_h > maxH - m_y) m_h = maxH - m_y;
+    m_w &= ~1;
+    m_h &= ~1;
+    qWarning() << "DrmBmcvPresenter: crtc" << m_crtcId << "mode" << maxW << "x"
+               << maxH << "dest" << m_x << m_y << m_w << m_h;
+    drmModeFreeCrtc(crtc);
+  }
+  if (m_w < 2 || m_h < 2) {
+    setError(error,
+             QStringLiteral("video rectangle is outside the display mode"));
     return false;
   }
   return true;
@@ -142,49 +185,58 @@ bool DrmBmcvPresenter::ensurePlane(QString *error) {
 bool DrmBmcvPresenter::ensureBuffer(QString *error) {
   destroyBuffer();
 
-  const uint32_t virtualHeight = static_cast<uint32_t>(m_h) * 3u / 2u;
-  drm_mode_create_dumb create{};
-  create.width = static_cast<uint32_t>(m_w);
-  create.height = virtualHeight;
-  create.bpp = 8;
-  if (drmIoctl(m_fd, DRM_IOCTL_MODE_CREATE_DUMB, &create) != 0) {
-    setError(error, QStringLiteral("DRM_IOCTL_MODE_CREATE_DUMB: %1")
-                         .arg(QString::fromLocal8Bit(std::strerror(errno))));
-    return false;
+  const bool rgb = (m_drmFormat == DRM_FORMAT_ARGB8888);
+  m_planeCount = rgb ? 1 : 3;
+  const uint32_t pitch = rgb ? static_cast<uint32_t>(m_w) * 4u
+                             : static_cast<uint32_t>(m_w);
+  unsigned int sizes[3] = {0, 0, 0};
+  if (rgb) {
+    sizes[0] = pitch * static_cast<uint32_t>(m_h);
+  } else {
+    const uint32_t uvPitch = pitch / 2u;
+    sizes[0] = pitch * static_cast<uint32_t>(m_h);
+    sizes[1] = uvPitch * static_cast<uint32_t>(m_h) / 2u;
+    sizes[2] = sizes[1];
   }
-  m_handle = create.handle;
-  m_pitch = create.pitch;
-  m_size = create.size;
 
-  const uint32_t ySize = m_pitch * static_cast<uint32_t>(m_h);
-  const uint32_t uvPitch = m_pitch / 2;
-  const uint32_t uvSize = uvPitch * static_cast<uint32_t>(m_h) / 2;
-  m_planeBytes[0] = ySize;
-  m_planeBytes[1] = uvSize;
-  m_planeBytes[2] = uvSize;
-
-  uint32_t handles[4] = {m_handle, m_handle, m_handle, 0};
-  uint32_t pitches[4] = {m_pitch, uvPitch, uvPitch, 0};
-  uint32_t offsets[4] = {0, ySize, ySize + uvSize, 0};
+  uint32_t handles[4] = {0, 0, 0, 0};
+  uint32_t pitches[4] = {0, 0, 0, 0};
+  uint32_t offsets[4] = {0, 0, 0, 0};
+  for (int i = 0; i < m_planeCount; ++i) {
+    if (bm_malloc_device_byte(m_bmHandle, &m_mem[i], sizes[i]) != BM_SUCCESS) {
+      setError(error, QStringLiteral("bm_malloc_device_byte(%1) failed")
+                         .arg(sizes[i]));
+      return false;
+    }
+    m_allocated[i] = true;
+    const int dmaFd = m_mem[i].u.device.dmabuf_fd;
+    if (dmaFd < 0) {
+      setError(error, QStringLiteral("BMCV memory has no dma-buf fd"));
+      return false;
+    }
+    if (drmPrimeFDToHandle(m_fd, dmaFd, &m_gemHandles[i]) != 0) {
+      setError(error, QStringLiteral("drmPrimeFDToHandle(fd=%1): %2")
+                         .arg(dmaFd)
+                         .arg(QString::fromLocal8Bit(std::strerror(errno))));
+      return false;
+    }
+    handles[i] = m_gemHandles[i];
+    pitches[i] = (i == 0) ? pitch : pitch / 2u;
+    offsets[i] = 0;
+    m_planeBytes[i] = sizes[i];
+  }
   if (drmModeAddFB2(m_fd, static_cast<uint32_t>(m_w),
-                    static_cast<uint32_t>(m_h), DRM_FORMAT_YUV420, handles,
-                    pitches, offsets, &m_fb, 0) != 0) {
-    setError(error, QStringLiteral("drmModeAddFB2: %1")
+                    static_cast<uint32_t>(m_h), m_drmFormat, handles, pitches,
+                    offsets, &m_fb, 0) != 0) {
+    setError(error, QStringLiteral("drmModeAddFB2(%1): %2")
+                         .arg(rgb ? QStringLiteral("ARGB8888")
+                                  : QStringLiteral("YUV420"))
                          .arg(QString::fromLocal8Bit(std::strerror(errno))));
     return false;
   }
 
-  if (drmPrimeHandleToFD(m_fd, m_handle, 0, &m_dmaFd) != 0 || m_dmaFd < 0) {
-    setError(error, QStringLiteral("drmPrimeHandleToFD failed"));
-    return false;
-  }
-  for (int i = 0; i < 3; ++i) {
-    // This mirrors the 1688player VideoConsole path.  bm_mem_from_device()
-    // uses the DMA-BUF fd as the device memory handle on this software stack.
-    m_mem[i] = bm_mem_from_device(
-        static_cast<unsigned long long>(m_dmaFd),
-        static_cast<unsigned long long>(m_planeBytes[i]));
-  }
+  qWarning() << "DrmBmcvPresenter: buffer" << m_w << "x" << m_h << "pitch"
+             << pitch << "planes" << m_planeCount << "fb" << m_fb;
   return true;
 }
 
@@ -205,11 +257,21 @@ bool DrmBmcvPresenter::present(bm_image &, QString *error) {
     setError(error, QStringLiteral("presenter not initialized"));
     return false;
   }
-  if (drmModeSetPlane(m_fd, m_planeId, m_crtcId, m_fb, 0, m_x, m_y, m_w, m_h,
-                      0, 0, static_cast<uint32_t>(m_w) << 16,
-                      static_cast<uint32_t>(m_h) << 16) != 0) {
-    setError(error, QStringLiteral("drmModeSetPlane: %1")
-                         .arg(QString::fromLocal8Bit(std::strerror(errno))));
+  const int rc = drmModeSetPlane(
+      m_fd, m_planeId, m_crtcId, m_fb, 0, m_x, m_y, m_w, m_h, 0, 0,
+      static_cast<uint32_t>(m_w) << 16, static_cast<uint32_t>(m_h) << 16);
+  if (rc != 0) {
+    setError(error,
+             QStringLiteral("drmModeSetPlane(plane=%1 crtc=%2 fb=%3 "
+                            "dest=%4,%5+%6x%7): %8")
+                 .arg(m_planeId)
+                 .arg(m_crtcId)
+                 .arg(m_fb)
+                 .arg(m_x)
+                 .arg(m_y)
+                 .arg(m_w)
+                 .arg(m_h)
+                 .arg(QString::fromLocal8Bit(std::strerror(errno))));
     return false;
   }
   return true;
@@ -220,18 +282,18 @@ void DrmBmcvPresenter::destroyBuffer() {
     drmModeRmFB(m_fd, m_fb);
     m_fb = 0;
   }
-  if (m_dmaFd >= 0) {
-    ::close(m_dmaFd);
-    m_dmaFd = -1;
+  for (int i = 0; i < 3; ++i) {
+    if (m_fd >= 0 && m_gemHandles[i]) {
+      drmCloseBufferHandle(m_fd, m_gemHandles[i]);
+      m_gemHandles[i] = 0;
+    }
+    if (m_allocated[i] && m_bmHandle) {
+      bm_free_device(m_bmHandle, m_mem[i]);
+      m_allocated[i] = false;
+    }
+    m_mem[i] = bm_device_mem_t{};
+    m_planeBytes[i] = 0;
   }
-  if (m_fd >= 0 && m_handle) {
-    drm_mode_destroy_dumb destroy{};
-    destroy.handle = m_handle;
-    drmIoctl(m_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
-    m_handle = 0;
-  }
-  m_pitch = 0;
-  m_size = 0;
 }
 
 void DrmBmcvPresenter::close() {
@@ -255,6 +317,7 @@ void DrmBmcvPresenter::close() {
   m_ownsFd = false;
   m_planeId = 0;
   m_crtcId = 0;
+  m_bmHandle = nullptr;
 }
 
 #endif  // PT_WITH_BMCV

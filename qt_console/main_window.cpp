@@ -80,6 +80,10 @@ MainWindow::MainWindow(const QString &apiBase, QWidget *parent)
   connect(m_healthTimer, &QTimer::timeout, this, &MainWindow::refreshHealth);
   m_healthTimer->start();
 
+  m_cameraTimer = new QTimer(this);
+  m_cameraTimer->setInterval(500);
+  connect(m_cameraTimer, &QTimer::timeout, this, &MainWindow::pollCameraState);
+
   refreshTasks();
   refreshHealth();
 }
@@ -822,16 +826,19 @@ void MainWindow::toggleCameraPreview() {
   m_video->hide();
   const QPoint pos = m_videoHost->mapToGlobal(QPoint(0, 0));
   const QSize size = m_videoHost->size();
-  // YUV420/DRM requires even dimensions; rounded layout sizes can be odd.
-  int videoW = size.width() & ~1;
+  // DRM/YUV420 requires even dimensions; swscale also aligns BGRA rows to
+  // 32 bytes, so keep the width a multiple of 8 to avoid a pitch mismatch.
+  int videoW = size.width() & ~7;
   int videoH = size.height() & ~1;
-  if (videoW < 2 || videoH < 2) {
+  if (videoW < 8 || videoH < 2) {
     videoW = 1280;
     videoH = 720;
   }
   QString error;
   if (!m_camera->start(url.trimmed(), pos.x(), pos.y(), videoW, videoH,
                        &error)) {
+    qWarning() << "MainWindow: camera start failed:" << error;
+    setStatusMessage(QStringLiteral("相机预览启动失败"), true);
     QMessageBox::warning(this, QStringLiteral("相机预览"),
                          QStringLiteral("启动失败：%1").arg(error));
     return;
@@ -848,6 +855,7 @@ void MainWindow::pollCameraState() {
   if (auto *btn = findChild<QPushButton *>(QStringLiteral("btnCamera")))
     btn->setText(QStringLiteral("相机预览"));
   const QString err = m_camera->lastError();
+  qWarning() << "MainWindow: camera preview stopped:" << err;
   setStatusMessage(QStringLiteral("相机预览失败"), true);
   QMessageBox::warning(
       this, QStringLiteral("相机预览"),

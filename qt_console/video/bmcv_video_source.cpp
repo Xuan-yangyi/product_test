@@ -31,7 +31,10 @@ QString ffError(int err) {
 }  // namespace
 
 struct BmcvVideoSource::Impl {
-  DrmBmcvPresenter presenter;
+  // Two independently imported DRM buffers: one is scanned out while the
+  // next frame is copied into the other.  A single buffer tears because the
+  // display controller reads it while bm_memcpy_s2d_partial writes.
+  DrmBmcvPresenter presenters[2];
   std::atomic<bool> running{false};
   std::thread worker;
   mutable std::mutex errMutex;
@@ -52,10 +55,14 @@ struct BmcvVideoSource::Impl {
     SwsContext *sws = nullptr;
     AVFrame *frame = av_frame_alloc();
     AVPacket *pkt = av_packet_alloc();
-    bm_image image{};
-    bool imageCreated = false;
+    bm_image images[2] = {};
+    bool imageCreated[2] = {false, false};
     uint8_t *dst[4] = {nullptr, nullptr, nullptr, nullptr};
     int dstLine[4] = {0, 0, 0, 0};
+    bool rgb = false;
+    AVPixelFormat dstFormat = AV_PIX_FMT_YUV420P;
+    int frameCount = 0;
+    int presentIndex = 0;
 
     auto fail = [&](const QString &e) {
       qWarning() << "BmcvVideoSource:" << e;
@@ -105,28 +112,32 @@ struct BmcvVideoSource::Impl {
       }
     }
 
+    rgb = presenters[0].isRgb();
+    dstFormat = rgb ? AV_PIX_FMT_BGRA : AV_PIX_FMT_YUV420P;
     sws = sws_getContext(codec->width, codec->height, codec->pix_fmt, width,
-                         height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr,
+                         height, dstFormat, SWS_FAST_BILINEAR, nullptr,
                          nullptr, nullptr);
     if (!sws) {
       fail(QStringLiteral("sws_getContext failed"));
       goto cleanup;
     }
-    if (av_image_alloc(dst, dstLine, width, height, AV_PIX_FMT_YUV420P, 32) <
-        0) {
+    if (av_image_alloc(dst, dstLine, width, height, dstFormat, 32) < 0) {
       fail(QStringLiteral("av_image_alloc failed"));
       goto cleanup;
     }
 
-    if (bm_image_create(handle, height, width, FORMAT_YUV420P,
-                        DATA_TYPE_EXT_1N_BYTE, &image) != BM_SUCCESS) {
-      fail(QStringLiteral("bm_image_create failed"));
-      goto cleanup;
-    }
-    imageCreated = true;
-    if (!presenter.attach(image)) {
-      fail(QStringLiteral("bm_image_attach failed"));
-      goto cleanup;
+    for (int i = 0; i < 2; ++i) {
+      if (bm_image_create(handle, height, width,
+                          rgb ? FORMAT_ARGB_PACKED : FORMAT_YUV420P,
+                          DATA_TYPE_EXT_1N_BYTE, &images[i]) != BM_SUCCESS) {
+        fail(QStringLiteral("bm_image_create failed"));
+        goto cleanup;
+      }
+      imageCreated[i] = true;
+      if (!presenters[i].attach(images[i])) {
+        fail(QStringLiteral("bm_image_attach failed"));
+        goto cleanup;
+      }
     }
 
     while (running) {
@@ -142,39 +153,55 @@ struct BmcvVideoSource::Impl {
         }
         while (avcodec_receive_frame(codec, frame) == 0) {
           if (!running) break;
+          // A small operator-preview rectangle does not need the camera's full
+          // 30 fps; halving the conversion/copy rate keeps the console fast.
+          if ((frameCount++ & 1) != 0) continue;
           sws_scale(sws, frame->data, frame->linesize, 0, codec->height, dst,
                     dstLine);
-          const unsigned int bytes[3] = {
-              static_cast<unsigned int>(dstLine[0] * height),
-              static_cast<unsigned int>(dstLine[1] * height / 2),
-              static_cast<unsigned int>(dstLine[2] * height / 2),
-          };
-          bm_device_mem_t *mem = presenter.memories();
-          const unsigned int *planeBytes = presenter.planeBytes();
-          for (int i = 0; i < 3; ++i) {
+          unsigned int bytes[3] = {0, 0, 0};
+          if (rgb) {
+            bytes[0] = static_cast<unsigned int>(dstLine[0] * height);
+          } else {
+            bytes[0] = static_cast<unsigned int>(dstLine[0] * height);
+            bytes[1] = static_cast<unsigned int>(dstLine[1] * height / 2);
+            bytes[2] = static_cast<unsigned int>(dstLine[2] * height / 2);
+          }
+          const int idx = presentIndex & 1;
+          bm_device_mem_t *mem = presenters[idx].memories();
+          const unsigned int *planeBytes = presenters[idx].planeBytes();
+          const int planes = presenters[idx].planeCount();
+          for (int i = 0; i < planes; ++i) {
             const unsigned int n = bytes[i] < planeBytes[i] ? bytes[i]
                                                              : planeBytes[i];
-            bm_memcpy_s2d_partial(handle, mem[i], dst[i], n);
+            if (bm_memcpy_s2d_partial(handle, mem[i], dst[i], n) != BM_SUCCESS) {
+              fail(QStringLiteral("bm_memcpy_s2d_partial failed"));
+              break;
+            }
           }
+          if (!running) break;
           QString perr;
-          if (!presenter.present(image, &perr)) {
+          if (!presenters[idx].present(images[idx], &perr)) {
             fail(perr);
             break;
           }
+          presentIndex ^= 1;
         }
       }
       av_packet_unref(pkt);
     }
 
   cleanup:
-    if (imageCreated) bm_image_destroy(&image);
+    for (int i = 0; i < 2; ++i) {
+      if (imageCreated[i]) bm_image_destroy(&images[i]);
+    }
     if (dst[0]) av_freep(&dst[0]);
     if (sws) sws_freeContext(sws);
     if (codec) avcodec_free_context(&codec);
     if (fmt) avformat_close_input(&fmt);
     av_frame_free(&frame);
     av_packet_free(&pkt);
-    presenter.close();
+    presenters[0].close();
+    presenters[1].close();
     running = false;
   }
 };
@@ -188,9 +215,9 @@ bool BmcvVideoSource::start(const QString &rtspUrl, int x, int y, int w,
                             int h, QString *error) {
   stop();
   m_impl->error.clear();
-  w &= ~1;
+  w &= ~7;
   h &= ~1;
-  if (w < 2 || h < 2) {
+  if (w < 8 || h < 2) {
     if (error)
       *error = QStringLiteral("video size must be positive even pixels");
     return false;
@@ -199,13 +226,18 @@ bool BmcvVideoSource::start(const QString &rtspUrl, int x, int y, int w,
     if (error) *error = QStringLiteral("RTSP URL is empty");
     return false;
   }
-  if (!m_impl->presenter.init(x, y, w, h, error)) {
-    qWarning() << "BmcvVideoSource: presenter init failed:" << (error ? *error : QString());
-    return false;
-  }
   if (bm_dev_request(&m_impl->handle, 0) != BM_SUCCESS) {
     if (error) *error = QStringLiteral("bm_dev_request failed");
-    m_impl->presenter.close();
+    return false;
+  }
+  if (!m_impl->presenters[0].init(x, y, w, h, m_impl->handle, error) ||
+      !m_impl->presenters[1].init(x, y, w, h, m_impl->handle, error)) {
+    qWarning() << "BmcvVideoSource: presenter init failed:"
+               << (error ? *error : QString());
+    m_impl->presenters[0].close();
+    m_impl->presenters[1].close();
+    bm_dev_free(m_impl->handle);
+    m_impl->handle = nullptr;
     return false;
   }
   m_impl->width = w;

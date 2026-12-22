@@ -11,9 +11,11 @@
 #include <drm_fourcc.h>
 #include <xf86drmMode.h>
 
-// Owns one DRM YUV420 dumb buffer and its overlay plane.  The buffer is
-// exposed as three bm_device_mem_t planes so a bm_image can attach to it and
-// BMCV can write directly into the displayed memory.
+// A DRM overlay plane backed by BMCV-allocated device memory.  The memory is
+// exported as a dma-buf, imported into DRM with drmPrimeFDToHandle(), and then
+// attached directly to a bm_image.  This keeps the decoded/converted frame in
+// device memory and avoids the fd-as-device-address hack used by the old
+// 1688player sample (which does not work with the current bmlib).
 class DrmBmcvPresenter {
  public:
   DrmBmcvPresenter() = default;
@@ -22,7 +24,8 @@ class DrmBmcvPresenter {
   DrmBmcvPresenter(const DrmBmcvPresenter &) = delete;
   DrmBmcvPresenter &operator=(const DrmBmcvPresenter &) = delete;
 
-  bool init(int x, int y, int width, int height, QString *error = nullptr);
+  bool init(int x, int y, int width, int height, bm_handle_t bmHandle,
+            QString *error = nullptr);
   bool attach(bm_image &image, QString *error = nullptr);
   bool present(bm_image &image, QString *error = nullptr);
   void close();
@@ -31,6 +34,8 @@ class DrmBmcvPresenter {
   const unsigned int *planeBytes() const { return m_planeBytes; }
   int width() const { return m_w; }
   int height() const { return m_h; }
+  int planeCount() const { return m_planeCount; }
+  bool isRgb() const { return m_drmFormat == DRM_FORMAT_ARGB8888; }
   bool ready() const { return m_ready; }
 
  private:
@@ -42,6 +47,7 @@ class DrmBmcvPresenter {
   int m_fd = -1;
   bool m_ownsFd = false;
   bool m_ready = false;
+  bm_handle_t m_bmHandle = nullptr;
   drmModeRes *m_res = nullptr;
   drmModePlaneRes *m_planeRes = nullptr;
   uint32_t m_crtcId = 0;
@@ -52,14 +58,12 @@ class DrmBmcvPresenter {
   int m_h = 0;
 
   uint32_t m_fb = 0;
-  uint32_t m_handle = 0;
-  uint32_t m_pitch = 0;
-  uint64_t m_size = 0;
-  int m_dmaFd = -1;
-  void *m_map = nullptr;
-
+  uint32_t m_gemHandles[3] = {0, 0, 0};
   bm_device_mem_t m_mem[3] = {};
+  bool m_allocated[3] = {false, false, false};
   unsigned int m_planeBytes[3] = {0, 0, 0};
+  uint32_t m_drmFormat = 0;
+  int m_planeCount = 3;
 };
 
 #endif  // PT_WITH_BMCV

@@ -18,7 +18,6 @@ Environment=PT_CONSOLE_API=http://127.0.0.1:8099/api/v1
 Environment=QT_QPA_PLATFORM=eglfs
 Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 Environment=QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_console/cursor.json
-Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
 Environment=QT_QPA_EGLFS_HIDECURSOR=0
 Environment=MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 Environment=LIBGL_ALWAYS_SOFTWARE=1
