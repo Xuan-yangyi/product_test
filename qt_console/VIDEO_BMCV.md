@@ -57,12 +57,12 @@ paths and verify with `ldd build/product-test-console`.
 
 ```text
 FFmpeg RTSP decode (h264_bm on SE9)
-  -> sws_scale to BGRA at the requested size
-  -> bm_memcpy_s2d_partial into BMCV-allocated device memory
+  -> sws_scale to BGRA/YUV420 at the presenter-clamped size
+  -> bm_memcpy_s2d_partial into BMCV-allocated device memory (buffer A or B)
   -> bm_image_attach(bm_image, bm_device_mem)
   -> bm_malloc_device_byte() exports a dma-buf
   -> drmPrimeFDToHandle() imports it as a DRM framebuffer
-  -> drmModeSetPlane(overlay plane)
+  -> drmModeSetPlane(overlay plane, framebuffer A or B)
 ```
 
 The display side is zero-copy: the `bm_image` is attached directly to the
@@ -86,6 +86,82 @@ to `bmcv_vdec` (or use the decoder's device-memory output) so the decoded
 `sws_scale` + `bm_memcpy_s2d_partial` CPU cost.  The presenter API is already
 shaped for that: pass the hardware-produced `bm_image` to
 `attach()`/`present()` without changing the DRM buffer layout.
+
+## Double buffering (flicker fix)
+
+A single DRM framebuffer cannot be used while the display controller scans it
+out: `bm_memcpy_s2d_partial()` would rewrite pixels that are on screen and the
+result is visible tearing/flicker.  `BmcvVideoSource` therefore owns **two**
+`DrmBmcvPresenter` instances with two independent dma-buf/GEM/framebuffer
+allocations:
+
+```text
+BmcvVideoSource::Impl
+  DrmBmcvPresenter presenters[2]   // each owns bm_mem[3] + GEM handles + fb
+  bm_image          images[2]      // attached to presenters[i] memory
+
+per presented frame:
+  idx = presentIndex & 1
+  sws_scale(...) -> host BGRA/YUV420
+  bm_memcpy_s2d_partial(presenters[idx].memories(), host)   // buffer OFF screen
+  presenters[idx].present(images[idx])                      // drmModeSetPlane(fb[idx])
+  presentIndex ^= 1
+```
+
+* Both presenters target the **same overlay plane and CRTC** (they enumerate
+  the same list deterministically).  `start()` checks
+  `planeId()/crtcId()/width()/height()` of both and refuses to start if they
+  differ, so alternating framebuffers can never flap between two planes.
+* The buffer being written is always the one **not** currently scanned out.
+  Frames are presented at half the camera rate, so a buffer is reused only
+  after about two presented frames (~130 ms at 15 fps) - much longer than one
+  vblank - before the next copy touches it.
+* The presenter clamps the rectangle to the active CRTC mode and aligns the
+  width down to a multiple of 8.  `BmcvVideoSource` uses the presenter's final
+  `width()/height()` for `sws_scale`/`bm_image_create`, so the source stride
+  and the DRM row pitch always match even when the requested rectangle was
+  clipped.
+* Plane pitches match FFmpeg's `av_image_alloc(..., 32)` output exactly:
+  ARGB uses `width * 4`; YUV420 uses a 32-byte-aligned luma pitch and
+  32-byte-aligned chroma pitch.  This prevents a wide source stride from
+  being copied into a narrower DRM pitch (which would skew the picture on a
+  YUV-capable overlay plane).
+* Teardown order: destroy/detach both `bm_image`s first, then
+  `presenters[0].close()` / `presenters[1].close()` (which disables the plane,
+  removes the fb, closes the imported GEM handles and frees the BMCV memory).
+  `start()` calls `stop()` first, so a failed start never leaks a presenter.
+
+### 5-minute no-flicker manual check
+
+Run this on the arm64 target with `PT_WITH_BMCV=ON` (an x86 OFF build cannot
+exercise DRM):
+
+1. Build with `build_aarch64_bmcv.sh`, deploy the binary to SE9, start the
+   console with EGLFS (`QT_QPA_PLATFORM=eglfs`,
+   `QT_QPA_EGLFS_INTEGRATION=eglfs_kms`, the service's `cursor.json`).
+2. Open **调机预览**.  Confirm the console log prints the expected
+   `DrmBmcvPresenter: plane ... format ...` and `buffer ... fb ...` lines
+   twice (one per presenter), with the same plane id.
+3. On the 屏幕（HDMI）card press **DRM 全屏** (the screen camera RTSP must be
+   configured in `cfg/camera_config.json`; without it the button only shows
+   the in-page snapshot).  Let it play for **5 continuous minutes**.  Watch for
+   black flashes, a horizontal tear line, stuttering, or the picture freezing
+   on a stale frame.
+4. Press **Esc** (or wait for the 60 s auto-stop), then start the DRM preview
+   again.  The overlay must reappear cleanly, and the Qt UI must be visible
+   again after the stop - no leftover full-screen video.
+5. While playing, check the page toolbar `预览 N fps · CPU x%`; the console
+   must stay responsive and CPU must not sit at 100%.  If it does, confirm the
+   half-rate presentation is active and that the rectangle is the small
+   operator preview, not the full screen.
+6. After 5 minutes check `dmesg | grep -iE "drm|soph"` and the console log for
+   `drmModeSetPlane`/`bm_memcpy_s2d_partial` errors.  Repeat stop/start three
+   times and confirm no error is logged.
+
+If flicker returns, check in this order: (a) both presenters report the same
+plane id in the log, (b) `presentIndex ^= 1` still runs after every successful
+`present()`, (c) no other process (old preview service, modetest) is writing
+the overlay plane, (d) requested width is a multiple of 8.
 
 ## DRM details
 

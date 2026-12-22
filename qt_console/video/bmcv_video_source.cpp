@@ -34,6 +34,11 @@ struct BmcvVideoSource::Impl {
   // Two independently imported DRM buffers: one is scanned out while the
   // next frame is copied into the other.  A single buffer tears because the
   // display controller reads it while bm_memcpy_s2d_partial writes.
+  //
+  // Both presenters intentionally target the same overlay plane/CRTC; only
+  // the framebuffer id passed to drmModeSetPlane changes.  start() verifies
+  // that both selected the same plane so a future driver change cannot make
+  // the two buffers flap between different overlay planes.
   DrmBmcvPresenter presenters[2];
   std::atomic<bool> running{false};
   std::thread worker;
@@ -155,6 +160,10 @@ struct BmcvVideoSource::Impl {
           if (!running) break;
           // A small operator-preview rectangle does not need the camera's full
           // 30 fps; halving the conversion/copy rate keeps the console fast.
+          // It also means each DRM buffer is only reused after ~2 presented
+          // frames (>=100 ms at 15 fps), far longer than a vblank interval, so
+          // the legacy SetPlane commit has latched before the buffer is
+          // rewritten.
           if ((frameCount++ & 1) != 0) continue;
           sws_scale(sws, frame->data, frame->linesize, 0, codec->height, dst,
                     dstLine);
@@ -192,7 +201,11 @@ struct BmcvVideoSource::Impl {
 
   cleanup:
     for (int i = 0; i < 2; ++i) {
-      if (imageCreated[i]) bm_image_destroy(&images[i]);
+      if (!imageCreated[i]) continue;
+      // The device memory is owned by its presenter, not by bm_image; detach
+      // before destroying so the image never outlives the DRM buffer.
+      bm_image_detach(images[i]);
+      bm_image_destroy(&images[i]);
     }
     if (dst[0]) av_freep(&dst[0]);
     if (sws) sws_freeContext(sws);
@@ -200,6 +213,9 @@ struct BmcvVideoSource::Impl {
     if (fmt) avformat_close_input(&fmt);
     av_frame_free(&frame);
     av_packet_free(&pkt);
+    // Destroy both images above before closing either presenter: close()
+    // releases the BMCV memory and the DRM framebuffer that the images are
+    // attached to.
     presenters[0].close();
     presenters[1].close();
     running = false;
@@ -219,7 +235,8 @@ bool BmcvVideoSource::start(const QString &rtspUrl, int x, int y, int w,
   h &= ~1;
   if (w < 8 || h < 2) {
     if (error)
-      *error = QStringLiteral("video size must be positive even pixels");
+      *error = QStringLiteral(
+          "video size must be at least 8x2 with a multiple-of-8 width");
     return false;
   }
   if (rtspUrl.trimmed().isEmpty()) {
@@ -240,8 +257,31 @@ bool BmcvVideoSource::start(const QString &rtspUrl, int x, int y, int w,
     m_impl->handle = nullptr;
     return false;
   }
-  m_impl->width = w;
-  m_impl->height = h;
+
+  // The presenter clamps the requested rectangle to the active CRTC mode.
+  // Use its final size for sws_scale/bm_image_create so the source stride and
+  // the DRM row pitch always agree.  Both presenters must also land on the
+  // same overlay plane, otherwise alternating framebuffers would be split
+  // across two planes and the picture could flicker or freeze.
+  const int actualWidth = m_impl->presenters[0].width();
+  const int actualHeight = m_impl->presenters[0].height();
+  if (actualWidth < 8 || actualHeight < 2 ||
+      m_impl->presenters[1].width() != actualWidth ||
+      m_impl->presenters[1].height() != actualHeight ||
+      m_impl->presenters[1].planeId() != m_impl->presenters[0].planeId() ||
+      m_impl->presenters[1].crtcId() != m_impl->presenters[0].crtcId()) {
+    if (error)
+      *error = QStringLiteral(
+          "double-buffer presenters did not select one common plane/CRTC");
+    qWarning() << "BmcvVideoSource:" << (error ? *error : QString());
+    m_impl->presenters[0].close();
+    m_impl->presenters[1].close();
+    bm_dev_free(m_impl->handle);
+    m_impl->handle = nullptr;
+    return false;
+  }
+  m_impl->width = actualWidth;
+  m_impl->height = actualHeight;
   m_impl->running = true;
   m_impl->worker = std::thread([this, rtspUrl]() { m_impl->loop(rtspUrl); });
   return true;

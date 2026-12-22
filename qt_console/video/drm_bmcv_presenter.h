@@ -35,6 +35,8 @@ class DrmBmcvPresenter {
   int width() const { return m_w; }
   int height() const { return m_h; }
   int planeCount() const { return m_planeCount; }
+  uint32_t planeId() const { return m_planeId; }
+  uint32_t crtcId() const { return m_crtcId; }
   bool isRgb() const { return m_drmFormat == DRM_FORMAT_ARGB8888; }
   bool ready() const { return m_ready; }
 
