@@ -1,0 +1,66 @@
+#pragma once
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QMainWindow>
+#include <QString>
+
+class QLabel;
+class QPlainTextEdit;
+class QTableWidget;
+class QTimer;
+class ApiClient;
+class DrmVideoPlane;
+
+class MainWindow : public QMainWindow {
+  Q_OBJECT
+
+ public:
+  explicit MainWindow(const QString &apiBase, QWidget *parent = nullptr);
+  ~MainWindow() override;
+
+ private slots:
+  void refreshTasks();
+  void refreshDetail();
+  void pollInteractions();
+  void onTaskSelectionChanged();
+  void openCreateTask();
+  void pauseSelected();
+  void resumeSelected();
+  void cancelSelected();
+  void testVideoOverlay();
+
+ private:
+  void buildUi();
+  void applyTasks(const QJsonArray &items);
+  void applyTask(const QJsonObject &task);
+  void applyTest(const QJsonObject &test);
+  void applyRuns(const QJsonArray &items);
+  void updateButtons();
+  QString selectedTaskId() const;
+  QString taskIdAt(int row) const;
+  QJsonObject findTaskByTestId(const QString &testId) const;
+  void setStatusMessage(const QString &text, bool error = false);
+
+  ApiClient *m_api = nullptr;
+  DrmVideoPlane *m_video = nullptr;
+
+  QTableWidget *m_tasks = nullptr;
+  QTableWidget *m_cases = nullptr;
+  QTableWidget *m_runs = nullptr;
+  QPlainTextEdit *m_log = nullptr;
+  QLabel *m_headline = nullptr;
+  QLabel *m_detailLine = nullptr;
+  QLabel *m_videoHost = nullptr;
+  QLabel *m_status = nullptr;
+
+  QTimer *m_taskTimer = nullptr;
+  QTimer *m_detailTimer = nullptr;
+  QTimer *m_interactTimer = nullptr;
+
+  QJsonArray m_taskItems;
+  QJsonObject m_currentTask;
+  QString m_selectedTaskId;
+  QString m_currentTestId;
+  bool m_interactionBusy = false;
+};

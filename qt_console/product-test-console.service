@@ -1,0 +1,35 @@
+[Unit]
+Description=Product Test Native Qt Console (HDMI)
+After=product-test.service
+Wants=product-test.service
+StartLimitIntervalSec=0
+
+# Only one display client may own HDMI.  Disable product-test-ui.service and
+# SophonHDMI.service before enabling this unit.
+
+[Service]
+Type=simple
+User=linaro
+Group=linaro
+SupplementaryGroups=input
+WorkingDirectory=/data/product_test/qt_console
+
+Environment=PT_CONSOLE_API=http://127.0.0.1:8099/api/v1
+Environment=QT_QPA_PLATFORM=eglfs
+Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
+Environment=QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_console/cursor.json
+Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
+Environment=QT_QPA_EGLFS_HIDECURSOR=0
+Environment=MESA_LOADER_DRIVER_OVERRIDE=swrast
+Environment=LIBGL_ALWAYS_SOFTWARE=1
+Environment=QTWEBENGINE_DISABLE_SANDBOX=1
+
+ExecStart=/data/product_test/qt_console/build/product-test-console
+Restart=always
+RestartSec=3
+KillMode=control-group
+StandardOutput=append:/data/product_test/log/product-test-console.log
+StandardError=append:/data/product_test/log/product-test-console.log
+
+[Install]
+WantedBy=multi-user.target
