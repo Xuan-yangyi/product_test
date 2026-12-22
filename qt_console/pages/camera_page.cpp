@@ -464,6 +464,7 @@ struct CameraPage::Impl {
   // Embedded live preview for the screen camera (hardware H.264 decode).
   std::unique_ptr<BmcvVideoSource> screenLive;
   QTimer *screenLiveWatch = nullptr;
+  QTimer *screenLiveRetry = nullptr;
   int liveStatTicks = 0;
 };
 
@@ -775,6 +776,18 @@ void CameraPage::Impl::buildTimers() {
                                  : QStringLiteral("：%1").arg(error.left(120))));
     screenSnapshotTimer->start();
     requestScreenSnapshot();
+    if (active && !offline) screenLiveRetry->start();
+  });
+
+  screenLiveRetry = new QTimer(owner);
+  screenLiveRetry->setInterval(30000);
+  connect(screenLiveRetry, &QTimer::timeout, owner, [this]() {
+    if (!active || offline) return;
+    if (screenLive && screenLive->isRunning()) {
+      screenLiveRetry->stop();
+      return;
+    }
+    startScreenLive();
   });
 
   drmEscape = new QShortcut(QKeySequence(Qt::Key_Escape), owner);
@@ -834,6 +847,7 @@ void CameraPage::Impl::deactivate() {
   closeFullscreens();
   stopDrmPreview();
   stopScreenLive();
+  if (screenLiveRetry) screenLiveRetry->stop();
   if (statsLabel) statsLabel->setText(QStringLiteral("预览已暂停"));
 }
 
@@ -947,6 +961,7 @@ void CameraPage::Impl::goOffline() {
   closeFullscreens();
   stopDrmPreview();
   stopScreenLive();
+  if (screenLiveRetry) screenLiveRetry->stop();
   qWarning() << "CameraPage: board marked offline, polling stopped";
 }
 
@@ -1528,6 +1543,7 @@ void CameraPage::Impl::fetchScreenConfig() {
 }
 
 void CameraPage::Impl::startScreenLive() {
+  if (screenLiveRetry) screenLiveRetry->stop();
   if (!active || offline || !BmcvVideoSource::available()) return;
   stopScreenLive();
   if (screenRtsp.trimmed().isEmpty()) return;
@@ -1564,6 +1580,7 @@ void CameraPage::Impl::startScreenLive() {
                             .arg(error.left(160)));
     screenSnapshotTimer->start();
     requestScreenSnapshot();
+    if (active && !offline) screenLiveRetry->start();
     return;
   }
 
