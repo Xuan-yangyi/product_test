@@ -19,6 +19,7 @@ fi
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   libqt5webenginewidgets5 \
+  libgl1-mesa-dri \
   fonts-noto-cjk
 
 install -m 0644 "$SCRIPT_DIR/99-cjk-fonts.conf" /etc/fonts/conf.d/99-cjk-fonts.conf

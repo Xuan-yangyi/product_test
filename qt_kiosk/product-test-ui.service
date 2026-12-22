@@ -24,7 +24,10 @@ Environment=PT_KIOSK_CACHE=/data/product_test/qt_kiosk/cache
 Environment=QT_QPA_PLATFORM=eglfs
 Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 Environment=QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_kiosk/cursor.json
+Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
 Environment=QT_QPA_EGLFS_HIDECURSOR=0
+Environment=MESA_LOADER_DRIVER_OVERRIDE=swrast
+Environment=LIBGL_ALWAYS_SOFTWARE=1
 
 # For a board whose card0 is root-only, change User=root above.
 # Running as root also requires this (the program sets it automatically too):

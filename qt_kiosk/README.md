@@ -101,7 +101,14 @@ export QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --disable-gpu-compositing"
 ```
 
 On the current SE9 image Mesa has no `cvitek_dri.so`; EGLFS uses LLVMpipe
-(software rasterizer).  Without the two `QTWEBENGINE_CHROMIUM_FLAGS` above,
+(software rasterizer).  Install `libgl1-mesa-dri` and force swrast with:
+
+```bash
+export MESA_LOADER_DRIVER_OVERRIDE=swrast
+export LIBGL_ALWAYS_SOFTWARE=1
+```
+
+The systemd unit already sets both variables.  Without the two `QTWEBENGINE_CHROMIUM_FLAGS` above,
 Chromium's GPU process fails with `Failed to send GpuChannelMsg_CreateCommandBuffer`
 and the page does not load.  These flags force software compositing.  Remove
 them only after verifying that the target has a working DRM/GPU driver.
