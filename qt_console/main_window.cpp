@@ -18,7 +18,9 @@
 #include "ui/status_bar.h"
 #include "ui/widgets.h"
 
+#include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QScreen>
 #include <QSettings>
 #include <QStackedWidget>
 #include <QVBoxLayout>
@@ -26,7 +28,12 @@
 MainWindow::MainWindow(const QString &apiBase, QWidget *parent)
     : QMainWindow(parent), m_api(new ApiClient(apiBase, this)) {
   setWindowTitle(QStringLiteral("Product Test 原生控制台"));
-  resize(1920, 1080);
+  // The logical layout is 1920x1080; the launcher sets QT_SCALE_FACTOR from
+  // the panel resolution so other screens keep the same apparent size.
+  if (auto *screen = QGuiApplication::primaryScreen())
+    resize(screen->availableGeometry().size());
+  else
+    resize(1920, 1080);
   setMinimumSize(1280, 720);
 
   buildUi();

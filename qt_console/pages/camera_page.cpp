@@ -1534,9 +1534,17 @@ void CameraPage::Impl::startScreenLive() {
 
   auto source = std::make_unique<BmcvVideoSource>();
   QString error;
-  // Match the half-width card at 2560x1440 (logical ~833 x 469).
-  const int liveWidth = 1120;
-  const int liveHeight = 630;
+  // Match the card's physical size so the hardware scaler does the resize
+  // once; this follows 1080p/1440p/4K panels instead of a fixed size.
+  const qreal dpr = owner->devicePixelRatioF();
+  int liveWidth = qRound(screenView->width() * dpr);
+  int liveHeight = qRound(screenView->height() * dpr);
+  if (liveWidth < 640 || liveHeight < 360) {
+    liveWidth = 960;
+    liveHeight = 540;
+  }
+  liveWidth = qBound(640, liveWidth & ~7, 1280);
+  liveHeight = qBound(360, liveHeight & ~1, 720);
   if (!source->startFrames(
           screenRtsp, liveWidth, liveHeight,
           [this](const QImage &image) {

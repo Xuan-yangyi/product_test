@@ -3,8 +3,7 @@
   "hwcursor": true,
   "outputs": [
     {
-      "name": "HDMI1",
-      "mode": "2560x1440@60"
+      "name": "HDMI1"
     }
   ]
 }

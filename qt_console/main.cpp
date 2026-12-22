@@ -53,6 +53,12 @@ int main(int argc, char *argv[]) {
       QStringLiteral("name"));
   parser.addOption(routeOption);
 
+  QCommandLineOption sizeOption(
+      QStringLiteral("size"),
+      QStringLiteral("Window size WxH (layout check without a display)"),
+      QStringLiteral("WxH"));
+  parser.addOption(sizeOption);
+
   QCommandLineOption screenshotOption(
       QStringLiteral("screenshot"),
       QStringLiteral("Render every main page into PNGs in <dir> and exit"),
@@ -61,6 +67,14 @@ int main(int argc, char *argv[]) {
   parser.process(app);
 
   MainWindow window(parser.value(apiOption));
+  if (parser.isSet(sizeOption)) {
+    const QStringList parts = parser.value(sizeOption).split(QLatin1Char('x'));
+    if (parts.size() == 2) {
+      const int width = parts.at(0).toInt();
+      const int height = parts.at(1).toInt();
+      if (width >= 640 && height >= 360) window.resize(width, height);
+    }
+  }
   if (parser.isSet(routeOption)) {
     const QString name = parser.value(routeOption);
     for (int value = static_cast<int>(Route::Production);

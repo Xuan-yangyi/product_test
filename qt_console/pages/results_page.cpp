@@ -18,6 +18,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QUrl>
 #include <QUrlQuery>
@@ -108,7 +109,17 @@ QString clusterText(const QJsonObject &batch) {
 
 ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
     : PageWidget(api, parent) {
-  auto *layout = new QVBoxLayout(this);
+  // At 1280x720 the statistics + filter + table + pager exceed the viewport;
+  // without a scroll area the pager is painted over the last table rows.
+  auto *pageLayout = new QVBoxLayout(this);
+  pageLayout->setContentsMargins(0, 0, 0, 0);
+  pageLayout->setSpacing(0);
+  auto *scroll = new QScrollArea(this);
+  scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setWidgetResizable(true);
+  scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  auto *content = new QWidget(scroll);
+  auto *layout = new QVBoxLayout(content);
   layout->setContentsMargins(Theme::ContentPadding, Theme::ContentPadding,
                              Theme::ContentPadding, Theme::ContentPadding);
   layout->setSpacing(16);
@@ -236,11 +247,18 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
                        QStringLiteral("耗时"),
                        QStringLiteral("创建时间"),
                        QStringLiteral("操作")});
-  m_table->horizontalHeader()->setSectionResizeMode(
-      QHeaderView::Interactive);
-  m_table->horizontalHeader()->setStretchLastSection(false);
-  const int widths[] = {52, 130, 150, 100, 170, 160, 90, 110, 100, 165, 90};
-  for (int i = 0; i < 11; ++i) m_table->setColumnWidth(i, widths[i]);
+  auto *header = m_table->horizontalHeader();
+  header->setSectionResizeMode(QHeaderView::Interactive);
+  header->setStretchLastSection(false);
+  // Fixed narrow columns, stretch the text columns so the table fits a
+  // 1280-wide window as well as 1920/2560.
+  const int fixedWidths[11] = {52, 0, 0, 100, 0, 0, 90, 110, 100, 0, 90};
+  for (int i = 0; i < 11; ++i) {
+    if (fixedWidths[i] > 0)
+      m_table->setColumnWidth(i, fixedWidths[i]);
+    else
+      header->setSectionResizeMode(i, QHeaderView::Stretch);
+  }
   m_table->setMinimumHeight(260);
   tableCard->addWidget(m_table);
 
@@ -263,6 +281,9 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
   tableCard->addWidget(pagerHost);
 
   layout->addWidget(tableCard, 1);
+
+  scroll->setWidget(content);
+  pageLayout->addWidget(scroll);
 
   connect(m_queryButton, &QPushButton::clicked, this, [this]() {
     m_page = 1;
