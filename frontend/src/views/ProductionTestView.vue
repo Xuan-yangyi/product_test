@@ -4,16 +4,24 @@
       <h2 class="page-title">生产测试</h2>
       <div class="header-actions">
         <el-tag size="small" type="info">u-boot 烧 OEM → TFTP 升级固件 → 串口验启动 → 接口测试</el-tag>
+        <el-button size="small" @click="togglePrep">
+          {{ prepOpen ? '收起工位准备' : '展开工位准备' }}
+        </el-button>
         <el-button v-if="flow && flow.status === 'running'" type="danger" size="small" @click="abortFlow">
           中止
         </el-button>
       </div>
     </div>
 
-    <div class="layout">
+    <div class="layout" :class="{ collapsed: !prepOpen }">
       <!-- 左：准备区 -->
-      <el-card shadow="never" class="panel">
-        <template #header>工位准备</template>
+      <el-card v-show="prepOpen" shadow="never" class="panel">
+        <template #header>
+          <div class="card-head">
+            <span>工位准备</span>
+            <el-button link size="small" @click="togglePrep">收起</el-button>
+          </div>
+        </template>
         <el-form :model="form" label-width="96px" size="small">
           <el-form-item label="产品线">
             <el-select v-model="form.line" style="width: 140px" @change="onLineChange">
@@ -451,6 +459,12 @@ const pickedSn = ref<any>(null)
 const pickedMac = ref<any>(null)
 const flow = ref<any>(null)
 const testInfo = ref<any>(null)
+// 工位准备面板可折叠，折叠状态在浏览器本地记住
+const prepOpen = ref(localStorage.getItem('prodPrepOpen') !== '0')
+function togglePrep() {
+  prepOpen.value = !prepOpen.value
+  localStorage.setItem('prodPrepOpen', prepOpen.value ? '1' : '0')
+}
 const starting = ref(false)
 let pollTimer: number | undefined
 let lastFlowStatus = ''   // 用于只在流程状态「刚刚变化」时弹一次结束弹窗
@@ -993,6 +1007,8 @@ onBeforeUnmount(() => {
 .page-title { margin: 0; font-size: 18px; }
 .header-actions { display: flex; align-items: center; gap: 8px; }
 .layout { display: grid; grid-template-columns: 420px 1fr; gap: 12px; align-items: start; }
+.layout.collapsed { grid-template-columns: 1fr; }
+.layout.collapsed .right-col { grid-column: 1; }
 .right-col { display: flex; flex-direction: column; gap: 12px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; }
 .tip { color: var(--text-secondary); font-size: 12px; margin-left: 6px; }
