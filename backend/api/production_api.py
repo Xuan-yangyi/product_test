@@ -1,6 +1,7 @@
 """生产测试流 API（与现有页面隔离，复用号池/接口测试能力）"""
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -278,6 +279,78 @@ def stop_loop():
 @router.get("/loop/status")
 def loop_status():
     return {"tasks": get_station_task_manager().list()}
+
+
+@router.get("/tftp/status")
+def tftp_status():
+    """TFTP 传输状态，并把对端 IP 映射到工位号/任务。
+
+    u-boot 的 TFTP 请求里带客户端 IP（peer），内置服务逐传输记录；
+    这里用工位固定 IP 和运行中流程的 uboot_ip 做匹配。
+    """
+    from ..services.production.tftp_server import get_tftp_server
+    st = get_tftp_server().status()
+
+    ip_map: dict[str, dict] = {}
+    for s in station_config.load().get("stations") or []:
+        ip = str(s.get("ip") or "").strip()
+        if ip:
+            ip_map[ip] = {"station_no": s.get("no"), "station_name": s.get("name") or f"工位{s.get('no')}"}
+    for t in get_station_task_manager().list():
+        if t.get("status") not in ("running", "pausing", "paused", "interrupted"):
+            continue
+        info = {"station_no": t.get("station_no"), "station_name": t.get("name"),
+                "task_id": t.get("id"), "wo_no": t.get("wo_no") or ""}
+        for k in ("station_ip", "device_ip"):
+            ip = str(t.get(k) or "").strip()
+            if ip:
+                ip_map[ip] = {**ip_map.get(ip, {}), **info}
+    try:
+        for f in get_flow_manager().list(50):
+            if f.get("status") != "running":
+                continue
+            p = f.get("params") or {}
+            key_ip = str(p.get("uboot_ip") or p.get("device_ip") or "").strip()
+            dev_ip = str(p.get("device_ip") or f.get("station_id") or "").strip()
+            info = ip_map.get(dev_ip) or {}
+            if key_ip:
+                ip_map[key_ip] = {**ip_map.get(key_ip, {}), **info}
+    except Exception:
+        pass
+
+    transfers = []
+    for x in st.get("transfers") or []:
+        peer = str(x.get("peer") or "")
+        peer_ip = peer.rsplit(":", 1)[0] if ":" in peer else peer
+        size = int(x.get("size") or 0)
+        sent = int(x.get("sent") or 0)
+        started = float(x.get("started") or 0)
+        elapsed = max(0.1, time.time() - started) if started else 0
+        info = ip_map.get(peer_ip) or {}
+        no = info.get("station_no")
+        try:
+            no = int(no) if no not in (None, "") else None
+        except (TypeError, ValueError):
+            pass
+        transfers.append({
+            **x,
+            "peer_ip": peer_ip,
+            "station_no": no,
+            "station_name": info.get("station_name") or "未匹配工位",
+            "task_id": info.get("task_id") or "",
+            "wo_no": info.get("wo_no") or "",
+            "percent": round(sent * 100.0 / size, 1) if size else 0,
+            "sent_mb": round(sent / 1048576, 1),
+            "size_mb": round(size / 1048576, 1),
+            "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
+        })
+    return {
+        "running": st.get("running"),
+        "bind": st.get("bind"),
+        "error": st.get("error") or "",
+        "max_concurrent": st.get("max_concurrent"),
+        "transfers": transfers,
+    }
 
 
 # --------------------------------------------------------------------------

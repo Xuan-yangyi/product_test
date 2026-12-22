@@ -198,6 +198,23 @@
               </template>
             </el-table-column>
           </el-table>
+
+          <div v-if="tftpTransfers.length" class="tftp-panel">
+            <div class="tftp-head">
+              <span>TFTP 升级进度</span>
+              <el-tag size="small" type="warning">{{ tftpTransfers.length }} 台传输中</el-tag>
+            </div>
+            <div v-for="(t, i) in tftpTransfers" :key="t.id || i" class="tftp-row">
+              <span class="tftp-station">{{ t.station_name }}</span>
+              <span class="tftp-ip">{{ t.peer_ip }}</span>
+              <span class="tftp-file" :title="t.file">{{ t.file }}</span>
+              <el-progress :percentage="Math.min(100, t.percent || 0)" :stroke-width="10"
+                           style="flex: 1; min-width: 140px" />
+              <span class="tftp-meta">
+                {{ t.sent_mb }} / {{ t.size_mb }} MB · {{ t.speed_mibps }} MiB/s
+              </span>
+            </div>
+          </div>
         </el-card>
 
         <el-card shadow="never" class="panel">
@@ -497,6 +514,7 @@ function showDoneDialog(status: string) {
 }
 
 const tasks = ref<any[]>([])
+const tftpTransfers = ref<any[]>([])
 const taskCreateVisible = ref(false)
 const taskCreating = ref(false)
 const taskDetailVisible = ref(false)
@@ -779,6 +797,13 @@ async function loadTasks() {
   } catch { /* 忽略 */ }
 }
 
+async function loadTftp() {
+  try {
+    const res: any = await http.get('/production/tftp/status', { silent: true } as any)
+    tftpTransfers.value = res?.transfers || []
+  } catch { tftpTransfers.value = [] }
+}
+
 async function refreshTaskDetail() {
   if (!taskDetail.value?.id) return
   try {
@@ -891,7 +916,7 @@ async function cancelTask(row: any) {
 
 function startTaskPolling() {
   stopTaskPolling()
-  taskTimer = window.setInterval(loadTasks, 3000)
+  taskTimer = window.setInterval(() => { loadTasks(); loadTftp() }, 3000)
 }
 
 function stopTaskPolling() {
@@ -991,6 +1016,7 @@ onMounted(() => {
   Object.assign(form, LINE_DEFAULTS[form.line])
   loadAll()
   loadTasks().then(() => startTaskPolling())
+  loadTftp()
   startInteractionPolling()
 })
 
@@ -1018,6 +1044,13 @@ onBeforeUnmount(() => {
   color: var(--text-secondary); background: rgba(0,0,0,0.12); padding: 6px 8px; border-radius: 4px; }
 .test-summary { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .status-fail-blink { font-weight: 700; animation: statusFailBlink 1s infinite; }
+.tftp-panel { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-secondary); }
+.tftp-head { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; }
+.tftp-row { display: flex; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; }
+.tftp-station { min-width: 110px; font-weight: 600; }
+.tftp-ip { min-width: 110px; color: var(--text-secondary); }
+.tftp-file { min-width: 140px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.tftp-meta { min-width: 190px; text-align: right; color: var(--text-secondary); }
 @keyframes statusFailBlink {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.2; }
