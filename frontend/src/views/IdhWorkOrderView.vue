@@ -3,7 +3,7 @@
     <h2 class="page-title">工单任务</h2>
 
     <!-- 产测码 -->
-    <el-card shadow="never" class="section-card code-card">
+    <el-card shadow="never" class="section-card">
       <template #header>
         <div class="card-head">
           <span>输入产测码</span>
@@ -588,7 +588,6 @@ onMounted(() => {
 .idh-view { max-width: 1400px; margin: 0 auto; }
 .page-title { font-size: 24px; margin-bottom: 16px; }
 .section-card { margin-bottom: 16px; background-color: var(--bg-card); border-color: var(--border-color); }
-.code-card { max-width: 900px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .head-actions { display: flex; align-items: center; gap: 8px; }
 .hint { font-size: 12px; color: var(--text-secondary); }
