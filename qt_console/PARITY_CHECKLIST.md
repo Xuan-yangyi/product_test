@@ -63,6 +63,28 @@ aarch64 + BMCV 构建产物用于部署。
       持续 5 分钟无 `present failed`/`bm_memcpy_s2d_partial failed`，
       并在现场显示器上确认无黑闪/撕裂。
 
+## main v2.1.17 新增功能对齐（b1c1fd4）
+
+- [x] 生产测试：工位号、TFTP Root、工单/IDH 任务号列、TFTP 按文件进度
+      （任务步骤 + 按工单聚合面板，2s 轮询 `/production/tftp/status`）、
+      FAIL 状态、失败任务可恢复/取消、工位准备面板可折叠
+- [x] 配置管理新增「工位/平台」tab：`GET/PUT /production/stations`
+      （最多 10 个固定工位 IP）和 `GET/POST /idh/config`（平台地址/启用/自动回填）
+- [x] 工单任务页重写：8 位产测码获取工单、自动导入本机 SN、历史工单、
+      每个 SN 的生产/接口/老化结果、选择测试类型和工位、
+      生产用 `/production/loop/tasks/batch`，接口/老化用 `/tests/cluster`，
+      回填 `/idh/fill`
+- [x] 导航：工单任务置顶并改名（与 main NavMenu 一致）
+- [x] 后端/前端/语音资源/安装脚本已从 main `182b2ab..b1c1fd4` 合并到
+      **feature/qt-main-parity 分支**；`main` 分支和 `product_test_main` 未修改
+- [x] 契约测试（SE9 10.80.40.31）：`POST /idh/work-order` 返回 99 个 SN 与
+      OEM 配置；`GET /idh/work-orders/5EHWKWSA` 返回 100 条
+      production/interface/aging 结果；`GET /production/stations` 返回工位 1；
+      `POST /production/loop/tasks/batch` dry-run 返回工位 1 与测试选项；
+      `GET /production/tftp/status` 200
+- [ ] 真实创建 IDH 任务/生产批量任务未在本次测试中执行（会写入外部 IDH 平台
+      或在工位 1 启动实际产测），仅做了 dry-run 与参数校验；需要现场确认后再点
+
 ## 后端契约（只读）
 
 | 接口 | 状态 |
