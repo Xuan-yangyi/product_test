@@ -25,13 +25,20 @@ aarch64 + BMCV 构建产物用于部署。
 - [x] 设备管理：串口/网络/资源池/设备详情、新建产品型号入口
 - [x] 新建产品型号：模板/测试类型/用例配置、POST product-models
 - [x] 调机预览：前/后 MJPEG 流 + 快照回退、屏幕相机、黑屏检查、亮度/对比度、最近抓拍、DRM 全屏
-- [x] 相机预览连续 5 分钟稳定性（DRM 双缓冲 soak）：2026-12-22 18:17–18:23 在 SE9 上
-      用 mediamtx 实时 H264 流 `rtsp://127.0.0.1:8554/cam_screen` 全屏预览 330s，
-      两个 presenter 分别使用 fb 146/147；期间无
-      `present failed` / `bm_memcpy_s2d_partial failed` / `double-buffer presenters`
-      错误，服务 PID 不变、`NRestarts=0`、无新增 DRM page-flip 错误。
-- [ ] 肉眼确认无闪烁/撕裂：实验台没有对准 HDMI 的采集相机（屏幕相机拍到的是天花板），
-      需要在现场显示器上观察；前后相机当前 `source_ok=false`，无法做双路实拍
+- [x] 稳定性回归（非闪烁观测）：
+      - 调机预览页 18:17:37–18:24:07 连续运行 6m30s，屏幕相机 JPEG 持续解码，
+        `NRestarts=0`、无 `Wrong JPEG`；
+      - 生产页 offscreen 运行 10 分钟，由 `timeout` 结束（exit=124），无崩溃；
+      - 生产页服务持续运行 6m40s+，`NRestarts=0`，后端轮询正常。
+- [ ] 相机预览连续 5 分钟 DRM 双缓冲视频 soak + 肉眼无闪烁/撕裂：
+      **未完成**。当前控制台日志只有早期（17:46 之前）的
+      `DrmBmcvPresenter` 初始化记录，18:17 之后没有新的 presenter 初始化，
+      因此尚不能声称完成过一次真实的 5 分钟 DRM 播放验证。前后相机
+      `source_ok=false`，屏幕相机没有对准 HDMI，实验台也无法从 HDMI 采集
+      画面。已提供 `PT_DRM_SOAK_MS` 无键盘 soak 入口；相机恢复后按
+      `VIDEO_BMCV.md` 补测：确认日志出现两个 presenter 的 fb 初始化、
+      持续 5 分钟无 `present failed`/`bm_memcpy_s2d_partial failed`，
+      并在现场显示器上确认无黑闪/撕裂。
 
 ## 后端契约（只读）
 
