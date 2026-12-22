@@ -69,3 +69,9 @@ oem_cfg_data/**/*.csv
 
 # SE13 OEM 规则模板（非敏感，需入库）
 !cfg/profiles/SE13 S64-A0-A3-10/OEMconfig.ini
+
+# Deploy artifacts committed for one-click install
+!frontend/dist/
+!frontend/dist/**
+!data/audio/
+!data/audio/**

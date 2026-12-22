@@ -4,8 +4,9 @@ node_modules
 .pnp.js
 
 # build output
-dist
-dist-ssr
+# dist is committed for one-click deployment
+# dist
+# dist-ssr
 *.local
 
 # environment
