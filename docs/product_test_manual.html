@@ -530,6 +530,9 @@ journalctl -u product-test -f</code></pre>
           <li>OEM 烧录后写 <code>oem_bindings</code>（SN/MAC/产品/DTS/批次/时间）。</li>
           <li>测试结果写入 <code>web_test_records</code> 与 <code>web_test_step_results</code>。</li>
           <li>IDH 工单批次以 <code>IDH-&lt;工单号&gt;</code> 标识，可自动回填。</li>
+          <li>设备 SSH 就绪后读取 <code>/factory/OEMconfig.ini</code>，校验 SN/DEVICE_SN/MAC0/MAC1
+              是否与本次写入一致；不一致或读取失败时断开 SSH、等待 5s 重连，最多检查 4 次，
+              仍不一致报「OEM 检查失败」并停止该轮。</li>
         </ul>
       </section>
 
@@ -547,7 +550,7 @@ journalctl -u product-test -f</code></pre>
           <tr><td>2</td><td><code>firmware_version_check</code></td><td>固件版本检查</td><td><code>bm_version</code> 含 SophonSDK</td><td>30s</td></tr>
           <tr><td>3</td><td><code>emmc_check</code></td><td>eMMC 检测</td><td>分区容量满足阈值（p5≥6GB；实测 p5=7.9G、p6=46.1G）</td><td>120s</td></tr>
           <tr><td>4</td><td><code>sdcard_check</code></td><td>SD 卡检测</td><td>FAT32 SD 卡（≥8MB 可用），4MB 写入/回读 md5</td><td>120s</td></tr>
-          <tr><td>5</td><td><code>eth_check</code></td><td>以太网检测</td><td>固定 IP 192.168.150.2，链路 + 产测网连通</td><td>120s</td></tr>
+          <tr><td>5</td><td><code>eth_check</code></td><td>以太网检测</td><td>SSH 下保持当前 IP，ping 平台地址验证链路 + 速率；不再改 eth0 IP</td><td>120s</td></tr>
           <tr><td>6</td><td><code>audio_check</code></td><td>音频检查</td><td>片内回环 case_a + case_b</td><td>180s</td></tr>
           <tr><td>7</td><td><code>audio_digital_loopback_check</code></td><td>音频数字回环</td><td>I2S0 ↔ ADAU1372 数字回环，1kHz Goertzel</td><td>60s</td></tr>
           <tr><td>8</td><td><code>i2c_pmbus_check</code></td><td>I2C 回环（PMBus）</td><td>IIC0 SCL↔SDA GPIO 回环 + PMBUS/DVFS 电压</td><td>60s</td></tr>

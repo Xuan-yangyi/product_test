@@ -2,9 +2,12 @@
 
 # 平台通过 SSH 以 linaro 身份执行；需要 root 的脚本自动提权（sudo 密码固定 linaro）
 if [ "$(id -u)" -ne 0 ]; then
-    printf 'linaro\n' | sudo -S -p '' bash "$0" "$@"
+    # sudo 默认不保留 SSH_CONNECTION，先取出平台侧地址再提权
+    SSH_PEER_HINT="${SSH_CONNECTION%% *}"
+    printf 'linaro\n' | sudo -S -p '' env SSH_PEER_HINT="$SSH_PEER_HINT" bash "$0" "$@"
     exit $?
 fi
+SSH_PEER="${SSH_PEER_HINT:-${SSH_CONNECTION%% *}}"
 # ============================================================================
 # SE13 网络接口测试
 #
@@ -117,11 +120,9 @@ test_eth_basic() {
     # 获取网关
     local gateway=$(ip route 2>/dev/null | grep default | awk '{print $3}' | head -1)
     if [ -z "$gateway" ]; then
-        log_fail "无法获取默认网关"
-        add_result "以太网连通性" "FAIL" "无默认网关"
-        return
+        log_warn "未获取默认网关，eth0 将使用 SSH 平台地址或指定 peer"
     fi
-    log_info "网关: $gateway"
+    log_info "网关: ${gateway:-无}"
 
     # 测试每个网口
     local eth_found=0
@@ -147,12 +148,19 @@ test_eth_basic() {
         if [ "$eth" = "eth1" ]; then
             ping_target="${PING_PEER:-192.168.150.223}"
         elif [ -n "$ETH0_STATIC_IP" ]; then
-            run_sudo ip addr flush dev "$eth" scope global 2>/dev/null
-            run_sudo ip addr add "${ETH0_STATIC_IP}/24" dev "$eth" 2>/dev/null
-            run_sudo ip link set "$eth" up
-            sleep 1
-            log_info "$eth: 已配置静态 IP ${ETH0_STATIC_IP}/24（不依赖 DHCP/网关）"
-            ping_target="${PING_PEER:-192.168.150.223}"
+            if [ -n "$SSH_PEER" ]; then
+                # 产测环境 eth0 就是平台 SSH 通道：保持当前 IP，直接 ping 平台地址，
+                # 既验证链路又不会因为改 IP 把 SSH 连接踢掉。
+                ping_target="${PING_PEER:-$SSH_PEER}"
+                log_info "$eth: 保持当前 IP，ping 平台 $ping_target（不重配地址）"
+            else
+                run_sudo ip addr flush dev "$eth" scope global 2>/dev/null
+                run_sudo ip addr add "${ETH0_STATIC_IP}/24" dev "$eth" 2>/dev/null
+                run_sudo ip link set "$eth" up
+                sleep 1
+                log_info "$eth: 已配置静态 IP ${ETH0_STATIC_IP}/24（不依赖 DHCP/网关）"
+                ping_target="${PING_PEER:-192.168.150.223}"
+            fi
         fi
         if ping_with_retry "$eth" "$ping_target"; then
             log_pass "$eth: ping $ping_target OK"

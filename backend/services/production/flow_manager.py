@@ -923,43 +923,67 @@ class FlowManager:
             time.sleep(5)
         return False
 
+    @staticmethod
+    def _norm_mac(v: str) -> str:
+        return re.sub(r"[^0-9A-F]", "", str(v or "").upper())
+
     def _ensure_oem_sn(self, flow: dict, cfg: dict, device_ip: str,
                        boot_timeout: float) -> None:
-        """循环产测换板校验：板上 OEM SN 必须等于本轮 oem.bin 的 SN。
+        """SSH 就绪后校验板上 OEMconfig.ini 的 SN/MAC 与本轮写入一致。
 
-        不匹配通常说明 SD 上的 auto_tftp.done 还在，U-Boot 跳过了自动 TFTP，
-        启动的是上一块板的旧系统。删除标记并 reboot，让下一次启动重新 TFTP。
+        读取失败或与实际不符时断开 SSH，等待 5s 后重新连接；最多尝试 4 次，
+        第 4 次仍不一致直接报「OEM 检查失败」。
         """
-        expected = (flow["params"].get("sn0") or "").strip()
+        p = flow["params"]
+        expected = [
+            ("SN", (p.get("sn0") or "").strip()),
+            ("DEVICE_SN", (p.get("sn1") or p.get("sn0") or "").strip()),
+            ("MAC0", self._norm_mac(p.get("mac0"))),
+            ("MAC1", self._norm_mac(p.get("mac1"))),
+        ]
+        expected = [(k, v) for k, v in expected if v]
         if not expected:
             return
         from ..oem_service import get_oem_service
         svc = get_oem_service()
-        for attempt in range(1, 4):
-            actual = ""
+
+        last_diff: list[str] = []
+        for attempt in range(1, 5):
+            if self._should_stop(flow):
+                raise RuntimeError("已中止")
+            actual = {}
+            err = ""
             try:
+                # read_device_oem 内部新建并关闭 SSH，相当于断开后重新连接
                 oem = svc.read_device_oem(device_ip)
-                actual = (oem.get("sn0") or "").strip()
+                actual = {
+                    "SN": (oem.get("sn0") or "").strip(),
+                    "DEVICE_SN": (oem.get("sn1") or "").strip(),
+                    "MAC0": self._norm_mac(oem.get("mac0")),
+                    "MAC1": self._norm_mac(oem.get("mac1")),
+                }
             except Exception as e:
-                self._log(flow, f"读取 OEM SN 失败（第 {attempt} 次）: {e}")
-            if actual == expected:
-                self._log(flow, f"OEM SN 校验通过: {actual}")
-                return
+                err = str(e)
 
-            self._log(flow, f"OEM SN 不匹配（板上 {actual or '-'}，期望 {expected}），"
-                            f"清理 SD 标记并重启（第 {attempt}/3 次）")
-            # SD 可能没自动挂载；先尝试挂载再删标记。SD 是 mmcblk1p1。
-            cmd = ("sh -c 'if ! mountpoint -q /mnt/sd; then "
-                   "mkdir -p /mnt/sd; mount /dev/mmcblk1p1 /mnt/sd 2>/dev/null; fi; "
-                   "rm -f /mnt/sd/auto_tftp.done; sync; reboot'")
-            self._ssh_cmd(device_ip, cmd)
-            if not self._wait_ssh(device_ip, up=False, timeout=120, flow=flow):
-                self._log(flow, "等待设备重启掉线超时")
-            if not self._wait_ssh(device_ip, up=True, timeout=boot_timeout, flow=flow):
-                raise RuntimeError("设备重启后等待 SSH 上线超时")
-            time.sleep(2)
+            if not err:
+                last_diff = [f"{k}: 板上 {actual.get(k) or '-'} != 期望 {v}"
+                             for k, v in expected if actual.get(k) != v]
+                if not last_diff:
+                    self._log(flow, "OEM 检查通过："
+                                    f"SN={actual.get('SN')} DEVICE_SN={actual.get('DEVICE_SN')} "
+                                    f"MAC0={actual.get('MAC0')} MAC1={actual.get('MAC1')}")
+                    return
+                self._log(flow, f"OEM 检查不一致（第 {attempt}/4 次）: " + "；".join(last_diff))
+            else:
+                last_diff = [f"读取 /factory/OEMconfig.ini 失败: {err}"]
+                self._log(flow, f"OEM 读取失败（第 {attempt}/4 次）: {err}")
 
-        raise RuntimeError(f"OEM SN 校验失败：板上 {actual or '-'} != 期望 {expected}")
+            if attempt < 4:
+                self._log(flow, "断开 SSH，5 秒后重新连接再校验")
+                time.sleep(5)
+
+        detail = "；".join(last_diff) or "SN/MAC 不一致"
+        raise RuntimeError(f"OEM 检查失败：{detail}")
 
     def _booting(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "booting")
@@ -1010,12 +1034,9 @@ class FlowManager:
                 flow["progress"] = {"step": "SSH 已连接，校验 OEM SN",
                                     "current": 0, "total": 0,
                                     "passed": 0, "failed": 0}
-                # 循环产测：确认板上 OEM SN 就是本轮 oem.bin 里的 SN。
-                # 若上一轮的 auto_tftp.done 没清掉，U-Boot 会跳过 TFTP、启动旧固件，
-                # 这里会删除 SD 标记并 reboot 一次，让下一轮走自动 TFTP。
-                if flow["params"].get("loop_cycle"):
-                    self._ensure_oem_sn(flow, cfg, device_ip,
-                                        float(boot.get("timeout", 900)))
+                # 设备 SSH 就绪后校验 OEM 写入是否与号池 SN/MAC 一致
+                self._ensure_oem_sn(flow, cfg, device_ip,
+                                    float(boot.get("timeout", 900)))
                 flow["progress"] = {"step": "OEM 校验通过，准备接口测试",
                                     "current": 0, "total": 0,
                                     "passed": 0, "failed": 0}
