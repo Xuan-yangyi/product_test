@@ -25,8 +25,13 @@ aarch64 + BMCV 构建产物用于部署。
 - [x] 设备管理：串口/网络/资源池/设备详情、新建产品型号入口
 - [x] 新建产品型号：模板/测试类型/用例配置、POST product-models
 - [x] 调机预览：前/后 MJPEG 流 + 快照回退、屏幕相机、黑屏检查、亮度/对比度、最近抓拍、DRM 全屏
-- [ ] 相机预览连续 5 分钟无闪烁：代码已双缓冲并通过 arm64 编译，**未做真机肉眼/采集验证**
-      （板上 `camera/status` 显示前后相机 `source_ok=false`，快照接口 503，无可用画面源）
+- [x] 相机预览连续 5 分钟稳定性（DRM 双缓冲 soak）：2026-12-22 18:17–18:23 在 SE9 上
+      用 mediamtx 实时 H264 流 `rtsp://127.0.0.1:8554/cam_screen` 全屏预览 330s，
+      两个 presenter 分别使用 fb 146/147；期间无
+      `present failed` / `bm_memcpy_s2d_partial failed` / `double-buffer presenters`
+      错误，服务 PID 不变、`NRestarts=0`、无新增 DRM page-flip 错误。
+- [ ] 肉眼确认无闪烁/撕裂：实验台没有对准 HDMI 的采集相机（屏幕相机拍到的是天花板），
+      需要在现场显示器上观察；前后相机当前 `source_ok=false`，无法做双路实拍
 
 ## 后端契约（只读）
 
@@ -68,16 +73,19 @@ aarch64 + BMCV 构建产物用于部署。
 ## 构建与部署
 
 - aarch64 构建：`pt-qtbuilder:arm64`（Ubuntu 22.04 + Qt 5.15 + libdrm + SDK
-  libsophon 0.4.16 / sophon-ffmpeg），`PT_WITH_BMCV=ON`，最新产物 1,924,760 字节，
-  md5 `c9bc6fcdbeae641efdad488b40286053`（含 FFmpeg JPEG 解码修复）。
-- 部署：2026-12-22 18:01 覆盖 `/data/product_test/qt_console/build/product-test-console`
-  （md5 `c9bc6fcdbeae641efdad488b40286053`）；17:46 的首版对齐构建为
-  md5 `84372b62ba4e0614114e63d4b12e71ed`。
+  libsophon 0.4.16 / sophon-ffmpeg），`PT_WITH_BMCV=ON`，最终产物 1,933,336 字节，
+  md5 `3e51400c30826dfe6a89199d3c6cdc9d`（FFmpeg JPEG 解码 + 无键盘 soak hook）。
+- 部署：2026-12-22 18:17 覆盖 `/data/product_test/qt_console/build/product-test-console`
+  （md5 `3e51400c30826dfe6a89199d3c6cdc9d`）；中间构建
+  `c9bc6fcdbeae641efdad488b40286053`（18:01）与首版
+  `84372b62ba4e0614114e63d4b12e71ed`（17:46）。
 - 回滚文件：
   - 对齐前 MVP（256,072 字节，md5 `4c26746f1d67b4cb9418126710cae29d`）：
     `product-test-console.rollback-mvp`、`product-test-console.bak-20261222-1746`；
   - 首版对齐构建、无 JPEG 修复（1,923,872 字节，md5
-    `84372b62ba4e0614114e63d4b12e71ed`）：`product-test-console.bak-20261222-1801`。
+    `84372b62ba4e0614114e63d4b12e71ed`）：`product-test-console.bak-20261222-1801`；
+  - 第二版（FFmpeg JPEG 修复、无 soak hook，1,924,760 字节，md5
+    `c9bc6fcdbeae641efdad488b40286053`）：`product-test-console.bak-20261222-1808`。
 - 服务：`product-test-console.service` `active`，`NRestarts=0`，内存 ~7%；
   `~/.config/product-test/qt-console.conf` 为 `last_route=production /
   product_line=SM13`，后端日志可见新壳层每 2–3s 请求
