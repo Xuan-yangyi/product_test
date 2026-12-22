@@ -209,7 +209,7 @@
 
 <script setup lang="ts">
 defineOptions({ name: 'ClusterAgingView' })
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onActivated, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Search, Refresh, Delete } from '@element-plus/icons-vue'
 import LogViewer from '@/components/LogViewer.vue'
@@ -276,6 +276,11 @@ let refreshTimer: any = null
 let detailRefreshTimer: any = null
 
 onMounted(async () => {
+  await loadExistingClusters()
+})
+
+// keep-alive 再次进入时刷新，避免看不到新创建的老化任务
+onActivated(async () => {
   await loadExistingClusters()
 })
 

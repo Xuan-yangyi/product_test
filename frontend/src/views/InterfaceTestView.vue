@@ -943,6 +943,7 @@ onMounted(async () => {
 
 // keep-alive 下再次进入页面时 onMounted 不会触发，需在 onActivated 补一次
 onActivated(async () => {
+  await loadExistingClusters()
   if (isCv84x6Line.value && !autoMode.value) {
     await loadDtsRules()
     dtsConfigVisible.value = true

@@ -11,7 +11,9 @@ TFTP 只使用一个共享根目录；每工位的 OEM 文件名按 IP 区分：
 """
 from __future__ import annotations
 
+import json
 import logging
+import random
 import sqlite3
 import threading
 import time
@@ -22,6 +24,7 @@ from pathlib import Path
 from ...config import Config
 from .. import storage_service
 from .flow_manager import get_flow_manager, load_config
+from .tftp_server import get_tftp_server
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,65 @@ def _log_dir() -> Path:
     return p
 
 
+_SESSION_MARK = "===== 任务会话开始 ====="
+
+
+def _rotate_task_log(task_id: str) -> None:
+    """工位任务被新一次任务复用时，旧日志改名留存，避免新任务看到上一单日志。"""
+    try:
+        p = _log_dir() / f"{task_id}.log"
+        if p.exists() and p.stat().st_size > 0:
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            p.rename(p.with_name(f"{task_id}.{ts}.log"))
+    except Exception as e:
+        logger.warning("轮转工位任务日志失败（忽略）: %s", e)
+
+
+def _is_pool_conflict(error: str) -> bool:
+    """多工位同时取号时，后到的流程会认领失败；这属于正常竞争，不算一轮测试失败。"""
+    text = str(error or "")
+    return any(k in text for k in ("已被占用", "不能用于生产", "请刷新后重选", "请换号"))
+
+
+def _work_order_sns(con, wo_no: str, test_code: str) -> set[str]:
+    """取任务工单下的全部 SN（历史工单快照优先，其次号池/烧录绑定）。"""
+    sns: set[str] = set()
+    code = str(test_code or "").strip().upper()
+    if code:
+        try:
+            row = con.execute(
+                "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+                (code,)).fetchone()
+            if row:
+                data = json.loads(row["payload_json"] or "{}")
+                for item in data.get("items") or []:
+                    sn = str(item.get("sn") or "").strip()
+                    if sn:
+                        sns.add(sn)
+                for sn in data.get("sn_list") or []:
+                    sn = str(sn or "").strip()
+                    if sn:
+                        sns.add(sn)
+        except Exception:
+            pass
+    wo = str(wo_no or "").strip()
+    if not sns and wo:
+        for table in ("oem_sn_pool", "oem_bindings"):
+            try:
+                rows = con.execute(
+                    f"SELECT sn0,sn1 FROM {table} WHERE batch=?", (f"IDH-{wo}",))
+                for r in rows:
+                    for sn in (r["sn0"], r["sn1"]):
+                        sn = str(sn or "").strip()
+                        if sn:
+                            sns.add(sn)
+            except Exception:
+                continue
+            if sns:
+                break
+    return sns
+
+
 def ensure_task_tables() -> None:
     con = _db()
     try:
@@ -53,6 +115,14 @@ def ensure_task_tables() -> None:
                 line TEXT,
                 server_ip TEXT,
                 firmware TEXT,
+                tftp_root TEXT,
+                station_no TEXT,
+                test_options TEXT,
+                wo_no TEXT,
+                wo_id TEXT,
+                test_code TEXT,
+                idh_task_no TEXT,
+                idh_task_id TEXT,
                 profile TEXT,
                 product_type TEXT,
                 module_type TEXT,
@@ -85,6 +155,8 @@ def ensure_task_tables() -> None:
                 test_step TEXT,
                 test_passed INTEGER DEFAULT 0,
                 test_failed INTEGER DEFAULT 0,
+                tftp_done INTEGER DEFAULT 0,
+                tftp_total INTEGER DEFAULT 0,
                 created_at TEXT,
                 updated_at TEXT,
                 started_at TEXT,
@@ -119,7 +191,13 @@ def ensure_task_tables() -> None:
                          ("test_passed", "INTEGER DEFAULT 0"),
                          ("test_failed", "INTEGER DEFAULT 0"),
                          ("hidden", "INTEGER DEFAULT 0"),
-                         ("current_test_id", "TEXT")):
+                         ("current_test_id", "TEXT"), ("tftp_root", "TEXT"),
+                         ("station_no", "TEXT"), ("test_options", "TEXT"),
+                         ("wo_no", "TEXT"), ("wo_id", "TEXT"),
+                         ("test_code", "TEXT"), ("idh_task_no", "TEXT"),
+                         ("idh_task_id", "TEXT"),
+                         ("tftp_done", "INTEGER DEFAULT 0"),
+                         ("tftp_total", "INTEGER DEFAULT 0")):
             if col not in cols:
                 con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
         con.commit()
@@ -147,6 +225,7 @@ class StationTask:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self._log(_SESSION_MARK)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"station-task-{self.task_id}")
         self._thread.start()
@@ -182,7 +261,8 @@ class StationTask:
         # 恢复/继续时清空上一轮测试用例结果
         reset = {"pause_requested": 0, "status": "running", "message": "已恢复",
                  "test_step": "", "test_passed": 0, "test_failed": 0,
-                 "last_result": "", "last_error": "", "current_test_id": ""}
+                 "last_result": "", "last_error": "", "current_test_id": "",
+                 "finished_at": None, "consecutive_failures": 0}
         if not self._thread or not self._thread.is_alive():
             reset["current_step"] = "waiting_power_off"
             self._update(**reset)
@@ -296,6 +376,12 @@ class StationTask:
         return True
 
     def _flow_params(self, sn: dict, mac: dict) -> dict:
+        opts = self.cfg.get("test_options") or {}
+        if isinstance(opts, str):
+            try:
+                opts = json.loads(opts)
+            except Exception:
+                opts = {}
         p = {
             "line": self.cfg.get("line") or "SM13",
             "product_type": self.cfg.get("product_type", ""),
@@ -309,6 +395,14 @@ class StationTask:
             "profile": self.cfg.get("profile", ""),
             "test_timeout": int(self.cfg.get("test_timeout") or 3600),
             "firmware": self.cfg.get("firmware", ""),
+            "tftp_root": self.cfg.get("tftp_root", ""),
+            "station_no": self.cfg.get("station_no", ""),
+            "test_options": opts if isinstance(opts, dict) else {},
+            "wo_no": self.cfg.get("wo_no", ""),
+            "wo_id": self.cfg.get("wo_id", ""),
+            "test_code": self.cfg.get("test_code", ""),
+            "idh_task_no": self.cfg.get("idh_task_no", ""),
+            "idh_task_id": self.cfg.get("idh_task_id", ""),
             "device_ip": self.cfg.get("station_ip", ""),
             "server_ip": self.cfg.get("server_ip", ""),
             "sn_id": sn["id"],
@@ -318,17 +412,63 @@ class StationTask:
         }
         return p
 
+    def _batch(self) -> str:
+        """本任务对应的号池批次：优先工单号，其次产测码。"""
+        key = str(self.cfg.get("wo_no") or self.cfg.get("test_code") or "").strip()
+        return f"IDH-{key}" if key else ""
+
     @staticmethod
-    def _pick_next(line: str):
+    def _pick_next(line: str, batch: str = ""):
         con = _db()
         try:
+            where = "line=? AND status='unused'"
+            args: list = [line]
+            if batch:
+                where += " AND batch=?"
+                args.append(batch)
             sn = con.execute(
-                "SELECT * FROM oem_sn_pool WHERE line=? AND status='unused' "
-                "ORDER BY id LIMIT 1", (line,)).fetchone()
-            mac = con.execute(
-                "SELECT * FROM oem_mac_pool WHERE line=? AND status='unused' "
-                "ORDER BY id LIMIT 1", (line,)).fetchone()
-            if not sn or not mac:
+                f"SELECT * FROM oem_sn_pool WHERE {where} ORDER BY id LIMIT 1",
+                args).fetchone()
+            if not sn and batch:
+                # SN 可能早先由 CSV 导入在别的批次；本工单配对表里有的号仍可使用
+                try:
+                    sn = con.execute(
+                        "SELECT p.* FROM oem_sn_pool p JOIN idh_pairs ip "
+                        "ON ip.line=p.line AND ip.sn0=p.sn0 "
+                        "WHERE ip.batch=? AND p.line=? AND p.status='unused' "
+                        "ORDER BY ip.id LIMIT 1", (batch, line)).fetchone()
+                except sqlite3.OperationalError:
+                    sn = None
+            if not sn:
+                return None, None
+            # 优先用 IDH 下发的 SN↔MAC 配对；没有配对再取本线/本工单第一个未使用 MAC
+            mac = None
+            try:
+                pair_sql = "SELECT mac0 FROM idh_pairs WHERE line=? AND sn0=?"
+                pair_args: list = [line, sn["sn0"]]
+                if batch:
+                    pair_sql += " AND batch=?"
+                    pair_args.append(batch)
+                pair = con.execute(pair_sql + " ORDER BY id DESC LIMIT 1",
+                                   pair_args).fetchone()
+            except sqlite3.OperationalError:
+                pair = None
+            if pair:
+                # 配对表才是 SN↔MAC 的权威来源：MAC 可能早先由 CSV 导入在别的批次，
+                # 不能因为批次不同就判定无号可用。
+                mac = con.execute(
+                    "SELECT * FROM oem_mac_pool WHERE line=? AND mac0=? AND status='unused' "
+                    "ORDER BY id LIMIT 1", (line, pair["mac0"])).fetchone()
+            if not mac:
+                mac_where = "line=? AND status='unused'"
+                mac_args = [line]
+                if batch:
+                    mac_where += " AND batch=?"
+                    mac_args.append(batch)
+                mac = con.execute(
+                    f"SELECT * FROM oem_mac_pool WHERE {mac_where} "
+                    f"ORDER BY id LIMIT 1", mac_args).fetchone()
+            if not mac:
                 return None, None
             return dict(sn), dict(mac)
         finally:
@@ -337,7 +477,7 @@ class StationTask:
     def _wait_for_next_ids(self, line: str):
         """号池耗尽时暂停任务，等待人工补号后恢复。"""
         while not self._stop.is_set():
-            sn, mac = self._pick_next(line)
+            sn, mac = self._pick_next(line, self._batch())
             if sn and mac:
                 return sn, mac
             # 进入暂停状态，不再把任务判失败
@@ -377,6 +517,61 @@ class StationTask:
         finally:
             con.close()
 
+    def _tftp_transfer(self, ip: str) -> dict | None:
+        """取本工位当前最值得展示的 TFTP 传输（同一设备可能同时拉多个文件）。"""
+        ip = str(ip or "").strip()
+        if not ip:
+            return None
+        try:
+            transfers = get_tftp_server().status().get("transfers") or []
+        except Exception:
+            return None
+        best = None
+        for x in transfers:
+            peer = str(x.get("peer") or "")
+            peer_ip = peer.rsplit(":", 1)[0] if ":" in peer else peer
+            if peer_ip != ip:
+                continue
+            if best is None or int(x.get("size") or 0) > int(best.get("size") or 0):
+                best = x
+        return best
+
+    def _tftp_stage(self, flow: dict) -> tuple[str, str, int, int] | None:
+        """按本工位已完成的 TFTP 文件数 / 总文件数生成升级进度。"""
+        ip = str(flow["params"].get("uboot_ip")
+                 or flow["params"].get("device_ip")
+                 or self.cfg.get("station_ip") or "").strip()
+        try:
+            status = get_tftp_server().status()
+        except Exception:
+            return None
+        expected = [Path(x).name for x in (flow.get("tftp_expected") or [])]
+        base = {x for x in expected if not x.startswith("oem_")}
+        total = len(base) + 1 if expected else 0
+        completed = set((status.get("completed") or {}).get(ip) or [])
+        done = sum(1 for x in completed if x in base)
+        if any(x.startswith("oem_") for x in completed):
+            done += 1
+        if total:
+            if done > total:
+                done = total
+            return ("upgrading", f"TFTP 升级固件：{done}/{total} 个文件", done, total)
+
+        # 没有文件清单时退回按当前文件字节进度显示
+        best = None
+        for x in status.get("transfers") or []:
+            peer = str(x.get("peer") or "")
+            peer_ip = peer.rsplit(":", 1)[0] if ":" in peer else peer
+            if peer_ip == ip and (best is None or int(x.get("size") or 0) > int(best.get("size") or 0)):
+                best = x
+        if not best:
+            return None
+        size = int(best.get("size") or 0)
+        sent = int(best.get("sent") or 0)
+        pct = round(sent * 100.0 / size, 1) if size else 0
+        mb = f"{sent / 1048576:.1f}/{size / 1048576:.1f} MB" if size else f"{sent} B"
+        return ("upgrading", f"TFTP 升级固件 {pct}%（{mb}）", 0, 0)
+
     def _run(self) -> None:
         fm = get_flow_manager()
         ip = str(self.cfg.get("station_ip") or "")
@@ -391,7 +586,7 @@ class StationTask:
                     break
 
                 # 2) 自动取号（无串口，不等断电；先准备 OEM，SSH 探测在 _booting 里延时 20s）
-                sn, mac = self._pick_next(line)
+                sn, mac = self._pick_next(line, self._batch())
                 if not sn or not mac:
                     sn, mac = self._wait_for_next_ids(line)
                 if not sn or not mac:
@@ -402,7 +597,8 @@ class StationTask:
                              current_mac_id=mac["id"], current_flow_id="",
                              current_test_id="", current_step="preparing", last_error="",
                              last_result="", test_step="", test_passed=0,
-                             test_failed=0, message="正在准备本轮 OEM")
+                             test_failed=0, tftp_done=0, tftp_total=0,
+                             message="正在准备本轮 OEM")
                 self._log(f"第 {self._cycle} 轮取号 SN id={sn['id']} {sn['sn0']} / "
                           f"MAC id={mac['id']} {mac['mac0']}")
 
@@ -418,9 +614,9 @@ class StationTask:
                         break
                     time.sleep(0.5)
                 if not self._stop.is_set():
-                    self._update(current_step="booting",
-                                 message="请给新模组上电（20s 后开始每 5s SSH 探测）")
-                    self._log(f"流程 {fid} 准备完成，等待操作员上电；20s 后开始 SSH 探测")
+                    self._update(current_step="uboot",
+                                 message="请给新模组上电（u-boot 烧录 OEM / TFTP 升级固件）")
+                    self._log(f"流程 {fid} 准备完成，进入 u-boot 烧录 / TFTP 升级阶段")
 
                 # 4) 等 flow 结束，并把接口测试 case 进展同步到任务
                 cur = {}
@@ -434,7 +630,14 @@ class StationTask:
                     if tid and tid != self.cfg.get("current_test_id"):
                         self._update(current_test_id=tid)
                     prog = cur.get("progress") or {}
-                    if prog:
+                    tftp_stage = self._tftp_stage(cur) if step in ("uboot", "preparing") else None
+                    if tftp_stage:
+                        kw = {"current_step": tftp_stage[0], "message": tftp_stage[1]}
+                        if tftp_stage[3]:
+                            kw["tftp_done"] = tftp_stage[2]
+                            kw["tftp_total"] = tftp_stage[3]
+                        self._update(**kw)
+                    elif prog:
                         last_step = prog.get("last_step") or prog.get("step") or ""
                         last_res = prog.get("last_result") or ""
                         if last_step and last_res:
@@ -452,8 +655,21 @@ class StationTask:
                             last_error=prog.get("error") or self.cfg.get("last_error", ""),
                             message=msg,
                         )
-                    elif step and step != self.cfg.get("current_step"):
-                        self._update(current_step=step)
+                    elif step and (step != self.cfg.get("current_step")
+                                   or self.cfg.get("current_step") == "upgrading"):
+                        stage_msg = {
+                            "prepare": "准备固件与 OEM",
+                            "preparing": "准备固件与 OEM",
+                            "uboot": "u-boot 烧录 OEM / TFTP 升级固件",
+                            "booting": "启动检测（等待设备登录）",
+                            "testing": "接口测试进行中",
+                            "restore_dts": "恢复正式 DTS",
+                            "done": "流程完成",
+                        }.get(step)
+                        kw = {"current_step": step}
+                        if stage_msg:
+                            kw["message"] = stage_msg
+                        self._update(**kw)
                     if st != "running":
                         break
                     time.sleep(2)
@@ -463,6 +679,17 @@ class StationTask:
                           else "pass" if raw_status == "done" else "fail")
                 err = cur.get("error", "")
                 prog = cur.get("progress") or {}
+                # 多工位共用号池：别人先认领了这个号，不算本轮失败，立刻重新取号
+                if result == "fail" and _is_pool_conflict(err):
+                    self._log(f"取号冲突，重新取号: {err}")
+                    self._cycle = max(0, self._cycle - 1)
+                    self._update(current_sn="", current_mac="", current_sn_id=None,
+                                 current_mac_id=None, current_flow_id="",
+                                 current_step="waiting_power_off",
+                                 message="号池取号冲突，重新取号",
+                                 last_error="")
+                    time.sleep(0.2 + random.random() * 0.5)
+                    continue
                 self._insert_run(cur, result, err)
                 if result == "aborted":
                     self._update(current_flow_id="", current_step="idle",
@@ -495,7 +722,9 @@ class StationTask:
                     self._log(f"第 {self._cycle} 轮失败（连续 {self._consecutive}）: {err}")
 
                 # 接口测试失败：立即停止整个任务，避免同一工位反复重试/死循环
-                if result == "fail" and (cur.get("step") == "testing" or "接口测试失败" in err):
+                if result == "fail" and (cur.get("step") == "testing"
+                                         or "接口测试失败" in err
+                                         or int(prog.get("failed") or 0) > 0):
                     self._clean_marker(ip)
                     self._log("接口测试失败，任务立即停止（避免重复测试）")
                     raise RuntimeError(err or "接口测试失败")
@@ -567,6 +796,26 @@ class StationTaskManager:
             p = _log_dir() / f"{task_id}.log"
             if p.exists():
                 lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                # 只展示本次任务会话的日志；工位任务被复用时不带出上一单
+                idx = -1
+                for i, line in enumerate(lines):
+                    if _SESSION_MARK in line:
+                        idx = i
+                if idx >= 0:
+                    lines = lines[idx:]
+                elif d.get("started_at"):
+                    # 兼容升级前没有会话标记的日志：同一日期内只保留任务启动后的行
+                    started = str(d["started_at"])
+                    if started[:10] == datetime.now().strftime("%Y-%m-%d"):
+                        start_hm = started[11:19]
+                        kept = []
+                        for line in lines:
+                            if line.startswith("[") and len(line) >= 10:
+                                hm = line[1:9]
+                                if hm >= start_hm:
+                                    kept.append(line)
+                        if kept:
+                            lines = kept
                 d["logs"] = lines[-200:]
             else:
                 d["logs"] = []
@@ -579,13 +828,30 @@ class StationTaskManager:
         page_size = min(500, max(1, int(page_size or 50)))
         con = _db()
         try:
+            task = con.execute(
+                "SELECT wo_no,test_code,started_at FROM station_tasks WHERE id=?",
+                (task_id,)).fetchone()
+            where = "task_id=?"
+            args: list = [task_id]
+            # 工位任务可能被后续工单复用；只显示本工单 SN，避免把上一单的设备记录带出来。
+            # 没有工单号的手工任务则只显示本次启动之后的记录。
+            sns = _work_order_sns(con, task["wo_no"], task["test_code"]) if task else set()
+            if sns:
+                # 工单 SN 可能很多，走临时表避免 SQLite 变量个数上限
+                con.execute("CREATE TEMP TABLE IF NOT EXISTS _wo_sns(sn TEXT PRIMARY KEY)")
+                con.execute("DELETE FROM _wo_sns")
+                con.executemany("INSERT OR IGNORE INTO _wo_sns(sn) VALUES(?)",
+                                [(s,) for s in sns])
+                where += " AND sn0 IN (SELECT sn FROM _wo_sns)"
+            elif task and task["started_at"]:
+                where += " AND (started_at IS NULL OR started_at >= ?)"
+                args.append(task["started_at"])
             total = con.execute(
-                "SELECT COUNT(*) FROM station_task_runs WHERE task_id=?",
-                (task_id,)).fetchone()[0]
+                f"SELECT COUNT(*) FROM station_task_runs WHERE {where}", args).fetchone()[0]
             rows = con.execute(
-                "SELECT * FROM station_task_runs WHERE task_id=? "
-                "ORDER BY id DESC LIMIT ? OFFSET ?",
-                (task_id, page_size, (page - 1) * page_size)).fetchall()
+                f"SELECT * FROM station_task_runs WHERE {where} "
+                f"ORDER BY id DESC LIMIT ? OFFSET ?",
+                args + [page_size, (page - 1) * page_size]).fetchall()
             return {"total": total, "page": page, "page_size": page_size,
                     "items": [dict(r) for r in rows]}
         finally:
@@ -613,6 +879,14 @@ class StationTaskManager:
                 "line": cfg.get("line") or "SM13",
                 "server_ip": cfg.get("server_ip", ""),
                 "firmware": cfg.get("firmware", ""),
+                "tftp_root": cfg.get("tftp_root", ""),
+                "station_no": cfg.get("station_no", ""),
+                "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
+                "wo_no": cfg.get("wo_no", ""),
+                "wo_id": cfg.get("wo_id", ""),
+                "test_code": cfg.get("test_code", ""),
+                "idh_task_no": cfg.get("idh_task_no", ""),
+                "idh_task_id": cfg.get("idh_task_id", ""),
                 "profile": cfg.get("profile", ""),
                 "product_type": cfg.get("product_type", ""),
                 "module_type": cfg.get("module_type", ""),
@@ -643,6 +917,8 @@ class StationTaskManager:
                 "test_step": "",
                 "test_passed": 0,
                 "test_failed": 0,
+                "tftp_done": 0,
+                "tftp_total": 0,
                 "created_at": now,
                 "updated_at": now,
                 "started_at": now,
@@ -660,6 +936,7 @@ class StationTaskManager:
                     old = self._tasks.pop(task_id, None)
                 if old:
                     old.cancel()
+                _rotate_task_log(task_id)
                 sets = ",".join(f"{k}=?" for k in fields)
                 con.execute(f"UPDATE station_tasks SET {sets} WHERE id=?",
                             list(fields.values()) + [task_id])

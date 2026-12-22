@@ -1,13 +1,17 @@
 """生产测试流 API（与现有页面隔离，复用号池/接口测试能力）"""
 from __future__ import annotations
 
+import time
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ..services.production import firmware_service
-from ..services.production.flow_manager import get_flow_manager, load_config, save_config
+from ..services.production import firmware_service, station_config
+from ..services.production.flow_manager import (
+    expected_tftp_files, get_flow_manager, load_config, save_config,
+)
 from ..services.production.station_loop import get_station_task_manager
 
 router = APIRouter(prefix="/api/v1/production", tags=["production"])
@@ -29,9 +33,17 @@ class FlowRequest(BaseModel):
     ethact: str = ""             # u-boot 网卡，如 ethernet@290e0000 / ethernet@290d0000
     server_ip: str = ""
     firmware: str = ""
+    tftp_root: str = ""          # 任务级 TFTP root；留空用 tftp.root/固件包目录
+    station_no: str = ""         # 工位号（语音提示用）；留空按设备 IP 末段推断
     test_type: str = ""
     profile: str = ""
     test_timeout: int = 3600
+    test_options: dict = {}      # 任务级测试选项（产测码接口下发）
+    wo_no: str = ""              # IDH 工单号
+    wo_id: str = ""              # IDH 工单 ID
+    test_code: str = ""          # IDH 产测码
+    idh_task_no: str = ""        # IDH 产测任务号
+    idh_task_id: str = ""        # IDH 产测任务 ID
 
 
 class LoopRequest(FlowRequest):
@@ -39,6 +51,38 @@ class LoopRequest(FlowRequest):
     max_cycles: int = 0                 # 0 = 不限，直到手动停止/号池耗尽/连续失败停机
     max_consecutive_failures: int = 3
     wait_down_timeout: int = 600        # 等操作员断电的秒数
+
+
+class StationsReq(BaseModel):
+    stations: list[dict] = []
+
+
+class BatchTasksRequest(BaseModel):
+    """按工位号批量创建循环任务（工位 IP 来自 station_config.json）。"""
+    station_nos: list[int] = []
+    line: str = "SM13"
+    product_type: str = "0x16"
+    module_type: str = "S64-N3-83-10"
+    dts_type: str = "cv84x6_sm13v1_32G"
+    restore_dts: str = "cv84x6_sm13v1_32G"
+    product: str = "SM13"
+    chip: str = "CV84X6"
+    hw_version: str = "V1"
+    firmware: str = ""
+    tftp_root: str = ""
+    test_type: str = ""
+    profile: str = ""
+    test_timeout: int = 3600
+    max_cycles: int = 0
+    max_consecutive_failures: int = 3
+    wait_down_timeout: int = 600
+    wo_no: str = ""
+    wo_id: str = ""
+    test_code: str = ""
+    idh_task_no: str = ""
+    idh_task_id: str = ""
+    test_options: dict = {}
+    dry_run: bool = False        # 只解析工位/IP/参数，不真正建任务
 
 
 @router.get("/config")
@@ -238,3 +282,328 @@ def stop_loop():
 @router.get("/loop/status")
 def loop_status():
     return {"tasks": get_station_task_manager().list()}
+
+
+@router.get("/tftp/status")
+def tftp_status():
+    """TFTP 传输状态，并把对端 IP 映射到工位号/任务。
+
+    u-boot 的 TFTP 请求里带客户端 IP（peer），内置服务逐传输记录；
+    这里用工位固定 IP 和运行中流程的 uboot_ip 做匹配。
+    """
+    from ..services.production.tftp_server import get_tftp_server
+    st = get_tftp_server().status()
+
+    ip_map: dict[str, dict] = {}
+    for s in station_config.load().get("stations") or []:
+        ip = str(s.get("ip") or "").strip()
+        if ip:
+            ip_map[ip] = {"station_no": s.get("no"), "station_name": s.get("name") or f"工位{s.get('no')}"}
+    tasks = get_station_task_manager().list()
+    for t in tasks:
+        if t.get("status") not in ("running", "pausing", "paused", "interrupted"):
+            continue
+        info = {"station_no": t.get("station_no"), "station_name": t.get("name"),
+                "task_id": t.get("id"), "wo_no": t.get("wo_no") or "",
+                "test_code": t.get("test_code") or ""}
+        for k in ("station_ip", "device_ip"):
+            ip = str(t.get(k) or "").strip()
+            if ip:
+                ip_map[ip] = {**ip_map.get(ip, {}), **info}
+    flows = []
+    try:
+        flows = get_flow_manager().list(50)
+        for f in flows:
+            if f.get("status") != "running":
+                continue
+            p = f.get("params") or {}
+            key_ip = str(p.get("uboot_ip") or p.get("device_ip") or "").strip()
+            dev_ip = str(p.get("device_ip") or f.get("station_id") or "").strip()
+            info = ip_map.get(dev_ip) or {}
+            if key_ip:
+                ip_map[key_ip] = {**ip_map.get(key_ip, {}), **info}
+    except Exception:
+        pass
+
+    # 本轮 TFTP 预期文件清单（从 u-boot .cmd 解析），按文件完成数计算进度
+    expected = []
+    for f in flows:
+        if f.get("tftp_expected"):
+            expected = [str(x) for x in f["tftp_expected"]]
+            break
+    if not expected:
+        try:
+            expected = expected_tftp_files(st.get("root") or "")
+        except Exception:
+            expected = []
+    base_expected = {Path(x).name for x in expected if not Path(x).name.startswith("oem_")}
+    total_files = len(base_expected) + 1 if expected else 0
+    completed_map = st.get("completed") or {}
+
+    transfers = []
+    for x in st.get("transfers") or []:
+        peer = str(x.get("peer") or "")
+        peer_ip = peer.rsplit(":", 1)[0] if ":" in peer else peer
+        size = int(x.get("size") or 0)
+        sent = int(x.get("sent") or 0)
+        started = float(x.get("started") or 0)
+        elapsed = max(0.1, time.time() - started) if started else 0
+        info = ip_map.get(peer_ip) or {}
+        no = info.get("station_no")
+        try:
+            no = int(no) if no not in (None, "") else None
+        except (TypeError, ValueError):
+            pass
+        transfers.append({
+            **x,
+            "peer_ip": peer_ip,
+            "station_no": no,
+            "station_name": info.get("station_name") or "未匹配工位",
+            "task_id": info.get("task_id") or "",
+            "wo_no": info.get("wo_no") or "",
+            "test_code": info.get("test_code") or "",
+            "percent": round(sent * 100.0 / size, 1) if size else 0,
+            "sent_mb": round(sent / 1048576, 1),
+            "size_mb": round(size / 1048576, 1),
+            "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
+        })
+    # 按工位聚合，前端只展示「整个 TFTP 升级进度」，不再逐个文件显示
+    peer_files: dict[str, tuple[int, int]] = {}
+    for t in transfers:
+        ip = t["peer_ip"]
+        if ip in peer_files:
+            continue
+        comp = set((completed_map or {}).get(ip) or [])
+        done = sum(1 for n in comp if n in base_expected)
+        if any(str(n).startswith("oem_") for n in comp):
+            done += 1
+        if total_files and done > total_files:
+            done = total_files
+        peer_files[ip] = (done, total_files)
+
+    groups: dict[str, dict] = {}
+    for t in transfers:
+        key = t["peer_ip"]
+        done, total = peer_files.get(key, (0, total_files))
+        g = groups.setdefault(key, {
+            "peer_ip": key,
+            "station_no": t.get("station_no"),
+            "station_name": t.get("station_name"),
+            "task_id": t.get("task_id"),
+            "wo_no": t.get("wo_no"),
+            "test_code": t.get("test_code"),
+            "files": 0, "sent": 0, "size": 0, "started": 0,
+            "files_done": done, "files_total": total,
+        })
+        g["files"] += 1
+        g["sent"] += int(t.get("sent") or 0)
+        g["size"] += int(t.get("size") or 0)
+        started = float(t.get("started") or 0)
+        if started and (not g["started"] or started < g["started"]):
+            g["started"] = started
+
+    # 文件之间会有短暂空档（上一个传完、下一个还没开始），
+    # 用处于升级阶段的工位任务补一行，保证进度条持续显示到文件全部传完。
+    for t in tasks:
+        if t.get("status") not in ("running", "pausing", "paused", "interrupted"):
+            continue
+        step = str(t.get("current_step") or "")
+        t_done = int(t.get("tftp_done") or 0)
+        t_total = int(t.get("tftp_total") or 0)
+        # 只要还没传完就保留；传完后仅在仍处于升级阶段时保留 100% 行
+        if not ((t_total > 0 and t_done < t_total)
+                or step in ("uboot", "upgrading", "preparing")):
+            continue
+        ip = str(t.get("station_ip") or t.get("device_ip") or "").strip()
+        if not ip or ip in groups:
+            continue
+        done, total = peer_files.get(ip, (0, total_files))
+        done = max(done, t_done)
+        total = t_total or total
+        groups[ip] = {
+            "peer_ip": ip,
+            "station_no": t.get("station_no"),
+            "station_name": t.get("name"),
+            "task_id": t.get("id"),
+            "wo_no": t.get("wo_no") or "",
+            "test_code": t.get("test_code") or "",
+            "files": 0, "sent": 0, "size": 0, "started": 0,
+            "files_done": done, "files_total": total,
+        }
+    stations = []
+    now = time.time()
+    for g in groups.values():
+        size, sent = g["size"], g["sent"]
+        elapsed = max(0.1, now - g["started"]) if g["started"] else 0
+        stations.append({
+            "peer_ip": g["peer_ip"],
+            "station_no": g["station_no"],
+            "station_name": g["station_name"],
+            "task_id": g["task_id"],
+            "wo_no": g["wo_no"],
+            "test_code": g["test_code"],
+            "files": g["files"],
+            "files_done": g.get("files_done", 0),
+            "files_total": g.get("files_total", 0),
+            "percent": (round(g["files_done"] * 100.0 / g["files_total"], 1)
+                        if g.get("files_total") else
+                        (round(sent * 100.0 / size, 1) if size else 0)),
+            "sent_mb": round(sent / 1048576, 1),
+            "size_mb": round(size / 1048576, 1),
+            "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
+        })
+    stations.sort(key=lambda x: (x["station_no"] is None, x["station_no"] or 0, x["peer_ip"]))
+
+    # 再按工单聚合：一个工单一段升级进展，多工单同时生产时互不混淆
+    order_map: dict[str, dict] = {}
+    for s in stations:
+        key = s.get("wo_no") or s.get("test_code") or "__unknown__"
+        o = order_map.setdefault(key, {
+            "wo_no": s.get("wo_no") or "",
+            "test_code": s.get("test_code") or "",
+            "stations": {},
+            "files_done": 0, "files_total": 0,
+            "sent_mb": 0.0, "speed": 0.0,
+        })
+        o["stations"][s["peer_ip"]] = s.get("station_name") or s["peer_ip"]
+        o["files_done"] += int(s.get("files_done") or 0)
+        o["files_total"] += int(s.get("files_total") or 0)
+        o["sent_mb"] += float(s.get("sent_mb") or 0)
+        o["speed"] += float(s.get("speed_mibps") or 0)
+    orders = []
+    for o in order_map.values():
+        done, total = o["files_done"], o["files_total"]
+        orders.append({
+            "wo_no": o["wo_no"] or "未关联工单",
+            "test_code": o["test_code"],
+            "station_count": len(o["stations"]),
+            "station_names": "、".join(sorted(o["stations"].values())),
+            "files_done": done,
+            "files_total": total,
+            "percent": round(done * 100.0 / total, 1) if total else 0,
+            "sent_mb": round(o["sent_mb"], 1),
+            "speed_mibps": round(o["speed"], 1),
+        })
+    orders.sort(key=lambda x: x["wo_no"])
+    return {
+        "running": st.get("running"),
+        "bind": st.get("bind"),
+        "error": st.get("error") or "",
+        "max_concurrent": st.get("max_concurrent"),
+        "transfers": transfers,
+        "stations": stations,
+        "orders": orders,
+    }
+
+
+# --------------------------------------------------------------------------
+# 工位配置
+# --------------------------------------------------------------------------
+@router.get("/stations")
+def get_stations():
+    return station_config.load()
+
+
+@router.put("/stations")
+def put_stations(req: StationsReq):
+    try:
+        return station_config.save(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# --------------------------------------------------------------------------
+# 按工位号批量建任务
+# --------------------------------------------------------------------------
+@router.post("/loop/tasks/batch")
+def create_loop_tasks_batch(req: BatchTasksRequest):
+    nos = []
+    for n in req.station_nos:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= station_config.MAX_STATIONS and n not in nos:
+            nos.append(n)
+    if not nos:
+        raise HTTPException(status_code=400, detail="请选择至少一个有效工位（1~10）")
+
+    cfg = load_config()
+    base = {
+        "line": req.line or "SM13",
+        "product_type": req.product_type,
+        "module_type": req.module_type,
+        "dts_type": req.dts_type,
+        "restore_dts": req.restore_dts,
+        "product": req.product,
+        "chip": req.chip,
+        "hw_version": req.hw_version,
+        "firmware": req.firmware or (cfg.get("firmware") or {}).get("file", ""),
+        "tftp_root": req.tftp_root,
+        "test_type": req.test_type or (cfg.get("test") or {}).get("test_type", ""),
+        "profile": req.profile or (cfg.get("test") or {}).get("profile", ""),
+        "test_timeout": int(req.test_timeout or 3600),
+        "max_cycles": int(req.max_cycles or 0),
+        "max_consecutive_failures": int(req.max_consecutive_failures or 3),
+        "wait_down_timeout": int(req.wait_down_timeout or 600),
+    }
+    opts = req.test_options or {}
+    batch_key = req.wo_no or req.test_code
+    if not opts and batch_key:
+        try:
+            from ..services import idh_service
+            opts = idh_service.get_batch_test_options(batch_key)
+        except Exception:
+            opts = {}
+    base["test_options"] = opts if isinstance(opts, dict) else {}
+    base.update({
+        "wo_no": req.wo_no,
+        "wo_id": req.wo_id,
+        "test_code": req.test_code,
+        "idh_task_no": req.idh_task_no,
+        "idh_task_id": req.idh_task_id,
+    })
+
+    from ..services.network_service import get_ip_for_peer
+    mgr = get_station_task_manager()
+    items, errors = [], []
+    for no in nos:
+        st = station_config.get_station(no)
+        if not st:
+            errors.append({"station_no": no, "error": "工位未配置"})
+            continue
+        if not st.get("enabled"):
+            errors.append({"station_no": no, "error": "工位已禁用"})
+            continue
+        ip = st["ip"]
+        try:
+            server_ip = get_ip_for_peer(ip)
+        except Exception:
+            server_ip = ""
+        if server_ip in ("", "127.0.0.1", "localhost"):
+            errors.append({"station_no": no, "error": f"无法确定到 {ip} 的本机地址"})
+            continue
+        # u-boot 只能同网段 ARP：本机地址必须和工位 IP 在同一 /24
+        if ".".join(server_ip.split(".")[:3]) != ".".join(ip.split(".")[:3]):
+            errors.append({"station_no": no,
+                           "error": f"本机地址 {server_ip} 与工位 IP {ip} 不在同一网段"})
+            continue
+        params = dict(base)
+        params.update({
+            "name": st.get("name") or f"工位{no}",
+            "station_no": str(no),
+            "device_ip": ip,
+            "station_ip": ip,
+            "station_id": ip,
+            "server_ip": server_ip,
+        })
+        if req.dry_run:
+            items.append({"station_no": no, "station_ip": ip,
+                          "name": params["name"], "server_ip": server_ip,
+                          "test_options": base.get("test_options") or {}})
+            continue
+        try:
+            items.append(mgr.create(params))
+        except Exception as e:
+            errors.append({"station_no": no, "station_ip": ip, "error": str(e)})
+    return {"code": 0, "data": {"items": items, "errors": errors}}

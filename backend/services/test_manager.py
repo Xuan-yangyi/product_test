@@ -661,7 +661,12 @@ class TestManager:
             # 避免平台不可达时把资源释放拖到超时之后
             try:
                 from .idh_service import auto_fill_on_complete
-                asyncio.create_task(asyncio.to_thread(auto_fill_on_complete, task))
+                # 生产流程（flow_manager）完成后会带任务级工单/产测码自行回填，
+                # 这里跳过，避免同一结果在 IDH 历史里重复两条。
+                if (task.get("params") or {}).get("source") == "production":
+                    logger.info(f"[{test_id}] 生产流程任务，跳过 IDH 自动回填")
+                else:
+                    asyncio.create_task(asyncio.to_thread(auto_fill_on_complete, task))
             except Exception as _e:
                 logger.warning(f"IDH 自动回填调度失败: {_e}")
 

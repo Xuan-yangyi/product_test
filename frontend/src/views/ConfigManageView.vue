@@ -37,6 +37,74 @@
       </div>
     </el-card>
 
+    <!-- 工位 IP 配置（生产测试 / 接口测试 / 老化测试共用） -->
+    <el-card shadow="never" class="section-card station-card">
+      <template #header>
+        <div class="card-head">
+          <span>工位 IP 配置</span>
+          <el-tag size="small" type="info">最多 10 个工位，IP 固定</el-tag>
+        </div>
+      </template>
+      <el-table :data="stationForm" size="small" empty-text="还没有工位，点击下方「添加工位」">
+        <el-table-column label="工位号" width="110">
+          <template #default="{ row }">
+            <el-input-number v-model="row.no" :min="1" :max="10" size="small" />
+          </template>
+        </el-table-column>
+        <el-table-column label="名称" min-width="140">
+          <template #default="{ row }"><el-input v-model="row.name" size="small" /></template>
+        </el-table-column>
+        <el-table-column label="固定 IP" min-width="180">
+          <template #default="{ row }">
+            <el-input v-model="row.ip" size="small" placeholder="192.168.150.11" />
+          </template>
+        </el-table-column>
+        <el-table-column label="启用" width="80">
+          <template #default="{ row }"><el-switch v-model="row.enabled" /></template>
+        </el-table-column>
+        <el-table-column width="70">
+          <template #default="{ $index }">
+            <el-button text type="danger" size="small" @click="stationForm.splice($index, 1)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div class="station-toolbar">
+        <el-button size="small" :disabled="stationForm.length >= 10" @click="addStationRow">添加工位</el-button>
+        <el-button size="small" type="primary" :loading="savingStations" @click="saveStations">保存工位配置</el-button>
+        <span class="tip">工单任务创建生产/接口/老化测试时，按这里的固定 IP 下发。</span>
+      </div>
+    </el-card>
+
+    <!-- 工单平台（管理员配置，操作员只需在工单任务页输产测码） -->
+    <el-card shadow="never" class="section-card station-card">
+      <template #header>
+        <div class="card-head">
+          <span>工单平台</span>
+          <el-tag size="small" :type="idhCfg.enabled ? 'success' : 'info'">
+            {{ idhCfg.enabled ? '已启用' : '未启用' }}
+          </el-tag>
+        </div>
+      </template>
+      <el-form :inline="true" label-width="90px">
+        <el-form-item label="平台地址">
+          <el-input v-model="idhCfg.base_url" placeholder="http://<平台IP>:<端口>/api"
+                    style="width: 360px" />
+        </el-form-item>
+        <el-form-item label="启用对接">
+          <el-switch v-model="idhCfg.enabled" />
+        </el-form-item>
+        <el-form-item label="自动回填">
+          <el-switch v-model="idhCfg.auto_fill" />
+        </el-form-item>
+        <el-form-item>
+          <el-button size="small" type="primary" :loading="savingIdh" @click="saveIdhConfig">
+            保存平台配置
+          </el-button>
+        </el-form-item>
+      </el-form>
+      <div class="tip">产测码由操作员在「工单任务」页输入，不在这里保存。</div>
+    </el-card>
+
     <div class="profile-layout">
       <!-- 左侧 Profile 列表 -->
       <el-card shadow="never" class="profile-list-card">
@@ -353,6 +421,68 @@ async function loadStorage() {
   } catch (e) { /* 忽略 */ }
 }
 
+// ---- 工位 IP 配置（生产/接口/老化测试共用） ----
+const stationForm = ref<any[]>([])
+const savingStations = ref(false)
+
+async function loadStations() {
+  try {
+    const res: any = await http.get('/production/stations', { silent: true } as any)
+    stationForm.value = (res?.stations || []).map((s: any) => ({ ...s }))
+  } catch (e) { /* 忽略 */ }
+}
+
+function addStationRow() {
+  if (stationForm.value.length >= 10) return
+  const used = new Set(stationForm.value.map((r: any) => Number(r.no)))
+  let no = 1
+  while (used.has(no) && no <= 10) no++
+  stationForm.value.push({ no: Math.min(no, 10), name: `工位${no}`, ip: '', enabled: true })
+}
+
+async function saveStations() {
+  savingStations.value = true
+  try {
+    const res: any = await http.put('/production/stations',
+      { stations: stationForm.value }, { timeout: 15000 } as any)
+    stationForm.value = (res?.stations || []).map((s: any) => ({ ...s }))
+    ElMessage.success('工位 IP 配置已保存')
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '保存工位配置失败')
+  } finally {
+    savingStations.value = false
+  }
+}
+
+// ---- 工单平台（管理员配置） ----
+const idhCfg = reactive<any>({ base_url: '', enabled: false, auto_fill: true })
+const savingIdh = ref(false)
+
+async function loadIdhConfig() {
+  try {
+    const res: any = await http.get('/idh/config', { silent: true } as any)
+    idhCfg.base_url = res?.base_url || ''
+    idhCfg.enabled = !!res?.enabled
+    idhCfg.auto_fill = res?.auto_fill !== false
+  } catch (e) { /* 忽略 */ }
+}
+
+async function saveIdhConfig() {
+  savingIdh.value = true
+  try {
+    await http.post('/idh/config', {
+      base_url: idhCfg.base_url,
+      enabled: idhCfg.enabled,
+      auto_fill: idhCfg.auto_fill,
+    }, { silent: true } as any)
+    ElMessage.success('工单平台配置已保存')
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '保存平台配置失败')
+  } finally {
+    savingIdh.value = false
+  }
+}
+
 async function saveStorage() {
   if (!storageRoot.value) return
   savingStorage.value = true
@@ -405,6 +535,8 @@ const testCaseGroups = computed(() => {
 
 onMounted(async () => {
   loadStorage()
+  loadStations()
+  loadIdhConfig()
   await loadProfiles()
   loadDtsOptions()
 })
@@ -590,6 +722,9 @@ function formatDate(iso: string): string {
   color: var(--text-primary);
 }
 .storage-card { margin-bottom: 16px; }
+.station-card { margin-bottom: 16px; }
+.station-toolbar { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.station-toolbar .tip { font-size: 12px; color: var(--text-secondary); }
 .profile-layout {
   display: flex;
   gap: 20px;

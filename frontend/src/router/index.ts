@@ -54,7 +54,7 @@ const router = createRouter({
       path: '/idh',
       name: 'idh',
       component: () => import('@/views/IdhWorkOrderView.vue'),
-      meta: { title: 'IDH 工单' },
+      meta: { title: '工单任务' },
     },
     {
       path: '/config',

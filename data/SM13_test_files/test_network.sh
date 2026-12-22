@@ -2,9 +2,12 @@
 
 # 平台通过 SSH 以 linaro 身份执行；需要 root 的脚本自动提权（sudo 密码固定 linaro）
 if [ "$(id -u)" -ne 0 ]; then
-    printf 'linaro\n' | sudo -S -p '' bash "$0" "$@"
+    # sudo 默认不保留 SSH_CONNECTION，先取出平台侧地址再提权
+    SSH_PEER_HINT="${SSH_CONNECTION%% *}"
+    printf 'linaro\n' | sudo -S -p '' env SSH_PEER_HINT="$SSH_PEER_HINT" bash "$0" "$@"
     exit $?
 fi
+SSH_PEER="${SSH_PEER_HINT:-${SSH_CONNECTION%% *}}"
 # ============================================================================
 # SE13 网络接口测试
 #
@@ -104,11 +107,76 @@ usage() {
 # 刚开机时交换机端口可能还没开始转发，单包 ping 会偶发误判；重试 3 次（间隔 2s）
 ping_with_retry() {
     local eth="$1" target="$2" i
+    [ -z "$target" ] && return 1
     for i in 1 2 3; do
         ping -c 1 -W 2 -I "$eth" "$target" >/dev/null 2>&1 && return 0
         [ "$i" -lt 3 ] && sleep 2
     done
     return 1
+}
+
+# --- SD 卡 config.txt：routeip / eth1ip ---
+CONFIG_FILE=""
+ROUTE_IP=""
+ETH1_IP=""
+ETH1_IP_APPLIED=0
+
+find_sd_config() {
+    for p in /mnt/sd/config.txt /media/sd/config.txt /media/*/config.txt /run/media/*/*/config.txt; do
+        [ -f "$p" ] && { CONFIG_FILE="$p"; return 0; }
+    done
+    for dev in /dev/mmcblk1p1 /dev/mmcblk0p1; do
+        [ -b "$dev" ] || continue
+        mkdir -p /mnt/sd
+        if mount -o ro "$dev" /mnt/sd 2>/dev/null; then
+            if [ -f /mnt/sd/config.txt ]; then
+                CONFIG_FILE=/mnt/sd/config.txt
+                return 0
+            fi
+            umount /mnt/sd 2>/dev/null
+        fi
+    done
+    return 1
+}
+
+cfg_value() {
+    [ -n "$CONFIG_FILE" ] || return 1
+    tr -d '\r' < "$CONFIG_FILE" | awk -F= -v k="$1" '
+        tolower($1)==tolower(k) { gsub(/[ \t]/, "", $2); print $2; exit }'
+}
+
+load_sd_config() {
+    if ! find_sd_config; then
+        log_info "未找到 SD config.txt，使用默认 ping 目标"
+        return
+    fi
+    ROUTE_IP="$(cfg_value routeip)"
+    ETH1_IP="$(cfg_value eth1ip)"
+    log_info "SD config: $CONFIG_FILE  routeip=${ROUTE_IP:-未设置}  eth1ip=${ETH1_IP:-未设置}"
+}
+
+apply_eth1_ip() {
+    [ -n "$ETH1_IP" ] || return 0
+    ip link show eth1 >/dev/null 2>&1 || return 0
+    if command -v ifconfig >/dev/null 2>&1; then
+        ifconfig eth1 "$ETH1_IP" netmask 255.255.255.0 up
+    else
+        ip addr flush dev eth1 scope global 2>/dev/null
+        ip addr add "${ETH1_IP}/24" dev eth1
+        ip link set eth1 up
+    fi
+    ETH1_IP_APPLIED=1
+    log_info "eth1: 已设置 IP ${ETH1_IP}/24"
+}
+
+cleanup_eth1_ip() {
+    [ "$ETH1_IP_APPLIED" -eq 1 ] || return 0
+    if command -v ifconfig >/dev/null 2>&1; then
+        ifconfig eth1 0.0.0.0 2>/dev/null
+    else
+        ip addr flush dev eth1 scope global 2>/dev/null
+    fi
+    command -v networkctl >/dev/null 2>&1 && networkctl reconfigure eth1 >/dev/null 2>&1
 }
 
 test_eth_basic() {
@@ -117,45 +185,62 @@ test_eth_basic() {
     # 获取网关
     local gateway=$(ip route 2>/dev/null | grep default | awk '{print $3}' | head -1)
     if [ -z "$gateway" ]; then
-        log_fail "无法获取默认网关"
-        add_result "以太网连通性" "FAIL" "无默认网关"
-        return
+        log_warn "未获取默认网关，eth0 将使用 SSH 平台地址或指定 peer"
     fi
-    log_info "网关: $gateway"
+    log_info "网关: ${gateway:-无}"
 
-    # 测试每个网口
-    local eth_found=0
+    # eth0、eth1 必须都通过才算成功
+    local eth_ok=0
+    local eth_fail=0
     for eth in eth0 eth1; do
         # 检查接口是否存在
-        ip link show "$eth" >/dev/null 2>&1 || { log_debug "$eth 不存在"; continue; }
-
-        # 检查 CARRIER
-        local carrier=$(cat "/sys/class/net/${eth}/carrier" 2>/dev/null)
-        if [ "$carrier" != "1" ]; then
-            log_info "$eth: NO-CARRIER，跳过"
+        if ! ip link show "$eth" >/dev/null 2>&1; then
+            log_fail "$eth 不存在"
+            add_result "以太网连通性" "FAIL" "$eth 不存在"
+            eth_fail=$((eth_fail+1))
             continue
         fi
 
-        eth_found=1
+        # 先拉起链路再判断 CARRIER，避免网口处于 down 状态被误判为无网口
+        ip link set "$eth" up 2>/dev/null
+        sleep 0.5
+        local carrier=$(cat "/sys/class/net/${eth}/carrier" 2>/dev/null)
+        if [ "$carrier" != "1" ]; then
+            log_fail "$eth: NO-CARRIER"
+            add_result "以太网连通性" "FAIL" "$eth NO-CARRIER"
+            eth_fail=$((eth_fail+1))
+            continue
+        fi
+
         log_info "测试 $eth ..."
 
-        # Ping 连通性：
-        #   eth1 直连盒子 192.168.150.223；
-        #   eth0 默认走默认网关；给了 --eth0-static-ip 时改成固定 IP 再 ping 对端
-        #   （产线 eth0 与 eth1 接同一台测试交换机，现场没有 DHCP，不能依赖网关）
+        # Ping 目标优先级：--peer > SD config.txt routeip > 默认值
         local ping_target="$gateway"
         if [ "$eth" = "eth1" ]; then
-            ping_target="${PING_PEER:-192.168.150.223}"
+            # config.txt 指定了 eth1ip 时，用 ifconfig 设置测试 IP
+            apply_eth1_ip
+            ping_target="${PING_PEER:-${ROUTE_IP:-192.168.150.223}}"
+            log_info "eth1: ping 目标 $ping_target"
         elif [ -n "$ETH0_STATIC_IP" ]; then
-            run_sudo ip addr flush dev "$eth" scope global 2>/dev/null
-            run_sudo ip addr add "${ETH0_STATIC_IP}/24" dev "$eth" 2>/dev/null
-            run_sudo ip link set "$eth" up
-            sleep 1
-            log_info "$eth: 已配置静态 IP ${ETH0_STATIC_IP}/24（不依赖 DHCP/网关）"
-            ping_target="${PING_PEER:-192.168.150.223}"
+            if [ -n "$SSH_PEER" ]; then
+                # 产测环境 eth0 就是平台 SSH 通道：保持当前 IP，直接 ping 目标，
+                # 既验证链路又不会因为改 IP 把 SSH 连接踢掉。
+                ping_target="${PING_PEER:-${ROUTE_IP:-$SSH_PEER}}"
+                log_info "$eth: 保持当前 IP，ping $ping_target（不重配地址）"
+            else
+                run_sudo ip addr flush dev "$eth" scope global 2>/dev/null
+                run_sudo ip addr add "${ETH0_STATIC_IP}/24" dev "$eth" 2>/dev/null
+                run_sudo ip link set "$eth" up
+                sleep 1
+                log_info "$eth: 已配置静态 IP ${ETH0_STATIC_IP}/24（不依赖 DHCP/网关）"
+                ping_target="${PING_PEER:-${ROUTE_IP:-192.168.150.223}}"
+            fi
+        else
+            ping_target="${PING_PEER:-${ROUTE_IP:-$gateway}}"
         fi
         if ping_with_retry "$eth" "$ping_target"; then
             log_pass "$eth: ping $ping_target OK"
+            eth_ok=$((eth_ok+1))
 
             # 速率检查
             local speed=$(run_sudo ethtool "$eth" 2>/dev/null | grep Speed | awk '{print $2}')
@@ -170,22 +255,22 @@ test_eth_basic() {
         else
             log_fail "$eth: ping $ping_target 失败"
             add_result "以太网连通性" "FAIL" "$eth ping $ping_target 失败"
+            eth_fail=$((eth_fail+1))
             continue
         fi
     done
 
-    if [ "$eth_found" -eq 0 ]; then
-        log_warn "无可用网口（均已 NO-CARRIER 或不存在）"
-        add_result "以太网连通性" "SKIP" "无可用网口"
-    else
+    if [ "$eth_ok" -eq 2 ] && [ "$eth_fail" -eq 0 ]; then
         add_result "以太网连通性" "PASS" ""
+    else
+        log_fail "eth0 / eth1 未全部通过（通过 $eth_ok/2，失败 $eth_fail）"
     fi
 }
 
 test_eth_dhcp_static() {
     log_info "=== 1.2 网口 IP 配置 ==="
 
-    for eth in eth0; do
+    for eth in eth0 eth1; do
         ip link show "$eth" >/dev/null 2>&1 || continue
         local carrier=$(cat "/sys/class/net/${eth}/carrier" 2>/dev/null)
         [ "$carrier" != "1" ] && continue
@@ -225,10 +310,10 @@ test_eth_exception() {
 
 main() {
     parse_args "$@"
-    # 测试用的静态 IP 只是运行期临时地址，测完移除并恢复 DHCP，
-    # 避免把产测网段地址留在出货设备上
-    [ -n "$ETH0_STATIC_IP" ] && trap 'run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; run_sudo networkctl reconfigure eth0 >/dev/null 2>&1' EXIT
+    # 测试用的 IP 只是运行期临时地址，测完移除，避免把产测地址留在出货设备上
+    trap 'cleanup_eth1_ip; [ -n "$ETH0_STATIC_IP" ] && run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; [ -n "$ETH0_STATIC_IP" ] && run_sudo networkctl reconfigure eth0 >/dev/null 2>&1' EXIT
     log_info "SE13 网络接口测试开始"
+    load_sd_config
 
     test_eth_basic
     test_eth_dhcp_static

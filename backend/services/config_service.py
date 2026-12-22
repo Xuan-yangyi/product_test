@@ -4,6 +4,7 @@
 解析逻辑与原有 QT 代码保持一致。
 """
 import configparser
+import json
 import logging
 import os
 import re
@@ -242,6 +243,20 @@ class ConfigService:
                                 f"{sum(1 for c in test_cases if c['enabled'])} 项启用")
             except Exception as e:
                 logger.warning(f"读取 profile「{profile_name}」测试选项失败（沿用 ini）: {e}")
+
+        # 任务级测试选项（来自产测码接口）优先级最高
+        task_opts = _params.get("test_options") or {}
+        if isinstance(task_opts, str):
+            try:
+                task_opts = json.loads(task_opts)
+            except Exception:
+                task_opts = {}
+        if isinstance(task_opts, dict) and task_opts:
+            for c in test_cases:
+                if c["name"] in task_opts:
+                    c["enabled"] = bool(task_opts[c["name"]])
+            logger.info(f"按任务 test_options 覆盖: "
+                        f"{sum(1 for c in test_cases if c['enabled'])} 项启用")
 
         enabled_cases = [c for c in test_cases if c["enabled"]]
 

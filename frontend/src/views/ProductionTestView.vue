@@ -4,16 +4,24 @@
       <h2 class="page-title">生产测试</h2>
       <div class="header-actions">
         <el-tag size="small" type="info">u-boot 烧 OEM → TFTP 升级固件 → 串口验启动 → 接口测试</el-tag>
+        <el-button size="small" @click="togglePrep">
+          {{ prepOpen ? '收起工位准备' : '展开工位准备' }}
+        </el-button>
         <el-button v-if="flow && flow.status === 'running'" type="danger" size="small" @click="abortFlow">
           中止
         </el-button>
       </div>
     </div>
 
-    <div class="layout">
+    <div class="layout" :class="{ collapsed: !prepOpen }">
       <!-- 左：准备区 -->
-      <el-card shadow="never" class="panel">
-        <template #header>工位准备</template>
+      <el-card v-show="prepOpen" shadow="never" class="panel">
+        <template #header>
+          <div class="card-head">
+            <span>工位准备</span>
+            <el-button link size="small" @click="togglePrep">收起</el-button>
+          </div>
+        </template>
         <el-form :model="form" label-width="96px" size="small">
           <el-form-item label="产品线">
             <el-select v-model="form.line" style="width: 140px" @change="onLineChange">
@@ -27,6 +35,9 @@
           </el-form-item>
           <el-form-item label="系统 IP">
             <el-input v-model="form.device_ip" placeholder="SSH/接口测试用，如 192.168.150.1 或 10.80.40.24" />
+          </el-form-item>
+          <el-form-item label="工位号">
+            <el-input v-model="form.station_no" placeholder="语音播报用，如 1；留空按 IP 末段" style="width: 200px" />
           </el-form-item>
           <el-form-item label="测试配置">
             <el-select v-model="form.profile" filterable style="width: 100%"
@@ -85,6 +96,11 @@
               </el-option>
             </el-select>
           </el-form-item>
+          <el-form-item label="TFTP Root">
+            <el-input v-model="form.tftp_root"
+              placeholder="留空=固件包目录，如 /data/product_test/data/Firmware/cv84x6/tftp" />
+            <span class="tip">任务级 TFTP root（external=false 的内置 TFTP 生效）</span>
+          </el-form-item>
           <el-form-item label="PRODUCT_TYPE">
             <el-input v-model="form.product_type" style="width: 120px" />
             <span class="tip">MODULE_TYPE</span>
@@ -136,12 +152,21 @@
                 <div class="tip">{{ row.station_ip }}</div>
               </template>
             </el-table-column>
+            <el-table-column label="工单/任务号" min-width="170">
+              <template #default="{ row }">
+                <template v-if="row.wo_no || row.idh_task_no">
+                  <div>{{ row.wo_no || '-' }}</div>
+                  <div class="tip">{{ row.idh_task_no || '' }}</div>
+                </template>
+                <span v-else class="tip">-</span>
+              </template>
+            </el-table-column>
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
                 <el-tag size="small"
                         :type="row.last_result === 'fail' || row.status === 'failed' ? 'danger' : taskStatusType(row.status)"
                         :class="{ 'status-fail-blink': row.status === 'failed' }">
-                  {{ row.last_result === 'fail' && row.status === 'running' ? 'FAIL' : taskStatusText(row.status) }}
+                  {{ row.last_result === 'fail' || row.status === 'failed' ? 'FAIL' : taskStatusText(row.status) }}
                 </el-tag>
               </template>
             </el-table-column>
@@ -157,22 +182,48 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="当前步骤" min-width="120" prop="current_step" show-overflow-tooltip />
+            <el-table-column label="当前步骤" min-width="180">
+              <template #default="{ row }">
+                <div>{{ stepLabel(row.current_step) }}</div>
+                <el-progress v-if="row.tftp_total"
+                             :percentage="tftpPercent(row)" :stroke-width="8"
+                             :status="row.status === 'failed' ? 'exception' : undefined" />
+                <div v-if="row.tftp_total" class="tftp-step-num">
+                  {{ row.tftp_done || 0 }} / {{ row.tftp_total }} 个文件
+                </div>
+              </template>
+            </el-table-column>
             <el-table-column label="成功/失败" width="90">
               <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="200" fixed="right">
+            <el-table-column label="操作" width="240" fixed="right">
               <template #default="{ row }">
                 <el-button link type="primary" @click="openTaskDetail(row)">详情</el-button>
                 <el-button v-if="row.status === 'running'" link type="warning"
                            @click="pauseTask(row)">暂停</el-button>
-                <el-button v-if="row.status === 'paused' || row.status === 'pausing'" link type="success"
+                <el-button v-if="['paused', 'pausing', 'failed'].includes(row.status)" link type="success"
                            @click="resumeTask(row)">恢复</el-button>
-                <el-button v-if="!['stopped', 'failed'].includes(row.status)" link type="danger"
+                <el-button v-if="row.status !== 'stopped'" link type="danger"
                            @click="cancelTask(row)">取消</el-button>
               </template>
             </el-table-column>
           </el-table>
+
+          <div v-if="tftpOrders.length" class="tftp-panel">
+            <div class="tftp-head">
+              <span>TFTP 升级进度（按工单）</span>
+              <el-tag size="small" type="warning">{{ tftpOrders.length }} 个工单升级中</el-tag>
+            </div>
+            <div v-for="(o, i) in tftpOrders" :key="o.wo_no || i" class="tftp-row">
+              <span class="tftp-station" :title="o.station_names">{{ o.wo_no }}</span>
+              <span class="tftp-ip" :title="o.station_names">{{ o.station_names }}</span>
+              <el-progress :percentage="Math.min(100, o.percent || 0)" :stroke-width="10"
+                           style="flex: 1; min-width: 140px" />
+              <span class="tftp-meta">
+                {{ o.files_done }}/{{ o.files_total }} 个文件 · {{ o.sent_mb }} MB · {{ o.speed_mibps }} MiB/s
+              </span>
+            </div>
+          </div>
         </el-card>
 
         <el-card shadow="never" class="panel">
@@ -273,10 +324,18 @@
         <el-form-item label="工位设备 IP">
           <el-input v-model="taskForm.device_ip" placeholder="u-boot 会把它设为 ipaddr" />
         </el-form-item>
+        <el-form-item label="工位号">
+          <el-input v-model="taskForm.station_no" placeholder="如 1；留空按 IP 末段" />
+        </el-form-item>
         <el-form-item label="固件">
           <el-select v-model="taskForm.firmware" style="width: 100%" placeholder="选择固件包">
             <el-option v-for="f in firmwareOptions" :key="f.name" :label="f.name" :value="f.name" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="TFTP Root">
+          <el-input v-model="taskForm.tftp_root"
+            placeholder="留空=固件包目录，如 /data/product_test/data/Firmware/cv84x6/tftp" />
+          <span class="tip">按任务设置 TFTP root（external=false 的内置 TFTP 生效）</span>
         </el-form-item>
         <el-form-item label="Profile">
           <el-input v-model="taskForm.profile" placeholder="可选" />
@@ -315,12 +374,21 @@
           <el-descriptions-item label="状态">
             <el-tag size="small"
                     :type="taskDetail.status === 'failed' ? 'danger' : taskDetail.status === 'running' ? 'warning' : 'info'"
-                    :class="{ 'status-fail-blink': taskDetail.status === 'failed' }">{{ taskStatusText(taskDetail.status) }}</el-tag>
+                    :class="{ 'status-fail-blink': taskDetail.status === 'failed' }">
+                {{ taskDetail.last_result === 'fail' || taskDetail.status === 'failed' ? 'FAIL' : taskStatusText(taskDetail.status) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="轮次">{{ taskDetail.current_cycle || 0 }}</el-descriptions-item>
           <el-descriptions-item label="当前 SN">{{ taskDetail.current_sn || '-' }}</el-descriptions-item>
           <el-descriptions-item label="当前 MAC">{{ taskDetail.current_mac || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="当前步骤">{{ taskDetail.current_step || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="当前步骤">
+            <div>{{ stepLabel(taskDetail.current_step) }}</div>
+            <el-progress v-if="taskDetail.tftp_total"
+                         :percentage="tftpPercent(taskDetail)" :stroke-width="8"
+                         :status="taskDetail.status === 'failed' ? 'exception' : undefined" />
+            <div v-if="taskDetail.tftp_total" class="tftp-step-num">
+              {{ taskDetail.tftp_done || 0 }} / {{ taskDetail.tftp_total }} 个文件
+            </div>
+          </el-descriptions-item>
           <el-descriptions-item label="测试进度">{{ taskDetail.test_step || '-' }}</el-descriptions-item>
           <el-descriptions-item label="用例 PASS/FAIL">{{ taskDetail.test_passed || 0 }} / {{ taskDetail.test_failed || 0 }}</el-descriptions-item>
           <el-descriptions-item label="最近结果">
@@ -332,6 +400,9 @@
           </el-descriptions-item>
           <el-descriptions-item label="成功/失败">{{ taskDetail.total_pass || 0 }} / {{ taskDetail.total_fail || 0 }}</el-descriptions-item>
           <el-descriptions-item label="连续失败">{{ taskDetail.consecutive_failures || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="工单号">{{ taskDetail.wo_no || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="产测码">{{ taskDetail.test_code || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="IDH 任务号">{{ taskDetail.idh_task_no || '-' }}</el-descriptions-item>
           <el-descriptions-item label="消息" :span="3">{{ taskDetail.message || '-' }}</el-descriptions-item>
           <el-descriptions-item label="错误" :span="3">
             <div style="color: var(--el-color-danger); white-space: pre-line; max-height: 160px; overflow-y: auto">
@@ -402,7 +473,7 @@
 defineOptions({ name: 'ProductionTestView' })
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '@/api/http'
 import OemBurnDialog from '@/components/OemBurnDialog.vue'
 import TestProgress from '@/components/TestProgress.vue'
@@ -422,6 +493,12 @@ const pickedSn = ref<any>(null)
 const pickedMac = ref<any>(null)
 const flow = ref<any>(null)
 const testInfo = ref<any>(null)
+// 工位准备面板可折叠，折叠状态在浏览器本地记住
+const prepOpen = ref(localStorage.getItem('prodPrepOpen') !== '0')
+function togglePrep() {
+  prepOpen.value = !prepOpen.value
+  localStorage.setItem('prodPrepOpen', prepOpen.value ? '1' : '0')
+}
 const starting = ref(false)
 let pollTimer: number | undefined
 let lastFlowStatus = ''   // 用于只在流程状态「刚刚变化」时弹一次结束弹窗
@@ -429,10 +506,26 @@ let lastFlowStatus = ''   // 用于只在流程状态「刚刚变化」时弹一
 // 流程结束弹窗
 const STAGE_LABEL: Record<string, string> = {
   prepare: '准备（选号/校验固件）',
+  preparing: '准备（固件/OEM）',
   uboot: 'u-boot 烧录 OEM / TFTP 刷机',
+  upgrading: 'TFTP 升级固件',
   booting: '启动检测（等 login）',
   testing: '接口测试',
   restore_dts: '恢复正式 DTS',
+  waiting_power_off: '等待上电',
+  idle: '空闲',
+  done: '完成',
+  failed: '失败',
+  paused: '已暂停',
+  stopped: '已停止',
+}
+function stepLabel(s: string) {
+  return STAGE_LABEL[s] || s || '-'
+}
+function tftpPercent(row: any) {
+  const total = Number(row?.tftp_total || 0)
+  const done = Number(row?.tftp_done || 0)
+  return total ? Math.min(100, Math.round(done * 1000 / total) / 10) : 0
 }
 const doneDialog = reactive({
   visible: false, ok: false, sn0: '', sn1: '', mac0: '', mac1: '',
@@ -454,6 +547,8 @@ function showDoneDialog(status: string) {
 }
 
 const tasks = ref<any[]>([])
+const tftpOrders = ref<any[]>([])
+let tftpLastGood = 0
 const taskCreateVisible = ref(false)
 const taskCreating = ref(false)
 const taskDetailVisible = ref(false)
@@ -466,7 +561,7 @@ let taskTimer: number | undefined
 const currentInteraction = ref<any>(null)
 let interactionTimer: number | undefined
 const taskForm = reactive<any>({
-  name: '', device_ip: '', firmware: '', profile: '',
+  name: '', device_ip: '', firmware: '', tftp_root: '', station_no: '', profile: '',
   dts_type: '', restore_dts: '', product_type: '', module_type: '',
   product: 'SM13', chip: 'CV84X6', hw_version: 'V1', test_type: '',
   max_cycles: 0, max_consecutive_failures: 3, wait_down_timeout: 600,
@@ -487,6 +582,7 @@ const form = reactive<any>({
   line: 'SM13', test_type: '', product_type: '', module_type: '', dts_type: '', restore_dts: '',
   product: '', chip: 'BM1688', hw_version: 'V1',
   sn_id: null, mac_id: null, device_ip: '', uboot_ip: '', firmware: '', profile: '',
+  tftp_root: '', station_no: '',
 })
 
 const statusType = computed(() => {
@@ -689,6 +785,8 @@ function openTaskCreate() {
     name: form.device_ip ? `工位 ${form.device_ip}` : '',
     device_ip: form.device_ip,
     firmware: form.firmware,
+    tftp_root: form.tftp_root,
+    station_no: form.station_no || (form.device_ip ? form.device_ip.split('.').pop() : ''),
     profile: form.profile,
     dts_type: form.dts_type || 'cv84x6_sm13v1_32G',
     restore_dts: form.restore_dts || 'cv84x6_sm13v1_32G',
@@ -731,6 +829,32 @@ async function loadTasks() {
       await refreshTaskDetail()
     }
   } catch { /* 忽略 */ }
+}
+
+function hasActiveTftpStage() {
+  return tasks.value.some((t: any) => {
+    if (['failed', 'stopped'].includes(t.status)) return false
+    const done = Number(t.tftp_done || 0)
+    const total = Number(t.tftp_total || 0)
+    return (total > 0 && done < total) ||
+      ['preparing', 'uboot', 'upgrading'].includes(t.current_step)
+  })
+}
+
+async function loadTftp() {
+  try {
+    const res: any = await http.get('/production/tftp/status', { silent: true } as any)
+    const items = res?.orders || []
+    if (items.length) {
+      tftpOrders.value = items
+      tftpLastGood = Date.now()
+    } else if (!hasActiveTftpStage() && Date.now() - tftpLastGood > 15000) {
+      // 文件之间/接口短暂异常时保留上一帧，避免进度条一闪一闪
+      tftpOrders.value = []
+    }
+  } catch {
+    if (!hasActiveTftpStage() && Date.now() - tftpLastGood > 15000) tftpOrders.value = []
+  }
 }
 
 async function refreshTaskDetail() {
@@ -825,6 +949,15 @@ async function resumeTask(row: any) {
 
 async function cancelTask(row: any) {
   try {
+    await ElMessageBox.confirm(
+      `确定取消工位「${row.name || row.station_ip}」的任务？取消后任务会从列表移除，需要重新创建。`,
+      '取消任务',
+      { type: 'warning', confirmButtonText: '确认取消', cancelButtonText: '再想想' },
+    )
+  } catch {
+    return
+  }
+  try {
     await http.post(`/production/loop/tasks/${row.id}/cancel`, {})
     if (taskDetailVisible.value && taskDetail.value?.id === row.id) {
       taskDetailVisible.value = false
@@ -836,7 +969,7 @@ async function cancelTask(row: any) {
 
 function startTaskPolling() {
   stopTaskPolling()
-  taskTimer = window.setInterval(loadTasks, 3000)
+  taskTimer = window.setInterval(() => { loadTasks(); loadTftp() }, 3000)
 }
 
 function stopTaskPolling() {
@@ -936,6 +1069,7 @@ onMounted(() => {
   Object.assign(form, LINE_DEFAULTS[form.line])
   loadAll()
   loadTasks().then(() => startTaskPolling())
+  loadTftp()
   startInteractionPolling()
 })
 
@@ -952,6 +1086,8 @@ onBeforeUnmount(() => {
 .page-title { margin: 0; font-size: 18px; }
 .header-actions { display: flex; align-items: center; gap: 8px; }
 .layout { display: grid; grid-template-columns: 420px 1fr; gap: 12px; align-items: start; }
+.layout.collapsed { grid-template-columns: 1fr; }
+.layout.collapsed .right-col { grid-column: 1; }
 .right-col { display: flex; flex-direction: column; gap: 12px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; }
 .tip { color: var(--text-secondary); font-size: 12px; margin-left: 6px; }
@@ -961,6 +1097,13 @@ onBeforeUnmount(() => {
   color: var(--text-secondary); background: rgba(0,0,0,0.12); padding: 6px 8px; border-radius: 4px; }
 .test-summary { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .status-fail-blink { font-weight: 700; animation: statusFailBlink 1s infinite; }
+.tftp-panel { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-secondary); }
+.tftp-head { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; }
+.tftp-row { display: flex; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; }
+.tftp-station { min-width: 170px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tftp-ip { min-width: 140px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.tftp-meta { min-width: 190px; text-align: right; color: var(--text-secondary); }
+.tftp-step-num { font-size: 11px; color: var(--text-secondary); }
 @keyframes statusFailBlink {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.2; }

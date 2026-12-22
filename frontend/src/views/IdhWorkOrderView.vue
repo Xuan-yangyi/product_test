@@ -1,382 +1,572 @@
 <template>
   <div class="idh-view">
-    <h2 class="page-title">IDH 工单</h2>
+    <h2 class="page-title">工单任务</h2>
 
-    <!-- 对接配置 -->
+    <!-- 产测码 -->
     <el-card shadow="never" class="section-card">
       <template #header>
         <div class="card-head">
-          <span>协同平台配置</span>
-          <el-tag size="small" :type="cfg.enabled ? 'success' : 'info'">
-            {{ cfg.enabled ? '已启用' : '未启用' }}
-          </el-tag>
+          <span>输入产测码</span>
+          <el-tag size="small" type="info">8 位字母数字</el-tag>
         </div>
       </template>
-      <el-form :inline="true" label-width="90px">
-        <el-form-item label="平台地址">
-          <el-input v-model="form.base_url" placeholder="http://<平台IP>:<端口>" style="width: 260px" />
-        </el-form-item>
-        <el-form-item label="工单号">
-          <el-input v-model="form.wo_no" placeholder="WO-20261208-001" style="width: 200px" />
-        </el-form-item>
+      <el-form :inline="true" @submit.prevent>
         <el-form-item label="产测码">
-          <el-input v-model="form.test_code" type="password" show-password
-                    :placeholder="cfg.test_code_set ? '已配置，留空则保持不变' : '6 位数字'"
-                    style="width: 200px" />
-        </el-form-item>
-        <el-form-item label="产品线">
-          <el-select v-model="form.line" style="width: 120px">
-            <el-option label="SE13" value="SE13" />
-            <el-option label="A2" value="A2" />
-            <el-option label="SM13" value="SM13" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="自动回填">
-          <el-switch v-model="form.auto_fill" />
-        </el-form-item>
-        <el-form-item label="本机分段">
-          <el-switch v-model="form.partition.enabled" />
-        </el-form-item>
-        <el-form-item v-if="form.partition.enabled" label="本机序号">
-          <span class="seg-label">第</span>
-          <el-input-number v-model="form.partition.index" :min="1" :max="form.partition.total"
-                           :controls="false" size="small" style="width: 60px" />
-          <span class="seg-label">/ 共</span>
-          <el-input-number v-model="form.partition.total" :min="1" :max="999"
-                           :controls="false" size="small" style="width: 66px" />
-          <span class="seg-label">台</span>
-        </el-form-item>
-        <el-form-item v-if="form.partition.enabled" label="段长">
-          <el-input-number v-model="form.partition.segment_size" :min="0" :max="99999"
-                           :controls="false" size="small" style="width: 80px" />
-          <span class="seg-label">0 = 自动（生产数量 ÷ 台数）</span>
-        </el-form-item>
-        <el-form-item v-if="form.partition.enabled" label="回填后释放">
-          <el-switch v-model="form.partition.auto_release" />
-          <span class="seg-label">整批回填成功后自动释放未使用的号</span>
-        </el-form-item>
-        <el-form-item label="启用对接">
-          <el-switch v-model="form.enabled" />
+          <el-input v-model="codeInput" maxlength="8" show-password
+                    placeholder="请输入 8 位产测码"
+                    style="width: 260px"
+                    @input="codeInput = (codeInput || '').toUpperCase()"
+                    @keyup.enter="fetchOrder" />
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" :loading="saving" @click="saveConfig">保存配置</el-button>
+          <el-button type="primary" :loading="loading" @click="fetchOrder">获取工单</el-button>
         </el-form-item>
       </el-form>
       <div class="hint">
-        产测码为平台唯一凭证，保存后不回显；建议启用「自动回填」，测试完成后自动上报结果。
-      </div>
-      <div v-if="form.partition.enabled" class="hint">
-        本机分段：同一工单每台盒子必须填不同序号，否则会抢同一个 SN。归属按 SN 尾号判定，
-        刷新页面重新拉取也不会错位；本段用完要交给别的盒子时，改「共几台」或段长即可。
+        输入产测码后自动获取工单号、产品型号、SN、MAC 和 OEM 配置，并导入本机待测 SN。
       </div>
     </el-card>
 
-    <!-- 工单信息 -->
+    <!-- 历史工单 -->
     <el-card shadow="never" class="section-card">
+      <template #header>
+        <div class="card-head">
+          <span>历史工单（{{ history.length }}）</span>
+          <el-button size="small" :loading="historyLoading" @click="loadHistory">刷新</el-button>
+        </div>
+      </template>
+      <el-empty v-if="!history.length" description="还没有拉取过工单" :image-size="60" />
+      <el-table v-else :data="history" size="small" empty-text="暂无历史工单">
+        <el-table-column prop="test_code" label="产测码" width="130" />
+        <el-table-column prop="wo_no" label="工单号" min-width="170" />
+        <el-table-column prop="product_model" label="产品型号" min-width="120" />
+        <el-table-column prop="sn_count" label="SN 数" width="80" />
+        <el-table-column prop="updated_at" label="最近更新" width="170" />
+        <el-table-column label="操作" width="150" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="openDetail(row.test_code)">查看结果</el-button>
+            <el-button link type="primary" @click="loadSavedOrder(row.test_code)">载入</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <!-- 工单信息 -->
+    <el-card v-if="order" shadow="never" class="section-card">
       <template #header>
         <div class="card-head">
           <span>工单信息</span>
           <div class="head-actions">
-            <el-button size="small" :loading="loading" @click="fetchOrder">拉取工单</el-button>
-            <el-button size="small" :loading="previewing"
-                       :disabled="!order || !form.partition.enabled" @click="previewSegment">预览号段</el-button>
-            <el-button size="small" type="primary" :loading="importing"
-                       :disabled="!order" @click="importSns">导入待测 SN</el-button>
-            <el-button size="small" type="warning" :loading="releasing"
-                       :disabled="!order || !form.partition.enabled"
-                       @click="releasePool">释放本机号段</el-button>
-            <el-button size="small" type="success" :loading="filling"
-                       :disabled="!cfg.test_code_set" @click="fillResults">回填测试结果</el-button>
+            <el-button size="small" :loading="filling" @click="fillResults">回填结果</el-button>
+            <el-button size="small" @click="openDetail(order.test_code || codeInput)">历史结果</el-button>
+            <el-button size="small" type="primary" @click="typeDialog = true">选择测试类型</el-button>
           </div>
         </div>
       </template>
 
-      <el-empty v-if="!order" description="点击「拉取工单」获取生产信息与待测 SN" :image-size="80" />
-      <template v-else>
-        <el-descriptions :column="3" border size="small">
-          <el-descriptions-item label="工单号">{{ order.wo_no }}</el-descriptions-item>
-          <el-descriptions-item label="IDH 生产商">{{ order.idh_id || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="终端客户">{{ order.customer_id || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="生产型号">{{ order.product_model || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="BOM 版本">{{ order.bom_ver || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="固件版本">{{ order.firmware_ver || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="生产数量">{{ order.production_qty ?? '-' }}</el-descriptions-item>
-          <el-descriptions-item label="待测 SN">{{ order.sn_count ?? 0 }}</el-descriptions-item>
-          <el-descriptions-item label="备注" :span="3">{{ order.production_notes || '-' }}</el-descriptions-item>
-        </el-descriptions>
-
-        <div v-if="order.lines && order.lines.length" class="lines">
-          <span class="lines-title">物料明细：</span>
-          <el-tag v-for="l in order.lines" :key="l.material_code" size="small" class="line-tag">
-            {{ l.material_code }} × {{ l.qty_ordered }}
+      <el-descriptions :column="3" border size="small">
+        <el-descriptions-item label="工单号">{{ order.wo_no || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="产测码">{{ order.test_code || codeInput || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="产品型号">{{ order.product_model || oem.product || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="待测 SN">{{ order.sn_count ?? order.sn_list?.length ?? 0 }}</el-descriptions-item>
+        <el-descriptions-item label="IDH 生产商">{{ order.idh_id || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="终端客户">{{ order.customer_id || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="BOM 版本">{{ order.bom_ver || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="固件版本">{{ order.firmware_ver || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="本机导入">
+          <el-tag v-if="importInfo" size="small" type="success">
+            新增 {{ importInfo.inserted ?? 0 }} / 跳过 {{ importInfo.skipped ?? 0 }}
           </el-tag>
-        </div>
+          <span v-else>-</span>
+        </el-descriptions-item>
+      </el-descriptions>
 
-        <div v-if="segment" class="segment-bar">
-          <el-tag size="small" type="info">
-            本机第 {{ segment.slice.index }}/{{ segment.slice.total }} 台
-          </el-tag>
-          <el-tag v-if="segment.slice.range" size="small">
-            尾号 {{ segment.slice.range[0] }}~{{ segment.slice.range[1] }}
-          </el-tag>
-          <el-tag v-else-if="segment.slice.mode === 'mod'" size="small">哈希分片</el-tag>
-          <span class="seg-text">
-            本段待测 <b>{{ segment.slice.matched }}</b> 个 / 工单待测 {{ segment.pending_total }} 个
-            <template v-if="segment.in_pool !== undefined">，已在本地号池 {{ segment.in_pool }} 个</template>
-          </span>
-        </div>
-
-        <div class="sn-head">
-          <span>待测 SN（{{ order.sn_list.length }}）</span>
-          <el-button size="small" text @click="copySns">复制全部</el-button>
-        </div>
-        <el-table :data="snRows" size="small" height="320">
-          <el-table-column type="index" label="#" width="60" />
-          <el-table-column prop="sn" label="SN" min-width="200" />
-        </el-table>
-      </template>
-    </el-card>
-
-    <!-- 回填结果预览 -->
-    <el-card v-if="fillResult" shadow="never" class="section-card">
-      <template #header><span>回填结果</span></template>
-      <el-alert :title="fillResult.message" :type="fillResult.ok ? 'success' : 'error'" :closable="false">
-        <div v-if="fillResult.detail">{{ fillResult.detail }}</div>
-      </el-alert>
-    </el-card>
-
-    <!-- 待回传队列：断网时排队的回填报文 -->
-    <el-card shadow="never" class="section-card">
-      <template #header>
-        <div class="card-head">
-          <span>
-            待回传
-            <el-tag size="small" :type="outbox.pending > 0 ? 'warning' : 'success'"
-                    style="margin-left: 8px">
-              {{ outbox.pending }} 条
-            </el-tag>
-          </span>
-          <div class="head-actions">
-            <el-button size="small" @click="loadOutbox">刷新</el-button>
-            <el-button size="small" type="primary" :loading="retrying"
-                       :disabled="!outbox.pending" @click="retryOutbox">立即补传</el-button>
-          </div>
-        </div>
-      </template>
-      <div class="hint">
-        产线无网络时回填报文不会丢：先存本机数据库并在这里排队，网络恢复后每 60 秒自动补传。
+      <div v-if="order.oem_config" class="opts">
+        <span class="opts-title">OEM 配置：</span>
+        <el-tag v-for="(v, k) in order.oem_config" :key="k" size="small" class="opt-tag">
+          {{ k }}={{ v }}
+        </el-tag>
       </div>
-      <el-empty v-if="!outbox.items.length" description="没有待回传记录" :image-size="60" />
-      <el-table v-else :data="outbox.items" size="small" height="260">
-        <el-table-column prop="sn" label="SN" min-width="180" />
-        <el-table-column prop="status" label="状态" width="90">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.status === 'sent' ? 'success' : (row.attempts ? 'danger' : 'warning')">
-              {{ row.status === 'sent' ? '已回传' : (row.attempts ? '重试中' : '待回传') }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="attempts" label="次数" width="70" />
-        <el-table-column prop="next_retry_at" label="下次重试" width="160" />
-        <el-table-column prop="last_error" label="失败原因" min-width="200" show-overflow-tooltip />
+
+      <div class="sn-head">
+        <span>SN / MAC（{{ snRows.length }}）</span>
+        <el-button size="small" text @click="copySns">复制 SN</el-button>
+      </div>
+      <el-table :data="snRows" size="small" height="320" empty-text="工单暂无待测 SN">
+        <el-table-column type="index" label="#" width="60" />
+        <el-table-column prop="sn" label="SN" min-width="200" />
+        <el-table-column prop="device_sn" label="Device SN" min-width="180" />
+        <el-table-column prop="mac0" label="MAC0" min-width="160" />
+        <el-table-column prop="mac1" label="MAC1" min-width="160" />
       </el-table>
+    </el-card>
+
+    <!-- 历史工单结果 -->
+    <el-dialog v-model="detailVisible" title="工单测试结果" width="1200px" destroy-on-close>
+      <div v-if="detailData">
+        <el-descriptions :column="3" border size="small">
+          <el-descriptions-item label="产测码">{{ detailData.test_code }}</el-descriptions-item>
+          <el-descriptions-item label="工单号">{{ detailData.wo_no || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="产品型号">{{ detailData.product_model || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="SN 数">{{ detailData.sn_count }}</el-descriptions-item>
+          <el-descriptions-item label="最近更新" :span="2">{{ detailData.updated_at || '-' }}</el-descriptions-item>
+        </el-descriptions>
+        <div v-if="detailData.order?.oem_config" class="opts">
+          <span class="opts-title">OEM 配置：</span>
+          <el-tag v-for="(v, k) in detailData.order.oem_config" :key="k" size="small" class="opt-tag">
+            {{ k }}={{ v }}
+          </el-tag>
+        </div>
+        <el-table :data="detailData.items" size="small" height="420" style="margin-top: 12px">
+          <el-table-column prop="sn" label="SN" min-width="180" fixed />
+          <el-table-column prop="device_sn" label="Device SN" min-width="180" />
+          <el-table-column prop="mac0" label="MAC0" min-width="150" />
+          <el-table-column prop="mac1" label="MAC1" min-width="150" />
+          <el-table-column label="生产测试" min-width="140">
+            <template #default="{ row }">
+              <template v-if="row.production">
+                <el-tag size="small" :type="tagType(row.production.state)">{{ row.production.state }}</el-tag>
+                <div class="res-time">{{ row.production.finished_at || '-' }}</div>
+                <div v-if="row.production.error" class="res-fail">{{ row.production.error }}</div>
+              </template>
+              <span v-else class="res-time">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="接口测试" min-width="140">
+            <template #default="{ row }">
+              <template v-if="row.interface">
+                <el-tag size="small" :type="tagType(row.interface.state)">{{ row.interface.state }}</el-tag>
+                <div class="res-time">{{ row.interface.time || '-' }}</div>
+                <div v-if="row.interface.fail_items?.length" class="res-fail">
+                  {{ row.interface.fail_items.join('；') }}
+                </div>
+              </template>
+              <span v-else class="res-time">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="老化测试" min-width="140">
+            <template #default="{ row }">
+              <template v-if="row.aging">
+                <el-tag size="small" :type="tagType(row.aging.state)">{{ row.aging.state }}</el-tag>
+                <div class="res-time">{{ row.aging.time || '-' }}</div>
+                <div v-if="row.aging.fail_items?.length" class="res-fail">
+                  {{ row.aging.fail_items.join('；') }}
+                </div>
+              </template>
+              <span v-else class="res-time">-</span>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <el-empty v-else description="加载中..." :image-size="60" />
+      <template #footer>
+        <el-button @click="openDetail(detailData?.test_code || '')">刷新</el-button>
+        <el-button @click="detailVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 测试类型 -->
+    <el-dialog v-model="typeDialog" title="选择测试类型" width="620px" destroy-on-close>
+      <div class="type-list">
+        <div class="type-option" @click="chooseKind('production')">
+          <div class="type-name">生产测试</div>
+          <div class="type-desc">烧录 OEM、切换 DTS、执行整机生产流程，按工位创建循环任务</div>
+        </div>
+        <div class="type-option" @click="chooseKind('interface')">
+          <div class="type-name">接口测试</div>
+          <div class="type-desc">按工位执行接口测试用例，结果自动回填 IDH</div>
+        </div>
+        <div class="type-option" @click="chooseKind('aging')">
+          <div class="type-name">老化测试</div>
+          <div class="type-desc">按工位启动老化任务，老化结果单独回填 IDH</div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="typeDialog = false">取消</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 工位选择 -->
+    <el-dialog v-model="stationDialog" :title="stationDialogTitle" width="680px" destroy-on-close>
+      <el-empty v-if="!enabledStations.length" description="还没有配置工位 IP" :image-size="60">
+        <el-button type="primary" @click="gotoConfig">去配置管理添加工位</el-button>
+      </el-empty>
+      <template v-else>
+        <div class="station-tip">
+          工位 IP 在「配置管理 → 工位 IP 配置」中维护，创建后按固定 IP 下发任务。
+        </div>
+        <el-checkbox-group v-model="selectedStations" class="station-list">
+          <el-checkbox v-for="s in enabledStations" :key="s.no" :label="s.no">
+            {{ s.name }}（{{ s.ip }}）
+          </el-checkbox>
+        </el-checkbox-group>
+        <div class="station-actions">
+          <el-button size="small" text @click="selectAllStations">全选</el-button>
+          <el-button size="small" text @click="selectedStations = []">清空</el-button>
+          <span class="hint">已选 {{ selectedStations.length }} 个工位</span>
+        </div>
+        <el-form v-if="testKind === 'aging'" :inline="true" label-width="100px" style="margin-top: 12px">
+          <el-form-item :label="isCv84Aging ? '老化时长' : '老化轮数'">
+            <el-input-number v-model="agingValue" :min="1" :max="isCv84Aging ? 9999 : 99999" />
+            <span class="hint" style="margin-left: 6px">{{ isCv84Aging ? '小时' : '轮' }}</span>
+          </el-form-item>
+          <el-form-item v-if="!isCv84Aging" label="重启次数">
+            <el-input-number v-model="agingReboot" :min="0" :max="9999" />
+          </el-form-item>
+        </el-form>
+        <el-alert v-if="testKind === 'production'" type="warning" :closable="false" show-icon
+                  style="margin-top: 12px"
+                  title="生产测试会占用 SN/MAC 号池，并按工位持续循环，直到手动停止或号池用完。" />
+      </template>
+      <template #footer>
+        <el-button @click="stationDialog = false">取消</el-button>
+        <el-button type="primary" :loading="creating"
+                   :disabled="!enabledStations.length || !selectedStations.length"
+                   @click="createTasks">
+          创建 {{ selectedStations.length }} 个任务
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 创建结果 -->
+    <el-card v-if="createdInfo" shadow="never" class="section-card">
+      <template #header><span>创建结果</span></template>
+      <el-alert :title="createdInfo.message" :type="createdInfo.ok ? 'success' : 'warning'"
+                :closable="false" />
+      <div v-if="createdInfo.detail" class="hint" style="margin-top: 8px">{{ createdInfo.detail }}</div>
+      <div style="margin-top: 12px">
+        <el-button size="small" type="primary" @click="gotoTarget">查看{{ kindLabel }}任务</el-button>
+      </div>
     </el-card>
   </div>
 </template>
 
 <script setup lang="ts">
 defineOptions({ name: 'IdhWorkOrderView' })
-import { ref, reactive, computed, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import http from '@/api/http'
+import { useProductLine } from '@/stores/productLine'
 
-const cfg = ref<any>({ enabled: false, base_url: '', wo_no: '', test_code_set: false, auto_fill: true, line: 'SE13' })
-const form = reactive({
-  enabled: false, base_url: '', wo_no: '', test_code: '', auto_fill: true, line: 'SE13',
-  // 本机号段：多台盒子同时生产时各自领一段，归属按 SN 尾号判定
-  partition: {
-    enabled: false, index: 1, total: 1, segment_size: 0,
-    mode: 'auto', auto_release: true, release_on_single_fill: false,
-  },
-})
-const saving = ref(false)
+type TestKind = 'production' | 'interface' | 'aging'
+
+const router = useRouter()
+const { current, switchTo } = useProductLine()
+
+const codeInput = ref('')
 const loading = ref(false)
-const importing = ref(false)
-const filling = ref(false)
-const previewing = ref(false)
-const releasing = ref(false)
 const order = ref<any>(null)
-const segment = ref<any>(null)
-const fillResult = ref<any>(null)
+const importInfo = ref<any>(null)
 
-// 待回传队列（断网排队 + 自动补传）
-const outbox = reactive<any>({ pending: 0, sent: 0, items: [] })
-const retrying = ref(false)
+const typeDialog = ref(false)
+const stationDialog = ref(false)
+const testKind = ref<TestKind>('production')
+const stations = ref<any[]>([])
+const selectedStations = ref<number[]>([])
+const creating = ref(false)
+const agingValue = ref(24)
+const agingReboot = ref(0)
+const prodCfg = ref<any>({})
+const createdInfo = ref<any>(null)
+const filling = ref(false)
+const history = ref<any[]>([])
+const historyLoading = ref(false)
+const detailVisible = ref(false)
+const detailData = ref<any>(null)
 
-const snRows = computed(() => (order.value?.sn_list || []).map((sn: string) => ({ sn })))
+const enabledStations = computed(() => stations.value.filter((s: any) => s.enabled))
+const oem = computed<any>(() => order.value?.oem_config || {})
+const snRows = computed(() => {
+  const items = order.value?.items
+  if (Array.isArray(items) && items.length) return items
+  return (order.value?.sn_list || []).map((sn: string) => ({ sn }))
+})
+const kindLabel = computed(() => ({ production: '生产测试', interface: '接口测试', aging: '老化测试' }[testKind.value]))
+const stationDialogTitle = computed(() => `选择${kindLabel.value}工位`)
+const isCv84Aging = computed(() => {
+  const text = `${oem.value.chip || ''} ${oem.value.product || ''} ${order.value?.product_model || ''}`.toUpperCase()
+  return text.includes('CV84') || text.includes('SM13') || text.includes('SE13')
+})
+const targetPath = computed(() => ({
+  production: '/production', interface: '/interface-test', aging: '/cluster-aging',
+}[testKind.value]))
 
-// 统一取后端 detail：axios 错误体在 error.response.data.detail
 function errMsg(e: any, fallback: string) {
-  return e?.response?.data?.detail || e?.message || fallback
+  const d = e?.response?.data?.detail
+  if (typeof d === 'string' && d) return d
+  if (d?.message) return d.message
+  return e?.message || fallback
 }
 
-function applyCfg(c: any) {
-  cfg.value = c || {}
-  form.enabled = !!c?.enabled
-  form.base_url = c?.base_url || ''
-  form.wo_no = c?.wo_no || ''
-  form.test_code = ''
-  form.auto_fill = c?.auto_fill !== false
-  form.line = c?.line || 'SE13'
-  const p = c?.partition || {}
-  form.partition.enabled = !!p.enabled
-  form.partition.index = Number(p.index || 1)
-  form.partition.total = Number(p.total || 1)
-  form.partition.segment_size = Number(p.segment_size || 0)
-  form.partition.mode = p.mode || 'auto'
-  form.partition.auto_release = p.auto_release !== false
-  form.partition.release_on_single_fill = !!p.release_on_single_fill
+async function loadProdConfig() {
+  try { prodCfg.value = await http.get('/production/config', { silent: true } as any) }
+  catch { prodCfg.value = {} }
 }
 
-async function loadConfig() {
+async function loadStations() {
   try {
-    applyCfg(await http.get('/idh/config', { silent: true } as any))
-  } catch (e) {}
+    const r: any = await http.get('/production/stations', { silent: true } as any)
+    stations.value = r?.stations || []
+  } catch { stations.value = [] }
 }
 
-async function saveConfig() {
-  saving.value = true
+async function loadHistory() {
+  historyLoading.value = true
   try {
-    const payload: any = { ...form }
-    // 先夹一次，避免「共几台」改小后本机序号越界被后端 400
-    if (payload.partition.index > payload.partition.total) {
-      payload.partition.index = payload.partition.total
-    }
-    if (!payload.test_code) delete payload.test_code
-    applyCfg(await http.post('/idh/config', payload, { silent: true } as any))
-    ElMessage.success('配置已保存')
-  } catch (e: any) {
-    ElMessage.error(errMsg(e, '保存失败'))
+    const r: any = await http.get('/idh/work-orders', { silent: true } as any)
+    history.value = r?.items || []
+  } catch {
+    history.value = []
   } finally {
-    saving.value = false
+    historyLoading.value = false
   }
 }
 
-async function fetchOrder() {
-  loading.value = true
-  fillResult.value = null
-  segment.value = null
+async function openDetail(code: string) {
+  const c = (code || '').trim().toUpperCase()
+  if (!c) { ElMessage.warning('缺少产测码'); return }
+  detailData.value = null
+  detailVisible.value = true
   try {
-    const res: any = await http.post('/idh/work-order', {}, { timeout: 30000, silent: true } as any)
-    order.value = res.data
-    ElMessage.success(`工单 ${res.data.wo_no}，待测 ${res.data.sn_count} 个 SN`)
+    const r: any = await http.get(`/idh/work-orders/${encodeURIComponent(c)}`,
+      { silent: true } as any)
+    detailData.value = r?.data || null
   } catch (e: any) {
-    ElMessage.error(errMsg(e, '拉取工单失败'))
+    ElMessage.error(errMsg(e, '加载工单结果失败'))
+    detailVisible.value = false
+  }
+}
+
+async function loadSavedOrder(code: string) {
+  try {
+    const r: any = await http.get(`/idh/work-orders/${encodeURIComponent(code)}`,
+      { silent: true } as any)
+    const d = r?.data || {}
+    if (!d.order) throw new Error('工单快照为空')
+    order.value = d.order
+    codeInput.value = d.test_code || code
+    importInfo.value = null
+    createdInfo.value = null
+    ElMessage.success(`已载入工单 ${d.wo_no || d.test_code}`)
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '载入工单失败'))
+  }
+}
+
+function tagType(state: string) {
+  if (state === 'PASS') return 'success'
+  if (state === 'FAIL') return 'danger'
+  if (state === 'RUNNING') return 'warning'
+  return 'info'
+}
+
+function resetSelection() {
+  selectedStations.value = enabledStations.value.map((s: any) => s.no)
+}
+
+function selectAllStations() { resetSelection() }
+
+async function fetchOrder() {
+  const code = (codeInput.value || '').trim().toUpperCase()
+  if (!code) { ElMessage.warning('请输入产测码'); return }
+  loading.value = true
+  order.value = null
+  importInfo.value = null
+  createdInfo.value = null
+  try {
+    const res: any = await http.post('/idh/work-order', { test_code: code },
+      { timeout: 30000, silent: true } as any)
+    order.value = res.data
+    ElMessage.success(`工单 ${res.data.wo_no || '-'}，待测 ${res.data.sn_count ?? 0} 个 SN`)
+    await loadHistory()
+
+    // 自动导入本工单待测 SN/MAC 到本机号池，生产测试建任务时直接取号
+    if ((res.data.sn_count ?? 0) > 0) {
+      try {
+        const imp: any = await http.post('/idh/import',
+          { wo_no: res.data.wo_no || '', test_code: code, line: poolLine() },
+          { timeout: 60000, silent: true } as any)
+        importInfo.value = imp.data || {}
+      } catch (e: any) {
+        ElMessage.warning(`SN 导入失败：${errMsg(e, '未知错误')}，仍可查看工单`)
+      }
+    }
+    typeDialog.value = true
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '获取工单失败'))
   } finally {
     loading.value = false
   }
 }
 
-async function previewSegment() {
-  previewing.value = true
+function chooseKind(kind: TestKind) {
+  testKind.value = kind
+  typeDialog.value = false
+  resetSelection()
+  if (!enabledStations.value.length) {
+    ElMessage.warning('请先在配置管理中添加工位 IP')
+  }
+  stationDialog.value = true
+}
+
+function gotoConfig() {
+  stationDialog.value = false
+  router.push('/config')
+}
+
+function gotoTarget() {
+  router.push(targetPath.value)
+}
+
+// 按 OEM 产品/芯片推断产品线，避免在 SM13 工单下用 Athena2 的测试类型
+function inferLine(): 'SM13' | 'X2' | 'Athena2' {
+  const text = `${oem.value.product || ''} ${order.value?.product_model || ''} ${oem.value.chip || ''}`.toUpperCase()
+  if (text.includes('SM13') || text.includes('S64-N3')) return 'SM13'
+  if (text.includes('SE13') || text.includes('CV84')) return 'X2'
+  return current.value
+}
+
+// 号池产品线：优先用 OEM 下发的 product（与生产任务 line 保持一致）
+function poolLine(): string {
+  return oem.value.product || ({
+    SM13: 'SM13', X2: 'SE13', Athena2: 'SE9',
+  }[inferLine()])
+}
+
+function testTypeFor(kind: 'interface' | 'aging'): string {
+  const line = inferLine()
+  if (kind === 'aging') {
+    return line === 'SM13' ? 'sm13_aging_test' : line === 'X2' ? 'se13_aging_test' : 'se9_aging_test'
+  }
+  return line === 'SM13' ? 'sm13_interface_test' : line === 'X2' ? 'se13_interface_test' : 'se9_interface_test'
+}
+
+// IDH 3.0.1：创建/复用 IDH 测试任务，拿到工单标识和配置快照
+async function ensureIdhTask(): Promise<any> {
+  const code = order.value?.test_code || codeInput.value
   try {
-    const res: any = await http.get('/idh/segment', { timeout: 30000, silent: true } as any)
-    segment.value = res.data
-    const s = res.data.slice || {}
-    ElMessage.success(`本机第 ${s.index}/${s.total} 台，本段待测 ${s.matched} 个`)
+    const t: any = await http.post('/idh/task', { test_code: code },
+      { timeout: 30000, silent: true } as any)
+    const snap = t?.data || {}
+    order.value = { ...order.value, ...snap }
+    return snap
   } catch (e: any) {
-    ElMessage.error(errMsg(e, '预览号段失败'))
-  } finally {
-    previewing.value = false
+    ElMessage.warning(`IDH 创建测试任务失败，使用当前工单信息：${errMsg(e, '未知错误')}`)
+    return order.value || {}
   }
 }
 
-async function importSns() {
-  importing.value = true
-  try {
-    const res: any = await http.post('/idh/import', {}, { timeout: 60000, silent: true } as any)
-    const d = res.data || {}
-    if (d.slice) {
-      segment.value = { slice: d.slice, pending_total: d.pending_total ?? order.value?.sn_count ?? 0 }
-    }
-    ElMessage.success(d.message || '导入完成')
-  } catch (e: any) {
-    ElMessage.error(errMsg(e, '导入失败'))
-  } finally {
-    importing.value = false
-  }
+function selectedStationRows() {
+  const nos = new Set(selectedStations.value)
+  return stations.value.filter((s: any) => s.enabled && nos.has(s.no))
 }
 
-async function releasePool() {
-  releasing.value = true
+async function createTasks() {
+  if (!order.value) { ElMessage.warning('请先获取工单'); return }
+  const rows = selectedStationRows()
+  if (!rows.length) { ElMessage.warning('请选择至少一个工位'); return }
+  creating.value = true
+  createdInfo.value = null
   try {
-    // 先 dry_run 拿清单，操作员确认后再真删；绑定记录始终保留
-    const dry: any = await http.post('/idh/release', { dry_run: true }, { silent: true } as any)
-    const d = dry.data || {}
-    if (!d.to_release) {
-      ElMessage.info('本机号池没有未使用的号需要释放')
+    const line = inferLine()
+    switchTo(line)
+    const code = order.value.test_code || codeInput.value
+
+    if (testKind.value === 'production') {
+      const snap = await ensureIdhTask()
+      const body: any = {
+        station_nos: rows.map((s: any) => s.no),
+        wo_no: snap.wo_no || order.value.wo_no || '',
+        wo_id: snap.wo_id || order.value.wo_id || '',
+        test_code: snap.test_code || code,
+        idh_task_no: snap.task_no || '',
+        idh_task_id: snap.task_id || '',
+        test_options: snap.test_options || order.value.test_options || {},
+        line: oem.value.product || poolLine(),
+        product_type: oem.value.product_type || '',
+        module_type: oem.value.module_type || '',
+        dts_type: oem.value.dts_type || '',
+        restore_dts: oem.value.dts_type || '',
+        product: oem.value.product || '',
+        chip: oem.value.chip || '',
+        hw_version: oem.value.hw_version || '',
+        firmware: prodCfg.value?.firmware?.file || '',
+        profile: prodCfg.value?.test?.profile || '',
+        test_type: prodCfg.value?.test?.test_type || testTypeFor('interface'),
+      }
+      const r: any = await http.post('/production/loop/tasks/batch', body, { timeout: 60000 } as any)
+      const d = r?.data || {}
+      const items = d.items || []
+      const errors = d.errors || []
+      createdInfo.value = {
+        ok: errors.length === 0,
+        message: `已创建 ${items.length} 个生产测试任务${errors.length ? `，失败 ${errors.length} 个` : ''}`,
+        detail: errors.map((e: any) => `工位${e.station_no}：${e.error}`).join('；'),
+      }
+      if (errors.length) ElMessage.warning(createdInfo.value.message)
+      else ElMessage.success(createdInfo.value.message)
+      stationDialog.value = false
+      if (items.length) router.push('/production')
       return
     }
-    await ElMessageBox.confirm(
-      `将释放 ${d.to_release} 个未使用 SN（已用 ${d.kept_used} 个与全部绑定记录保留）。` +
-      `删除前会先落一份 CSV，确认继续？`,
-      '释放本机号段', { type: 'warning', confirmButtonText: '释放', cancelButtonText: '取消' },
-    )
-    const res: any = await http.post('/idh/release', { dry_run: false }, { timeout: 30000, silent: true } as any)
-    const r = res.data || {}
-    ElMessage.success(`已释放 ${r.released ?? 0} 个未使用 SN`)
+
+    const snap = testKind.value === 'interface' ? await ensureIdhTask() : (order.value || {})
+    const devices = rows.map((s: any) => ({
+      ip: s.ip,
+      params: testKind.value === 'aging'
+        ? (isCv84Aging.value
+            ? { aging_time: agingValue.value * 3600, chip_model: 'cv84x6',
+                wo_no: snap.wo_no || order.value.wo_no || '', test_code: code }
+            : { loop: agingValue.value, reboot: agingReboot.value, chip_model: 'bm1688',
+                wo_no: snap.wo_no || order.value.wo_no || '', test_code: code })
+        : {
+            wo_no: snap.wo_no || order.value.wo_no || '',
+            test_code: code,
+            profile: prodCfg.value?.test?.profile || '',
+            test_options: snap.test_options || order.value.test_options || {},
+            source: 'idh',
+          },
+    }))
+    const res: any = await http.post('/tests/cluster', {
+      test_type: testTypeFor(testKind.value === 'aging' ? 'aging' : 'interface'),
+      product_model: oem.value.product || order.value.product_model || '',
+      devices,
+      write_oem: false,
+      oem_profile: prodCfg.value?.test?.profile || null,
+    }, { timeout: 60000 } as any)
+    await http.post(`/tests/cluster/${res.cluster_id}/start`, {}, { timeout: 60000 } as any)
+    createdInfo.value = {
+      ok: true,
+      message: `已创建 ${rows.length} 个${kindLabel.value}任务`,
+      detail: `集群 ${res.cluster_id}，工位：${rows.map((s: any) => `${s.name}(${s.ip})`).join('、')}`,
+    }
+    ElMessage.success(createdInfo.value.message)
+    stationDialog.value = false
+    router.push(targetPath.value)
   } catch (e: any) {
-    if (e !== 'cancel' && e !== 'close') ElMessage.error(errMsg(e, '释放失败'))
+    const msg = errMsg(e, '创建任务失败')
+    createdInfo.value = { ok: false, message: msg, detail: '' }
+    ElMessage.error(msg)
   } finally {
-    releasing.value = false
+    creating.value = false
   }
 }
 
 async function fillResults() {
+  if (!order.value) return
   filling.value = true
-  fillResult.value = null
   try {
-    const res: any = await http.post('/idh/fill', {}, { timeout: 60000, silent: true } as any)
-    const rel = res.data?.release
-    fillResult.value = {
-      ok: true, message: res.message || '回填成功',
-      detail: [
-        res.data?.updated ? `已回填 ${res.data.updated} 个 SN` : '',
-        rel?.released ? `已释放 ${rel.released} 个未使用 SN` : '',
-      ].filter(Boolean).join('；'),
-    }
-    ElMessage.success('回填成功')
+    const res: any = await http.post('/idh/fill', {
+      wo_no: order.value.wo_no || '',
+      test_code: order.value.test_code || codeInput.value,
+    }, { timeout: 60000, silent: true } as any)
+    const n = res?.data?.updated ?? 0
+    ElMessage.success(`已回填 ${n} 个 SN 测试结果`)
   } catch (e: any) {
-    const msg = errMsg(e, '回填失败')
-    fillResult.value = { ok: false, message: msg, detail: '' }
-    ElMessage.error(msg)
+    ElMessage.error(errMsg(e, '回填失败'))
   } finally {
     filling.value = false
-  }
-}
-
-async function loadOutbox() {
-  try {
-    const res: any = await http.get('/idh/outbox', { silent: true } as any)
-    outbox.pending = res?.pending ?? 0
-    outbox.sent = res?.sent ?? 0
-    outbox.items = res?.items || []
-  } catch (e: any) {
-    // 队列读不到不影响主流程，静默失败
-  }
-}
-
-async function retryOutbox() {
-  retrying.value = true
-  try {
-    const res: any = await http.post('/idh/outbox/retry', {}, { timeout: 60000, silent: true } as any)
-    const d = res?.data || {}
-    ElMessage.success(d.message || `补传完成：成功 ${d.sent ?? 0}，失败 ${d.failed ?? 0}`)
-    await loadOutbox()
-  } catch (e: any) {
-    ElMessage.error(errMsg(e, '补传失败'))
-  } finally {
-    retrying.value = false
   }
 }
 
@@ -390,8 +580,9 @@ function copySns() {
 }
 
 onMounted(() => {
-  loadConfig()
-  loadOutbox()
+  loadStations()
+  loadProdConfig()
+  loadHistory()
 })
 </script>
 
@@ -402,11 +593,18 @@ onMounted(() => {
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .head-actions { display: flex; align-items: center; gap: 8px; }
 .hint { font-size: 12px; color: var(--text-secondary); }
-.lines { margin: 12px 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.lines-title { font-size: 13px; color: var(--text-secondary); }
-.line-tag { margin-right: 4px; }
-.sn-head { display: flex; align-items: center; justify-content: space-between; margin: 12px 0 8px; font-weight: 600; }
-.seg-label { margin: 0 4px; font-size: 12px; color: var(--text-secondary); }
-.segment-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
-.seg-text { font-size: 13px; color: var(--text-secondary); }
+.opts { margin: 12px 0 4px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.opts-title { font-size: 13px; color: var(--text-secondary); }
+.opt-tag { margin-right: 4px; }
+.sn-head { display: flex; align-items: center; justify-content: space-between; margin: 14px 0 8px; font-weight: 600; }
+.type-list { display: flex; flex-direction: column; gap: 10px; }
+.type-option { border: 1px solid var(--border-color); border-radius: 8px; padding: 14px 16px; cursor: pointer; transition: all .15s; }
+.type-option:hover { border-color: var(--accent); background-color: var(--bg-secondary); }
+.type-name { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+.type-desc { font-size: 13px; color: var(--text-secondary); }
+.station-tip { font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; }
+.station-list { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.station-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.res-time { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+.res-fail { font-size: 11px; color: var(--danger, #f56c6c); margin-top: 2px; word-break: break-all; }
 </style>

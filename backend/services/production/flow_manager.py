@@ -25,7 +25,7 @@ import yaml
 
 from ...config import Config
 from .. import storage_service
-from . import firmware_service, oem_bin, oem_text
+from . import audio_prompt, firmware_service, oem_bin, oem_text
 from .boot_watcher import McuRecorder, wait_ready
 from .tftp_server import get_tftp_server
 from .uboot_driver import UbootDriver, UbootError
@@ -50,7 +50,8 @@ DEFAULT_CONFIG = {
               "command_sequence": [], "cmd_timeout": 600},
     "boot": {"ready_regex": "(login:|Buildroot.*login:)", "timeout": 900, "idle_timeout": 180,
              "ssh_delay_seconds": 20},
-    "tftp": {"bind": "0.0.0.0", "port": 69},
+    "tftp": {"bind": "0.0.0.0", "port": 69, "blocksize": 1468,
+             "windowsize": 16, "external": False, "root": ""},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
@@ -70,6 +71,31 @@ def station_oem_name(device_ip: str) -> str:
         return "oem.bin"
     sid = ip.replace(".", "_").replace(":", "_")
     return f"oem_{sid}.bin"
+
+
+def expected_tftp_files(root: str | Path) -> list[str]:
+    """从固件包的 u-boot .cmd 脚本解析本轮 TFTP 会拉取的文件列表。"""
+    root = Path(root)
+    names: set[str] = set()
+    try:
+        cmd_files = list(root.glob("*.cmd"))
+    except Exception:
+        return []
+    for p in cmd_files:
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for line in text.splitlines():
+            if "tftp " not in line:
+                continue
+            for token in line.split():
+                name = token.rstrip(";'\"").rsplit("/", 1)[-1]
+                if "$" in name or "." not in name:
+                    continue
+                if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+                    names.add(name)
+    return sorted(names)
 
 
 def load_config() -> dict:
@@ -208,6 +234,7 @@ class FlowManager:
             "progress": flow.get("progress") or {},
             "firmware": flow.get("firmware", {}),
             "md5": flow.get("md5", {}),
+            "tftp_expected": flow.get("tftp_expected") or [],
             "started_at": flow["started_at"],
             "finished_at": flow["finished_at"],
         }
@@ -300,6 +327,11 @@ class FlowManager:
         self._step_done(flow, ok=False, detail=error)
         self._log(flow, f"流程{'已中止' if aborted else '失败'}: {error}")
         self._persist(flow)
+        if not aborted:
+            # 号池并发认领失败属于正常竞争，由工位任务立即重新取号，不播报失败语音
+            from .station_loop import _is_pool_conflict
+            if not _is_pool_conflict(error):
+                audio_prompt.play_result(flow, False)
 
     # -- 主流程 ---------------------------------------------------------
     def _run(self, flow: dict) -> None:
@@ -326,6 +358,7 @@ class FlowManager:
             self._step_done(flow)
             self._persist(flow)
             self._commit_claims(flow, ok=True)
+            audio_prompt.play_result(flow, True)
         except Exception as e:
             logger.exception("生产流程异常")
             self._fail(flow, f"异常: {e}")
@@ -366,6 +399,20 @@ class FlowManager:
 
     def _should_stop(self, flow: dict) -> bool:
         return flow["abort"].is_set()
+
+    @staticmethod
+    def _resolve_task_tftp_root(raw: str) -> Path | None:
+        """任务级 TFTP root：绝对路径或相对 ATHENA2_ROOT；留空返回 None。"""
+        raw = str(raw or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            p = Config.ATHENA2_ROOT / p
+        p = p.resolve()
+        if not p.is_dir():
+            raise ValueError(f"任务 TFTP root 不存在或不是目录: {p}")
+        return p
 
     def _prepare(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "prepare")
@@ -471,6 +518,12 @@ class FlowManager:
             except Exception:
                 pass
 
+            # 4.55) 任务级 TFTP root：优先于全局 tftp.root（external=false 时生效）
+            task_tftp_root = self._resolve_task_tftp_root(params.get("tftp_root"))
+            if task_tftp_root:
+                flow["tftp_root"] = str(task_tftp_root)
+                self._log(flow, f"任务指定 TFTP root: {task_tftp_root}")
+
             # 4.6) 额外落一份到产线 TFTP 共享目录 /data/tftp；
             # 同时再落一份到配置的固件包目录（.../Firmware/cv84x6/tftp）
             # 多工位：文件名按工位 IP 区分，避免并发互相覆盖。
@@ -483,6 +536,10 @@ class FlowManager:
                     _oem_targets.append(("固件目录", _pkg_dir))
             except Exception:
                 pass
+            if task_tftp_root:
+                _known = {p.resolve() for _, p in _oem_targets}
+                if task_tftp_root not in _known:
+                    _oem_targets.append(("任务TFTP目录", task_tftp_root))
             for _label, _dir in _oem_targets:
                 try:
                     if not _dir.is_dir():
@@ -522,9 +579,12 @@ class FlowManager:
                     self._log(flow, f"TFTP 使用系统服务（dnsmasq），root={_root_path}")
                 else:
                     self._log(flow, "TFTP 使用系统服务（dnsmasq），跳过内置 TFTP 启动")
+                if flow.get("tftp_root"):
+                    self._log(flow, f"⚠ 任务指定 TFTP root={flow['tftp_root']}，但 external=true "
+                                    f"使用系统 TFTP，root 由服务配置固定；如需按任务生效请设 tftp.external=false")
             else:
                 self._tftp.configure(tftp_cfg.get("bind", "0.0.0.0"), int(tftp_cfg.get("port", 69)))
-                _tftp_root = str(tftp_cfg.get("root") or "").strip()
+                _tftp_root = flow.get("tftp_root") or str(tftp_cfg.get("root") or "").strip()
                 if _tftp_root:
                     _root_path = Path(_tftp_root)
                     if not _root_path.is_absolute():
@@ -538,13 +598,32 @@ class FlowManager:
                         raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
                     _root_display = str(_root_path)
                 else:
-                    self._tftp.set_root(session)
-                    _root_display = str(session)
+                    # 未显式配置 root 时：auto_tftp 用固件包目录（boot*.scr + 分片都在里面），
+                    # 非 auto_tftp 用会话目录（oem.bin + 固件软链）。
+                    if cfg.get("uboot", {}).get("auto_tftp") and fw_path.is_dir():
+                        _root_path = fw_path
+                        _oem_name = flow.get("oem_file") or "oem.bin"
+                        if not (_root_path / _oem_name).is_file():
+                            raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
+                        self._tftp.set_root(_root_path)
+                        _root_display = str(_root_path)
+                    else:
+                        self._tftp.set_root(session)
+                        _root_display = str(session)
                 if not self._tftp.start():
                     raise RuntimeError(self._tftp.status().get("error") or "TFTP 启动失败")
                 self._log(flow, f"TFTP 就绪 {self._tftp.status()['bind']}:{self._tftp.status()['port']} -> {_root_display}")
                 if not _tftp_root:
                     self._tftp_selftest(flow, tftp_cfg, fw_name, fw_path.is_dir())
+                try:
+                    _root = Path(self._tftp.status().get("root") or "")
+                    _exp = set(expected_tftp_files(_root))
+                    _exp.add(flow.get("oem_file") or "oem.bin")
+                    flow["tftp_expected"] = sorted(_exp)
+                    self._log(flow, f"TFTP 预计文件数: {len(flow['tftp_expected'])}")
+                except Exception as e:
+                    flow["tftp_expected"] = []
+                    self._log(flow, f"计算 TFTP 文件数失败（忽略）: {e}")
         except Exception as e:
             self._fail(flow, f"准备失败: {e}")
             return False
@@ -879,43 +958,67 @@ class FlowManager:
             time.sleep(5)
         return False
 
+    @staticmethod
+    def _norm_mac(v: str) -> str:
+        return re.sub(r"[^0-9A-F]", "", str(v or "").upper())
+
     def _ensure_oem_sn(self, flow: dict, cfg: dict, device_ip: str,
                        boot_timeout: float) -> None:
-        """循环产测换板校验：板上 OEM SN 必须等于本轮 oem.bin 的 SN。
+        """SSH 就绪后校验板上 OEMconfig.ini 的 SN/MAC 与本轮写入一致。
 
-        不匹配通常说明 SD 上的 auto_tftp.done 还在，U-Boot 跳过了自动 TFTP，
-        启动的是上一块板的旧系统。删除标记并 reboot，让下一次启动重新 TFTP。
+        读取失败或与实际不符时断开 SSH，等待 5s 后重新连接；最多尝试 4 次，
+        第 4 次仍不一致直接报「OEM 检查失败」。
         """
-        expected = (flow["params"].get("sn0") or "").strip()
+        p = flow["params"]
+        expected = [
+            ("SN", (p.get("sn0") or "").strip()),
+            ("DEVICE_SN", (p.get("sn1") or p.get("sn0") or "").strip()),
+            ("MAC0", self._norm_mac(p.get("mac0"))),
+            ("MAC1", self._norm_mac(p.get("mac1"))),
+        ]
+        expected = [(k, v) for k, v in expected if v]
         if not expected:
             return
         from ..oem_service import get_oem_service
         svc = get_oem_service()
-        for attempt in range(1, 4):
-            actual = ""
+
+        last_diff: list[str] = []
+        for attempt in range(1, 5):
+            if self._should_stop(flow):
+                raise RuntimeError("已中止")
+            actual = {}
+            err = ""
             try:
+                # read_device_oem 内部新建并关闭 SSH，相当于断开后重新连接
                 oem = svc.read_device_oem(device_ip)
-                actual = (oem.get("sn0") or "").strip()
+                actual = {
+                    "SN": (oem.get("sn0") or "").strip(),
+                    "DEVICE_SN": (oem.get("sn1") or "").strip(),
+                    "MAC0": self._norm_mac(oem.get("mac0")),
+                    "MAC1": self._norm_mac(oem.get("mac1")),
+                }
             except Exception as e:
-                self._log(flow, f"读取 OEM SN 失败（第 {attempt} 次）: {e}")
-            if actual == expected:
-                self._log(flow, f"OEM SN 校验通过: {actual}")
-                return
+                err = str(e)
 
-            self._log(flow, f"OEM SN 不匹配（板上 {actual or '-'}，期望 {expected}），"
-                            f"清理 SD 标记并重启（第 {attempt}/3 次）")
-            # SD 可能没自动挂载；先尝试挂载再删标记。SD 是 mmcblk1p1。
-            cmd = ("sh -c 'if ! mountpoint -q /mnt/sd; then "
-                   "mkdir -p /mnt/sd; mount /dev/mmcblk1p1 /mnt/sd 2>/dev/null; fi; "
-                   "rm -f /mnt/sd/auto_tftp.done; sync; reboot'")
-            self._ssh_cmd(device_ip, cmd)
-            if not self._wait_ssh(device_ip, up=False, timeout=120, flow=flow):
-                self._log(flow, "等待设备重启掉线超时")
-            if not self._wait_ssh(device_ip, up=True, timeout=boot_timeout, flow=flow):
-                raise RuntimeError("设备重启后等待 SSH 上线超时")
-            time.sleep(2)
+            if not err:
+                last_diff = [f"{k}: 板上 {actual.get(k) or '-'} != 期望 {v}"
+                             for k, v in expected if actual.get(k) != v]
+                if not last_diff:
+                    self._log(flow, "OEM 检查通过："
+                                    f"SN={actual.get('SN')} DEVICE_SN={actual.get('DEVICE_SN')} "
+                                    f"MAC0={actual.get('MAC0')} MAC1={actual.get('MAC1')}")
+                    return
+                self._log(flow, f"OEM 检查不一致（第 {attempt}/4 次）: " + "；".join(last_diff))
+            else:
+                last_diff = [f"读取 /factory/OEMconfig.ini 失败: {err}"]
+                self._log(flow, f"OEM 读取失败（第 {attempt}/4 次）: {err}")
 
-        raise RuntimeError(f"OEM SN 校验失败：板上 {actual or '-'} != 期望 {expected}")
+            if attempt < 4:
+                self._log(flow, "断开 SSH，5 秒后重新连接再校验")
+                time.sleep(5)
+
+        detail = "；".join(last_diff) or "SN/MAC 不一致"
+        raise RuntimeError(f"OEM 检查失败：{detail}")
 
     def _booting(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "booting")
@@ -966,12 +1069,9 @@ class FlowManager:
                 flow["progress"] = {"step": "SSH 已连接，校验 OEM SN",
                                     "current": 0, "total": 0,
                                     "passed": 0, "failed": 0}
-                # 循环产测：确认板上 OEM SN 就是本轮 oem.bin 里的 SN。
-                # 若上一轮的 auto_tftp.done 没清掉，U-Boot 会跳过 TFTP、启动旧固件，
-                # 这里会删除 SD 标记并 reboot 一次，让下一轮走自动 TFTP。
-                if flow["params"].get("loop_cycle"):
-                    self._ensure_oem_sn(flow, cfg, device_ip,
-                                        float(boot.get("timeout", 900)))
+                # 设备 SSH 就绪后校验 OEM 写入是否与号池 SN/MAC 一致
+                self._ensure_oem_sn(flow, cfg, device_ip,
+                                    float(boot.get("timeout", 900)))
                 flow["progress"] = {"step": "OEM 校验通过，准备接口测试",
                                     "current": 0, "total": 0,
                                     "passed": 0, "failed": 0}
@@ -1202,16 +1302,30 @@ class FlowManager:
             if not sn or not batch.startswith("IDH-"):
                 return
             from .. import idh_service
+            fail_items = []
+            if not passed:
+                for s in final.get("steps") or []:
+                    if s.get("result") != "fail":
+                        continue
+                    label = s.get("step_label") or s.get("step_name") or ""
+                    msg = s.get("message") or ""
+                    text = f"{label}: {msg}" if label and msg else (label or msg)
+                    if text:
+                        fail_items.append(text)
             task = {
                 "status": "completed" if passed else "failed",
                 "serial_number": sn,
                 "test_id": flow.get("test_id", ""),
+                "test_type": "interface",
+                "fail_items": fail_items,
                 "product_model": (flow["params"].get("product")
                                   or flow["params"].get("product_type") or "SM13"),
                 "total_steps": final.get("total_steps", 0),
                 "passed": final.get("passed", 0),
                 "failed": final.get("failed", 0),
                 "duration_seconds": final.get("duration_seconds", 0),
+                "wo_no": flow["params"].get("wo_no", ""),
+                "test_code": flow["params"].get("test_code", ""),
             }
             res = idh_service.auto_fill_on_complete(task)
             if res:

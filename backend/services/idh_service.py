@@ -39,7 +39,7 @@ DEFAULTS = {
     "enabled": False,
     "base_url": "",            # 形如 http://10.80.40.x:8080
     "wo_no": "",
-    "test_code": "",           # 6 位产测码，不回显
+    "test_code": "",           # 8 位产测码，不回显
     "auto_fill": True,         # 测试完成后自动回填
     "timeout": 15,
     "line": "SE13",            # 导入号池时的产品线
@@ -163,6 +163,11 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
         except Exception:
             err = {"code": e.code, "message": raw[:200]}
         msg = err.get("message") or f"HTTP {e.code}"
+        detail = err.get("detail")
+        if isinstance(detail, dict) and detail.get("message"):
+            msg = detail["message"]
+        elif isinstance(detail, str) and detail:
+            msg = detail
         raise RuntimeError(f"IDH 返回错误：{msg}")
     except urllib.error.URLError as e:
         raise RuntimeError(f"无法连接 IDH 平台：{e.reason}")
@@ -186,6 +191,17 @@ def public_config() -> dict:
     }
 
 
+def normalize_test_code(code) -> str:
+    """产测码归一化：固定 8 位字母数字，去掉空格/连字符并转大写。"""
+    raw = str(code or "").strip()
+    if not raw:
+        return ""
+    clean = re.sub(r"[\s\-]", "", raw).upper()
+    if not re.fullmatch(r"[0-9A-Z]{8}", clean):
+        raise ValueError("产测码为 8 位字母数字")
+    return clean
+
+
 def update_config(payload: dict) -> dict:
     cfg = _load()
     for key in ("enabled", "base_url", "wo_no", "auto_fill", "line"):
@@ -193,66 +209,490 @@ def update_config(payload: dict) -> dict:
             cfg[key] = payload[key]
     if "partition" in payload and payload["partition"] is not None:
         cfg["partition"] = _norm_partition(payload["partition"], cfg["partition"])
-    if cfg.get("line") not in ("A2", "SE13", "SM13"):
+    if cfg.get("line") not in ("A2", "SE9", "SE13", "SM13"):
         raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
-    # 产测码：留空表示保持不变
+    # 产测码：留空表示保持不变；固定 8 位字母数字
     code = (payload.get("test_code") or "").strip()
     if code:
-        if not code.isdigit() or len(code) != 6:
-            raise ValueError("产测码为 6 位数字")
-        cfg["test_code"] = code
+        cfg["test_code"] = normalize_test_code(code)
     cfg["base_url"] = (cfg.get("base_url") or "").strip()
     _save(cfg)
     return public_config()
 
 
-def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
-    """拉取工单信息 + 待测 SN 列表。"""
-    cfg = _load()
-    wo_no = (wo_no or cfg.get("wo_no") or "").strip()
-    test_code = (test_code or cfg.get("test_code") or "").strip()
-    if not wo_no:
-        raise ValueError("工单号不能为空")
-    if not test_code:
-        raise ValueError("产测码不能为空")
-    if not test_code.isdigit() or len(test_code) != 6:
-        raise ValueError("产测码为 6 位数字")
+def _canonical_items(data: dict) -> List[dict]:
+    """把平台返回的 sn_list / devices / items 统一成 [{sn,device_sn,mac0,mac1}]。"""
+    raw = data.get("devices") or data.get("items") or data.get("sn_list") or []
+    out: List[dict] = []
+    seen: set[str] = set()
+    for x in raw:
+        if isinstance(x, str):
+            item = {"sn": x.strip(), "device_sn": "", "mac0": "", "mac1": ""}
+        elif isinstance(x, dict):
+            item = {k: str(x.get(k) or "").strip()
+                    for k in ("sn", "device_sn", "mac0", "mac1")}
+        else:
+            continue
+        if not item["sn"] or item["sn"] in seen:
+            continue
+        seen.add(item["sn"])
+        out.append(item)
+    return out
 
-    res = _request(cfg, "GET", f"/public/test/{_quote(wo_no)}/{_quote(test_code)}")
-    if res.get("code") != 0:
-        raise RuntimeError(res.get("message") or "拉取工单失败")
-    data = res.get("data") or {}
-    data["sn_list"] = [str(s).strip() for s in (data.get("sn_list") or []) if str(s).strip()]
-    data["sn_count"] = len(data["sn_list"])
+
+def _canonical_test_options(raw) -> dict:
+    """test_options 统一成 {case_name: bool}；数组形式也兼容。"""
+    if isinstance(raw, dict):
+        return {str(k).strip(): bool(v) for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        out = {}
+        for v in raw:
+            if isinstance(v, str) and v.strip():
+                out[v.strip()] = True
+            elif isinstance(v, dict):
+                name = (v.get("code") or v.get("name") or v.get("case") or v.get("key"))
+                if name:
+                    out[str(name).strip()] = bool(v.get("enabled", v.get("value", True)))
+        return out
+    return {}
+
+
+def _results_db():
+    con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=10)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _ensure_batch_table(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_batches(
+            wo_no TEXT PRIMARY KEY,
+            batch TEXT,
+            test_options TEXT,
+            updated_at TEXT
+        )
+    """)
+
+
+def save_batch_options(wo_no: str, test_options: dict) -> None:
+    wo_no = (wo_no or "").strip()
+    if not wo_no:
+        return
+    con = _results_db()
+    try:
+        _ensure_batch_table(con)
+        con.execute(
+            "INSERT INTO idh_batches(wo_no,batch,test_options,updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(wo_no) DO UPDATE SET batch=excluded.batch, "
+            "test_options=excluded.test_options, updated_at=excluded.updated_at",
+            (wo_no, f"IDH-{wo_no}", json.dumps(test_options or {}, ensure_ascii=False),
+             datetime.now().isoformat(timespec="seconds")))
+        con.commit()
+    finally:
+        con.close()
+
+
+def get_batch_test_options(wo_no: str) -> dict:
+    wo_no = (wo_no or "").strip()
+    if not wo_no:
+        return {}
+    con = _results_db()
+    try:
+        _ensure_batch_table(con)
+        row = con.execute("SELECT test_options FROM idh_batches WHERE wo_no=?",
+                          (wo_no,)).fetchone()
+        if row and row["test_options"]:
+            return _canonical_test_options(json.loads(row["test_options"]))
+        return {}
+    except Exception:
+        return {}
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# 历史工单：以产测码为唯一键，一个产测码 = 一个工单
+# ---------------------------------------------------------------------------
+
+def _ensure_work_orders_table(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_work_orders(
+            test_code TEXT PRIMARY KEY,
+            wo_no TEXT,
+            wo_id TEXT,
+            product_model TEXT,
+            sn_count INTEGER,
+            payload_json TEXT NOT NULL,
+            created_at TEXT,
+            updated_at TEXT
+        )
+    """)
+
+
+def save_work_order(data: dict) -> None:
+    """保存/更新产测码对应的工单快照（同产测码覆盖工单信息，测试记录另存历史）。
+
+    IDH 拉取接口只返回「待测」SN；同一工单回填后 SN 会从列表消失。
+    因此这里与旧快照按 SN 合并，保留已经测过的 SN，避免历史工单丢行。
+    """
+    code = normalize_test_code(data.get("test_code") or "")
+    if not code:
+        return
+    now = datetime.now().isoformat(timespec="seconds")
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        old = con.execute(
+            "SELECT payload_json FROM idh_work_orders WHERE test_code=?", (code,)).fetchone()
+        merged = dict(data)
+        if old:
+            try:
+                prev = json.loads(old["payload_json"] or "{}")
+            except Exception:
+                prev = {}
+            new_items = [i for i in (data.get("items") or []) if i.get("sn")]
+            new_by_sn = {i["sn"]: i for i in new_items}
+            items, seen = [], set()
+            for item in (prev.get("items") or []):
+                sn = str(item.get("sn") or "")
+                if not sn or sn in seen:
+                    continue
+                items.append(new_by_sn.pop(sn, item))
+                seen.add(sn)
+            for sn, item in new_by_sn.items():
+                if sn not in seen:
+                    items.append(item)
+                    seen.add(sn)
+            merged["items"] = items
+            merged["sn_list"] = [i["sn"] for i in items]
+            merged["sn_count"] = len(items)
+            for key in ("oem_config", "test_items", "test_options", "wo_no", "wo_id",
+                        "product_model", "production_qty", "idh_id", "customer_id",
+                        "bom_ver", "firmware_ver", "production_notes", "lines"):
+                if not merged.get(key) and prev.get(key):
+                    merged[key] = prev[key]
+        payload = json.dumps(merged, ensure_ascii=False)
+        con.execute(
+            "INSERT INTO idh_work_orders(test_code,wo_no,wo_id,product_model,sn_count,"
+            "payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(test_code) DO UPDATE SET wo_no=excluded.wo_no, "
+            "wo_id=excluded.wo_id, product_model=excluded.product_model, "
+            "sn_count=excluded.sn_count, payload_json=excluded.payload_json, "
+            "updated_at=excluded.updated_at",
+            (code, str(merged.get("wo_no") or ""), str(merged.get("wo_id") or ""),
+             str(merged.get("product_model")
+                 or (merged.get("oem_config") or {}).get("product") or ""),
+             int(merged.get("sn_count") or 0), payload, now, now))
+        con.commit()
+    finally:
+        con.close()
+
+
+def list_work_orders(limit: int = 100) -> List[dict]:
+    """历史工单列表（按最近拉取排序）。"""
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        rows = con.execute(
+            "SELECT test_code,wo_no,product_model,sn_count,created_at,updated_at "
+            "FROM idh_work_orders ORDER BY updated_at DESC LIMIT ?",
+            (max(1, min(int(limit or 100), 500)),)).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+    finally:
+        con.close()
+
+
+def _latest_record(con, sql: str, args: tuple) -> Optional[dict]:
+    try:
+        row = con.execute(sql, args).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _result_state(status: str, result: str = "") -> str:
+    s = (result or status or "").lower()
+    if s in ("pass", "passed", "completed", "ok", "success"):
+        return "PASS"
+    if s in ("fail", "failed", "error", "aborted"):
+        return "FAIL"
+    if s in ("running", "paused", "pending", "waiting"):
+        return "RUNNING"
+    if s in ("stopped", "stop", "interrupted", "canceled", "cancelled"):
+        return "STOP"
+    return s.upper() if s else ""
+
+
+def get_work_order_detail(test_code: str) -> dict:
+    """工单快照 + 每个 SN 最近的生产 / 接口 / 老化结果。"""
+    code = normalize_test_code(test_code)
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        _ensure_fill_history(con)
+        row = con.execute(
+            "SELECT * FROM idh_work_orders WHERE test_code=?", (code,)).fetchone()
+        if not row:
+            raise ValueError("没有该产测码的工单记录")
+        try:
+            data = json.loads(row["payload_json"] or "{}")
+        except Exception:
+            data = {}
+        items = data.get("items") or []
+        if not items:
+            items = [{"sn": sn} for sn in (data.get("sn_list") or [])]
+
+        results = []
+        for item in items:
+            sn = str(item.get("sn") or "")
+            if not sn:
+                continue
+            prod = _latest_record(con,
+                "SELECT sn0,result,error,finished_at,test_id,device_ip "
+                "FROM station_task_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (sn,))
+            if not prod:
+                prod = _latest_record(con,
+                    "SELECT sn0,status,error,finished_at,test_id "
+                    "FROM production_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (sn,))
+            if prod:
+                prod = {"state": _result_state(prod.get("status", ""), prod.get("result", "")),
+                        "status": prod.get("status") or prod.get("result") or "",
+                        "error": prod.get("error") or "",
+                        "finished_at": prod.get("finished_at") or "",
+                        "test_id": prod.get("test_id") or ""}
+
+            iface = _latest_record(con,
+                "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
+                "created_at,finished_at FROM web_test_records "
+                "WHERE serial_number=? AND test_type NOT LIKE '%aging%' "
+                "ORDER BY id DESC LIMIT 1", (sn,))
+            if iface:
+                iface = {**iface,
+                         "state": _result_state(iface.get("status", "")),
+                         "time": iface.get("finished_at") or iface.get("created_at") or ""}
+            else:
+                fill_if = _latest_record(con,
+                    "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
+                    "WHERE test_code=? AND sn=? AND test_type!='aging' "
+                    "ORDER BY id DESC LIMIT 1", (code, sn))
+                if fill_if:
+                    try:
+                        fi = json.loads(fill_if["fail_items"] or "[]")
+                    except Exception:
+                        fi = []
+                    iface = {
+                        "status": "completed" if fill_if["passed"] else "failed",
+                        "state": "PASS" if fill_if["passed"] else "FAIL",
+                        "test_type": fill_if["test_type"],
+                        "time": fill_if["filled_at"] or "",
+                        "fail_items": fi,
+                        "source": "idh_fill",
+                    }
+
+            aging = _latest_record(con,
+                "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
+                "created_at,finished_at FROM web_test_records "
+                "WHERE serial_number=? AND test_type LIKE '%aging%' "
+                "ORDER BY id DESC LIMIT 1", (sn,))
+            if aging:
+                aging = {**aging,
+                         "state": _result_state(aging.get("status", "")),
+                         "time": aging.get("finished_at") or aging.get("created_at") or ""}
+            else:
+                fill_age = _latest_record(con,
+                    "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
+                    "WHERE test_code=? AND sn=? AND test_type='aging' "
+                    "ORDER BY id DESC LIMIT 1", (code, sn))
+                if fill_age:
+                    try:
+                        fa = json.loads(fill_age["fail_items"] or "[]")
+                    except Exception:
+                        fa = []
+                    aging = {
+                        "status": "completed" if fill_age["passed"] else "failed",
+                        "state": "PASS" if fill_age["passed"] else "FAIL",
+                        "test_type": fill_age["test_type"],
+                        "time": fill_age["filled_at"] or "",
+                        "fail_items": fa,
+                        "source": "idh_fill",
+                    }
+
+            results.append({
+                "sn": sn,
+                "device_sn": item.get("device_sn") or "",
+                "mac0": item.get("mac0") or "",
+                "mac1": item.get("mac1") or "",
+                "production": prod,
+                "interface": iface,
+                "aging": aging,
+            })
+
+        return {
+            "test_code": code,
+            "wo_no": row["wo_no"] or "",
+            "wo_id": row["wo_id"] or "",
+            "product_model": row["product_model"] or "",
+            "sn_count": row["sn_count"] or len(results),
+            "updated_at": row["updated_at"] or "",
+            "order": data,
+            "items": results,
+        }
+    finally:
+        con.close()
+
+
+def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
+    """把 3.0/3.1 接口返回统一成 items/sn_list/test_options，并保存工单测试选项。"""
+    data["items"] = _canonical_items(data)
+    data["sn_list"] = [i["sn"] for i in data["items"]]
+    data["sn_count"] = len(data["items"])
+    data["test_code"] = str(data.get("test_code") or code)
+    data["wo_id"] = str(data.get("wo_id") or "")
+    data["wo_no"] = str(data.get("wo_no") or wo or "")
+    data["test_items"] = data.get("test_items") or []
+    data["test_options"] = _canonical_test_options(
+        data.get("test_items") or data.get("test_options"))
+    data["batch_key"] = str(data.get("wo_no") or wo or code)
+    try:
+        save_batch_options(data["batch_key"], data["test_options"])
+    except Exception as e:
+        logger.warning(f"保存工单测试选项失败（忽略）: {e}")
+    try:
+        save_work_order(data)
+    except Exception as e:
+        logger.warning(f"保存历史工单失败（忽略）: {e}")
     return data
 
 
-def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> dict:
-    """回填 SN 测试结果（批量）。"""
+def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
+    """拉取工单信息 + 待测 SN 列表。
+
+    - 只给产测码：GET /public/test/{test_code}（3.0 推荐）
+    - 同时给工单号：GET /public/test/{wo_no}/{test_code}（旧接口兼容）
+    """
+    cfg = _load()
+    wo = (wo_no or cfg.get("wo_no") or "").strip()
+    code = normalize_test_code(test_code or cfg.get("test_code") or "")
+    if not code:
+        raise ValueError("产测码不能为空")
+    path = (f"/public/test/{_quote(wo)}/{_quote(code)}" if wo
+            else f"/public/test/{_quote(code)}")
+    res = _request(cfg, "GET", path)
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "拉取工单失败")
+    return _normalize_order_data(res.get("data") or {}, code, wo)
+
+
+def create_test_task(test_code: str = "") -> dict:
+    """3.0.1：凭产测码在 IDH 侧一键创建测试任务，返回快照配置。"""
+    cfg = _load()
+    code = normalize_test_code(test_code or cfg.get("test_code") or "")
+    if not code:
+        raise ValueError("产测码不能为空")
+    res = _request(cfg, "POST", f"/public/test/{_quote(code)}/task", {})
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "创建测试任务失败")
+    data = _normalize_order_data(res.get("data") or {}, code, "")
+    data["task_message"] = res.get("message") or ""
+    return data
+
+
+def _ensure_fill_history(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_fill_history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            test_code TEXT,
+            wo_no TEXT,
+            sn TEXT,
+            passed INTEGER,
+            fail_items TEXT,
+            test_type TEXT,
+            result_json TEXT,
+            filled_at TEXT
+        )
+    """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_idh_fill_sn "
+                "ON idh_fill_history(test_code, sn, test_type)")
+
+
+def _save_fill_history(con, code: str, wo: str, items: List[dict],
+                       batch_type: str) -> None:
+    """记录本机向 IDH 回填的结果，供工单历史在没有本地测试记录时兜底展示。"""
+    now = datetime.now().isoformat(timespec="seconds")
+    _ensure_fill_history(con)
+    for item in items:
+        con.execute(
+            "INSERT INTO idh_fill_history(test_code,wo_no,sn,passed,fail_items,"
+            "test_type,result_json,filled_at) VALUES(?,?,?,?,?,?,?,?)",
+            (code, wo, item.get("sn", ""), 1 if item.get("passed") else 0,
+             json.dumps(item.get("fail_items") or [], ensure_ascii=False),
+             item.get("test_type") or batch_type or "interface",
+             json.dumps(item.get("result") or {}, ensure_ascii=False), now))
+    con.commit()
+
+
+def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
+                 test_type: str = "") -> dict:
+    """回填 SN 测试结果（批量）。
+
+    test_type: interface（默认，POST .../sn）| aging（POST .../aging）；
+    每条结果也可自带 test_type 覆盖整批默认值。
+    """
     if not results:
         raise ValueError("没有可回填的结果")
     cfg = _load()
-    wo_no = (wo_no or cfg.get("wo_no") or "").strip()
-    test_code = (test_code or cfg.get("test_code") or "").strip()
-    if not wo_no or not test_code:
-        raise ValueError("请先配置工单号与产测码")
+    wo = (wo_no or cfg.get("wo_no") or "").strip()
+    code = normalize_test_code(test_code or cfg.get("test_code") or "")
+    if not code:
+        raise ValueError("请先配置产测码")
+    batch_type = str(test_type or "").strip().lower()
 
-    payload = {"results": [
-        {"sn": str(r.get("sn") or "").strip(),
-         "passed": bool(r.get("passed", True)),
-         "result": r.get("result") or {}}
-        for r in results if str(r.get("sn") or "").strip()
-    ]}
-    if not payload["results"]:
+    items = []
+    for r in results:
+        sn = str(r.get("sn") or "").strip()
+        if not sn:
+            continue
+        item = {"sn": sn, "passed": bool(r.get("passed", True)),
+                "result": r.get("result") or {}}
+        fails = [str(x).strip() for x in (r.get("fail_items") or []) if str(x).strip()]
+        if fails:
+            item["fail_items"] = fails
+        item_type = str(r.get("test_type") or "").strip().lower()
+        if item_type:
+            item["test_type"] = item_type
+        items.append(item)
+    if not items:
         raise ValueError("结果中缺少有效 SN")
-    res = _request(cfg, "POST", f"/public/test/{_quote(wo_no)}/{_quote(test_code)}/sn", payload)
+
+    payload = {"results": items}
+    if batch_type:
+        payload["test_type"] = batch_type
+    suffix = "aging" if batch_type == "aging" else "sn"
+    path = (f"/public/test/{_quote(wo)}/{_quote(code)}/{suffix}" if wo
+            else f"/public/test/{_quote(code)}/{suffix}")
+    res = _request(cfg, "POST", path, payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "回填失败")
-    return {"updated": (res.get("data") or {}).get("updated", len(payload["results"])),
+    try:
+        con = _results_db()
+        try:
+            _save_fill_history(con, code, wo or (res.get("data") or {}).get("wo_no", ""),
+                               items, batch_type or "interface")
+        finally:
+            con.close()
+    except Exception as e:
+        logger.warning(f"保存回填历史失败（忽略）: {e}")
+    d = res.get("data") or {}
+    return {"updated": d.get("updated", len(items)),
+            "wo_id": d.get("wo_id", ""), "wo_no": d.get("wo_no", ""),
+            "test_code": d.get("test_code", ""),
             "message": res.get("message") or "回填成功"}
 
 
-def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
+def import_work_order_sns(wo_no: str = "", test_code: str = "",
+                          line: str = "") -> dict:
     """把工单的待测 SN 导入本地号池。
 
     号池按 SN0/SN1 成对使用，而工单只下发每台一个 SN，故 SN0=SN1=工单 SN；
@@ -269,8 +709,9 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
                 "message": "该工单没有待测 SN"}
 
     cfg = _load()
-    line = cfg.get("line") or "SE13"
-    wo = data.get("wo_no") or wo_no
+    line = (line or cfg.get("line") or "SE13").strip()
+    wo = (data.get("wo_no") or data.get("test_code") or wo_no
+          or normalize_test_code(test_code or cfg.get("test_code") or ""))
     batch = f"IDH-{wo}"
     picked, slice_info = select_station_slice(
         sn_list, cfg["partition"], data.get("production_qty") or 0)
@@ -292,7 +733,17 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
     svc.ensure_tables()
     con = svc._db()
     inserted, skipped, errors = 0, 0, []
+    mac_inserted, mac_skipped = 0, 0
+    items = data.get("items") or [{"sn": s} for s in sn_list]
+    item_by_sn = {i["sn"]: i for i in items}
     try:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS idh_pairs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                line TEXT, sn0 TEXT, mac0 TEXT, mac1 TEXT, batch TEXT,
+                UNIQUE(line, sn0)
+            )
+        """)
         for sn in picked:
             # 与 CSV 导入同一套跨产品线判定：他线已用/占用中的号不能再进本线，
             # 否则同一 SN 会被两台设备各烧一次
@@ -310,6 +761,53 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
             except sqlite3.IntegrityError:
                 # 唯一约束冲突 = 该 SN 已在本线号池
                 skipped += 1
+                continue
+
+            # 平台下发的 MAC：写入 MAC 号池，并记录 SN↔MAC 配对（循环任务按配对取号）
+            item = item_by_sn.get(sn) or {}
+            m0_raw = str(item.get("mac0") or "").strip()
+            if not m0_raw:
+                continue
+            try:
+                m0 = svc._normalize_mac(m0_raw)
+                m1 = svc._normalize_mac(str(item.get("mac1") or m0_raw))
+            except Exception as e:
+                mac_skipped += 1
+                if len(errors) < 50:
+                    errors.append({"sn": sn, "reason": f"MAC 非法: {e}"})
+                continue
+            if not re.fullmatch(r"[0-9A-F]{12}", m0) or not re.fullmatch(r"[0-9A-F]{12}", m1):
+                mac_skipped += 1
+                if len(errors) < 50:
+                    errors.append({"sn": sn, "reason": f"MAC 需 12 位十六进制: {m0}/{m1}"})
+                continue
+            existing = con.execute(
+                "SELECT status FROM oem_mac_pool WHERE line=? AND mac0=?",
+                (line, m0)).fetchone()
+            if existing:
+                if existing["status"] != "unused":
+                    mac_skipped += 1
+                    if len(errors) < 50:
+                        errors.append({"sn": sn, "reason": f"MAC {m0} 已被使用"})
+                    continue
+            else:
+                ma, md = svc._pool_conflict(con, "oem_mac_pool", "mac0", line, m0)
+                if ma != "ok":
+                    mac_skipped += 1
+                    if len(errors) < 50:
+                        errors.append({"sn": sn, "reason": f"MAC {md}"})
+                    continue
+                try:
+                    con.execute(
+                        "INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
+                        "VALUES(?,?,?,'unused',?)", (line, m0, m1, batch))
+                    mac_inserted += 1
+                except sqlite3.IntegrityError:
+                    mac_skipped += 1
+                    continue
+            con.execute(
+                "INSERT OR REPLACE INTO idh_pairs(line,sn0,mac0,mac1,batch) VALUES(?,?,?,?,?)",
+                (line, sn, m0, m1, batch))
         con.execute(
             "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
             "VALUES(?,?,?,?,?,?,?,?)",
@@ -319,11 +817,14 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
     finally:
         con.close()
     msg = f"导入 {inserted} 个 SN（跳过 {skipped} 个）"
+    if mac_inserted or mac_skipped:
+        msg += f"，MAC {mac_inserted} 个（跳过 {mac_skipped} 个）"
     if slice_info["enabled"]:
         rng = slice_info.get("range")
         where = f"尾号 {rng[0]}~{rng[1]}" if rng else f"哈希分片 {slice_info['index']}/{slice_info['total']}"
         msg += f"；本机第 {slice_info['index']}/{slice_info['total']} 台，{where}"
     return {"inserted": inserted, "skipped": skipped, "total": len(picked),
+            "mac_inserted": mac_inserted, "mac_skipped": mac_skipped,
             "pending_total": len(sn_list),
             "batch": batch, "line": line, "wo_no": wo,
             "errors": errors, "slice": slice_info,
@@ -551,10 +1052,10 @@ def select_station_slice(sn_list: List[str], part: dict,
     return picked, stats
 
 
-def _sn_in_work_order(sn: str, cfg: dict) -> bool:
+def _sn_in_work_order(sn: str, cfg: dict, wo: str = "") -> bool:
     """判断 SN 是否属于当前工单批次且烧录成功（用于自动回填前置校验）。"""
     import sqlite3
-    wo = (cfg.get("wo_no") or "").strip()
+    wo = (wo or cfg.get("wo_no") or cfg.get("test_code") or "").strip()
     if not wo:
         return False
     db = Config.DATA_DIR / "results.db"
@@ -572,16 +1073,43 @@ def _sn_in_work_order(sn: str, cfg: dict) -> bool:
         con.close()
 
 
+def _task_fail_items(task: dict) -> List[str]:
+    """从测试记录中提取失败项（步骤名 + 消息），供 IDH 展示具体失败事项。"""
+    items: List[str] = []
+    for raw in task.get("fail_items") or []:
+        text = str(raw or "").strip()
+        if text:
+            items.append(text)
+    for step in task.get("steps") or []:
+        if str(step.get("result") or "").lower() not in ("fail", "failed"):
+            continue
+        label = str(step.get("step_label") or step.get("step_name") or "").strip()
+        msg = str(step.get("message") or "").strip()
+        text = f"{label}: {msg}" if label and msg else (label or msg)
+        if text and text not in items:
+            items.append(text)
+    if not items:
+        err = str(task.get("error_message") or "").strip()
+        if err:
+            items.append(err)
+    return items
+
+
 def auto_fill_on_complete(task: dict) -> Optional[dict]:
     """测试完成时的自动回填入口（失败只记日志，不影响测试主流程）。
 
     只回填「本工单批次烧录成功」的 SN，避免工程调试的测试被当作正式结果上报。
+    test_type 含 aging 的走老化接口，其余走接口测试接口。
     """
     try:
         cfg = _load()
         if not (cfg.get("enabled") and cfg.get("auto_fill")):
             return None
-        if not (cfg.get("base_url") and cfg.get("wo_no") and cfg.get("test_code")):
+        _p = task.get("params") or {}
+        wo = str(task.get("wo_no") or _p.get("wo_no") or cfg.get("wo_no") or "").strip()
+        code = str(task.get("test_code") or _p.get("test_code")
+                   or cfg.get("test_code") or "").strip()
+        if not (cfg.get("base_url") and code):
             return None
         status = task.get("status")
         if status not in ("completed", "failed"):
@@ -591,30 +1119,47 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         if not sn:
             logger.info("IDH 自动回填跳过：测试记录中无 SN")
             return None
-        if not _sn_in_work_order(sn, cfg):
-            logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {cfg.get('wo_no')} 的烧录批次")
+        if not _sn_in_work_order(sn, cfg, wo or code):
+            logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {wo or code} 的烧录批次")
             return None
         passed = (status == "completed")
+        is_aging = "aging" in str(task.get("test_type") or "").lower()
+        test_type = "aging" if is_aging else "interface"
+        fail_items = [] if passed else _task_fail_items(task)
         detail = {
             "test_id": task.get("test_id", ""),
             "product_model": task.get("product_model", ""),
+            "test_type": test_type,
             "total_steps": task.get("total_steps", 0),
             "passed": task.get("passed", 0),
             "failed": task.get("failed", 0),
             "duration_seconds": task.get("duration_seconds", 0),
         }
-        res = fill_results([{"sn": sn, "passed": passed, "result": detail}])
+        if fail_items:
+            detail["fail_items"] = fail_items
+        res = fill_results([{"sn": sn, "passed": passed, "result": detail,
+                             "fail_items": fail_items, "test_type": test_type}],
+                           wo, code, test_type=test_type)
         # 直连成功：作废该 SN 在队列里的旧报文体，避免补传时用旧结果覆盖新结果
         supersede_pending(sn)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
         # 单台回填默认不释放（会把还没测的号一起删掉），仅在显式开启时执行
-        maybe_auto_release(cfg.get("wo_no") or "", trigger="single_fill")
+        maybe_auto_release(wo or code or "", trigger="single_fill")
         return res
     except Exception as e:
         # 产线断网/IDH 不可达时不丢结果：落本地待回传队列，后台自动补传
         logger.warning(f"IDH 自动回填失败，转入待回传队列: {e}")
         try:
             cfg = _load()
+            _p = task.get("params") or {}
+            q_wo = str(task.get("wo_no") or _p.get("wo_no")
+                       or cfg.get("wo_no") or "").strip()
+            q_code = str(task.get("test_code") or _p.get("test_code")
+                         or cfg.get("test_code") or "").strip()
+            q_type = ("aging" if "aging" in str(task.get("test_type") or "").lower()
+                      else "interface")
+            q_fails = ([] if task.get("status") == "completed"
+                       else _task_fail_items(task))
             _enqueue(
                 test_id=str(task.get("test_id", "")),
                 sn=(task.get("serial_number") or task.get("board_sn") or "").strip(),
@@ -622,13 +1167,17 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                 detail={
                     "test_id": task.get("test_id", ""),
                     "product_model": task.get("product_model", ""),
+                    "test_type": q_type,
                     "total_steps": task.get("total_steps", 0),
                     "passed": task.get("passed", 0),
                     "failed": task.get("failed", 0),
                     "duration_seconds": task.get("duration_seconds", 0),
+                    **({"fail_items": q_fails} if q_fails else {}),
                 },
-                wo_no=(cfg.get("wo_no") or "").strip(),
-                test_code=(cfg.get("test_code") or "").strip(),
+                wo_no=q_wo,
+                test_code=q_code,
+                fail_items=q_fails,
+                test_type=q_type,
                 error=str(e),
             )
         except Exception as e2:
@@ -672,7 +1221,9 @@ def _ensure_outbox(con) -> None:
 
 
 def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
-             wo_no: str, test_code: str, error: str = "") -> int:
+             wo_no: str, test_code: str, error: str = "",
+             fail_items: Optional[List[str]] = None,
+             test_type: str = "") -> int:
     """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。
 
     主库正忙（database is locked）时重试几次，仍失败则把报文体落盘，
@@ -680,6 +1231,10 @@ def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
     """
     item = {"sn": sn, "passed": bool(passed), "result": detail or {},
             "wo_no": wo_no, "test_code": test_code}
+    if fail_items:
+        item["fail_items"] = list(fail_items)
+    if test_type:
+        item["test_type"] = test_type
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     last_exc = None
     for attempt in range(3):
@@ -817,8 +1372,11 @@ def flush_outbox(force: bool = False) -> dict:
                 try:
                     fill_results(
                         [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
-                          "result": item.get("result") or {}}],
+                          "result": item.get("result") or {},
+                          "fail_items": item.get("fail_items") or [],
+                          "test_type": item.get("test_type") or ""}],
                         wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
+                        test_type=item.get("test_type") or "",
                     )
                     last_error = ""
                 except Exception as e:
