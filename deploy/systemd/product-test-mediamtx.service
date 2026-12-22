@@ -1,0 +1,18 @@
+[Unit]
+Description=MediaMTX relay for Product Test (:1935/:8889)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=@ROOT@
+ExecStart=/opt/mediamtx/mediamtx @ROOT@/mediamtx.yml
+Restart=always
+RestartSec=3
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

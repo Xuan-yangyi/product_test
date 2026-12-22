@@ -19,6 +19,47 @@
 
 ---
 
+## 一键安装（生产推荐）
+
+```bash
+git clone git@github.com:Xuan-yangyi/product_test.git /data/product_test
+cd /data/product_test
+sudo ./install.sh
+```
+
+默认会：
+
+- 安装系统依赖（python3/venv/alsa-utils 等），创建 `.venv` 并安装 `backend/requirements.txt`；
+- 使用仓库内 `frontend/dist`，不需要在盒子上装 node；
+- 按架构（arm64v8/amd64）安装 MediaMTX v1.8.0 到 `/opt/mediamtx`，并自动把 `mediamtx.yml` 的 ffmpeg 路径改成 Sophon 实际路径；
+- 停用系统 `tftpd-hpa`（以及仅用于 TFTP 的 `dnsmasq`），把 UDP 69 留给内置 TFTP；
+- 安装并启动 `product-test.service`、`product-test-mediamtx.service`；
+- 创建 `/data/tftp`、`data/Firmware/cv84x6/tftp`、`data/production`、`log/production`、`data/audio`。
+
+常用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--prefix /data/product_test` | 安装目录（默认） |
+| `--no-mediamtx` | 不安装/不启动预览中继 |
+| `--with-kiosk` | 同时启用 HDMI Qt kiosk（需要 `qt_kiosk/build/product-test-ui`） |
+| `--system-python` | 不用 venv，使用系统 python3 |
+| `--skip-apt` | 跳过 apt（离线/已装依赖） |
+| `--skip-pip` | 跳过 pip（依赖已装） |
+
+离线环境：可用 `--skip-apt --skip-pip`，并把 `mediamtx_v1.8.0_linux_arm64v8.tar.gz` 放到 `deploy/` 目录，脚本会优先使用本地包。
+
+验证：
+
+```bash
+systemctl status product-test --no-pager
+curl -s http://127.0.0.1:8099/api/health
+```
+
+> `install.sh` 是生产盒子的 systemd 部署入口；`init.sh`/`start.sh` 只适合有 node 的开发机源码目录，不要在产测盒子上用它们。
+
+---
+
 ## 部署（SE9 单机）
 
 ```text
