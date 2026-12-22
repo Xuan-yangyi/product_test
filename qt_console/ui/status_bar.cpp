@@ -62,9 +62,13 @@ StatusBar::StatusBar(ApiClient *api, QWidget *parent)
   // full-screen composite (~0.5 s at 2560x1440).  Allow a slower cadence for
   // panels where the 1 s repaint makes the UI feel sluggish.
   bool clockOk = false;
-  const int clockMs =
-      qEnvironmentVariableIntValue("PT_CLOCK_INTERVAL_MS", &clockOk);
-  m_clockTimer->setInterval(clockOk && clockMs >= 1000 ? clockMs : 1000);
+  int clockMs = qEnvironmentVariableIntValue("PT_CLOCK_INTERVAL_MS", &clockOk);
+  if (!clockOk || clockMs < 1000) clockMs = 1000;
+  m_clockTimer->setInterval(clockMs);
+  // A seconds display only makes sense while ticking every second; with a
+  // slower cadence show minutes to avoid visibly jumping seconds.
+  if (clockMs >= 5000)
+    m_clockFormat = QStringLiteral("yyyy-MM-dd HH:mm");
   connect(m_clockTimer, &QTimer::timeout, this, &StatusBar::tick);
   m_clockTimer->start();
   tick();
@@ -95,8 +99,7 @@ StatusBar::StatusBar(ApiClient *api, QWidget *parent)
 }
 
 void StatusBar::tick() {
-  m_time->setText(
-      QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+  m_time->setText(QDateTime::currentDateTime().toString(m_clockFormat));
 }
 
 void StatusBar::setOnline(bool online) {

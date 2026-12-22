@@ -40,4 +40,5 @@ class StatusBar : public QWidget {
   QTimer *m_clockTimer = nullptr;
   QTimer *m_messageTimer = nullptr;
   bool m_online = false;
+  QString m_clockFormat = QStringLiteral("yyyy-MM-dd HH:mm:ss");
 };

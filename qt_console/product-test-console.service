@@ -19,6 +19,9 @@ Environment=QT_QPA_PLATFORM=eglfs
 Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 Environment=QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_console/cursor.json
 Environment=QT_QPA_EGLFS_HIDECURSOR=0
+# Every clock tick damages the status bar and forces a full-screen LLVMpipe
+# composite at 2560x1440 (~28% CPU at 1 s).  10 s keeps the UI responsive.
+Environment=PT_CLOCK_INTERVAL_MS=10000
 # The launcher reads the panel's preferred mode and sets QT_SCALE_FACTOR so
 # the logical layout stays 1920x1080 on 1080p/1440p/4K panels.
 Environment=MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
