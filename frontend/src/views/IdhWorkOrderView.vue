@@ -151,6 +151,7 @@
       </div>
       <el-empty v-else description="加载中..." :image-size="60" />
       <template #footer>
+        <el-button @click="openDetail(detailData?.test_code || '')">刷新</el-button>
         <el-button @click="detailVisible = false">关闭</el-button>
       </template>
     </el-dialog>
