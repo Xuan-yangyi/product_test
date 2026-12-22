@@ -41,7 +41,7 @@ class OemPage : public PageWidget {
   QWidget *buildPoolTab(const QString &kind, PoolUi *ui);
   QWidget *buildBindingsTab();
 
-  void refreshAll();
+  void loadTab(int index, bool force = true);
   void loadPool(const QString &kind);
   void loadBindings();
   void importCsv(const QString &kind);
@@ -64,4 +64,7 @@ class OemPage : public PageWidget {
   QLabel *m_bindHint = nullptr;
 
   QString m_line = QStringLiteral("SE13");
+  // Tabs are loaded lazily: opening the page used to fire SN + MAC + bindings
+  // at once and froze the GUI while ~4800 cells were inserted.
+  bool m_dirty[3] = {true, true, true};
 };

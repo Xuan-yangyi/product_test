@@ -8,6 +8,7 @@
 #include <QComboBox>
 #include <QDate>
 #include <QDateEdit>
+#include <QElapsedTimer>
 #include <QDir>
 #include <QFileDialog>
 #include <QHBoxLayout>
@@ -17,6 +18,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QTabWidget>
 #include <QTableWidgetItem>
 #include <QUrl>
@@ -122,14 +124,8 @@ OemPage::OemPage(ApiClient *api, QWidget *parent) : PageWidget(api, parent) {
   m_line = oemLineKey(loadProductLine());
   updateLineLabel();
 
-  connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
-    if (index == 2)
-      loadBindings();
-    else if (index == 0)
-      loadPool(QStringLiteral("sn"));
-    else if (index == 1)
-      loadPool(QStringLiteral("mac"));
-  });
+  connect(m_tabs, &QTabWidget::currentChanged, this,
+          [this](int index) { loadTab(index); });
 }
 
 QWidget *OemPage::buildPoolTab(const QString &kind, PoolUi *ui) {
@@ -306,7 +302,8 @@ QWidget *OemPage::buildBindingsTab() {
 void OemPage::activate() {
   m_line = oemLineKey(loadProductLine());
   updateLineLabel();
-  refreshAll();
+  for (bool &dirty : m_dirty) dirty = true;
+  loadTab(m_tabs->currentIndex());
 }
 
 void OemPage::deactivate() {}
@@ -327,7 +324,13 @@ void OemPage::setLine(const QString &line, bool reload) {
     ui->batch->addItem(QStringLiteral("全部批次"), QString());
     ui->batch->blockSignals(false);
   }
-  if (reload) refreshAll();
+  if (reload) {
+    if (m_sn.table) m_sn.table->setRowCountSafe(0);
+    if (m_mac.table) m_mac.table->setRowCountSafe(0);
+    if (m_bindTable) m_bindTable->setRowCountSafe(0);
+    for (bool &dirty : m_dirty) dirty = true;
+    loadTab(m_tabs->currentIndex());
+  }
 }
 
 void OemPage::updateLineLabel() {
@@ -335,10 +338,16 @@ void OemPage::updateLineLabel() {
     m_lineLabel->setText(QStringLiteral("当前产品线：%1").arg(m_line));
 }
 
-void OemPage::refreshAll() {
-  loadPool(QStringLiteral("sn"));
-  loadPool(QStringLiteral("mac"));
-  loadBindings();
+void OemPage::loadTab(int index, bool force) {
+  if (index < 0 || index > 2) return;
+  if (!force && !m_dirty[index]) return;
+  m_dirty[index] = false;
+  if (index == 0)
+    loadPool(QStringLiteral("sn"));
+  else if (index == 1)
+    loadPool(QStringLiteral("mac"));
+  else
+    loadBindings();
 }
 
 void OemPage::loadPool(const QString &kind) {
@@ -397,6 +406,10 @@ void OemPage::loadPool(const QString &kind) {
     if (index >= 0) pool->batch->setCurrentIndex(index);
     pool->batch->blockSignals(false);
 
+    QElapsedTimer fillTimer;
+    fillTimer.start();
+    pool->table->setUpdatesEnabled(false);
+    QSignalBlocker blocker(pool->table);
     pool->table->setRowCountSafe(items.size());
     for (int row = 0; row < items.size(); ++row) {
       const QJsonObject item = items.at(row).toObject();
@@ -422,6 +435,10 @@ void OemPage::loadPool(const QString &kind) {
           row, 6,
           cell(item.value(QStringLiteral("used_line")).toString()));
     }
+    pool->table->setUpdatesEnabled(true);
+    blocker.unblock();
+    qInfo() << "OemPage: filled pool" << kind << items.size() << "rows in"
+            << fillTimer.elapsed() << "ms";
   });
 }
 
@@ -450,6 +467,10 @@ void OemPage::loadBindings() {
             ? QStringLiteral("暂无数据")
             : QStringLiteral("共 %1 条")
                   .arg(root.value(QStringLiteral("total")).toInt(items.size())));
+    QElapsedTimer fillTimer;
+    fillTimer.start();
+    m_bindTable->setUpdatesEnabled(false);
+    QSignalBlocker blocker(m_bindTable);
     m_bindTable->setRowCountSafe(items.size());
     for (int row = 0; row < items.size(); ++row) {
       const QJsonObject item = items.at(row).toObject();
@@ -467,6 +488,10 @@ void OemPage::loadBindings() {
       for (int column = 0; column < fields.size(); ++column)
         m_bindTable->setItem(row, column, cell(fields.at(column)));
     }
+    m_bindTable->setUpdatesEnabled(true);
+    blocker.unblock();
+    qInfo() << "OemPage: filled bindings" << items.size() << "rows in"
+            << fillTimer.elapsed() << "ms";
   });
 }
 
