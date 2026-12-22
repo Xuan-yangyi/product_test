@@ -1416,7 +1416,10 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
     stationLayout->addWidget(stationName);
     stationLayout->addWidget(stationIp);
     m_taskTable->setCellWidget(row, 0, station);
-    auto *nameItem = textItem(name);
+    // The station cell is painted by the widget above; keep a text-less item
+    // only to carry the task id for double-click handling, otherwise the
+    // table would paint the item text underneath the widget (doubled rows).
+    auto *nameItem = new QTableWidgetItem();
     nameItem->setData(Qt::UserRole, id);
     m_taskTable->setItem(row, 0, nameItem);
 

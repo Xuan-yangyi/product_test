@@ -1,55 +1,75 @@
 # Native Qt production console
 
-Branch: `feature/qt-native-console`
+Branch: `feature/qt-main-parity` (derived from `feature/qt-native-console-v2`)
 
 Native Qt Widgets replacement for the HDMI operator console.  It talks only
 to the existing FastAPI backend (`http://127.0.0.1:8099/api/v1`); the backend,
 database, TFTP and SSH logic are unchanged.
 
-This is the first buildable MVP, not full Vue-UI parity yet.
+This branch brings the native console to feature parity with the main Vue
+console (reference repository `product_test_main` @ `182b2ab`) and copies its
+dark design system.
 
-## What is implemented
+## Pages
 
-- Task list: `GET /production/loop/tasks`
-- Create SM13 station loop task:
-  `POST /production/loop/tasks`
-- Task detail and live progress:
-  `GET /production/loop/tasks/{id}`
-- Completed-device runs:
-  `GET /production/loop/tasks/{id}/runs`
-- Test case table:
-  `GET /tests/{test_id}`
-- Pause / resume / cancel:
-  `POST /production/loop/tasks/{id}/{pause|resume|cancel}`
-- Manual interaction popup:
-  - poll `GET /tests/interactions/pending`
-  - respond `POST /tests/{test_id}/interact`
-- DRM overlay video-plane test button:
-  - reuses Qt EGLFS's `/dev/dri/card0` fd
-  - finds a free overlay plane on the HDMI CRTC
-  - displays a test pattern through DRM/KMS, not through a Qt widget
+| Route | Page | Main reference |
+|---|---|---|
+| `production` | 生产测试（工位准备 / 循环任务 / 流程状态 / 实时日志 / 人工交互） | `ProductionTestView.vue` |
+| `aging` | 老化测试（IP 扫描 / 集群启停 / 节点卡 / 温度与轮耗时曲线） | `ClusterAgingView.vue` |
+| `interface-test` | 接口测试（扫描 / 用例勾选 / 自动测试队列 / DTS） | `InterfaceTestView.vue` |
+| `results` | 测试结果（统计 / 筛选 / 分页 / CSV 导出） | `TestResultsView.vue` |
+| `result-detail` | 测试详情（概览 / 步骤 / 老化日志 / syslog / AI） | `ResultDetailView.vue` |
+| `ai-report` | AI 分析报告（Markdown） | `AiReportView.vue` |
+| `oem` | OEM 数据（SN/MAC 号池、导入、绑定导出） | `OemPoolView.vue` |
+| `sn-capture` | SN 抓拍（正/反面配对、缩略图、大图） | `SnCaptureView.vue` |
+| `camera` | 调机预览（前/后 MJPEG/快照、屏幕相机、黑屏检查、DRM 全屏） | `CameraPreviewView.vue` |
+| `idh` | IDH 工单（配置 / 拉单 / 号段 / 回填 / 待回传） | `IdhWorkOrderView.vue` |
+| `config` | 配置管理（Profile / DTS / OEM / 测试选项 / AI / 网络 / 存储） | `ConfigManageView.vue` |
+| `devices` | 设备管理（串口 / 网络 / 资源池 / 设备详情） | `DeviceManageView.vue` |
+| `product-model` | 新建产品型号 | `ProductModelCreateView.vue` |
+
+Shell: 200px left navigation with product-line switch
+(Athena2 / SE13 / SM13), 36px status bar, 20px content padding, dark tokens
+from `frontend/src/styles/variables.css`.
+
+## Layout
+
+```text
+qt_console/
+  main.cpp             application entry, --api/--route/--screenshot
+  main_window.{h,cpp}  shell: NavMenu + StatusBar + QStackedWidget
+  api_client.{h,cpp}   async JSON/multipart/upload/download client
+  ui/                  theme, shared widgets, dialogs, charts, product line
+  pages/               one PageWidget per route
+  video/               optional BMCV/DRM camera preview (PT_WITH_BMCV=ON)
+  tests/               QtTest unit tests
+```
 
 ## Build on the server
 
-Do not compile on SE9.  The server uses an arm64 Ubuntu 22.04 container:
+Do not compile on SE9.  Cross-build in an aarch64 Ubuntu 22.04 container:
 
 ```bash
 cd qt_console
-chmod +x build_aarch64.sh build_aarch64_bmcv.sh
 ./build_aarch64.sh          # UI only, BMCV OFF
 ./build_aarch64_bmcv.sh     # UI + BMCV/DRM video
 ```
 
-Output:
+Output: `qt_console/dist-bmcv/product-test-console`.
 
-```text
-qt_console/dist/product-test-console
+Unit tests (host or x86 container, BMCV OFF):
+
+```bash
+cmake -S qt_console -B /tmp/qt-build -DPT_BUILD_TESTS=ON
+cmake --build /tmp/qt-build -j$(nproc)
+cd /tmp/qt-build && ctest --output-on-failure
 ```
 
-The build container installs only:
+UI review without a display:
 
-```text
-g++ cmake make qtbase5-dev libdrm-dev
+```bash
+QT_QPA_PLATFORM=offscreen ./product-test-console --screenshot /tmp/shots \
+  --api http://127.0.0.1:8099/api/v1
 ```
 
 ## Deploy to SE9
@@ -61,29 +81,33 @@ libsophon/FFmpeg library directory that does **not** shadow system libdrm/EGL):
 sudo ./setup_runtime.sh
 ```
 
-Copy:
+Backup the current binary and copy the new one:
 
 ```bash
-scp dist/product-test-console \
-    linaro@10.80.40.31:/data/product_test/qt_console/build/product-test-console
+ssh linaro@10.80.40.31 \
+  'sudo cp /data/product_test/qt_console/build/product-test-console \
+     /data/product_test/qt_console/build/product-test-console.bak-$(date +%Y%m%d-%H%M)'
+scp dist-bmcv/product-test-console \
+  linaro@10.80.40.31:/tmp/product-test-console.new
+ssh linaro@10.80.40.31 \
+  'sudo systemctl stop product-test-console.service && \
+   sudo cp /tmp/product-test-console.new \
+     /data/product_test/qt_console/build/product-test-console && \
+   sudo chmod 755 /data/product_test/qt_console/build/product-test-console && \
+   sudo systemctl start product-test-console.service'
 ```
 
-Debug run (does not install a service):
+Check:
 
 ```bash
-cd /data/product_test/qt_console
-export PT_CONSOLE_API=http://127.0.0.1:8099/api/v1
-export QT_QPA_PLATFORM=eglfs
-export QT_QPA_EGLFS_INTEGRATION=eglfs_kms
-export QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_console/cursor.json
-export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
-export LIBGL_ALWAYS_SOFTWARE=1
-export LD_LIBRARY_PATH=/data/product_test/qt_console/runtime-libs
-
-./build/product-test-console --windowed
+ssh linaro@10.80.40.31 \
+  'systemctl is-active product-test-console.service; \
+   tail -50 /data/product_test/log/product-test-console.log'
 ```
 
-Remove `--windowed` for full-screen.
+**Rollback:** copy the newest
+`/data/product_test/qt_console/build/product-test-console.bak-*` back over
+`product-test-console`, then `sudo systemctl restart product-test-console.service`.
 
 ## Display ownership
 
@@ -95,76 +119,9 @@ product-test-console      this native console
 SophonHDMI.service        vendor UI
 ```
 
-Before enabling this console:
-
-```bash
-sudo systemctl disable --now product-test-ui.service
-sudo systemctl disable --now SophonHDMI.service
-sudo cp /data/product_test/qt_console/product-test-console.service \
-        /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now product-test-console.service
-```
-
 ## DRM/BMCV video path
 
-`drm_video.cpp` currently demonstrates the hardware **DRM overlay plane**
-route:
-
-```text
-QImage -> ARGB8888 dumb buffer -> DRM overlay plane -> HDMI video layer
-```
-
-This is the same layer model as `1688player` (`VideoConsole` uses
-`drmModeSetPlane` plus BMCV device memory).  It is not the CVITEK `/dev/cvo`
-VO API.
-
-The next step is zero-copy BMCV:
-
-1. Decode camera/video with FFmpeg + BMCV/VPU into `bm_image`.
-2. Create the DRM buffer with `bm_mem_from_device(dma_fd)`.
-3. Attach with `bm_image_attach()` instead of the `memcpy` in
-   `DrmVideoPlane::showImage()`.
-4. Feed the plane with the BMCV-processed `bm_image`.
-
-The 1688player `VideoConsole.h` / `buffers.cpp` can be ported for step 2-4,
-but its hard-coded plane/crtc IDs and SDK-1.8 `soph_drm.ko` cannot be copied
-as-is.  Use the current `soph_drm` and enumerate planes at runtime.
-
-Build option for the next commit:
-
-```text
-PT_WITH_BMCV=ON
-BMCV_INCLUDE_DIR=/path/to/libsophon/include
-BMCV_LIB_DIR=/path/to/libsophon/lib
-```
-
-## Known TODO
-
-- Camera/video source selection and BMCV zero-copy overlay
-- Firmware/profile dropdowns fetched from REST
-- Configuration, results, OEM pool screens
-- Task edit/clone and richer error display
-- Keyboard shortcuts / touch keyboard
-- Full parity with the Vue production page
-
-## Display resolution
-
-`cursor.json` uses `HDMI1 / 1920x1080@60`.  LLVMpipe software rendering is
-approximately 90% CPU at 1080p and 166% at 2560x1440 on the current SE9.
-1080p is the current default; 720p is available if cursor latency matters.
-
-## Camera preview button
-
-The header has a **相机预览** button.  It prompts for an RTSP URL (default
-`rtsp://192.168.150.10:554/stream1`, overridable with `PT_CAMERA_RTSP`) and
-calls `BmcvVideoSource::start()` with the DRM rectangle of the video host.
-
-- Built with `PT_WITH_BMCV=OFF` (default): the button reports that BMCV is not
-  enabled; the rest of the console still builds and runs.
-- Built with `PT_WITH_BMCV=ON`: FFmpeg decodes the RTSP stream, converts to
-  YUV420, copies into the DMA-BUF-backed `bm_image`, attaches it to the DRM
-  overlay plane, and presents with `drmModeSetPlane()`.
-
-See `VIDEO_BMCV.md` for the ON build flags and the remaining hardware-decode
-TODO.
+The optional camera preview renders through a DRM overlay plane fed by
+BMCV device memory.  Two independent presenters/buffers are used alternately
+so the display never scans a buffer that is being written.  See
+`VIDEO_BMCV.md` for the data flow and the 5-minute flicker check.
