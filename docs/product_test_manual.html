@@ -502,7 +502,7 @@ journalctl -u product-test -f</code></pre>
         <h3>6.2 多工位循环任务</h3>
         <ul>
           <li>最多 10 个工位，每个工位一个任务，按工位 IP 区分 OEM 文件名。</li>
-          <li>每轮自动从号池取第一个未使用 SN 和 MAC；若 IDH 下发了 SN↔MAC 配对，优先使用配对。</li>
+          <li>每轮只从本任务工单批次（<code>IDH-&lt;工单号&gt;</code>）取未使用 SN/MAC，优先使用 IDH 下发的 SN↔MAC 配对；不会拿其他工单的号。</li>
           <li>任务持久化到 <code>results.db</code>，支持暂停/恢复/取消/重启续跑。</li>
           <li>任务详情只显示本任务工单号下的 SN；工位被新工单复用后，不会带出上一单的设备记录。</li>
           <li>TFTP 使用共享根目录，内置服务支持多线程并发。</li>

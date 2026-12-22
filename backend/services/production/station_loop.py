@@ -384,31 +384,55 @@ class StationTask:
         }
         return p
 
+    def _batch(self) -> str:
+        """本任务对应的号池批次：优先工单号，其次产测码。"""
+        key = str(self.cfg.get("wo_no") or self.cfg.get("test_code") or "").strip()
+        return f"IDH-{key}" if key else ""
+
     @staticmethod
-    def _pick_next(line: str):
+    def _pick_next(line: str, batch: str = ""):
         con = _db()
         try:
+            where = "line=? AND status='unused'"
+            args: list = [line]
+            if batch:
+                where += " AND batch=?"
+                args.append(batch)
             sn = con.execute(
-                "SELECT * FROM oem_sn_pool WHERE line=? AND status='unused' "
-                "ORDER BY id LIMIT 1", (line,)).fetchone()
+                f"SELECT * FROM oem_sn_pool WHERE {where} ORDER BY id LIMIT 1",
+                args).fetchone()
             if not sn:
                 return None, None
-            # 优先用 IDH 下发的 SN↔MAC 配对；没有配对再取本线第一个未使用 MAC
+            # 优先用 IDH 下发的 SN↔MAC 配对；没有配对再取本线/本工单第一个未使用 MAC
             mac = None
             try:
-                pair = con.execute(
-                    "SELECT mac0 FROM idh_pairs WHERE line=? AND sn0=?",
-                    (line, sn["sn0"])).fetchone()
+                pair_sql = "SELECT mac0 FROM idh_pairs WHERE line=? AND sn0=?"
+                pair_args: list = [line, sn["sn0"]]
+                if batch:
+                    pair_sql += " AND batch=?"
+                    pair_args.append(batch)
+                pair = con.execute(pair_sql + " ORDER BY id DESC LIMIT 1",
+                                   pair_args).fetchone()
             except sqlite3.OperationalError:
                 pair = None
             if pair:
+                mac_where = "line=? AND mac0=? AND status='unused'"
+                mac_args: list = [line, pair["mac0"]]
+                if batch:
+                    mac_where += " AND batch=?"
+                    mac_args.append(batch)
                 mac = con.execute(
-                    "SELECT * FROM oem_mac_pool WHERE line=? AND mac0=? AND status='unused'",
-                    (line, pair["mac0"])).fetchone()
+                    f"SELECT * FROM oem_mac_pool WHERE {mac_where}",
+                    mac_args).fetchone()
             if not mac:
+                mac_where = "line=? AND status='unused'"
+                mac_args = [line]
+                if batch:
+                    mac_where += " AND batch=?"
+                    mac_args.append(batch)
                 mac = con.execute(
-                    "SELECT * FROM oem_mac_pool WHERE line=? AND status='unused' "
-                    "ORDER BY id LIMIT 1", (line,)).fetchone()
+                    f"SELECT * FROM oem_mac_pool WHERE {mac_where} "
+                    f"ORDER BY id LIMIT 1", mac_args).fetchone()
             if not mac:
                 return None, None
             return dict(sn), dict(mac)
@@ -418,7 +442,7 @@ class StationTask:
     def _wait_for_next_ids(self, line: str):
         """号池耗尽时暂停任务，等待人工补号后恢复。"""
         while not self._stop.is_set():
-            sn, mac = self._pick_next(line)
+            sn, mac = self._pick_next(line, self._batch())
             if sn and mac:
                 return sn, mac
             # 进入暂停状态，不再把任务判失败
@@ -472,7 +496,7 @@ class StationTask:
                     break
 
                 # 2) 自动取号（无串口，不等断电；先准备 OEM，SSH 探测在 _booting 里延时 20s）
-                sn, mac = self._pick_next(line)
+                sn, mac = self._pick_next(line, self._batch())
                 if not sn or not mac:
                     sn, mac = self._wait_for_next_ids(line)
                 if not sn or not mac:
