@@ -302,7 +302,10 @@ class FlowManager:
         self._log(flow, f"流程{'已中止' if aborted else '失败'}: {error}")
         self._persist(flow)
         if not aborted:
-            audio_prompt.play_result(flow, False)
+            # 号池并发认领失败属于正常竞争，由工位任务立即重新取号，不播报失败语音
+            from .station_loop import _is_pool_conflict
+            if not _is_pool_conflict(error):
+                audio_prompt.play_result(flow, False)
 
     # -- 主流程 ---------------------------------------------------------
     def _run(self, flow: dict) -> None:

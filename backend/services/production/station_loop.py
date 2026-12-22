@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import sqlite3
 import threading
 import time
@@ -41,6 +42,12 @@ def _log_dir() -> Path:
     p = storage_service.logs_dir() / "production" / "tasks"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _is_pool_conflict(error: str) -> bool:
+    """多工位同时取号时，后到的流程会认领失败；这属于正常竞争，不算一轮测试失败。"""
+    text = str(error or "")
+    return any(k in text for k in ("已被占用", "不能用于生产", "请刷新后重选", "请换号"))
 
 
 def _work_order_sns(con, wo_no: str, test_code: str) -> set[str]:
@@ -575,6 +582,17 @@ class StationTask:
                           else "pass" if raw_status == "done" else "fail")
                 err = cur.get("error", "")
                 prog = cur.get("progress") or {}
+                # 多工位共用号池：别人先认领了这个号，不算本轮失败，立刻重新取号
+                if result == "fail" and _is_pool_conflict(err):
+                    self._log(f"取号冲突，重新取号: {err}")
+                    self._cycle = max(0, self._cycle - 1)
+                    self._update(current_sn="", current_mac="", current_sn_id=None,
+                                 current_mac_id=None, current_flow_id="",
+                                 current_step="waiting_power_off",
+                                 message="号池取号冲突，重新取号",
+                                 last_error="")
+                    time.sleep(0.2 + random.random() * 0.5)
+                    continue
                 self._insert_run(cur, result, err)
                 if result == "aborted":
                     self._update(current_flow_id="", current_step="idle",
