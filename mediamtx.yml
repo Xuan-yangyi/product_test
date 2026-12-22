@@ -12,6 +12,14 @@ paths:
   cam_back:
     source: publisher
     sourceOnDemand: no
+  # 屏幕相机原始流：由 MediaMTX 主动拉流并负责断线重连（相机断电重启不会卡住转码）
+  cam_screen_raw:
+    source: rtsp://192.168.150.10:554/stream1
+    rtspTransport: tcp
+    sourceOnDemand: no
+  # 浏览器 WebRTC 只支持 H.264 Baseline：用 BM 硬件编码器转码后再发布
   cam_screen:
     source: publisher
     sourceOnDemand: no
+    runOnInit: /opt/sophon/sophon-ffmpeg_2.2.0/bin/ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -i rtsp://127.0.0.1:8554/cam_screen_raw -pix_fmt nv12 -c:v h264_bm -b:v 2000k -g 25 -an -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/cam_screen
+    runOnInitRestart: yes

@@ -1,6 +1,7 @@
 {
   "screen": {
-    "rtsp": "rtsp://192.168.150.10:8554/live1",
+    "rtsp": "rtsp://192.168.150.10:554/stream1",
+    "snapshot": "http://192.168.150.10/cgi-bin/snapshot",
     "roi": [
       0.3,
       0.25,

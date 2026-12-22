@@ -16,6 +16,8 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -28,6 +30,7 @@ CONFIG_PATH = Config.CFG_DIR / "camera_config.json"
 DEFAULTS: Dict = {
     "screen": {
         "rtsp": "rtsp://192.168.1.9:8554/live1",
+        "snapshot": "",                    # HTTP 快照地址（优先于 RTSP），如 http://ip/cgi-bin/snapshot
         "roi": [0.30, 0.25, 0.70, 0.75],   # 左, 上, 右, 下（归一化）
         "max_value_min": 200,              # ROI 内最大灰度需达到该值
         "bright_ratio_min": 0.005,         # 亮像素(>200) 占比下限
@@ -69,6 +72,11 @@ def _validate_screen(patch: Dict) -> Dict:
         if rtsp and not rtsp.lower().startswith("rtsp://"):
             raise ValueError("摄像头地址必须以 rtsp:// 开头")
         out["rtsp"] = rtsp
+    if "snapshot" in patch:
+        snap = str(patch.get("snapshot") or "").strip()
+        if snap and not snap.lower().startswith(("http://", "https://")):
+            raise ValueError("快照地址必须以 http:// 或 https:// 开头")
+        out["snapshot"] = snap
     if "roi" in patch:
         roi = patch.get("roi")
         if (not isinstance(roi, (list, tuple)) or len(roi) != 4
@@ -191,6 +199,64 @@ def grab_gray(rtsp: str, timeout: float = 10.0):
     return body[: w * h], w, h
 
 
+def _parse_pgm(raw: bytes):
+    m = _PGM_RE.match(raw[:64])
+    if not m:
+        raise RuntimeError("抓帧失败: 无法解析 PGM 头")
+    w, h = int(m.group(1)), int(m.group(2))
+    body = raw[m.end():]
+    if w <= 0 or h <= 0 or len(body) < w * h:
+        raise RuntimeError(f"抓帧失败: 图像数据不完整（{len(body)} < {w * h}）")
+    return body[: w * h], w, h
+
+
+def _fetch_snapshot(url: str, timeout: float = 3.0) -> bytes:
+    """HTTP 取一张 JPEG 快照（带时间戳防缓存）。"""
+    sep = "&" if "?" in url else "?"
+    full = f"{url}{sep}t={int(time.time() * 1000)}"
+    req = urllib.request.Request(full, headers={"User-Agent": "product-test/hdmi"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+    if not data or data[:2] != b"\xff\xd8":
+        raise RuntimeError(f"快照不是 JPEG（{len(data)}B）")
+    return data
+
+
+def _jpeg_to_gray(jpeg: bytes, timeout: float = 10.0):
+    """用 ffmpeg 把 JPEG 解成 PGM 灰度，保持不依赖 Pillow。"""
+    cmd = [
+        _ffmpeg_bin(), "-loglevel", "error", "-f", "image2pipe", "-i", "-",
+        "-frames:v", "1", "-pix_fmt", "gray",
+        "-f", "image2pipe", "-vcodec", "pgm", "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=jpeg, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("快照解码超时")
+    if proc.returncode != 0:
+        tail = (proc.stderr or b"").decode("utf-8", "ignore").strip()[-200:]
+        raise RuntimeError(f"快照解码失败: {tail or 'ffmpeg 返回非 0'}")
+    return _parse_pgm(proc.stdout or b"")
+
+
+def grab_frame(screen_cfg: Dict):
+    """取一帧：优先 HTTP 快照，失败回退 RTSP。返回 (gray, w, h, source)。
+
+    快照约 0.1s；RTSP 新建会话要等 I 帧（GOP 大时要数秒），所以默认优先快照。
+    """
+    snap = str(screen_cfg.get("snapshot") or "").strip()
+    if snap:
+        try:
+            jpeg = _fetch_snapshot(snap)
+            g, w, h = _jpeg_to_gray(jpeg)
+            return g, w, h, "snapshot"
+        except Exception as e:
+            logger.warning(f"快照取帧失败，回退 RTSP: {e}")
+    g, w, h = grab_gray(str(screen_cfg.get("rtsp") or ""))
+    return g, w, h, "rtsp"
+
+
 def analyze(gray: bytes, w: int, h: int, roi: List[float],
             bright_threshold: int = 200) -> Dict:
     """按 ROI 统计灰度分布（直方图法，一次遍历）。"""
@@ -264,11 +330,12 @@ def snapshot_jpeg(rtsp: str, timeout: float = 10.0) -> bytes:
 def check_once(screen_cfg: Optional[Dict] = None) -> Dict:
     """立即检测一次，返回统计与判定结果。"""
     cfg = (screen_cfg or load_config())["screen"]
-    gray, w, h = grab_gray(cfg["rtsp"])
+    gray, w, h, src = grab_frame(cfg)
     stats = analyze(gray, w, h, cfg["roi"])
     stats["pass"] = judge(stats, cfg)
     stats["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    stats["rtsp"] = cfg["rtsp"]
+    stats["rtsp"] = cfg.get("rtsp", "")
+    stats["source"] = src
     global _last_result
     _last_result = stats
     return stats
