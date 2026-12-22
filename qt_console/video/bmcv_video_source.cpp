@@ -60,6 +60,15 @@ struct BmcvVideoSource::Impl {
     error = e;
   }
 
+  // FFmpeg calls this from the worker thread while opening/reading the RTSP
+  // socket.  Returning 1 aborts the blocking connect/read immediately, so
+  // stop() does not wait for the 5 s RTSP timeout when the camera is
+  // unreachable (switching pages used to freeze the GUI for ~6 s).
+  static int interruptCallback(void *opaque) {
+    auto *self = static_cast<Impl *>(opaque);
+    return self->running.load() ? 0 : 1;
+  }
+
   void loop(const QString &url) {
     AVFormatContext *fmt = nullptr;
     AVCodecContext *codec = nullptr;
@@ -74,6 +83,7 @@ struct BmcvVideoSource::Impl {
     AVPixelFormat dstFormat = AV_PIX_FMT_YUV420P;
     int frameCount = 0;
     int presentIndex = 0;
+    int ret = 0;
     // Headless frames use Sophon's hardware scale_bm filter (BMCV CSC+resize)
     // when available; software sws_scale cannot keep up with 1080p on SE9.
     AVFilterGraph *filterGraph = nullptr;
@@ -91,11 +101,23 @@ struct BmcvVideoSource::Impl {
     AVDictionary *opts = nullptr;
     av_dict_set(&opts, "rtsp_transport", "tcp", 0);
     av_dict_set(&opts, "stimeout", "5000000", 0);
-    int ret = avformat_open_input(&fmt, url.toUtf8().constData(), nullptr, &opts);
-    av_dict_free(&opts);
-    if (ret < 0) {
-      fail(QStringLiteral("open RTSP failed: %1").arg(ffError(ret)));
+    fmt = avformat_alloc_context();
+    if (!fmt) {
+      av_dict_free(&opts);
+      fail(QStringLiteral("avformat_alloc_context failed"));
       goto cleanup;
+    }
+    fmt->interrupt_callback.callback = &Impl::interruptCallback;
+    fmt->interrupt_callback.opaque = this;
+    {
+      ret = avformat_open_input(&fmt, url.toUtf8().constData(), nullptr,
+                                &opts);
+      av_dict_free(&opts);
+      if (ret < 0) {
+        if (running)
+          fail(QStringLiteral("open RTSP failed: %1").arg(ffError(ret)));
+        goto cleanup;
+      }
     }
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
       fail(QStringLiteral("find stream info failed"));
@@ -220,7 +242,8 @@ struct BmcvVideoSource::Impl {
     while (running) {
       ret = av_read_frame(fmt, pkt);
       if (ret < 0) {
-        fail(QStringLiteral("RTSP read ended: %1").arg(ffError(ret)));
+        if (running)
+          fail(QStringLiteral("RTSP read ended: %1").arg(ffError(ret)));
         break;
       }
       if (pkt->stream_index == stream) {

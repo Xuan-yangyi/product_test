@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QScreen>
+#include <QElapsedTimer>
 #include <QTimer>
 
 #include "main_window.h"
@@ -105,6 +106,38 @@ int main(int argc, char *argv[]) {
     }
     return 0;
   }
+  // Field diagnostics: PT_GUI_PROBE logs event-loop stalls, PT_AUTO_PAGE
+  // navigates to a page a few seconds after startup (no keyboard needed).
+  QElapsedTimer probeClock;
+  qint64 probeLast = 0;
+  if (qEnvironmentVariableIsSet("PT_GUI_PROBE")) {
+    probeClock.start();
+    auto *heartbeat = new QTimer(&app);
+    QObject::connect(heartbeat, &QTimer::timeout, &app, [&probeClock, &probeLast]() {
+      const qint64 now = probeClock.elapsed();
+      const qint64 gap = now - probeLast;
+      probeLast = now;
+      if (gap > 100) qInfo() << "GUI stall" << gap << "ms";
+    });
+    heartbeat->start(20);
+  }
+  const QString autoPage = qEnvironmentVariable("PT_AUTO_PAGE");
+  if (!autoPage.isEmpty()) {
+    QTimer::singleShot(4000, &window, [&window, autoPage]() {
+      for (int value = static_cast<int>(Route::Production);
+           value <= static_cast<int>(Route::AiReport); ++value) {
+        const Route route = static_cast<Route>(value);
+        if (routeKey(route) != autoPage) continue;
+        QElapsedTimer timer;
+        timer.start();
+        window.goTo(route);
+        qInfo() << "AUTO goTo" << autoPage << "returned in" << timer.elapsed()
+                << "ms";
+        break;
+      }
+    });
+  }
+
   if (parser.isSet(windowedOption))
     window.show();
   else
