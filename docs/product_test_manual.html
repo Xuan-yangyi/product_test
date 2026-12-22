@@ -252,6 +252,7 @@
     <div class="sub">SM13 / SE9 · v2.1.17</div>
     <nav id="nav">
       <div class="group">开始</div>
+      <a href="#downloads">下载与文件</a>
       <a href="#overview">1. 平台概述</a>
       <a href="#deploy">2. 部署与安装</a>
       <a href="#quickstart">3. 快速开始</a>
@@ -262,7 +263,7 @@
       <a href="#sm13">7. SM13 测试项清单</a>
       <div class="group">生产</div>
       <a href="#stations">8. 工位配置与批量建任务</a>
-      <a href="#idh">9. IDH 工单/产测码</a>
+      <a href="#idh">9. 工单任务 / 产测码</a>
       <a href="#tftp">10. TFTP 与刷机网络</a>
       <div class="group">外设与提示</div>
       <a href="#audio">11. 语音提示</a>
@@ -289,6 +290,35 @@
           <span>浏览器访问 :8099</span>
         </div>
       </header>
+
+      <!-- ================================================================== -->
+      <section id="downloads">
+        <h2>下载与文件</h2>
+        <p>以下文件由产测平台盒子 <code>10.80.40.31:8088</code> 提供下载：</p>
+        <table>
+          <tr><th>文件</th><th>内容</th><th>大小 / SHA256</th></tr>
+          <tr>
+            <td><a href="http://10.80.40.31:8088/product_test_offline_b1c1fd4_arm64v8.tar.gz">一键离线安装包</a></td>
+            <td>最新代码 + 前端 dist + Python wheels + MediaMTX + 语音 + 测试脚本 + systemd</td>
+            <td>118 MB<br><code>a8a0b9e3fc2ceb638fdb319d5adcf900f84621a062ca49d048c7bc6fae1892cb</code></td>
+          </tr>
+          <tr>
+            <td><a href="http://10.80.40.31:8088/product_test_sd_files_20261223.tar.gz">SM13 SD 卡文件包</a></td>
+            <td>从 10.80.40.150 SD 卡导出的 <code>config.txt</code> + <code>fip.bin</code> + 说明</td>
+            <td>553 KB<br><code>8556d5ae504ebbf71940ebccf72cb48a90afa9e34fec456e73d39ba4b546927a</code></td>
+          </tr>
+          <tr>
+            <td><a href="/product_test_manual.html">整体产测使用手册</a></td>
+            <td>本 HTML 手册（可离线打开）</td>
+            <td>—</td>
+          </tr>
+        </table>
+        <p>
+          离线安装包解压后执行 <code>sudo ./install.sh --offline</code>；
+          固件包需单独放到 <code>data/Firmware/cv84x6/tftp/</code>。
+          SD 卡文件包解压后把 <code>config.txt</code>、<code>fip.bin</code> 放到 SD 卡根目录（FAT）。
+        </p>
+      </section>
 
       <!-- ================================================================== -->
       <section id="overview">
