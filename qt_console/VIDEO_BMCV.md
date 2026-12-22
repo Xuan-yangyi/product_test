@@ -134,7 +134,11 @@ per presented frame:
 ### 5-minute no-flicker manual check
 
 Run this on the arm64 target with `PT_WITH_BMCV=ON` (an x86 OFF build cannot
-exercise DRM):
+exercise DRM).  For a board without a keyboard, set
+`PT_DRM_SOAK_MS=300000` (optionally `PT_DRM_SOAK_RTSP=rtsp://...`) before
+starting the console: the camera page waits 3 s, starts the DRM overlay and
+stops it after the requested duration, so the same 5-minute check runs
+headless.
 
 1. Build with `build_aarch64_bmcv.sh`, deploy the binary to SE9, start the
    console with EGLFS (`QT_QPA_PLATFORM=eglfs`,
