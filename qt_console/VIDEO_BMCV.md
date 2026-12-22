@@ -167,6 +167,27 @@ plane id in the log, (b) `presentIndex ^= 1` still runs after every successful
 `present()`, (c) no other process (old preview service, modetest) is writing
 the overlay plane, (d) requested width is a multiple of 8.
 
+
+## Embedded preview without DRM
+
+`BmcvVideoSource::startFrames(url, width, height, callback)` runs the same
+RTSP decode in a worker thread but skips the DRM presenters.  Frames go
+through Sophon FFmpeg's `scale_bm` filter (BMCV CSC + resize, RGB24 output)
+and are delivered as `QImage`s to the camera card.  `sws_scale` is only a
+fallback when `scale_bm` is missing.
+
+Measured on SE9 (2026-12-22), `rtsp://192.168.150.10:554/stream1`
+(1920x1080 H.264) to an 800x450 card:
+
+```text
+h264_bm decode + scale_bm: 25 fps, decode thread ~8% CPU
+software sws_scale:        2-10 fps
+```
+
+The screen card uses this path by default; `PT_CAMERA_SCREEN_RTSP` overrides
+the URL.  Front/back cards keep the MJPEG/snapshot path and show an explicit
+"相机离线" state when `camera/status` reports `source_ok=false`.
+
 ## DRM details
 
 - Reuses the DRM fd already opened by Qt EGLFS in `/proc/self/fd`.
