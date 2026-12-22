@@ -116,11 +116,21 @@ libsophon runtime.
 
 ## Display mode
 
-SE9 drives a 2560x1440 (Dell P2723D) panel.  `cursor.json` selects
-`2560x1440@60` and the unit sets `QT_SCALE_FACTOR=1.333333` (with
-`QT_ENABLE_HIGHDPI_SCALING=1`), so the logical layout stays 1920x1080 while
-text and vector UI are rendered at the panel's native pixels.  On a 1080p
-panel, set the mode back to `1920x1080@60` and remove the scale factor.
+`run_console.sh` reads the connected HDMI panel's preferred mode, exports
+`QT_SCALE_FACTOR = min(width/1920, height/1080)` (clamped to [1, 3]) and lets
+EGLFS use that preferred mode (`cursor.json` no longer forces one).  The
+logical layout therefore stays 1920x1080 on every panel:
+
+```text
+1920x1080 -> 1.000
+2560x1440 -> 1.333
+3840x2160 -> 2.000
+1280x720  -> 1.000 (layout minimum)
+```
+
+Override the detected mode with `PT_SCREEN_MODE=WxH` for testing.  The camera
+card's embedded frame size follows the widget's physical size, and
+`--size WxH` renders the app at a fixed window size for layout checks.
 
 ## Display ownership
 
