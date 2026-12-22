@@ -151,3 +151,18 @@ BMCV_LIB_DIR=/path/to/libsophon/lib
 `cursor.json` uses `HDMI1 / 1920x1080@60`.  LLVMpipe software rendering is
 approximately 90% CPU at 1080p and 166% at 2560x1440 on the current SE9.
 1080p is the current default; 720p is available if cursor latency matters.
+
+## Camera preview button
+
+The header has a **相机预览** button.  It prompts for an RTSP URL (default
+`rtsp://192.168.150.10:554/stream1`, overridable with `PT_CAMERA_RTSP`) and
+calls `BmcvVideoSource::start()` with the DRM rectangle of the video host.
+
+- Built with `PT_WITH_BMCV=OFF` (default): the button reports that BMCV is not
+  enabled; the rest of the console still builds and runs.
+- Built with `PT_WITH_BMCV=ON`: FFmpeg decodes the RTSP stream, converts to
+  YUV420, copies into the DMA-BUF-backed `bm_image`, attaches it to the DRM
+  overlay plane, and presents with `drmModeSetPlane()`.
+
+See `VIDEO_BMCV.md` for the ON build flags and the remaining hardware-decode
+TODO.

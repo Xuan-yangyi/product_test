@@ -11,6 +11,7 @@ class QTableWidget;
 class QTimer;
 class ApiClient;
 class DrmVideoPlane;
+class BmcvVideoSource;
 
 class MainWindow : public QMainWindow {
   Q_OBJECT
@@ -30,6 +31,7 @@ class MainWindow : public QMainWindow {
   void resumeSelected();
   void cancelSelected();
   void testVideoOverlay();
+  void toggleCameraPreview();
 
  private:
   void buildUi();
@@ -45,6 +47,7 @@ class MainWindow : public QMainWindow {
 
   ApiClient *m_api = nullptr;
   DrmVideoPlane *m_video = nullptr;
+  BmcvVideoSource *m_camera = nullptr;
 
   QTableWidget *m_tasks = nullptr;
   QTableWidget *m_cases = nullptr;

@@ -2,6 +2,7 @@
 
 #include "api_client.h"
 #include "drm_video.h"
+#include "video/bmcv_video_source.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -54,7 +55,8 @@ QString resultText(const QString &r) {
 MainWindow::MainWindow(const QString &apiBase, QWidget *parent)
     : QMainWindow(parent),
       m_api(new ApiClient(apiBase, this)),
-      m_video(new DrmVideoPlane()) {
+      m_video(new DrmVideoPlane()),
+      m_camera(new BmcvVideoSource()) {
   buildUi();
 
   m_taskTimer = new QTimer(this);
@@ -82,7 +84,11 @@ MainWindow::MainWindow(const QString &apiBase, QWidget *parent)
   refreshHealth();
 }
 
-MainWindow::~MainWindow() { delete m_video; }
+MainWindow::~MainWindow() {
+  if (m_camera) m_camera->stop();
+  delete m_camera;
+  delete m_video;
+}
 
 void MainWindow::buildUi() {
   setWindowTitle(QStringLiteral("Product Test 原生控制台"));
@@ -114,9 +120,12 @@ void MainWindow::buildUi() {
   auto *btnCreate = new QPushButton(QStringLiteral("新建任务"), central);
   btnCreate->setDefault(true);
   auto *btnVideo = new QPushButton(QStringLiteral("视频层测试"), central);
+  auto *btnCamera = new QPushButton(QStringLiteral("相机预览"), central);
+  btnCamera->setObjectName(QStringLiteral("btnCamera"));
   header->addWidget(btnRefresh);
   header->addWidget(btnCreate);
   header->addWidget(btnVideo);
+  header->addWidget(btnCamera);
   root->addLayout(header);
 
   auto *split = new QSplitter(Qt::Horizontal, central);
@@ -224,6 +233,7 @@ void MainWindow::buildUi() {
   connect(btnRefresh, &QPushButton::clicked, this, &MainWindow::refreshTasks);
   connect(btnCreate, &QPushButton::clicked, this, &MainWindow::openCreateTask);
   connect(btnVideo, &QPushButton::clicked, this, &MainWindow::testVideoOverlay);
+  connect(btnCamera, &QPushButton::clicked, this, &MainWindow::toggleCameraPreview);
   connect(btnPause, &QPushButton::clicked, this, &MainWindow::pauseSelected);
   connect(btnResume, &QPushButton::clicked, this, &MainWindow::resumeSelected);
   connect(btnCancel, &QPushButton::clicked, this, &MainWindow::cancelSelected);
@@ -750,6 +760,9 @@ void MainWindow::pollInteractions() {
 }
 
 void MainWindow::testVideoOverlay() {
+  if (m_camera && m_camera->isRunning()) m_camera->stop();
+  if (auto *btn = findChild<QPushButton *>(QStringLiteral("btnCamera")))
+    btn->setText(QStringLiteral("相机预览"));
   QString error;
   const QPoint pos = m_videoHost->mapToGlobal(QPoint(0, 0));
   const QSize size = m_videoHost->size();
@@ -777,4 +790,44 @@ void MainWindow::testVideoOverlay() {
     return;
   }
   setStatusMessage(QStringLiteral("DRM overlay 已显示测试图"));
+}
+
+void MainWindow::toggleCameraPreview() {
+  auto *btn = findChild<QPushButton *>(QStringLiteral("btnCamera"));
+  if (m_camera && m_camera->isRunning()) {
+    m_camera->stop();
+    if (btn) btn->setText(QStringLiteral("相机预览"));
+    setStatusMessage(QStringLiteral("相机预览已停止"));
+    return;
+  }
+  if (!BmcvVideoSource::available()) {
+    QMessageBox::warning(
+        this, QStringLiteral("相机预览"),
+        QStringLiteral("当前二进制未启用 BMCV。\n请用 -DPT_WITH_BMCV=ON "
+                       "和 libsophon/ffmpeg 头文件、库重新构建。"));
+    return;
+  }
+
+  bool accepted = false;
+  const QString defaultUrl =
+      qEnvironmentVariable("PT_CAMERA_RTSP",
+                           QStringLiteral("rtsp://192.168.150.10:554/stream1"));
+  const QString url = QInputDialog::getText(
+      this, QStringLiteral("相机预览"), QStringLiteral("RTSP 地址"),
+      QLineEdit::Normal, defaultUrl, &accepted);
+  if (!accepted || url.trimmed().isEmpty()) return;
+
+  // A camera preview uses the DRM overlay plane; hide the test pattern first.
+  m_video->hide();
+  const QPoint pos = m_videoHost->mapToGlobal(QPoint(0, 0));
+  const QSize size = m_videoHost->size();
+  QString error;
+  if (!m_camera->start(url.trimmed(), pos.x(), pos.y(), size.width(),
+                       size.height(), &error)) {
+    QMessageBox::warning(this, QStringLiteral("相机预览"),
+                         QStringLiteral("启动失败：%1").arg(error));
+    return;
+  }
+  if (btn) btn->setText(QStringLiteral("停止相机"));
+  setStatusMessage(QStringLiteral("相机预览中"));
 }
