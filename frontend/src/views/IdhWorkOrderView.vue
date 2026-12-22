@@ -27,6 +27,7 @@
         </el-form-item>
         <el-form-item label="产品线">
           <el-select v-model="form.line" style="width: 120px">
+            <el-option label="SE9" value="SE9" />
             <el-option label="SE13" value="SE13" />
             <el-option label="A2" value="A2" />
             <el-option label="SM13" value="SM13" />

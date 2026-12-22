@@ -209,7 +209,7 @@ def update_config(payload: dict) -> dict:
             cfg[key] = payload[key]
     if "partition" in payload and payload["partition"] is not None:
         cfg["partition"] = _norm_partition(payload["partition"], cfg["partition"])
-    if cfg.get("line") not in ("A2", "SE13", "SM13"):
+    if cfg.get("line") not in ("A2", "SE9", "SE13", "SM13"):
         raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
     # 产测码：留空表示保持不变；新接口支持 8 位字母数字，旧的 6 位数字仍兼容
     code = (payload.get("test_code") or "").strip()
