@@ -1,0 +1,200 @@
+#include "ui/widgets.h"
+
+#include "ui/theme.h"
+
+#include <QAbstractItemView>
+#include <QHeaderView>
+#include <QStyle>
+#include <QHBoxLayout>
+#include <QPointer>
+#include <QTimer>
+#include <QVBoxLayout>
+
+PageHeader::PageHeader(const QString &title, QWidget *parent)
+    : QWidget(parent) {
+  auto *layout = new QHBoxLayout(this);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(12);
+
+  auto *texts = new QVBoxLayout();
+  texts->setContentsMargins(0, 0, 0, 0);
+  texts->setSpacing(2);
+  m_title = new QLabel(title, this);
+  m_title->setObjectName(QStringLiteral("pageTitle"));
+  m_subtitle = new QLabel(this);
+  m_subtitle->setObjectName(QStringLiteral("muted"));
+  m_subtitle->hide();
+  texts->addWidget(m_title);
+  texts->addWidget(m_subtitle);
+
+  m_actions = new QHBoxLayout();
+  m_actions->setContentsMargins(0, 0, 0, 0);
+  m_actions->setSpacing(8);
+
+  layout->addLayout(texts);
+  layout->addStretch(1);
+  layout->addLayout(m_actions);
+}
+
+void PageHeader::setTitle(const QString &title) { m_title->setText(title); }
+
+void PageHeader::setSubtitle(const QString &subtitle) {
+  m_subtitle->setText(subtitle);
+  m_subtitle->setVisible(!subtitle.isEmpty());
+}
+
+void PageHeader::addAction(QWidget *action) {
+  if (action) m_actions->addWidget(action);
+}
+
+Card::Card(const QString &title, QWidget *parent) : QFrame(parent) {
+  setObjectName(QStringLiteral("card"));
+  auto *layout = new QVBoxLayout(this);
+  layout->setContentsMargins(16, 14, 16, 14);
+  layout->setSpacing(10);
+
+  m_header = new QWidget(this);
+  auto *headerLayout = new QVBoxLayout(m_header);
+  headerLayout->setContentsMargins(0, 0, 0, 0);
+  headerLayout->setSpacing(8);
+  m_title = new QLabel(title, m_header);
+  m_title->setObjectName(QStringLiteral("cardTitle"));
+  auto *divider = new QFrame(m_header);
+  divider->setObjectName(QStringLiteral("cardDivider"));
+  divider->setFrameShape(QFrame::HLine);
+  divider->setFixedHeight(1);
+  headerLayout->addWidget(m_title);
+  headerLayout->addWidget(divider);
+  m_header->setVisible(!title.isEmpty());
+  layout->addWidget(m_header);
+
+  auto *body = new QWidget(this);
+  m_body = new QVBoxLayout(body);
+  m_body->setContentsMargins(0, 0, 0, 0);
+  m_body->setSpacing(10);
+  layout->addWidget(body, 1);
+}
+
+void Card::setTitle(const QString &title) {
+  m_title->setText(title);
+  m_header->setVisible(!title.isEmpty());
+}
+
+void Card::addWidget(QWidget *widget) {
+  if (widget) m_body->addWidget(widget);
+}
+
+StatusTag::StatusTag(Kind kind, const QString &text, QWidget *parent)
+    : QLabel(text, parent) {
+  setObjectName(QStringLiteral("statusTag"));
+  setAlignment(Qt::AlignCenter);
+  setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+  applyKind(kind);
+}
+
+void StatusTag::applyKind(Kind kind) {
+  static const char *kinds[] = {"info", "success", "warning", "danger",
+                                "primary"};
+  const int index = static_cast<int>(kind);
+  setProperty("tagKind", QString::fromLatin1(
+                             kinds[(index >= 0 && index < 5) ? index : 0]));
+  // Re-evaluate the QSS rule that depends on the dynamic property.
+  style()->unpolish(this);
+  style()->polish(this);
+}
+
+void StatusTag::setKind(Kind kind) { applyKind(kind); }
+
+void StatusTag::setTextAndKind(const QString &text, Kind kind) {
+  setText(text);
+  applyKind(kind);
+}
+
+EmptyState::EmptyState(const QString &text, QWidget *parent)
+    : QWidget(parent) {
+  auto *layout = new QVBoxLayout(this);
+  layout->setContentsMargins(0, 24, 0, 24);
+  layout->setSpacing(8);
+  layout->setAlignment(Qt::AlignCenter);
+
+  auto *mark = new QLabel(QStringLiteral("—"), this);
+  mark->setAlignment(Qt::AlignCenter);
+  mark->setStyleSheet(QStringLiteral("color:#909399; font-size:26px;"));
+  m_text = new QLabel(text, this);
+  m_text->setObjectName(QStringLiteral("emptyText"));
+  m_text->setAlignment(Qt::AlignCenter);
+  m_text->setWordWrap(true);
+
+  layout->addStretch(1);
+  layout->addWidget(mark);
+  layout->addWidget(m_text);
+  layout->addStretch(1);
+}
+
+void EmptyState::setText(const QString &text) { m_text->setText(text); }
+
+SectionTitle::SectionTitle(const QString &text, QWidget *parent)
+    : QLabel(text, parent) {
+  setObjectName(QStringLiteral("sectionTitle"));
+}
+
+DataTable::DataTable(QWidget *parent) : QTableWidget(parent) {
+  setAlternatingRowColors(true);
+  setSelectionBehavior(QAbstractItemView::SelectRows);
+  setSelectionMode(QAbstractItemView::SingleSelection);
+  setEditTriggers(QAbstractItemView::NoEditTriggers);
+  setWordWrap(false);
+  setShowGrid(true);
+  verticalHeader()->setVisible(false);
+  verticalHeader()->setDefaultSectionSize(30);
+  horizontalHeader()->setStretchLastSection(true);
+  horizontalHeader()->setHighlightSections(false);
+  setFocusPolicy(Qt::StrongFocus);
+}
+
+void DataTable::setHeaders(const QStringList &headers) {
+  setColumnCount(headers.size());
+  setHorizontalHeaderLabels(headers);
+}
+
+void DataTable::setRowCountSafe(int rows) {
+  setRowCount(rows < 0 ? 0 : rows);
+}
+
+void DataTable::resizeToContents() {
+  horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+}
+
+void Toast::show(QWidget *anchor, const QString &text, bool error,
+                 int milliseconds) {
+  if (!anchor) return;
+  QWidget *host = anchor->window();
+  if (!host) host = anchor;
+
+  auto *toast = new QLabel(text, host);
+  toast->setAttribute(Qt::WA_TransparentForMouseEvents);
+  toast->setAlignment(Qt::AlignCenter);
+  toast->setWordWrap(true);
+  toast->setStyleSheet(
+      QStringLiteral("background-color:%1; color:#ffffff; border-radius:4px;"
+                     "padding:8px 18px; font-size:13px;")
+          .arg(error ? QString::fromLatin1(Theme::Danger)
+                     : QString::fromLatin1(Theme::BgSecondary)));
+  toast->adjustSize();
+  const int margin = 28;
+  toast->move((host->width() - toast->width()) / 2,
+              host->height() - toast->height() - margin);
+  toast->show();
+  toast->raise();
+
+  QPointer<QLabel> guard(toast);
+  QTimer::singleShot(milliseconds, host, [guard]() {
+    if (guard) guard->deleteLater();
+  });
+}
+
+QLabel *mutedLabel(const QString &text, QWidget *parent) {
+  auto *label = new QLabel(text, parent);
+  label->setObjectName(QStringLiteral("muted"));
+  return label;
+}
