@@ -24,6 +24,9 @@ aarch64 + BMCV 构建产物用于部署。
 - [x] 测试详情：概览、步骤表、老化日志/系统日志/AI 分析 tab、404 空状态
 - [x] AI 报告：Markdown 渲染、返回/刷新、过期 404 空状态
 - [x] OEM 数据：SN/MAC 号池、CSV 导入、固定名导入、绑定查询/导出
+- [x] 从调机预览切到其他页不再卡 6 秒：`BmcvVideoSource` 的 RTSP 连接/读取
+      增加了 `AVIOInterruptCB`，相机不可达（丢 SYN）时 `stop()` 从 2075 ms
+      降到 0 ms；UI 探针实测 camera→OEM `goTo` 79 ms（之前要等 RTSP 超时）
 - [x] OEM 打开不再卡屏：由“同时拉取 SN/MAC/绑定并一次性插入”改为只加载当前
       tab，其余 tab 首次切换时加载；填充时关闭 view 更新。SE9 实测
       `filled pool "sn" 100 rows in 3 ms`，打开时只请求 `oem/pool/sn`。

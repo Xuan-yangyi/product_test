@@ -188,6 +188,27 @@ The screen card uses this path by default; `PT_CAMERA_SCREEN_RTSP` overrides
 the URL.  Front/back cards keep the MJPEG/snapshot path and show an explicit
 "相机离线" state when `camera/status` reports `source_ok=false`.
 
+## Stopping a blocked RTSP session
+
+`avformat_open_input()` / `av_read_frame()` block on the RTSP socket.  When
+the camera drops SYN (unreachable host), leaving the camera page used to
+join that worker and freeze the GUI until the 5 s timeout - opening OEM
+data from the camera page took ~6 s.
+
+The `AVFormatContext` now carries an `AVIOInterruptCB` that returns 1 when
+`running` is false, so `stop()` aborts the connect/read immediately.  On
+SE9, against a host that drops SYN:
+
+```text
+before: stop() 2075 ms
+after:  stop() 0 ms
+camera page -> OEM: goTo returned in 79 ms (probe)
+```
+
+`PT_GUI_PROBE=1` logs event-loop stalls, `PT_AUTO_PAGE=oem` navigates after
+startup and `PT_AUTO_DELAY_MS` sets the delay, for measuring page switches
+without a keyboard.
+
 ## DRM details
 
 - Reuses the DRM fd already opened by Qt EGLFS in `/proc/self/fd`.
