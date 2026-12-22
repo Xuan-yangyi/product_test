@@ -75,3 +75,9 @@ oem_cfg_data/**/*.csv
 !frontend/dist/**
 !data/audio/
 !data/audio/**
+
+# Offline package build artifacts
+deploy/wheels/
+deploy/mediamtx_v*.tar.gz
+deploy/OFFLINE_README.txt
+product_test_offline_*.tar.gz

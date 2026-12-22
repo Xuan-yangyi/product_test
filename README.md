@@ -46,8 +46,41 @@ sudo ./install.sh
 | `--system-python` | 不用 venv，使用系统 python3 |
 | `--skip-apt` | 跳过 apt（离线/已装依赖） |
 | `--skip-pip` | 跳过 pip（依赖已装） |
+| `--offline` | 离线模式：使用 `deploy/wheels` + 本地 MediaMTX，不访问 apt/PyPI/GitHub |
+| `--check` | 只做前置检查（发行版/systemd/Python/端口/磁盘/离线资源），不安装 |
+| `--force` | 跳过前置检查的失败项 |
 
-离线环境：可用 `--skip-apt --skip-pip`，并把 `mediamtx_v1.8.0_linux_arm64v8.tar.gz` 放到 `deploy/` 目录，脚本会优先使用本地包。
+### 离线一键包
+
+构建机执行：
+
+```bash
+./package_offline.sh arm64v8
+```
+
+生成 `product_test_offline_<commit>_arm64v8.tar.gz`，包含：
+
+- 当前代码 + `frontend/dist` + `data/audio`
+- `deploy/wheels/`（Python 3.10 / aarch64 wheels）
+- `deploy/mediamtx_v1.8.0_linux_arm64v8.tar.gz`
+- `install.sh`（`--offline` 模式）
+
+目标机：
+
+```bash
+mkdir -p /data/product_test
+tar -xzf product_test_offline_<commit>_arm64v8.tar.gz -C /data/product_test
+cd /data/product_test
+sudo ./install.sh --offline
+```
+
+离线包要求目标机已有 Python 3.10 + pip（无 venv 时自动回退系统 python）；固件包仍需单独放到 `data/Firmware/cv84x6/tftp/`。
+
+联网环境也可以直接：
+
+```bash
+sudo ./install.sh
+```
 
 验证：
 

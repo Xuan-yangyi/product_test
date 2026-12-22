@@ -4,17 +4,22 @@
 # 用法（在 GitHub clone 下来的目录里）：
 #   sudo ./install.sh
 #   sudo ./install.sh --prefix /data/product_test
-#   sudo ./install.sh --no-mediamtx --skip-apt --skip-pip
+#   sudo ./install.sh --offline
+#   sudo ./install.sh --check
 #   sudo ./install.sh --with-kiosk
+#   sudo ./install.sh --force
 #
 # 默认行为：
 #   - 安装目录 /data/product_test（可用 --prefix 改）
+#   - 前置检查：发行版/systemd/Python/架构/端口/磁盘/离线资源
 #   - 系统依赖 apt 安装（--skip-apt 跳过）
 #   - Python venv + pip 依赖（--system-python / --skip-pip 可改）
 #   - 前端使用仓库内 frontend/dist（缺失才尝试 npm build）
 #   - MediaMTX v1.8.0 按架构安装到 /opt/mediamtx（--no-mediamtx 跳过）
 #   - TFTP 默认用内置服务：停用系统 tftpd-hpa/dnsmasq，69 端口留给生产流程
 #   - 安装 systemd：product-test.service、product-test-mediamtx.service
+#
+# 离线包：--offline 使用 deploy/wheels + deploy/mediamtx_v1.8.0_linux_*.tar.gz
 set -euo pipefail
 
 RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; NC=$'\033[0m'
@@ -30,9 +35,12 @@ WITH_MEDIAMTX=1
 WITH_KIOSK=0
 SKIP_APT=0
 SKIP_PIP=0
+OFFLINE=0
+FORCE=0
+CHECK_ONLY=0
 
 usage() {
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '1,/^set -euo pipefail$/p' "$0" | sed '1d;$d;s/^# \{0,1\}//'
     exit 0
 }
 
@@ -44,6 +52,9 @@ while [ $# -gt 0 ]; do
         --with-kiosk) WITH_KIOSK=1; shift ;;
         --skip-apt) SKIP_APT=1; shift ;;
         --skip-pip) SKIP_PIP=1; shift ;;
+        --offline) OFFLINE=1; SKIP_APT=1; shift ;;
+        --force) FORCE=1; shift ;;
+        --check|--preflight-only) CHECK_ONLY=1; shift ;;
         -h|--help) usage ;;
         *) die "未知参数: $1（--help 查看用法）" ;;
     esac
@@ -51,12 +62,117 @@ done
 
 [ "$(id -u)" -eq 0 ] || exec sudo -E bash "$0" "$@"
 
+# ---------------------------------------------------------------------------
+# 0. 前置检查
+# ---------------------------------------------------------------------------
+preflight() {
+    local errs=0
+    info "前置检查"
+    if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        case "${ID:-}" in
+            ubuntu|debian|linuxmint|pop|raspbian) info "发行版: ${PRETTY_NAME:-$ID}" ;;
+            *) warn "发行版 ${ID:-unknown} 未验证（脚本使用 apt）"
+               [ "$FORCE" -eq 1 ] || errs=$((errs + 1)) ;;
+        esac
+    else
+        warn "缺少 /etc/os-release，无法识别发行版"
+        [ "$FORCE" -eq 1 ] || errs=$((errs + 1))
+    fi
+
+    if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+        warn "未检测到 systemd"
+        [ "$FORCE" -eq 1 ] || errs=$((errs + 1))
+    fi
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        warn "缺少 python3"
+        errs=$((errs + 1))
+    else
+        local pv
+        pv="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+        case "$pv" in
+            3.8|3.9|3.10|3.11|3.12) info "Python $pv" ;;
+            *) warn "Python $pv 未验证（建议 3.10）"
+               [ "$FORCE" -eq 1 ] || errs=$((errs + 1)) ;;
+        esac
+    fi
+
+    case "$(uname -m)" in
+        aarch64|arm64|x86_64|amd64) ;;
+        *) warn "架构 $(uname -m) 不支持"; errs=$((errs + 1)) ;;
+    esac
+
+    for f in backend/main.py backend/requirements.txt frontend/dist/index.html \
+             deploy/systemd/product-test.service; do
+        [ -e "$ROOT/$f" ] || { warn "缺少 $f"; errs=$((errs + 1)); }
+    done
+    [ -f "$ROOT/data/audio/tinyplay" ] || warn "缺少 data/audio/tinyplay（语音提示不可用）"
+
+    for c in tar curl; do
+        command -v "$c" >/dev/null 2>&1 || { warn "缺少命令 $c"; errs=$((errs + 1)); }
+    done
+
+    local parent avail
+    parent="$(dirname "$PREFIX")"
+    mkdir -p "$parent" 2>/dev/null || true
+    avail="$(df -Pk "$parent" 2>/dev/null | awk 'NR==2{print $4}')"
+    if [ -n "${avail:-}" ] && [ "$avail" -lt 2097152 ]; then
+        warn "磁盘剩余不足 2GB（$((avail / 1024))MB）"
+        [ "$FORCE" -eq 1 ] || errs=$((errs + 1))
+    fi
+
+    if command -v ss >/dev/null 2>&1; then
+        for p in 8099 1935 8889; do
+            if ss -tln 2>/dev/null | grep -q ":$p "; then
+                if [ "$p" = 8099 ] && systemctl is-active --quiet product-test 2>/dev/null; then
+                    info "端口 8099 由现有 product-test 占用，将重启"
+                elif { [ "$p" = 1935 ] || [ "$p" = 8889 ]; } && \
+                     systemctl is-active --quiet product-test-mediamtx 2>/dev/null; then
+                    info "端口 $p 由现有 product-test-mediamtx 占用，将重启"
+                else
+                    warn "端口 $p 已被占用"
+                    [ "$FORCE" -eq 1 ] || errs=$((errs + 1))
+                fi
+            fi
+        done
+        if ss -uln 2>/dev/null | grep -q ':69 '; then
+            warn "UDP 69 已被占用（安装会尝试停用 tftpd-hpa/dnsmasq）"
+        else
+            info "UDP 69 空闲"
+        fi
+    else
+        warn "缺少 ss，跳过端口检查"
+    fi
+
+    if [ "$OFFLINE" -eq 1 ]; then
+        if [ "$SKIP_PIP" -eq 0 ] && [ ! -d "$ROOT/deploy/wheels" ]; then
+            warn "离线模式缺少 deploy/wheels"; errs=$((errs + 1))
+        fi
+        if [ "$WITH_MEDIAMTX" -eq 1 ] && \
+           ! compgen -G "$ROOT/deploy/mediamtx_v1.8.0_linux_*.tar.gz" >/dev/null; then
+            warn "离线模式缺少 MediaMTX 本地包（deploy/mediamtx_v1.8.0_linux_*.tar.gz）"
+            errs=$((errs + 1))
+        fi
+    fi
+
+    [ "$errs" -eq 0 ] || die "前置检查失败（$errs 项），可加 --force 跳过"
+    info "前置检查通过"
+}
+
+preflight
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    info "仅执行前置检查，退出"
+    exit 0
+fi
+
 info "安装目录: $PREFIX"
 
 # ---------------------------------------------------------------------------
 # 1. 系统依赖
 # ---------------------------------------------------------------------------
-if [ "$SKIP_APT" -eq 0 ]; then
+if [ "$OFFLINE" -eq 0 ] && [ "$SKIP_APT" -eq 0 ]; then
     info "安装系统依赖（python3/venv/alsa-utils/curl/tar/gzip）"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq || warn "apt-get update 失败，继续尝试安装"
@@ -68,7 +184,7 @@ if [ "$SKIP_APT" -eq 0 ]; then
     apt-get install -y --no-install-recommends $PKGS || \
         warn "部分系统包装失败，请检查网络/源"
 else
-    info "跳过 apt（--skip-apt）"
+    info "跳过 apt（--offline/--skip-apt）"
 fi
 
 # ---------------------------------------------------------------------------
@@ -97,23 +213,34 @@ info "目录已准备: data/Firmware/cv84x6/tftp, data/production, log/productio
 # ---------------------------------------------------------------------------
 # 3. Python 依赖
 # ---------------------------------------------------------------------------
-if [ "$USE_VENV" -eq 1 ]; then
-    if [ ! -x "$ROOT/.venv/bin/python" ]; then
-        info "创建 venv: $ROOT/.venv"
-        python3 -m venv "$ROOT/.venv"
+PIP_ARGS=()
+if [ "$OFFLINE" -eq 1 ]; then
+    PIP_ARGS+=(--no-index --find-links "$ROOT/deploy/wheels")
+fi
+
+if [ "$USE_VENV" -eq 1 ] && [ ! -x "$ROOT/.venv/bin/python" ] && [ "$SKIP_PIP" -eq 0 ]; then
+    info "创建 venv: $ROOT/.venv"
+    if ! python3 -m venv "$ROOT/.venv"; then
+        warn "venv 创建失败（可能缺 python3-venv），改用系统 python"
+        USE_VENV=0
     fi
+fi
+if [ "$USE_VENV" -eq 1 ] && [ -x "$ROOT/.venv/bin/python" ]; then
     PY="$ROOT/.venv/bin/python"
-    if [ "$SKIP_PIP" -eq 0 ]; then
-        info "安装 Python 依赖（venv）"
-        "$PY" -m pip install -q --upgrade pip || warn "pip upgrade 失败，继续"
-        "$PY" -m pip install -q -r backend/requirements.txt || die "pip 安装失败，可加 --skip-pip 后手动处理"
-    fi
 else
     PY="$(command -v python3)"
-    if [ "$SKIP_PIP" -eq 0 ]; then
-        info "安装 Python 依赖（系统 python）"
-        "$PY" -m pip install -q -r backend/requirements.txt || \
-            warn "pip 安装失败（PEP668？）；建议改用 venv 或 --skip-pip"
+fi
+
+if [ "$SKIP_PIP" -eq 0 ]; then
+    info "安装 Python 依赖（$([ "$OFFLINE" -eq 1 ] && echo "离线 wheels" || echo "在线 pip")）"
+    if [ "$OFFLINE" -eq 0 ]; then
+        "$PY" -m pip install -q --upgrade pip || warn "pip upgrade 失败，继续"
+    fi
+    if ! "$PY" -m pip install -q ${PIP_ARGS[@]+"${PIP_ARGS[@]}"} -r backend/requirements.txt; then
+        if [ "$OFFLINE" -eq 1 ]; then
+            die "离线依赖安装失败（检查 deploy/wheels 是否包含 cp310 aarch64 wheels）"
+        fi
+        warn "pip 安装失败（PEP668？）；建议改用 venv 或 --skip-pip"
     fi
 fi
 info "Python: $PY"
@@ -149,6 +276,9 @@ if [ "$WITH_MEDIAMTX" -eq 1 ]; then
             info "使用本地 MediaMTX 包: $LOCAL_TGZ"
             TGZ="$LOCAL_TGZ"
         else
+            if [ "$OFFLINE" -eq 1 ]; then
+                die "离线模式需要本地 MediaMTX 包: $LOCAL_TGZ"
+            fi
             URL="https://github.com/bluenviron/mediamtx/releases/download/${MTX_VER}/mediamtx_${MTX_VER}_linux_${MTX_ARCH}.tar.gz"
             info "下载 MediaMTX: $URL"
             curl -fL --retry 3 -o "$TGZ" "$URL" || die "MediaMTX 下载失败（离线可放到 deploy/ 下）"
