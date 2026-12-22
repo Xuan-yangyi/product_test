@@ -764,6 +764,25 @@ void CameraPage::Impl::activate() {
   active = true;
   ++session;
   beginSession();
+
+  // Diagnostic hook (off by default): PT_DRM_SOAK_MS starts the DRM overlay
+  // preview with the screen-camera RTSP after the page settles and keeps it
+  // running for the requested number of milliseconds.  Used for the 5-minute
+  // flicker/soak check on SE9 without a keyboard.
+  bool hasSoak = false;
+  const int soakMs = qEnvironmentVariableIntValue("PT_DRM_SOAK_MS", &hasSoak);
+  if (hasSoak && soakMs > 0) {
+    const QString soakRtsp =
+        qEnvironmentVariable("PT_DRM_SOAK_RTSP").trimmed();
+    QTimer::singleShot(3000, owner, [this, soakMs, soakRtsp]() {
+      if (!active) return;
+      if (drmStopTimer) drmStopTimer->setInterval(soakMs);
+      if (soakRtsp.isEmpty())
+        requestDrmPreview();
+      else
+        startDrmPreview(soakRtsp);
+    });
+  }
 }
 
 void CameraPage::Impl::deactivate() {
