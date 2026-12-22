@@ -1,19 +1,154 @@
 #pragma once
 
+#include <QJsonObject>
+#include <QSet>
+#include <QStringList>
+#include <QVector>
+
+#include <functional>
+
 #include "pages/page_widget.h"
 
-// Placeholder scaffold. The 接口测试 implementation replaces this body while
-// keeping the class name and constructor signature.
+class Card;
+class DataTable;
+class EmptyState;
+class QCheckBox;
+class QComboBox;
+class QGridLayout;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QProgressBar;
+class QPushButton;
+class QTimer;
+
+// 接口测试 page, mirroring frontend/src/views/InterfaceTestView.vue on top of
+// the REST API used by the Vue console.
 class InterfacePage : public PageWidget {
   Q_OBJECT
 
  public:
   explicit InterfacePage(ApiClient *api, QWidget *parent = nullptr);
+
   void activate() override;
   void deactivate() override;
+  void onProductLineChanged(ProductLine line) override;
 
  private:
-  void refresh();
+  using ScanDone =
+      std::function<void(const QVector<QJsonObject> &, const QString &)>;
 
-  QWidget *m_content = nullptr;
+  void buildUi();
+  void attachActions();
+
+  bool isCv84x6() const;
+  ProductLine currentLineFromDisk() const;
+  QString productModelOf(ProductLine line) const;
+  static bool parseIp(const QString &text, quint32 *value);
+  static QString ipToString(quint32 value);
+
+  void loadTestTypes();
+  void loadTestCases();
+  void loadProfiles();
+  void loadProfileDts(const QString &name);
+  void updateDtsUi();
+  void openDtsDialog();
+
+  void applyDhcpRange(bool dhcp);
+  void updateAutoHint();
+  void scanIpRange();
+  void beginScan(quint32 first, quint32 last, bool light, ScanDone done);
+  void scanNextBatch();
+
+  void rebuildDeviceTable();
+  void rebuildCaseChecks();
+  void updateCaseTitle();
+  QStringList checkedIps() const;
+  void toggleSelectAll();
+  void setAllCases(bool enabled);
+
+  void startManualTests();
+  void startAutoTests();
+  void stopAllTests();
+  void startNextTest();
+  void beginTest(const QString &ip);
+  void pollCurrentTest();
+  void finishCurrentTest(const QString &status);
+  void scheduleAutoTick(int milliseconds);
+  void autoTick();
+  void resetTestedRecords();
+  void updateButtons();
+
+  void setProgress(int percent, const QString &text);
+  void appendLog(const QString &line);
+
+  ProductLine m_line = ProductLine::SM13;
+  bool m_active = false;
+
+  QLabel *m_dtsLabel = nullptr;
+  QPushButton *m_dtsButton = nullptr;
+
+  QCheckBox *m_dhcp = nullptr;
+  QLineEdit *m_startIp = nullptr;
+  QLineEdit *m_endIp = nullptr;
+  QPushButton *m_scanButton = nullptr;
+  QLabel *m_scanHint = nullptr;
+
+  QComboBox *m_profileCombo = nullptr;
+  QComboBox *m_testTypeCombo = nullptr;
+  QPushButton *m_resetButton = nullptr;
+  QPushButton *m_autoStartButton = nullptr;
+  QPushButton *m_autoStopButton = nullptr;
+  QLabel *m_autoState = nullptr;
+  QLabel *m_autoRange = nullptr;
+
+  Card *m_deviceCard = nullptr;
+  DataTable *m_deviceTable = nullptr;
+  EmptyState *m_deviceEmpty = nullptr;
+  QPushButton *m_selectAllButton = nullptr;
+
+  Card *m_casesCard = nullptr;
+  QWidget *m_casesHost = nullptr;
+  QGridLayout *m_casesGrid = nullptr;
+  QLabel *m_casesState = nullptr;
+  QCheckBox *m_writeOem = nullptr;
+  QPushButton *m_startButton = nullptr;
+  QPushButton *m_stopButton = nullptr;
+
+  QProgressBar *m_progress = nullptr;
+  QLabel *m_progressLabel = nullptr;
+  QPlainTextEdit *m_log = nullptr;
+  QTimer *m_pollTimer = nullptr;
+  QTimer *m_autoTimer = nullptr;
+
+  QVector<QJsonObject> m_devices;
+  QVector<QJsonObject> m_cases;
+  QVector<QCheckBox *> m_caseChecks;
+  QSet<QString> m_tested;
+  QStringList m_queue;
+
+  QString m_currentTestId;
+  QString m_currentIp;
+  QString m_testType;
+  QString m_productModel;
+  QString m_profileName;
+  QString m_currentDts;
+  QString m_lastLoggedStatus;
+  QString m_deviceMessage = QStringLiteral("尚未扫描设备");
+
+  int m_loggedSteps = 0;
+  int m_scanSession = 0;
+  int m_progressPercent = 0;
+  int m_scanNext = 0;
+  int m_scanLast = 0;
+  bool m_scanLight = false;
+  bool m_scanning = false;
+  bool m_autoMode = false;
+  bool m_autoBusy = false;
+  bool m_running = false;
+  bool m_stopRequested = false;
+  bool m_applyingCases = false;
+
+  QVector<QJsonObject> m_scanResults;
+  ScanDone m_scanDone;
 };

@@ -1,25 +1,1215 @@
 #include "pages/aging_page.h"
 
+#include "api_client.h"
+#include "ui/charts.h"
+#include "ui/dialogs.h"
+#include "ui/product_line.h"
+#include "ui/theme.h"
 #include "ui/widgets.h"
 
+#include <QCheckBox>
+#include <QColor>
+#include <QComboBox>
+#include <QFont>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLabel>
+#include <QLayoutItem>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QTableWidgetItem>
+#include <QTimer>
 #include <QVBoxLayout>
 
-AgingPage::AgingPage(ApiClient *api, QWidget *parent)
-    : PageWidget(api, parent) {
-  auto *layout = new QVBoxLayout(this);
-  layout->setContentsMargins(20, 20, 20, 20);
-  layout->setSpacing(16);
-  layout->addWidget(new PageHeader(QStringLiteral("老化测试"), this));
+#include <algorithm>
 
-  auto *card = new Card(QStringLiteral("开发中"), this);
-  m_content = card;
-  card->addWidget(
-      new EmptyState(QStringLiteral("该页面正在迁移 main 主线功能"), card));
-  layout->addWidget(card, 1);
+namespace {
+
+QString statusText(const QString &status) {
+  if (status == QStringLiteral("running")) return QStringLiteral("运行中");
+  if (status == QStringLiteral("completed")) return QStringLiteral("完成");
+  if (status == QStringLiteral("failed")) return QStringLiteral("失败");
+  if (status == QStringLiteral("stopped")) return QStringLiteral("已停止");
+  if (status == QStringLiteral("pending")) return QStringLiteral("等待");
+  if (status == QStringLiteral("interrupted")) return QStringLiteral("已中断");
+  return status.isEmpty() ? QStringLiteral("未知") : status;
 }
 
-void AgingPage::activate() { refresh(); }
+StatusTag::Kind kindFor(const QString &status) {
+  if (status == QStringLiteral("running")) return StatusTag::Warning;
+  if (status == QStringLiteral("completed")) return StatusTag::Success;
+  if (status == QStringLiteral("failed")) return StatusTag::Danger;
+  if (status == QStringLiteral("interrupted")) return StatusTag::Warning;
+  return StatusTag::Info;
+}
 
-void AgingPage::deactivate() {}
+QWidget *makeRow(QWidget *parent, QHBoxLayout **layout) {
+  auto *host = new QWidget(parent);
+  auto *row = new QHBoxLayout(host);
+  row->setContentsMargins(0, 0, 0, 0);
+  row->setSpacing(8);
+  if (layout) *layout = row;
+  return host;
+}
 
-void AgingPage::refresh() {}
+bool isTerminalStatus(const QString &status) {
+  return status == QStringLiteral("completed") ||
+         status == QStringLiteral("failed") ||
+         status == QStringLiteral("stopped") ||
+         status == QStringLiteral("unknown");
+}
+
+}  // namespace
+
+AgingPage::AgingPage(ApiClient *api, QWidget *parent) : PageWidget(api, parent) {
+  m_line = loadProductLine();
+  buildUi();
+  attachActions();
+  updateParamsForLine();
+  updateButtons();
+  connect(m_clusterTimer, &QTimer::timeout, this,
+          &AgingPage::refreshAllClusters);
+  connect(m_chartTimer, &QTimer::timeout, this, &AgingPage::refreshCharts);
+}
+
+bool AgingPage::isCv84x6() const {
+  return m_line == ProductLine::X2 || m_line == ProductLine::SM13;
+}
+
+QString AgingPage::productModelOf(ProductLine line) const {
+  switch (line) {
+    case ProductLine::Athena2:
+      return QStringLiteral("SE9");
+    case ProductLine::X2:
+      return QStringLiteral("SE13");
+    case ProductLine::SM13:
+      return QStringLiteral("SM13");
+  }
+  return QStringLiteral("SM13");
+}
+
+bool AgingPage::parseIp(const QString &text, quint32 *value) {
+  const QStringList parts = text.trimmed().split(QLatin1Char('.'));
+  if (parts.size() != 4) return false;
+  quint32 result = 0;
+  for (const QString &part : parts) {
+    bool ok = false;
+    const int number = part.toInt(&ok);
+    if (!ok || number < 0 || number > 255) return false;
+    result = (result << 8) | static_cast<quint32>(number);
+  }
+  if (value) *value = result;
+  return true;
+}
+
+QString AgingPage::ipToString(quint32 value) {
+  return QStringLiteral("%1.%2.%3.%4")
+      .arg((value >> 24) & 0xff)
+      .arg((value >> 16) & 0xff)
+      .arg((value >> 8) & 0xff)
+      .arg(value & 0xff);
+}
+
+void AgingPage::buildUi() {
+  auto *root = new QVBoxLayout(this);
+  root->setContentsMargins(20, 20, 20, 20);
+  root->setSpacing(16);
+  root->addWidget(new PageHeader(QStringLiteral("老化测试"), this));
+
+  auto *scroll = new QScrollArea(this);
+  scroll->setWidgetResizable(true);
+  scroll->setFrameShape(QFrame::NoFrame);
+  auto *content = new QWidget(scroll);
+  auto *layout = new QVBoxLayout(content);
+  layout->setContentsMargins(0, 0, 4, 0);
+  layout->setSpacing(16);
+  scroll->setWidget(content);
+  root->addWidget(scroll, 1);
+
+  // ---- IP 段扫描 ----
+  auto *scanCard = new Card(QStringLiteral("IP 段扫描"), content);
+  QHBoxLayout *scanRow = nullptr;
+  QWidget *scanHost = makeRow(scanCard, &scanRow);
+  scanRow->addWidget(new QLabel(QStringLiteral("起始 IP"), scanHost));
+  m_startIp = new QLineEdit(QStringLiteral("10.80.40.1"), scanHost);
+  m_startIp->setPlaceholderText(QStringLiteral("10.80.40.1"));
+  m_startIp->setFixedWidth(150);
+  scanRow->addWidget(m_startIp);
+  scanRow->addWidget(new QLabel(QStringLiteral("结束 IP"), scanHost));
+  m_endIp = new QLineEdit(QStringLiteral("10.80.40.254"), scanHost);
+  m_endIp->setPlaceholderText(QStringLiteral("10.80.40.254"));
+  m_endIp->setFixedWidth(150);
+  scanRow->addWidget(m_endIp);
+  m_scanButton = new QPushButton(QStringLiteral("扫描设备"), scanHost);
+  m_scanButton->setObjectName(QStringLiteral("primary"));
+  scanRow->addWidget(m_scanButton);
+  scanRow->addStretch(1);
+  scanCard->addWidget(scanHost);
+  m_scanHint =
+      mutedLabel(QStringLiteral("扫描局域网内的设备（通过 ping 检测在线状态）"),
+                 scanCard);
+  m_scanHint->setWordWrap(true);
+  scanCard->addWidget(m_scanHint);
+  layout->addWidget(scanCard);
+
+  // ---- 发现的设备 ----
+  m_deviceCard = new Card(QStringLiteral("发现设备"), content);
+  QHBoxLayout *deviceRow = nullptr;
+  QWidget *deviceHost = makeRow(m_deviceCard, &deviceRow);
+  deviceRow->addStretch(1);
+  m_selectAllButton = new QPushButton(QStringLiteral("全选"), deviceHost);
+  deviceRow->addWidget(m_selectAllButton);
+  m_deviceCard->addWidget(deviceHost);
+
+  m_deviceTable = new DataTable(m_deviceCard);
+  m_deviceTable->setHeaders({QStringLiteral(""), QStringLiteral("IP 地址"),
+                             QStringLiteral("设备类型"),
+                             QStringLiteral("SDK 版本"),
+                             QStringLiteral("状态")});
+  m_deviceTable->setMinimumHeight(180);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      0, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(0, 42);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      1, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(1, 150);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      2, QHeaderView::Stretch);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      3, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(3, 110);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      4, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(4, 90);
+  m_deviceCard->addWidget(m_deviceTable);
+  m_deviceEmpty = new EmptyState(QStringLiteral("尚未扫描设备"), m_deviceCard);
+  m_deviceCard->addWidget(m_deviceEmpty);
+  layout->addWidget(m_deviceCard);
+
+  // ---- 老化参数 ----
+  auto *paramsCard = new Card(QStringLiteral("老化参数"), content);
+  QHBoxLayout *paramsRow = nullptr;
+  QWidget *paramsHost = makeRow(paramsCard, &paramsRow);
+  paramsRow->addWidget(new QLabel(QStringLiteral("老化时间"), paramsHost));
+  m_agingValue = new QSpinBox(paramsHost);
+  m_agingValue->setRange(1, 99999);
+  m_agingValue->setValue(24);
+  m_agingValue->setFixedWidth(110);
+  paramsRow->addWidget(m_agingValue);
+  m_agingUnit = new QComboBox(paramsHost);
+  m_agingUnit->addItem(QStringLiteral("分钟"), 60);
+  m_agingUnit->addItem(QStringLiteral("小时"), 3600);
+  m_agingUnit->setCurrentIndex(1);
+  m_agingUnit->setFixedWidth(90);
+  paramsRow->addWidget(m_agingUnit);
+  paramsRow->addWidget(new QLabel(QStringLiteral("循环次数"), paramsHost));
+  m_loop = new QSpinBox(paramsHost);
+  m_loop->setRange(0, 9999);
+  m_loop->setValue(1);
+  m_loop->setFixedWidth(100);
+  paramsRow->addWidget(m_loop);
+  paramsRow->addWidget(new QLabel(QStringLiteral("重启次数"), paramsHost));
+  m_reboot = new QSpinBox(paramsHost);
+  m_reboot->setRange(0, 999);
+  m_reboot->setValue(0);
+  m_reboot->setFixedWidth(100);
+  paramsRow->addWidget(m_reboot);
+  m_writeOem = new QCheckBox(QStringLiteral("写入 OEM"), paramsHost);
+  paramsRow->addWidget(m_writeOem);
+  m_startButton = new QPushButton(QStringLiteral("开始老化测试"), paramsHost);
+  m_startButton->setObjectName(QStringLiteral("primary"));
+  paramsRow->addWidget(m_startButton);
+  paramsRow->addStretch(1);
+  paramsCard->addWidget(paramsHost);
+  m_paramsHint = mutedLabel(QString(), paramsCard);
+  m_paramsHint->setWordWrap(true);
+  paramsCard->addWidget(m_paramsHint);
+  layout->addWidget(paramsCard);
+
+  // ---- 集群状态 ----
+  m_clusterCard = new Card(QStringLiteral("集群状态"), content);
+  m_clusterEmpty =
+      new EmptyState(QStringLiteral("暂无集群任务"), m_clusterCard);
+  m_clusterCard->addWidget(m_clusterEmpty);
+  m_clusterHost = new QWidget(m_clusterCard);
+  m_clusterLayout = new QVBoxLayout(m_clusterHost);
+  m_clusterLayout->setContentsMargins(0, 0, 0, 0);
+  m_clusterLayout->setSpacing(12);
+  m_clusterCard->addWidget(m_clusterHost);
+  layout->addWidget(m_clusterCard);
+
+  // ---- 图表 ----
+  m_chartCard = new Card(QStringLiteral("设备曲线"), content);
+  m_chartTitle = mutedLabel(QStringLiteral("未选择设备节点"), m_chartCard);
+  m_chartCard->addWidget(m_chartTitle);
+  m_tempSummary = mutedLabel(QString(), m_chartCard);
+  m_chartCard->addWidget(m_tempSummary);
+  m_tempStack = new QStackedWidget(m_chartCard);
+  m_tempStack->setMinimumHeight(280);
+  m_tempEmpty = new EmptyState(
+      QStringLiteral("请选择设备节点查看温度曲线"), m_tempStack);
+  m_tempChart = new TemperatureChart(m_tempStack);
+  m_tempStack->addWidget(m_tempEmpty);
+  m_tempStack->addWidget(m_tempChart);
+  m_tempStack->setCurrentWidget(m_tempEmpty);
+  m_chartCard->addWidget(m_tempStack);
+
+  m_loopSummary = mutedLabel(QString(), m_chartCard);
+  m_chartCard->addWidget(m_loopSummary);
+  m_loopStack = new QStackedWidget(m_chartCard);
+  m_loopStack->setMinimumHeight(280);
+  m_loopEmpty = new EmptyState(
+      QStringLiteral("请选择设备节点查看每轮耗时"), m_loopStack);
+  m_loopChart = new LoopTimingChart(m_loopStack);
+  m_loopStack->addWidget(m_loopEmpty);
+  m_loopStack->addWidget(m_loopChart);
+  m_loopStack->setCurrentWidget(m_loopEmpty);
+  m_chartCard->addWidget(m_loopStack);
+  layout->addWidget(m_chartCard);
+
+  layout->addStretch(1);
+
+  m_clusterTimer = new QTimer(this);
+  m_clusterTimer->setInterval(5000);
+  m_chartTimer = new QTimer(this);
+  m_chartTimer->setInterval(5000);
+
+  rebuildDeviceTable();
+  updateClusterEmptyState();
+}
+
+void AgingPage::attachActions() {
+  connect(m_scanButton, &QPushButton::clicked, this, &AgingPage::scanIpRange);
+  connect(m_selectAllButton, &QPushButton::clicked, this,
+          &AgingPage::toggleSelectAll);
+  connect(m_startButton, &QPushButton::clicked, this,
+          &AgingPage::startCluster);
+}
+
+void AgingPage::activate() {
+  m_active = true;
+  const ProductLine line = loadProductLine();
+  if (line != m_line) {
+    m_line = line;
+  }
+  updateParamsForLine();
+  updateButtons();
+  if (m_clusters.isEmpty()) {
+    loadExistingClusters();
+  } else {
+    refreshAllClusters();
+    bool hasActive = false;
+    for (ClusterUi *cluster : m_clusters) {
+      if (!isTerminalStatus(cluster->status)) {
+        hasActive = true;
+        break;
+      }
+    }
+    if (hasActive && !m_clusterTimer->isActive()) m_clusterTimer->start(5000);
+  }
+  if (!m_chartTestId.isEmpty()) {
+    refreshCharts();
+    if (!m_chartTimer->isActive()) m_chartTimer->start(5000);
+  }
+}
+
+void AgingPage::deactivate() {
+  m_active = false;
+  m_scanSession++;
+  m_scanning = false;
+  m_clusterTimer->stop();
+  m_chartTimer->stop();
+}
+
+void AgingPage::onProductLineChanged(ProductLine line) {
+  m_line = line;
+  updateParamsForLine();
+  updateButtons();
+}
+
+void AgingPage::updateParamsForLine() {
+  const bool cv84x6 = isCv84x6();
+  if (m_agingValue) m_agingValue->setEnabled(cv84x6);
+  if (m_agingUnit) m_agingUnit->setEnabled(cv84x6);
+  if (m_loop) m_loop->setEnabled(!cv84x6);
+  if (m_reboot) m_reboot->setEnabled(!cv84x6);
+  if (m_paramsHint) {
+    m_paramsHint->setText(
+        cv84x6
+            ? QStringLiteral("SE13 / SM13：按老化时间运行，芯片型号随设备自动识别。")
+            : QStringLiteral("Athena2（SE9/EVB）：按循环次数 / 重启次数运行。"));
+  }
+}
+
+void AgingPage::scanIpRange() {
+  if (m_scanning) return;
+  quint32 first = 0;
+  quint32 last = 0;
+  if (!parseIp(m_startIp->text(), &first) ||
+      !parseIp(m_endIp->text(), &last)) {
+    Toast::show(this, QStringLiteral("IP 格式无效"), true);
+    return;
+  }
+  if (last < first || (last - first) > 65535) {
+    Toast::show(this, QStringLiteral("IP 范围无效或过大（最多 65535 个）"),
+                true);
+    return;
+  }
+  m_scanSession++;
+  const int session = m_scanSession;
+  m_scanning = true;
+  m_devices.clear();
+  m_deviceMessage = QStringLiteral("正在扫描…");
+  rebuildDeviceTable();
+  updateButtons();
+
+  m_scanDone = [this, session](const QVector<QJsonObject> &devices,
+                               const QString &error) {
+    if (session != m_scanSession) return;
+    m_scanning = false;
+    if (!error.isEmpty()) {
+      m_deviceMessage = QStringLiteral("扫描失败：%1").arg(error);
+      rebuildDeviceTable();
+      Toast::show(this, QStringLiteral("扫描失败：%1").arg(error), true);
+      emit statusMessage(QStringLiteral("扫描失败：%1").arg(error), true);
+      updateButtons();
+      return;
+    }
+    m_devices = devices;
+    m_deviceMessage = QStringLiteral("未发现设备");
+    rebuildDeviceTable();
+    Toast::show(this,
+                QStringLiteral("扫描完成，发现 %1 台设备").arg(devices.size()));
+    updateButtons();
+  };
+  beginScan(first, last, last == first, std::move(m_scanDone));
+}
+
+void AgingPage::beginScan(quint32 first, quint32 last, bool light,
+                          ScanDone done) {
+  m_scanNext = static_cast<int>(first);
+  m_scanLast = static_cast<int>(last);
+  m_scanLight = light;
+  m_scanResults.clear();
+  m_scanDone = std::move(done);
+  scanNextBatch();
+}
+
+void AgingPage::scanNextBatch() {
+  if (!m_scanDone) return;
+  const int session = m_scanSession;
+  if (m_scanNext > m_scanLast) {
+    ScanDone done = std::move(m_scanDone);
+    m_scanDone = nullptr;
+    done(m_scanResults, QString());
+    return;
+  }
+  const int batchEnd = std::min(m_scanNext + 49, m_scanLast);
+  QJsonArray ips;
+  for (int value = m_scanNext; value <= batchEnd; ++value) {
+    ips.append(ipToString(static_cast<quint32>(value)));
+  }
+  api()->post(QStringLiteral("devices/network/scan"),
+              QJsonObject{{QStringLiteral("ips"), ips},
+                          {QStringLiteral("light"), m_scanLight}},
+              [this, session, batchEnd](const QJsonDocument &doc, bool ok,
+                                        const QString &error) {
+                if (session != m_scanSession) return;
+                if (!m_scanDone) return;
+                if (!ok) {
+                  ScanDone done = std::move(m_scanDone);
+                  m_scanDone = nullptr;
+                  done(m_scanResults, error);
+                  return;
+                }
+                const QJsonArray devices = doc.object()
+                                               .value(QStringLiteral("devices"))
+                                               .toArray();
+                for (const QJsonValue &value : devices) {
+                  m_scanResults.append(value.toObject());
+                }
+                m_scanNext = batchEnd + 1;
+                scanNextBatch();
+              });
+}
+
+void AgingPage::rebuildDeviceTable() {
+  if (!m_deviceTable) return;
+  m_deviceTable->setRowCountSafe(m_devices.size());
+  for (int row = 0; row < m_devices.size(); ++row) {
+    const QJsonObject device = m_devices.at(row);
+    const QString ip = device.value(QStringLiteral("ip")).toString();
+
+    auto *check = new QTableWidgetItem();
+    check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+    check->setCheckState(Qt::Unchecked);
+    m_deviceTable->setItem(row, 0, check);
+
+    auto *ipItem = new QTableWidgetItem(ip);
+    ipItem->setToolTip(ip);
+    m_deviceTable->setItem(row, 1, ipItem);
+
+    QStringList parts;
+    const QString deviceType =
+        device.value(QStringLiteral("device_type")).toString();
+    const QString chipModel =
+        device.value(QStringLiteral("chip_model")).toString();
+    const QString moduleType =
+        device.value(QStringLiteral("module_type")).toString();
+    const QString ddr =
+        device.value(QStringLiteral("ddr_capacity")).toString();
+    if (!chipModel.isEmpty() || !deviceType.isEmpty()) {
+      parts << (deviceType.isEmpty() ? QStringLiteral("其他") : deviceType);
+      if (!chipModel.isEmpty()) parts << chipModel;
+      if (!moduleType.isEmpty()) parts << moduleType;
+      if (!ddr.isEmpty()) parts << ddr;
+    }
+    m_deviceTable->setItem(
+        row, 2,
+        new QTableWidgetItem(parts.isEmpty() ? QStringLiteral("-")
+                                             : parts.join(QLatin1Char(' '))));
+
+    const QString sdk = device.value(QStringLiteral("sdk_version")).toString();
+    auto *sdkItem =
+        new QTableWidgetItem(sdk.isEmpty() ? QStringLiteral("-") : sdk);
+    sdkItem->setForeground(QColor(QString::fromLatin1(Theme::Accent)));
+    m_deviceTable->setItem(row, 3, sdkItem);
+
+    auto *statusItem = new QTableWidgetItem(QStringLiteral("在线"));
+    statusItem->setForeground(
+        QColor(QString::fromLatin1(Theme::Success)));
+    m_deviceTable->setItem(row, 4, statusItem);
+  }
+
+  m_deviceTable->setVisible(!m_devices.isEmpty());
+  m_deviceEmpty->setVisible(m_devices.isEmpty());
+  if (m_devices.isEmpty()) m_deviceEmpty->setText(m_deviceMessage);
+  m_deviceCard->setTitle(
+      m_devices.isEmpty()
+          ? QStringLiteral("发现设备")
+          : QStringLiteral("发现设备（%1 台）").arg(m_devices.size()));
+}
+
+QStringList AgingPage::checkedIps() const {
+  QStringList ips;
+  if (!m_deviceTable) return ips;
+  for (int row = 0; row < m_devices.size(); ++row) {
+    QTableWidgetItem *item = m_deviceTable->item(row, 0);
+    if (item && item->checkState() == Qt::Checked) {
+      ips.append(m_devices.at(row).value(QStringLiteral("ip")).toString());
+    }
+  }
+  return ips;
+}
+
+void AgingPage::toggleSelectAll() {
+  if (!m_deviceTable) return;
+  bool allChecked = !m_devices.isEmpty();
+  for (int row = 0; row < m_devices.size(); ++row) {
+    QTableWidgetItem *item = m_deviceTable->item(row, 0);
+    if (!item || item->checkState() != Qt::Checked) {
+      allChecked = false;
+      break;
+    }
+  }
+  for (int row = 0; row < m_devices.size(); ++row) {
+    if (QTableWidgetItem *item = m_deviceTable->item(row, 0)) {
+      item->setCheckState(allChecked ? Qt::Unchecked : Qt::Checked);
+    }
+  }
+}
+
+void AgingPage::startCluster() {
+  if (m_starting) return;
+  const QStringList ips = checkedIps();
+  if (ips.isEmpty()) {
+    Toast::show(this, QStringLiteral("请先勾选设备"), true);
+    return;
+  }
+  m_starting = true;
+  updateButtons();
+
+  QHash<QString, QString> chipByIp;
+  for (const QJsonObject &device : m_devices) {
+    chipByIp.insert(device.value(QStringLiteral("ip")).toString(),
+                    device.value(QStringLiteral("chip_model")).toString());
+  }
+
+  const bool cv84x6 = isCv84x6();
+  const int agingSeconds =
+      m_agingValue->value() * m_agingUnit->currentData().toInt();
+  QJsonArray devices;
+  for (const QString &ip : ips) {
+    QJsonObject params;
+    const QString chip = chipByIp.value(ip);
+    if (cv84x6) {
+      params.insert(QStringLiteral("aging_time"), agingSeconds);
+      params.insert(QStringLiteral("chip_model"),
+                    chip.isEmpty() ? QStringLiteral("cv84x6") : chip);
+    } else {
+      params.insert(QStringLiteral("loop"), m_loop->value());
+      params.insert(QStringLiteral("reboot"), m_reboot->value());
+      params.insert(QStringLiteral("chip_model"),
+                    chip.isEmpty() ? QStringLiteral("bm1688") : chip);
+    }
+    devices.append(
+        QJsonObject{{QStringLiteral("ip"), ip},
+                    {QStringLiteral("params"), params}});
+  }
+
+  const QJsonObject body{
+      {QStringLiteral("test_type"), agingTestType(m_line)},
+      {QStringLiteral("product_model"), productModelOf(m_line)},
+      {QStringLiteral("devices"), devices},
+      {QStringLiteral("write_oem"),
+       m_writeOem && m_writeOem->isChecked()},
+  };
+
+  api()->post(QStringLiteral("tests/cluster"), body,
+              [this](const QJsonDocument &doc, bool ok,
+                     const QString &error) {
+                if (!ok) {
+                  m_starting = false;
+                  updateButtons();
+                  Toast::show(
+                      this,
+                      QStringLiteral("创建老化任务失败：%1").arg(error), true);
+                  emit statusMessage(
+                      QStringLiteral("创建老化任务失败：%1").arg(error), true);
+                  return;
+                }
+                const QString clusterId =
+                    doc.object().value(QStringLiteral("cluster_id")).toString();
+                if (clusterId.isEmpty()) {
+                  m_starting = false;
+                  updateButtons();
+                  Toast::show(this, QStringLiteral("创建老化任务失败：缺少 cluster_id"),
+                              true);
+                  return;
+                }
+                api()->post(QStringLiteral("tests/cluster/%1/start")
+                                .arg(clusterId),
+                            QJsonObject(),
+                            [this, clusterId](const QJsonDocument &, bool started,
+                                              const QString &startError) {
+                              m_starting = false;
+                              updateButtons();
+                              if (!started) {
+                                Toast::show(
+                                    this,
+                                    QStringLiteral("启动老化任务失败：%1")
+                                        .arg(startError),
+                                    true);
+                                api()->del(
+                                    QStringLiteral("tests/cluster/%1")
+                                        .arg(clusterId),
+                                    nullptr);
+                                return;
+                              }
+                              Toast::show(
+                                  this,
+                                  QStringLiteral("老化测试已启动：%1")
+                                      .arg(clusterId));
+                              if (!m_clusterTimer->isActive()) {
+                                m_clusterTimer->start(5000);
+                              }
+                              api()->get(
+                                  QStringLiteral("tests/cluster/%1")
+                                      .arg(clusterId),
+                                  [this, clusterId](const QJsonDocument &detail,
+                                                    bool detailOk,
+                                                    const QString &) {
+                                    if (detailOk) {
+                                      addClusterCard(clusterId,
+                                                     detail.object());
+                                    } else {
+                                      refreshSingleCluster(clusterId);
+                                    }
+                                  });
+                            });
+              });
+}
+
+void AgingPage::loadExistingClusters() {
+  m_clusterMessage = QStringLiteral("正在加载集群…");
+  updateClusterEmptyState();
+  api()->get(QStringLiteral("tests/cluster"),
+             [this](const QJsonDocument &doc, bool ok, const QString &error) {
+               if (!ok) {
+                 m_clusterMessage =
+                     QStringLiteral("集群列表加载失败：%1").arg(error);
+                 updateClusterEmptyState();
+                 return;
+               }
+               m_clusterMessage = QStringLiteral("暂无集群任务");
+               const QJsonArray clusters =
+                   doc.object().value(QStringLiteral("clusters")).toArray();
+               bool hasActive = false;
+               for (const QJsonValue &value : clusters) {
+                 const QJsonObject cluster = value.toObject();
+                 const QString status =
+                     cluster.value(QStringLiteral("status")).toString();
+                 if (status != QStringLiteral("running") &&
+                     status != QStringLiteral("interrupted") &&
+                     status != QStringLiteral("completed") &&
+                     status != QStringLiteral("failed") &&
+                     status != QStringLiteral("pending")) {
+                   continue;
+                 }
+                 if (!isTerminalStatus(status)) hasActive = true;
+                 const QString clusterId =
+                     cluster.value(QStringLiteral("cluster_id")).toString();
+                 if (clusterId.isEmpty()) continue;
+                 api()->get(
+                     QStringLiteral("tests/cluster/%1").arg(clusterId),
+                     [this, clusterId](const QJsonDocument &detail,
+                                       bool detailOk, const QString &) {
+                       if (detailOk) {
+                         addClusterCard(clusterId, detail.object());
+                       }
+                     });
+               }
+               if (hasActive && m_active && !m_clusterTimer->isActive()) {
+                 m_clusterTimer->start(5000);
+               }
+               updateClusterEmptyState();
+             });
+}
+
+void AgingPage::refreshAllClusters() {
+  if (m_clusters.isEmpty()) {
+    m_clusterTimer->stop();
+    return;
+  }
+  const QVector<ClusterUi *> snapshot = m_clusters;
+  for (ClusterUi *cluster : snapshot) {
+    refreshSingleCluster(cluster->clusterId);
+  }
+}
+
+void AgingPage::refreshSingleCluster(const QString &clusterId) {
+  api()->get(QStringLiteral("tests/cluster/%1").arg(clusterId),
+             [this, clusterId](const QJsonDocument &doc, bool ok,
+                               const QString &) {
+               if (!ok) return;  // keep the last known state on transient errors
+               ClusterUi *cluster = m_clusterById.value(clusterId);
+               if (!cluster) return;
+               applyClusterDetail(cluster, doc.object());
+             });
+}
+
+void AgingPage::addClusterCard(const QString &clusterId,
+                               const QJsonObject &detail) {
+  ClusterUi *existing = m_clusterById.value(clusterId);
+  if (existing) {
+    applyClusterDetail(existing, detail);
+    return;
+  }
+  auto *cluster = new ClusterUi();
+  cluster->clusterId = clusterId;
+  cluster->card = new Card(
+      QStringLiteral("测试状态 · %1").arg(clusterId), m_clusterHost);
+
+  QHBoxLayout *headRow = nullptr;
+  QWidget *head = makeRow(cluster->card, &headRow);
+  cluster->statusTag =
+      new StatusTag(StatusTag::Info, QStringLiteral("等待"), head);
+  cluster->summary = mutedLabel(QStringLiteral("0/0 完成"), head);
+  headRow->addWidget(cluster->statusTag);
+  headRow->addWidget(cluster->summary);
+  headRow->addStretch(1);
+  cluster->refresh = new QPushButton(QStringLiteral("刷新"), head);
+  cluster->resume = new QPushButton(QStringLiteral("恢复监控"), head);
+  cluster->resume->setObjectName(QStringLiteral("success"));
+  cluster->stop = new QPushButton(QStringLiteral("停止"), head);
+  cluster->stop->setObjectName(QStringLiteral("danger"));
+  cluster->dismiss = new QPushButton(QStringLiteral("清除"), head);
+  cluster->dismiss->setObjectName(QStringLiteral("danger"));
+  headRow->addWidget(cluster->refresh);
+  headRow->addWidget(cluster->resume);
+  headRow->addWidget(cluster->stop);
+  headRow->addWidget(cluster->dismiss);
+  cluster->card->addWidget(head);
+
+  cluster->nodeHost = new QWidget(cluster->card);
+  cluster->nodeGrid = new QGridLayout(cluster->nodeHost);
+  cluster->nodeGrid->setContentsMargins(0, 0, 0, 0);
+  cluster->nodeGrid->setHorizontalSpacing(12);
+  cluster->nodeGrid->setVerticalSpacing(12);
+  cluster->nodeGrid->setColumnStretch(0, 1);
+  cluster->nodeGrid->setColumnStretch(1, 1);
+  cluster->card->addWidget(cluster->nodeHost);
+
+  connect(cluster->refresh, &QPushButton::clicked, this,
+          [this, clusterId]() { refreshSingleCluster(clusterId); });
+  connect(cluster->stop, &QPushButton::clicked, this,
+          [this, clusterId]() { stopCluster(clusterId); });
+  connect(cluster->resume, &QPushButton::clicked, this,
+          [this, clusterId]() { resumeCluster(clusterId); });
+  connect(cluster->dismiss, &QPushButton::clicked, this,
+          [this, clusterId]() { dismissCluster(clusterId); });
+
+  m_clusterLayout->addWidget(cluster->card);
+  m_clusters.append(cluster);
+  m_clusterById.insert(clusterId, cluster);
+  applyClusterDetail(cluster, detail);
+  updateClusterEmptyState();
+}
+
+void AgingPage::applyClusterDetail(ClusterUi *cluster,
+                                   const QJsonObject &detail) {
+  if (!cluster) return;
+  const QString status =
+      detail.value(QStringLiteral("status")).toString();
+  cluster->status = status;
+  const QJsonObject summary =
+      detail.value(QStringLiteral("summary")).toObject();
+  const int total = summary.value(QStringLiteral("total")).toInt();
+  const int completed = summary.value(QStringLiteral("completed")).toInt();
+  const int failed = summary.value(QStringLiteral("failed")).toInt();
+  cluster->statusTag->setTextAndKind(statusText(status), kindFor(status));
+  QString summaryText = QStringLiteral("%1/%2 完成").arg(completed).arg(total);
+  if (failed > 0) {
+    summaryText += QStringLiteral("，%1 失败").arg(failed);
+  }
+  cluster->summary->setText(summaryText);
+
+  cluster->refresh->setVisible(true);
+  cluster->resume->setVisible(status == QStringLiteral("interrupted"));
+  cluster->stop->setVisible(status == QStringLiteral("running") ||
+                            status == QStringLiteral("pending"));
+  cluster->dismiss->setVisible(status == QStringLiteral("completed") ||
+                               status == QStringLiteral("failed") ||
+                               status == QStringLiteral("stopped"));
+
+  const QJsonArray nodes = detail.value(QStringLiteral("nodes")).toArray();
+  bool rebuild = nodes.size() != cluster->nodes.size();
+  if (!rebuild) {
+    for (int i = 0; i < nodes.size(); ++i) {
+      const QString testId = nodes.at(i).toObject()
+                                 .value(QStringLiteral("test_id"))
+                                 .toString();
+      if (cluster->nodes.at(i).testId != testId) {
+        rebuild = true;
+        break;
+      }
+    }
+  }
+
+  if (rebuild) {
+    while (QLayoutItem *item = cluster->nodeGrid->takeAt(0)) {
+      if (QWidget *widget = item->widget()) {
+        widget->hide();
+        widget->deleteLater();
+      }
+      delete item;
+    }
+    cluster->nodes.clear();
+    for (int i = 0; i < nodes.size(); ++i) {
+      const QJsonObject node = nodes.at(i).toObject();
+      const QString testId =
+          node.value(QStringLiteral("test_id")).toString();
+      const QString ip = node.value(QStringLiteral("device_ip")).toString();
+
+      auto *frame = new QFrame(cluster->nodeHost);
+      frame->setObjectName(QStringLiteral("card"));
+      auto *nodeLayout = new QVBoxLayout(frame);
+      nodeLayout->setContentsMargins(10, 8, 10, 8);
+      nodeLayout->setSpacing(5);
+
+      QHBoxLayout *headerRow = new QHBoxLayout();
+      headerRow->setContentsMargins(0, 0, 0, 0);
+      auto *ipLabel = new QLabel(ip, frame);
+      QFont ipFont = ipLabel->font();
+      ipFont.setBold(true);
+      ipLabel->setFont(ipFont);
+      auto *tag =
+          new StatusTag(StatusTag::Info, QStringLiteral("等待"), frame);
+      headerRow->addWidget(ipLabel);
+      headerRow->addStretch(1);
+      headerRow->addWidget(tag);
+      nodeLayout->addLayout(headerRow);
+
+      NodeUi nodeUi;
+      nodeUi.testId = testId;
+      nodeUi.ip = ip;
+      nodeUi.status = tag;
+      nodeUi.round = mutedLabel(QString(), frame);
+      nodeUi.result = mutedLabel(QString(), frame);
+      nodeUi.temperature = mutedLabel(QString(), frame);
+      nodeUi.step = mutedLabel(QString(), frame);
+      nodeUi.error = mutedLabel(QString(), frame);
+      nodeUi.error->setWordWrap(true);
+      nodeUi.round->setWordWrap(true);
+      nodeUi.result->setWordWrap(true);
+      nodeUi.step->setWordWrap(true);
+      nodeLayout->addWidget(nodeUi.round);
+      nodeLayout->addWidget(nodeUi.result);
+      nodeLayout->addWidget(nodeUi.temperature);
+      nodeLayout->addWidget(nodeUi.step);
+      nodeLayout->addWidget(nodeUi.error);
+
+      QHBoxLayout *buttons = new QHBoxLayout();
+      buttons->setContentsMargins(0, 4, 0, 0);
+      nodeUi.start = new QPushButton(QStringLiteral("启动"), frame);
+      nodeUi.stop = new QPushButton(QStringLiteral("停止"), frame);
+      nodeUi.resume = new QPushButton(QStringLiteral("恢复"), frame);
+      nodeUi.chart = new QPushButton(QStringLiteral("查看曲线"), frame);
+      buttons->addWidget(nodeUi.start);
+      buttons->addWidget(nodeUi.stop);
+      buttons->addWidget(nodeUi.resume);
+      buttons->addWidget(nodeUi.chart);
+      buttons->addStretch(1);
+      nodeLayout->addLayout(buttons);
+
+      const QString testIdCopy = testId;
+      const QString ipCopy = ip;
+      const QString clusterIdCopy = cluster->clusterId;
+      connect(nodeUi.start, &QPushButton::clicked, this,
+              [this, testIdCopy]() { nodeStart(testIdCopy); });
+      connect(nodeUi.stop, &QPushButton::clicked, this,
+              [this, testIdCopy]() { nodeStop(testIdCopy); });
+      connect(nodeUi.resume, &QPushButton::clicked, this,
+              [this, clusterIdCopy]() { resumeCluster(clusterIdCopy); });
+      connect(nodeUi.chart, &QPushButton::clicked, this,
+              [this, testIdCopy, ipCopy]() {
+                selectChartNode(testIdCopy, ipCopy);
+              });
+
+      cluster->nodeGrid->addWidget(frame, i / 2, i % 2);
+      cluster->nodes.append(nodeUi);
+    }
+  }
+
+  for (int i = 0; i < nodes.size() && i < cluster->nodes.size(); ++i) {
+    const QJsonObject node = nodes.at(i).toObject();
+    NodeUi &widgets = cluster->nodes[i];
+    widgets.testId = node.value(QStringLiteral("test_id")).toString();
+    widgets.ip = node.value(QStringLiteral("device_ip")).toString();
+    const QString nodeStatus =
+        node.value(QStringLiteral("status")).toString();
+    widgets.status->setTextAndKind(statusText(nodeStatus),
+                                   kindFor(nodeStatus));
+
+    const QJsonObject params =
+        node.value(QStringLiteral("params")).toObject();
+    const int totalLoop = params.value(QStringLiteral("loop")).toInt();
+    const int completedLoop =
+        node.value(QStringLiteral("loop_completed")).toInt();
+    if (totalLoop > 0) {
+      widgets.round->setText(QStringLiteral("当前轮次：%1/%2")
+                                 .arg(completedLoop)
+                                 .arg(totalLoop));
+    } else {
+      const double agingSeconds =
+          params.value(QStringLiteral("aging_time")).toDouble();
+      widgets.round->setText(
+          agingSeconds > 0
+              ? QStringLiteral("老化时长：%1 分钟")
+                    .arg(agingSeconds / 60.0, 0, 'f', 0)
+              : QStringLiteral("当前轮次：-"));
+    }
+
+    int passCount = 0;
+    int failCount = 0;
+    const QJsonArray steps = node.value(QStringLiteral("steps")).toArray();
+    for (const QJsonValue &value : steps) {
+      const QString result = value.toObject()
+                                 .value(QStringLiteral("result"))
+                                 .toString();
+      if (result == QStringLiteral("pass")) {
+        ++passCount;
+      } else if (!result.isEmpty() &&
+                 result != QStringLiteral("pending") &&
+                 result != QStringLiteral("skip") &&
+                 result != QStringLiteral("running")) {
+        ++failCount;
+      }
+    }
+    widgets.result->setText(
+        QStringLiteral("PASS：%1    FAIL：%2").arg(passCount).arg(failCount));
+
+    const QJsonValue temperature =
+        node.value(QStringLiteral("current_temp"));
+    if (temperature.isDouble()) {
+      widgets.temperature->setText(
+          QStringLiteral("温度：%1 °C")
+              .arg(temperature.toDouble(), 0, 'f', 1));
+    } else {
+      widgets.temperature->setText(QStringLiteral("温度：-"));
+    }
+
+    const int currentStep =
+        node.value(QStringLiteral("current_step")).toInt();
+    const int totalSteps = node.value(QStringLiteral("total_steps")).toInt();
+    widgets.step->setText(
+        totalSteps > 0
+            ? QStringLiteral("步骤 %1/%2").arg(currentStep).arg(totalSteps)
+            : QString());
+    widgets.step->setVisible(totalSteps > 0);
+
+    const QString errorMessage =
+        node.value(QStringLiteral("error_message")).toString();
+    widgets.error->setText(
+        errorMessage.isEmpty()
+            ? QString()
+            : QStringLiteral("启动失败：%1").arg(errorMessage));
+    widgets.error->setToolTip(errorMessage);
+    widgets.error->setVisible(!errorMessage.isEmpty());
+
+    widgets.start->setVisible(nodeStatus == QStringLiteral("pending") ||
+                              nodeStatus == QStringLiteral("stopped") ||
+                              nodeStatus == QStringLiteral("unknown") ||
+                              nodeStatus == QStringLiteral("interrupted"));
+    widgets.stop->setVisible(nodeStatus == QStringLiteral("running") ||
+                             nodeStatus == QStringLiteral("pending"));
+    widgets.resume->setVisible(nodeStatus == QStringLiteral("interrupted"));
+  }
+
+  bool hasActive = false;
+  for (ClusterUi *other : m_clusters) {
+    if (!isTerminalStatus(other->status)) {
+      hasActive = true;
+      break;
+    }
+  }
+  if (!hasActive) m_clusterTimer->stop();
+}
+
+void AgingPage::removeClusterCard(const QString &clusterId) {
+  ClusterUi *cluster = m_clusterById.take(clusterId);
+  if (!cluster) return;
+  m_clusters.removeAll(cluster);
+  if (cluster->card) {
+    m_clusterLayout->removeWidget(cluster->card);
+    cluster->card->hide();
+    cluster->card->deleteLater();
+  }
+  delete cluster;
+  updateClusterEmptyState();
+  if (m_clusters.isEmpty()) m_clusterTimer->stop();
+}
+
+void AgingPage::stopCluster(const QString &clusterId) {
+  if (!ConfirmDialog::ask(this, QStringLiteral("停止老化测试"),
+                          QStringLiteral("确定停止集群 %1 的所有设备吗？")
+                              .arg(clusterId))) {
+    return;
+  }
+  api()->post(QStringLiteral("tests/cluster/%1/stop").arg(clusterId),
+              QJsonObject(),
+              [this, clusterId](const QJsonDocument &, bool ok,
+                                const QString &error) {
+                Toast::show(this,
+                            ok ? QStringLiteral("已停止集群 %1").arg(clusterId)
+                               : QStringLiteral("停止失败：%1").arg(error),
+                            !ok);
+                QTimer::singleShot(500, this,
+                                   [this]() { refreshAllClusters(); });
+              });
+}
+
+void AgingPage::resumeCluster(const QString &clusterId) {
+  api()->post(QStringLiteral("tests/cluster/%1/resume").arg(clusterId),
+              QJsonObject(),
+              [this, clusterId](const QJsonDocument &, bool ok,
+                                const QString &error) {
+                if (!ok) {
+                  Toast::show(
+                      this, QStringLiteral("恢复失败：%1").arg(error), true);
+                  return;
+                }
+                Toast::show(this, QStringLiteral("监控已恢复"));
+                if (!m_clusterTimer->isActive()) m_clusterTimer->start(5000);
+                QTimer::singleShot(500, this, [this, clusterId]() {
+                  refreshSingleCluster(clusterId);
+                });
+              });
+}
+
+void AgingPage::dismissCluster(const QString &clusterId) {
+  if (!ConfirmDialog::ask(this, QStringLiteral("清除集群"),
+                          QStringLiteral("确定删除集群记录 %1 吗？")
+                              .arg(clusterId))) {
+    return;
+  }
+  api()->del(QStringLiteral("tests/cluster/%1").arg(clusterId),
+             [this, clusterId](const QJsonDocument &, bool ok,
+                               const QString &error) {
+               if (!ok) {
+                 Toast::show(
+                     this, QStringLiteral("清除失败：%1").arg(error), true);
+                 return;
+               }
+               removeClusterCard(clusterId);
+               Toast::show(this, QStringLiteral("已清除"));
+             });
+}
+
+void AgingPage::nodeStart(const QString &testId) {
+  if (testId.isEmpty()) return;
+  api()->post(QStringLiteral("tests/%1/start").arg(testId), QJsonObject(),
+              [this, testId](const QJsonDocument &, bool ok,
+                             const QString &error) {
+                Toast::show(
+                    this,
+                    ok ? QStringLiteral("已启动 %1").arg(testId)
+                       : QStringLiteral("启动失败：%1").arg(error),
+                    !ok);
+                QTimer::singleShot(800, this,
+                                   [this]() { refreshAllClusters(); });
+              });
+}
+
+void AgingPage::nodeStop(const QString &testId) {
+  if (testId.isEmpty()) return;
+  api()->post(QStringLiteral("tests/%1/stop").arg(testId), QJsonObject(),
+              [this, testId](const QJsonDocument &, bool ok,
+                             const QString &error) {
+                Toast::show(
+                    this,
+                    ok ? QStringLiteral("已停止 %1").arg(testId)
+                       : QStringLiteral("停止失败：%1").arg(error),
+                    !ok);
+                QTimer::singleShot(800, this,
+                                   [this]() { refreshAllClusters(); });
+              });
+}
+
+void AgingPage::updateClusterEmptyState() {
+  if (!m_clusterCard) return;
+  const bool empty = m_clusters.isEmpty();
+  m_clusterEmpty->setVisible(empty);
+  m_clusterHost->setVisible(!empty);
+  if (empty) m_clusterEmpty->setText(m_clusterMessage);
+  m_clusterCard->setTitle(
+      empty ? QStringLiteral("集群状态")
+            : QStringLiteral("集群状态（%1 个任务）").arg(m_clusters.size()));
+}
+
+void AgingPage::updateButtons() {
+  if (m_startButton) m_startButton->setEnabled(!m_starting);
+  if (m_scanButton) m_scanButton->setEnabled(!m_scanning);
+}
+
+void AgingPage::selectChartNode(const QString &testId, const QString &ip) {
+  if (testId.isEmpty()) return;
+  m_chartTestId = testId;
+  m_chartIp = ip;
+  if (m_chartTitle) {
+    m_chartTitle->setText(
+        QStringLiteral("设备 %1 · 任务 %2").arg(ip, testId));
+  }
+  refreshCharts();
+  if (m_active && !m_chartTimer->isActive()) m_chartTimer->start(5000);
+}
+
+void AgingPage::refreshCharts() {
+  if (m_chartTestId.isEmpty()) return;
+  const QString testId = m_chartTestId;
+  api()->get(QStringLiteral("tests/%1/temperature").arg(testId),
+             [this, testId](const QJsonDocument &doc, bool ok,
+                            const QString &error) {
+               if (testId != m_chartTestId) return;
+               if (!ok) {
+                 m_tempEmpty->setText(
+                     QStringLiteral("温度数据加载失败：%1").arg(error));
+                 m_tempStack->setCurrentWidget(m_tempEmpty);
+                 m_tempSummary->clear();
+                 return;
+               }
+               applyTemperature(doc);
+             });
+  api()->get(QStringLiteral("tests/%1/loop-timing").arg(testId),
+             [this, testId](const QJsonDocument &doc, bool ok,
+                            const QString &error) {
+               if (testId != m_chartTestId) return;
+               if (!ok) {
+                 m_loopEmpty->setText(
+                     QStringLiteral("每轮时间加载失败：%1").arg(error));
+                 m_loopStack->setCurrentWidget(m_loopEmpty);
+                 m_loopSummary->clear();
+                 return;
+               }
+               applyLoopTiming(doc);
+             });
+}
+
+void AgingPage::applyTemperature(const QJsonDocument &doc) {
+  QVector<QPointF> points;
+  const QJsonArray data = doc.object().value(QStringLiteral("data")).toArray();
+  for (int i = 0; i < data.size(); ++i) {
+    const QJsonObject item = data.at(i).toObject();
+    const double temp = item.value(QStringLiteral("temp_c"))
+                            .toDouble(item.value(QStringLiteral("temp"))
+                                          .toDouble());
+    const double seconds = item.value(QStringLiteral("aging_sec"))
+                               .toDouble(i);
+    points.append(QPointF(seconds, temp));
+  }
+  double maxTemp = doc.object().value(QStringLiteral("max_temp")).toDouble();
+  double avgTemp = doc.object().value(QStringLiteral("avg_temp")).toDouble();
+  if (points.isEmpty()) {
+    m_tempEmpty->setText(QStringLiteral("暂无温度数据"));
+    m_tempStack->setCurrentWidget(m_tempEmpty);
+    m_tempSummary->setText(QStringLiteral("最高 - °C · 平均 - °C"));
+    return;
+  }
+  if (maxTemp == 0.0 && avgTemp == 0.0) {
+    double sum = 0.0;
+    maxTemp = points.first().y();
+    for (const QPointF &point : points) {
+      maxTemp = std::max(maxTemp, point.y());
+      sum += point.y();
+    }
+    avgTemp = sum / points.size();
+  }
+  m_tempChart->setPoints(points);
+  m_tempStack->setCurrentWidget(m_tempChart);
+  m_tempSummary->setText(QStringLiteral("最高 %1 °C · 平均 %2 °C · %3 个采样点")
+                             .arg(maxTemp, 0, 'f', 1)
+                             .arg(avgTemp, 0, 'f', 1)
+                             .arg(points.size()));
+}
+
+void AgingPage::applyLoopTiming(const QJsonDocument &doc) {
+  QJsonArray loops =
+      doc.object().value(QStringLiteral("aging_loops")).toArray();
+  if (loops.isEmpty()) {
+    loops = doc.object().value(QStringLiteral("data")).toArray();
+  }
+  QVector<QPointF> points;
+  for (const QJsonValue &value : loops) {
+    const QJsonObject item = value.toObject();
+    const double loop = item.value(QStringLiteral("loop")).toDouble();
+    const double duration = item.value(QStringLiteral("duration_sec"))
+                                .toDouble(item.value(QStringLiteral("duration"))
+                                              .toDouble());
+    points.append(QPointF(loop, duration));
+  }
+  const QJsonObject object = doc.object();
+  const int totalLoops =
+      object.value(QStringLiteral("total_loops")).toInt(points.size());
+  const int reboots =
+      object.value(QStringLiteral("reboot_cycles")).toInt();
+  const bool running = object.value(QStringLiteral("is_running")).toBool();
+  m_loopSummary->setText(
+      QStringLiteral("总轮次：%1 · 重启次数：%2 · 状态：%3")
+          .arg(totalLoops)
+          .arg(reboots)
+          .arg(running ? QStringLiteral("运行中") : QStringLiteral("已完成")));
+  if (points.isEmpty()) {
+    m_loopEmpty->setText(QStringLiteral("暂无每轮时间数据"));
+    m_loopStack->setCurrentWidget(m_loopEmpty);
+    return;
+  }
+  m_loopChart->setPoints(points);
+  m_loopStack->setCurrentWidget(m_loopChart);
+}
