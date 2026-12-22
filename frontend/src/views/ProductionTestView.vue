@@ -158,7 +158,7 @@
                 <el-tag size="small"
                         :type="row.last_result === 'fail' || row.status === 'failed' ? 'danger' : taskStatusType(row.status)"
                         :class="{ 'status-fail-blink': row.status === 'failed' }">
-                  {{ row.last_result === 'fail' && row.status === 'running' ? 'FAIL' : taskStatusText(row.status) }}
+                  {{ row.last_result === 'fail' || row.status === 'failed' ? 'FAIL' : taskStatusText(row.status) }}
                 </el-tag>
               </template>
             </el-table-column>
@@ -178,14 +178,14 @@
             <el-table-column label="成功/失败" width="90">
               <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="200" fixed="right">
+            <el-table-column label="操作" width="240" fixed="right">
               <template #default="{ row }">
                 <el-button link type="primary" @click="openTaskDetail(row)">详情</el-button>
                 <el-button v-if="row.status === 'running'" link type="warning"
                            @click="pauseTask(row)">暂停</el-button>
-                <el-button v-if="row.status === 'paused' || row.status === 'pausing'" link type="success"
+                <el-button v-if="['paused', 'pausing', 'failed'].includes(row.status)" link type="success"
                            @click="resumeTask(row)">恢复</el-button>
-                <el-button v-if="!['stopped', 'failed'].includes(row.status)" link type="danger"
+                <el-button v-if="row.status !== 'stopped'" link type="danger"
                            @click="cancelTask(row)">取消</el-button>
               </template>
             </el-table-column>
@@ -340,7 +340,8 @@
           <el-descriptions-item label="状态">
             <el-tag size="small"
                     :type="taskDetail.status === 'failed' ? 'danger' : taskDetail.status === 'running' ? 'warning' : 'info'"
-                    :class="{ 'status-fail-blink': taskDetail.status === 'failed' }">{{ taskStatusText(taskDetail.status) }}</el-tag>
+                    :class="{ 'status-fail-blink': taskDetail.status === 'failed' }">
+                {{ taskDetail.last_result === 'fail' || taskDetail.status === 'failed' ? 'FAIL' : taskStatusText(taskDetail.status) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="轮次">{{ taskDetail.current_cycle || 0 }}</el-descriptions-item>
           <el-descriptions-item label="当前 SN">{{ taskDetail.current_sn || '-' }}</el-descriptions-item>
@@ -430,7 +431,7 @@
 defineOptions({ name: 'ProductionTestView' })
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '@/api/http'
 import OemBurnDialog from '@/components/OemBurnDialog.vue'
 import TestProgress from '@/components/TestProgress.vue'
@@ -855,6 +856,15 @@ async function resumeTask(row: any) {
 }
 
 async function cancelTask(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `确定取消工位「${row.name || row.station_ip}」的任务？取消后任务会从列表移除，需要重新创建。`,
+      '取消任务',
+      { type: 'warning', confirmButtonText: '确认取消', cancelButtonText: '再想想' },
+    )
+  } catch {
+    return
+  }
   try {
     await http.post(`/production/loop/tasks/${row.id}/cancel`, {})
     if (taskDetailVisible.value && taskDetail.value?.id === row.id) {

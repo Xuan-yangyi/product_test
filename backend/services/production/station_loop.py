@@ -241,7 +241,8 @@ class StationTask:
         # 恢复/继续时清空上一轮测试用例结果
         reset = {"pause_requested": 0, "status": "running", "message": "已恢复",
                  "test_step": "", "test_passed": 0, "test_failed": 0,
-                 "last_result": "", "last_error": "", "current_test_id": ""}
+                 "last_result": "", "last_error": "", "current_test_id": "",
+                 "finished_at": None, "consecutive_failures": 0}
         if not self._thread or not self._thread.is_alive():
             reset["current_step"] = "waiting_power_off"
             self._update(**reset)
@@ -625,7 +626,9 @@ class StationTask:
                     self._log(f"第 {self._cycle} 轮失败（连续 {self._consecutive}）: {err}")
 
                 # 接口测试失败：立即停止整个任务，避免同一工位反复重试/死循环
-                if result == "fail" and (cur.get("step") == "testing" or "接口测试失败" in err):
+                if result == "fail" and (cur.get("step") == "testing"
+                                         or "接口测试失败" in err
+                                         or int(prog.get("failed") or 0) > 0):
                     self._clean_marker(ip)
                     self._log("接口测试失败，任务立即停止（避免重复测试）")
                     raise RuntimeError(err or "接口测试失败")
