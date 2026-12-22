@@ -29,7 +29,7 @@ PageHeader::PageHeader(const QString &title, QWidget *parent)
 
   m_actions = new QHBoxLayout();
   m_actions->setContentsMargins(0, 0, 0, 0);
-  m_actions->setSpacing(8);
+  m_actions->setSpacing(12);
 
   layout->addLayout(texts);
   layout->addStretch(1);
@@ -37,6 +37,11 @@ PageHeader::PageHeader(const QString &title, QWidget *parent)
 }
 
 void PageHeader::setTitle(const QString &title) { m_title->setText(title); }
+
+void PageHeader::setTitlePixelSize(int pixels) {
+  if (pixels > 0)
+    m_title->setStyleSheet(QStringLiteral("font-size:%1px;").arg(pixels));
+}
 
 void PageHeader::setSubtitle(const QString &subtitle) {
   m_subtitle->setText(subtitle);
@@ -50,8 +55,9 @@ void PageHeader::addAction(QWidget *action) {
 Card::Card(const QString &title, QWidget *parent) : QFrame(parent) {
   setObjectName(QStringLiteral("card"));
   auto *layout = new QVBoxLayout(this);
-  layout->setContentsMargins(16, 14, 16, 14);
-  layout->setSpacing(10);
+  // Main uses el-card body padding 20px; keep the same breathing room.
+  layout->setContentsMargins(20, 16, 20, 16);
+  layout->setSpacing(12);
 
   m_header = new QWidget(this);
   auto *headerLayout = new QVBoxLayout(m_header);

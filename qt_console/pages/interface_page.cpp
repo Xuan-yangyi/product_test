@@ -101,7 +101,7 @@ QWidget *makeRow(QWidget *parent, QHBoxLayout **layout) {
   auto *host = new QWidget(parent);
   auto *row = new QHBoxLayout(host);
   row->setContentsMargins(0, 0, 0, 0);
-  row->setSpacing(8);
+  row->setSpacing(12);
   if (layout) *layout = row;
   return host;
 }
@@ -163,12 +163,21 @@ QString InterfacePage::ipToString(quint32 value) {
       .arg(value & 0xff);
 }
 
+void InterfacePage::resizeEvent(QResizeEvent *event) {
+  PageWidget::resizeEvent(event);
+  if (!m_rootLayout) return;
+  const int side = qMax(20, (width() - 1400) / 2);
+  m_rootLayout->setContentsMargins(side, 20, side, 20);
+}
+
 void InterfacePage::buildUi() {
-  auto *root = new QVBoxLayout(this);
-  root->setContentsMargins(20, 20, 20, 20);
-  root->setSpacing(16);
+  m_rootLayout = new QVBoxLayout(this);
+  m_rootLayout->setContentsMargins(20, 20, 20, 20);
+  m_rootLayout->setSpacing(16);
+  auto *root = m_rootLayout;
 
   auto *header = new PageHeader(QStringLiteral("接口测试"), this);
+  header->setTitlePixelSize(24);
   m_dtsLabel = mutedLabel(QString(), this);
   m_dtsButton = new QPushButton(QStringLiteral("DTS 配置"), this);
   header->addAction(m_dtsLabel);
@@ -178,7 +187,11 @@ void InterfacePage::buildUi() {
   auto *scroll = new QScrollArea(this);
   scroll->setWidgetResizable(true);
   scroll->setFrameShape(QFrame::NoFrame);
+  // Main InterfaceTestView caps the content at 1400px and centres it.  The
+  // root margins (see resizeEvent) provide the centring; a stretch host would
+  // shrink the cards to their sizeHint (~700px) instead of using 1400.
   auto *content = new QWidget(scroll);
+  content->setMaximumWidth(1400);
   auto *layout = new QVBoxLayout(content);
   layout->setContentsMargins(0, 0, 4, 0);
   layout->setSpacing(16);
@@ -308,8 +321,8 @@ void InterfacePage::buildUi() {
   m_casesHost = new QWidget(m_casesCard);
   m_casesGrid = new QGridLayout(m_casesHost);
   m_casesGrid->setContentsMargins(0, 0, 0, 0);
-  m_casesGrid->setHorizontalSpacing(18);
-  m_casesGrid->setVerticalSpacing(6);
+  m_casesGrid->setHorizontalSpacing(20);
+  m_casesGrid->setVerticalSpacing(8);
   m_casesCard->addWidget(m_casesHost);
 
   QHBoxLayout *startRow = nullptr;
@@ -351,6 +364,7 @@ void InterfacePage::buildUi() {
   m_autoTimer = new QTimer(this);
   m_autoTimer->setSingleShot(true);
 
+  updateCaseCardVisibility();
   applyDhcpRange(m_dhcp->isChecked());
   updateAutoHint();
   rebuildDeviceTable();
@@ -393,6 +407,12 @@ void InterfacePage::attachActions() {
           [this](const QString &name) {
             m_profileName = name;
             loadProfileDts(name);
+          });
+  connect(m_deviceTable, &QTableWidget::itemChanged, this,
+          [this](QTableWidgetItem *) {
+            if (m_rebuildingDevices) return;
+            updateCaseCardVisibility();
+            updateButtons();
           });
   connect(m_testTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
           this, [this](int index) {
@@ -848,6 +868,7 @@ void InterfacePage::scanNextBatch() {
 
 void InterfacePage::rebuildDeviceTable() {
   if (!m_deviceTable) return;
+  m_rebuildingDevices = true;
   m_deviceTable->setRowCountSafe(m_devices.size());
   for (int row = 0; row < m_devices.size(); ++row) {
     const QJsonObject device = m_devices.at(row);
@@ -904,10 +925,30 @@ void InterfacePage::rebuildDeviceTable() {
   m_deviceTable->setVisible(!m_devices.isEmpty());
   m_deviceEmpty->setVisible(m_devices.isEmpty());
   if (m_devices.isEmpty()) m_deviceEmpty->setText(m_deviceMessage);
+  // Main InterfaceTestView only shows the discovered-devices card when the
+  // list is non-empty.
+  m_deviceCard->setVisible(!m_devices.isEmpty());
+  m_rebuildingDevices = false;
+  updateCaseCardVisibility();
   m_deviceCard->setTitle(
       m_devices.isEmpty()
           ? QStringLiteral("发现设备")
           : QStringLiteral("发现设备（%1 台）").arg(m_devices.size()));
+}
+
+void InterfacePage::updateCaseCardVisibility() {
+  if (!m_casesCard) return;
+  bool selected = false;
+  for (int row = 0; row < m_devices.size(); ++row) {
+    const QTableWidgetItem *item = m_deviceTable->item(row, 0);
+    if (item && item->checkState() == Qt::Checked) {
+      selected = true;
+      break;
+    }
+  }
+  // Main shows "测试参数" only after devices are selected; keep it visible
+  // while a test/auto-run is active so progress stays reachable.
+  m_casesCard->setVisible(selected || m_running || m_autoMode);
 }
 
 void InterfacePage::rebuildCaseChecks() {
@@ -961,7 +1002,7 @@ void InterfacePage::rebuildCaseChecks() {
                    updateCaseTitle();
                  });
     });
-    m_casesGrid->addWidget(box, i / 3, i % 3);
+    m_casesGrid->addWidget(box, i / 4, i % 4);
     m_caseChecks.append(box);
   }
   m_applyingCases = false;
@@ -1035,6 +1076,7 @@ void InterfacePage::startManualTests() {
   m_queue = ips;
   m_stopRequested = false;
   m_running = true;
+  updateCaseCardVisibility();
   updateButtons();
   appendLog(QStringLiteral("开始接口测试：%1 台设备").arg(ips.size()));
   startNextTest();

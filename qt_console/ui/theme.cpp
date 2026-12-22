@@ -121,8 +121,8 @@ QPushButton {
   color: #e0e0e0;
   border: 1px solid #2a2a4a;
   border-radius: 4px;
-  padding: 5px 12px;
-  min-height: 18px;
+  padding: 6px 14px;
+  min-height: 20px;
 }
 QPushButton:hover {
   border-color: #409eff;
@@ -191,7 +191,8 @@ QTextEdit, QPlainTextEdit {
   color: #e0e0e0;
   border: 1px solid #2a2a4a;
   border-radius: 4px;
-  padding: 4px 8px;
+  padding: 6px 8px;
+  min-height: 20px;
   selection-background-color: #409eff;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
@@ -204,7 +205,7 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
 }
 QComboBox::drop-down {
   border: none;
-  width: 18px;
+  width: 20px;
 }
 QComboBox QAbstractItemView {
   background-color: #16213e;

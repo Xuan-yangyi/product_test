@@ -20,7 +20,9 @@ class QLineEdit;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
+class QResizeEvent;
 class QTimer;
+class QVBoxLayout;
 
 // 接口测试 page, mirroring frontend/src/views/InterfaceTestView.vue on top of
 // the REST API used by the Vue console.
@@ -33,6 +35,9 @@ class InterfacePage : public PageWidget {
   void activate() override;
   void deactivate() override;
   void onProductLineChanged(ProductLine line) override;
+
+ protected:
+  void resizeEvent(QResizeEvent *event) override;
 
  private:
   using ScanDone =
@@ -62,6 +67,7 @@ class InterfacePage : public PageWidget {
 
   void rebuildDeviceTable();
   void rebuildCaseChecks();
+  void updateCaseCardVisibility();
   void updateCaseTitle();
   QStringList checkedIps() const;
   void toggleSelectAll();
@@ -85,6 +91,7 @@ class InterfacePage : public PageWidget {
   ProductLine m_line = ProductLine::SM13;
   bool m_active = false;
 
+  QVBoxLayout *m_rootLayout = nullptr;
   QLabel *m_dtsLabel = nullptr;
   QPushButton *m_dtsButton = nullptr;
 
@@ -148,6 +155,7 @@ class InterfacePage : public PageWidget {
   bool m_running = false;
   bool m_stopRequested = false;
   bool m_applyingCases = false;
+  bool m_rebuildingDevices = false;
 
   QVector<QJsonObject> m_scanResults;
   ScanDone m_scanDone;

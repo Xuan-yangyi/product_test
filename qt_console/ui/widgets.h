@@ -16,6 +16,8 @@ class PageHeader : public QWidget {
   explicit PageHeader(const QString &title, QWidget *parent = nullptr);
   void setTitle(const QString &title);
   void setSubtitle(const QString &subtitle);
+  // Per-page title size: main uses 18px on production and 24px on interface.
+  void setTitlePixelSize(int pixels);
   void addAction(QWidget *action);
   QHBoxLayout *actionLayout() const { return m_actions; }
 

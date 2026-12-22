@@ -428,12 +428,19 @@ ProductionPage::ProductionPage(ApiClient *api, QWidget *parent)
 
 void ProductionPage::buildUi() {
   auto *root = new QVBoxLayout(this);
-  root->setContentsMargins(20, 16, 20, 16);
+  // Main ProductionTestView: padding 16, 420px prepare column, 12px gaps.
+  root->setContentsMargins(16, 16, 16, 16);
   root->setSpacing(12);
 
   m_header = new PageHeader(QStringLiteral("生产测试"), this);
-  m_header->setSubtitle(
-      QStringLiteral("u-boot 烧 OEM → TFTP 升级固件 → 串口验启动 → 接口测试"));
+  m_header->setTitlePixelSize(18);
+  // The main page shows the flow hint as a small tag on the right, not as a
+  // second title line.
+  auto *flowTag = new StatusTag(
+      StatusTag::Info,
+      QStringLiteral("u-boot 烧 OEM → TFTP 升级固件 → 串口验启动 → 接口测试"),
+      this);
+  m_header->addAction(flowTag);
   m_abortButton = new QPushButton(QStringLiteral("中止"), this);
   m_abortButton->setObjectName(QStringLiteral("danger"));
   m_abortButton->hide();
@@ -454,7 +461,7 @@ void ProductionPage::buildUi() {
   columns->setAlignment(Qt::AlignTop);
 
   auto *prepare = buildPrepareCard();
-  prepare->setFixedWidth(430);
+  prepare->setFixedWidth(420);
   columns->addWidget(prepare, 0, Qt::AlignTop);
 
   auto *right = new QWidget(content);
@@ -477,8 +484,8 @@ QWidget *ProductionPage::buildPrepareCard() {
 
   auto *form = new QFormLayout();
   form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  form->setHorizontalSpacing(10);
-  form->setVerticalSpacing(8);
+  form->setHorizontalSpacing(12);
+  form->setVerticalSpacing(14);
   form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
   auto *lineRow = new QWidget(card);
