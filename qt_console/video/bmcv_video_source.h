@@ -1,7 +1,9 @@
 #pragma once
 
+#include <QImage>
 #include <QString>
 
+#include <functional>
 #include <memory>
 
 // Native camera/video source for the product-test console.
@@ -23,6 +25,14 @@ class BmcvVideoSource {
   // x/y/w/h are the DRM overlay rectangle in pixels.
   bool start(const QString &rtspUrl, int x, int y, int w, int h,
              QString *error = nullptr);
+
+  // Decode the same RTSP stream with the hardware decoder and deliver BGRA
+  // frames to the GUI without touching DRM.  Used by the embedded camera
+  // cards so they show a live stream instead of JPEG snapshots.
+  using FrameCallback = std::function<void(const QImage &)>;
+  bool startFrames(const QString &rtspUrl, int width, int height,
+                   FrameCallback callback, QString *error = nullptr);
+
   void stop();
   bool isRunning() const;
   QString lastError() const;

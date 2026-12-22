@@ -75,7 +75,7 @@ if(PT_WITH_BMCV)
     )
     target_link_libraries(product-test-console PRIVATE
         bmcv bmlib bmrt
-        avformat avcodec avutil swscale
+        avformat avcodec avutil avfilter swscale
         pthread
     )
 endif()

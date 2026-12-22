@@ -371,6 +371,8 @@ struct CameraPage::Impl {
   void onCaptureImage(QNetworkReply *reply);
 
   void fetchScreenConfig();
+  void startScreenLive();
+  void stopScreenLive();
   void requestScreenSnapshot();
   void onScreenSnapshot(QNetworkReply *reply);
   void requestScreenCheck();
@@ -456,6 +458,10 @@ struct CameraPage::Impl {
   std::unique_ptr<BmcvVideoSource> drmSource;
   QShortcut *drmEscape = nullptr;
   QTimer *drmStopTimer = nullptr;
+
+  // Embedded live preview for the screen camera (hardware H.264 decode).
+  std::unique_ptr<BmcvVideoSource> screenLive;
+  QTimer *screenLiveWatch = nullptr;
 };
 
 CameraPage::Impl::Impl(CameraPage *page, ApiClient *client)
@@ -752,6 +758,22 @@ void CameraPage::Impl::buildTimers() {
   connect(drmStopTimer, &QTimer::timeout, owner,
           [this]() { stopDrmPreview(); });
 
+  screenLiveWatch = new QTimer(owner);
+  screenLiveWatch->setInterval(2000);
+  connect(screenLiveWatch, &QTimer::timeout, owner, [this]() {
+    if (!active || !screenLive || screenLive->isRunning()) return;
+    const QString error = screenLive->lastError();
+    qWarning() << "CameraPage: screen RTSP live ended:" << error;
+    stopScreenLive();
+    screenTag->setTextAndKind(QStringLiteral("快照预览"), StatusTag::Info);
+    screenMeta->setText(
+        QStringLiteral("实时流中断，回退快照%1")
+            .arg(error.isEmpty() ? QString()
+                                 : QStringLiteral("：%1").arg(error.left(120))));
+    screenSnapshotTimer->start();
+    requestScreenSnapshot();
+  });
+
   drmEscape = new QShortcut(QKeySequence(Qt::Key_Escape), owner);
   drmEscape->setContext(Qt::ApplicationShortcut);
   drmEscape->setEnabled(false);
@@ -808,6 +830,7 @@ void CameraPage::Impl::deactivate() {
 
   closeFullscreens();
   stopDrmPreview();
+  stopScreenLive();
   if (statsLabel) statsLabel->setText(QStringLiteral("预览已暂停"));
 }
 
@@ -844,6 +867,13 @@ void CameraPage::Impl::beginSession() {
   pollStatus();
   pollCapture();
   fetchScreenConfig();
+  if (screenRtsp.isEmpty()) {
+    screenRtsp = QString::fromLocal8Bit(qgetenv("PT_CAMERA_SCREEN_RTSP")).trimmed();
+  }
+  if (screenRtsp.isEmpty()) {
+    screenRtsp = QStringLiteral("rtsp://192.168.150.10:554/stream1");
+  }
+  startScreenLive();
   requestScreenSnapshot();
 
   const int generation = session;
@@ -913,6 +943,7 @@ void CameraPage::Impl::goOffline() {
 
   closeFullscreens();
   stopDrmPreview();
+  stopScreenLive();
   qWarning() << "CameraPage: board marked offline, polling stopped";
 }
 
@@ -962,8 +993,8 @@ void CameraPage::Impl::deliverJpeg(int index, const QByteArray &jpeg) {
   if (now - cam.lastDecodeMs < 80) return;
   cam.lastDecodeMs = now;
 
-  QImage image;
-  if (!image.loadFromData(jpeg)) {
+  const QImage image = decodeImageBytes(jpeg);
+  if (image.isNull()) {
     if (++cam.decodeFailures == 10 && lastFrames[index].isNull()) {
       cam.view->setPlaceholder(
           QStringLiteral("无法解码 JPEG\n（检查 Qt 的 imageformats 插件）"),
@@ -1466,14 +1497,67 @@ void CameraPage::Impl::fetchScreenConfig() {
                                       .toObject()
                                       .value(QStringLiteral("rtsp"))
                                       .toString();
-             if (!rtsp.isEmpty()) screenRtsp = rtsp;
+             if (!rtsp.isEmpty() && rtsp != screenRtsp) {
+               screenRtsp = rtsp;
+               if (screenLive) startScreenLive();
+             }
              const QJsonObject last =
                  root.value(QStringLiteral("last")).toObject();
              if (!last.isEmpty()) applyScreenResult(last);
            });
 }
 
+void CameraPage::Impl::startScreenLive() {
+  if (!active || offline || !BmcvVideoSource::available()) return;
+  stopScreenLive();
+  if (screenRtsp.trimmed().isEmpty()) return;
+
+  auto source = std::make_unique<BmcvVideoSource>();
+  QString error;
+  const int liveWidth = 960;
+  const int liveHeight = 540;
+  if (!source->startFrames(
+          screenRtsp, liveWidth, liveHeight,
+          [this](const QImage &image) {
+            QMetaObject::invokeMethod(
+                owner,
+                [this, image]() {
+                  if (!active) return;
+                  setFrame(Screen, image);
+                  screenTag->setTextAndKind(QStringLiteral("实时 H264"),
+                                            StatusTag::Success);
+                },
+                Qt::QueuedConnection);
+          },
+          &error)) {
+    qWarning() << "CameraPage: screen RTSP live start failed:" << error;
+    screenMeta->setText(QStringLiteral("实时流不可用，使用快照：%1")
+                            .arg(error.left(160)));
+    screenSnapshotTimer->start();
+    requestScreenSnapshot();
+    return;
+  }
+
+  screenLive = std::move(source);
+  screenSnapshotTimer->stop();
+  screenLiveWatch->start();
+  screenTag->setTextAndKind(QStringLiteral("连接中"), StatusTag::Info);
+  screenMeta->setText(QStringLiteral("实时流 · %1x%2 · H.264 硬解")
+                          .arg(liveWidth)
+                          .arg(liveHeight));
+  qInfo() << "CameraPage: screen RTSP live started" << screenRtsp;
+}
+
+void CameraPage::Impl::stopScreenLive() {
+  if (screenLiveWatch) screenLiveWatch->stop();
+  if (screenLive) {
+    screenLive->stop();
+    screenLive.reset();
+  }
+}
+
 void CameraPage::Impl::requestScreenSnapshot() {
+  if (screenLive && screenLive->isRunning()) return;
   if (!active || offline || screenSnapshotReply || screenCheckInFlight)
     return;
 
