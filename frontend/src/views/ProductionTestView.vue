@@ -182,7 +182,9 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="当前步骤" min-width="120" prop="current_step" show-overflow-tooltip />
+            <el-table-column label="当前步骤" min-width="120" show-overflow-tooltip>
+              <template #default="{ row }">{{ stepLabel(row.current_step) }}</template>
+            </el-table-column>
             <el-table-column label="成功/失败" width="90">
               <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
             </el-table-column>
@@ -371,7 +373,7 @@
           <el-descriptions-item label="轮次">{{ taskDetail.current_cycle || 0 }}</el-descriptions-item>
           <el-descriptions-item label="当前 SN">{{ taskDetail.current_sn || '-' }}</el-descriptions-item>
           <el-descriptions-item label="当前 MAC">{{ taskDetail.current_mac || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="当前步骤">{{ taskDetail.current_step || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="当前步骤">{{ stepLabel(taskDetail.current_step) }}</el-descriptions-item>
           <el-descriptions-item label="测试进度">{{ taskDetail.test_step || '-' }}</el-descriptions-item>
           <el-descriptions-item label="用例 PASS/FAIL">{{ taskDetail.test_passed || 0 }} / {{ taskDetail.test_failed || 0 }}</el-descriptions-item>
           <el-descriptions-item label="最近结果">
@@ -489,10 +491,21 @@ let lastFlowStatus = ''   // 用于只在流程状态「刚刚变化」时弹一
 // 流程结束弹窗
 const STAGE_LABEL: Record<string, string> = {
   prepare: '准备（选号/校验固件）',
+  preparing: '准备（固件/OEM）',
   uboot: 'u-boot 烧录 OEM / TFTP 刷机',
+  upgrading: 'TFTP 升级固件',
   booting: '启动检测（等 login）',
   testing: '接口测试',
   restore_dts: '恢复正式 DTS',
+  waiting_power_off: '等待上电',
+  idle: '空闲',
+  done: '完成',
+  failed: '失败',
+  paused: '已暂停',
+  stopped: '已停止',
+}
+function stepLabel(s: string) {
+  return STAGE_LABEL[s] || s || '-'
 }
 const doneDialog = reactive({
   visible: false, ok: false, sn0: '', sn1: '', mac0: '', mac1: '',

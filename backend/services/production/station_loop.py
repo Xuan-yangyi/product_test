@@ -24,6 +24,7 @@ from pathlib import Path
 from ...config import Config
 from .. import storage_service
 from .flow_manager import get_flow_manager, load_config
+from .tftp_server import get_tftp_server
 
 logger = logging.getLogger(__name__)
 
@@ -512,6 +513,45 @@ class StationTask:
         finally:
             con.close()
 
+    def _tftp_transfer(self, ip: str) -> dict | None:
+        """取本工位当前最值得展示的 TFTP 传输（同一设备可能同时拉多个文件）。"""
+        ip = str(ip or "").strip()
+        if not ip:
+            return None
+        try:
+            transfers = get_tftp_server().status().get("transfers") or []
+        except Exception:
+            return None
+        best = None
+        for x in transfers:
+            peer = str(x.get("peer") or "")
+            peer_ip = peer.rsplit(":", 1)[0] if ":" in peer else peer
+            if peer_ip != ip:
+                continue
+            if best is None or int(x.get("size") or 0) > int(best.get("size") or 0):
+                best = x
+        return best
+
+    def _tftp_stage(self, flow: dict) -> tuple[str, str] | None:
+        """把 TFTP 传输进度转成任务阶段文案；没有传输时返回 None。"""
+        ip = str(flow["params"].get("uboot_ip")
+                 or flow["params"].get("device_ip")
+                 or self.cfg.get("station_ip") or "").strip()
+        x = self._tftp_transfer(ip)
+        if not x:
+            return None
+        size = int(x.get("size") or 0)
+        sent = int(x.get("sent") or 0)
+        pct = round(sent * 100.0 / size, 1) if size else 0
+        mb = f"{sent / 1048576:.1f}/{size / 1048576:.1f} MB" if size else f"{sent} B"
+        speed = ""
+        started = float(x.get("started") or 0)
+        if started:
+            sec = max(0.1, time.time() - started)
+            speed = f"，{sent / 1048576 / sec:.1f} MiB/s"
+        return ("upgrading",
+                f"TFTP 升级固件 {pct}%（{mb}{speed}）")
+
     def _run(self) -> None:
         fm = get_flow_manager()
         ip = str(self.cfg.get("station_ip") or "")
@@ -553,9 +593,9 @@ class StationTask:
                         break
                     time.sleep(0.5)
                 if not self._stop.is_set():
-                    self._update(current_step="booting",
-                                 message="请给新模组上电（20s 后开始每 5s SSH 探测）")
-                    self._log(f"流程 {fid} 准备完成，等待操作员上电；20s 后开始 SSH 探测")
+                    self._update(current_step="uboot",
+                                 message="请给新模组上电（u-boot 烧录 OEM / TFTP 升级固件）")
+                    self._log(f"流程 {fid} 准备完成，进入 u-boot 烧录 / TFTP 升级阶段")
 
                 # 4) 等 flow 结束，并把接口测试 case 进展同步到任务
                 cur = {}
@@ -569,7 +609,10 @@ class StationTask:
                     if tid and tid != self.cfg.get("current_test_id"):
                         self._update(current_test_id=tid)
                     prog = cur.get("progress") or {}
-                    if prog:
+                    tftp_stage = self._tftp_stage(cur) if step in ("uboot", "preparing") else None
+                    if tftp_stage:
+                        self._update(current_step=tftp_stage[0], message=tftp_stage[1])
+                    elif prog:
                         last_step = prog.get("last_step") or prog.get("step") or ""
                         last_res = prog.get("last_result") or ""
                         if last_step and last_res:
@@ -587,8 +630,21 @@ class StationTask:
                             last_error=prog.get("error") or self.cfg.get("last_error", ""),
                             message=msg,
                         )
-                    elif step and step != self.cfg.get("current_step"):
-                        self._update(current_step=step)
+                    elif step and (step != self.cfg.get("current_step")
+                                   or self.cfg.get("current_step") == "upgrading"):
+                        stage_msg = {
+                            "prepare": "准备固件与 OEM",
+                            "preparing": "准备固件与 OEM",
+                            "uboot": "u-boot 烧录 OEM / TFTP 升级固件",
+                            "booting": "启动检测（等待设备登录）",
+                            "testing": "接口测试进行中",
+                            "restore_dts": "恢复正式 DTS",
+                            "done": "流程完成",
+                        }.get(step)
+                        kw = {"current_step": step}
+                        if stage_msg:
+                            kw["message"] = stage_msg
+                        self._update(**kw)
                     if st != "running":
                         break
                     time.sleep(2)
