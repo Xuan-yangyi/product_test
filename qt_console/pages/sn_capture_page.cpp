@@ -2,6 +2,7 @@
 
 #include "api_client.h"
 #include "ui/theme.h"
+#include "ui/image_decode.h"
 #include "ui/widgets.h"
 
 #include <QDate>
@@ -395,8 +396,10 @@ void SnCapturePage::requestImage(const CaptureItem &item, QLabel *label,
   connect(reply, &QNetworkReply::finished, this, [this, reply, id, sn]() {
     m_pending.remove(id);
     QPixmap pixmap;
-    const bool ok = reply->error() == QNetworkReply::NoError &&
-                    pixmap.loadFromData(reply->readAll());
+    const bool transportOk = reply->error() == QNetworkReply::NoError;
+    pixmap = QPixmap::fromImage(
+        decodeImageBytes(transportOk ? reply->readAll() : QByteArray()));
+    const bool ok = transportOk && !pixmap.isNull();
     if (ok) m_cache.insert(id, pixmap);
     const QVector<QPointer<QLabel>> waiters = m_waiters.take(id);
     for (const QPointer<QLabel> &waiter : waiters) {

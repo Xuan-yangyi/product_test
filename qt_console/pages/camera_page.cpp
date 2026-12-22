@@ -2,6 +2,7 @@
 
 #include "api_client.h"
 #include "ui/theme.h"
+#include "ui/image_decode.h"
 #include "ui/widgets.h"
 #include "video/bmcv_video_source.h"
 
@@ -99,8 +100,8 @@ QByteArray extractJpeg(const QByteArray &body) {
 QImage decodeImagePayload(const QByteArray &body) {
   const QByteArray jpeg = extractJpeg(body);
   if (!jpeg.isEmpty()) {
-    QImage image;
-    if (image.loadFromData(jpeg)) return image;
+    const QImage image = decodeImageBytes(jpeg);
+    if (!image.isNull()) return image;
   }
 
   QJsonParseError parseError{};
@@ -124,8 +125,8 @@ QImage decodeImagePayload(const QByteArray &body) {
       const QByteArray decoded = QByteArray::fromBase64(text.toLatin1());
       const QByteArray nested = extractJpeg(decoded);
       if (!nested.isEmpty()) {
-        QImage image;
-        if (image.loadFromData(nested)) return image;
+        const QImage image = decodeImageBytes(nested);
+        if (!image.isNull()) return image;
       }
     }
   }
@@ -134,8 +135,8 @@ QImage decodeImagePayload(const QByteArray &body) {
   const QByteArray decoded = QByteArray::fromBase64(body.trimmed());
   const QByteArray nested = extractJpeg(decoded);
   if (!nested.isEmpty()) {
-    QImage image;
-    if (image.loadFromData(nested)) return image;
+    const QImage image = decodeImageBytes(nested);
+    if (!image.isNull()) return image;
   }
   return QImage();
 }
