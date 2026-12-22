@@ -548,6 +548,7 @@ function showDoneDialog(status: string) {
 
 const tasks = ref<any[]>([])
 const tftpOrders = ref<any[]>([])
+let tftpLastGood = 0
 const taskCreateVisible = ref(false)
 const taskCreating = ref(false)
 const taskDetailVisible = ref(false)
@@ -830,11 +831,30 @@ async function loadTasks() {
   } catch { /* 忽略 */ }
 }
 
+function hasActiveTftpStage() {
+  return tasks.value.some((t: any) => {
+    if (['failed', 'stopped'].includes(t.status)) return false
+    const done = Number(t.tftp_done || 0)
+    const total = Number(t.tftp_total || 0)
+    return (total > 0 && done < total) ||
+      ['preparing', 'uboot', 'upgrading'].includes(t.current_step)
+  })
+}
+
 async function loadTftp() {
   try {
     const res: any = await http.get('/production/tftp/status', { silent: true } as any)
-    tftpOrders.value = res?.orders || []
-  } catch { tftpOrders.value = [] }
+    const items = res?.orders || []
+    if (items.length) {
+      tftpOrders.value = items
+      tftpLastGood = Date.now()
+    } else if (!hasActiveTftpStage() && Date.now() - tftpLastGood > 15000) {
+      // 文件之间/接口短暂异常时保留上一帧，避免进度条一闪一闪
+      tftpOrders.value = []
+    }
+  } catch {
+    if (!hasActiveTftpStage() && Date.now() - tftpLastGood > 15000) tftpOrders.value = []
+  }
 }
 
 async function refreshTaskDetail() {
