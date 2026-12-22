@@ -27,6 +27,10 @@
         </template>
       </el-dropdown>
     </div>
+    <el-menu-item index="/idh">
+      <el-icon><Tickets /></el-icon>
+      <span>工单任务</span>
+    </el-menu-item>
     <el-menu-item v-if="currentLine === 'SM13'" index="/production">
       <el-icon><Promotion /></el-icon>
       <span>生产测试</span>
@@ -54,10 +58,6 @@
     <el-menu-item index="/camera-preview">
       <el-icon><VideoCamera /></el-icon>
       <span>调机预览</span>
-    </el-menu-item>
-    <el-menu-item index="/idh">
-      <el-icon><Tickets /></el-icon>
-      <span>IDH 工单</span>
     </el-menu-item>
     <el-menu-item index="/config">
       <el-icon><Setting /></el-icon>

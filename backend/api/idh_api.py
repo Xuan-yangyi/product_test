@@ -26,6 +26,7 @@ class ConfigReq(BaseModel):
 class WorkOrderReq(BaseModel):
     wo_no: str = ""
     test_code: str = ""
+    line: str = ""              # 导入号池时使用的产品线/批次
 
 
 class ResultItem(BaseModel):
@@ -91,7 +92,7 @@ def import_sns(req: WorkOrderReq):
     """拉取工单并把待测 SN 导入号池（开启本机号段时只导入本机那一段）。"""
     try:
         return {"code": 0, "message": "success",
-                "data": idh_service.import_work_order_sns(req.wo_no, req.test_code)}
+                "data": idh_service.import_work_order_sns(req.wo_no, req.test_code, req.line)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:

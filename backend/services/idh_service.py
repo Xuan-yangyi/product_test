@@ -411,7 +411,8 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
             "message": res.get("message") or "回填成功"}
 
 
-def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
+def import_work_order_sns(wo_no: str = "", test_code: str = "",
+                          line: str = "") -> dict:
     """把工单的待测 SN 导入本地号池。
 
     号池按 SN0/SN1 成对使用，而工单只下发每台一个 SN，故 SN0=SN1=工单 SN；
@@ -428,7 +429,7 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
                 "message": "该工单没有待测 SN"}
 
     cfg = _load()
-    line = cfg.get("line") or "SE13"
+    line = (line or cfg.get("line") or "SE13").strip()
     wo = (data.get("wo_no") or data.get("test_code") or wo_no
           or normalize_test_code(test_code or cfg.get("test_code") or ""))
     batch = f"IDH-{wo}"
@@ -824,8 +825,10 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         cfg = _load()
         if not (cfg.get("enabled") and cfg.get("auto_fill")):
             return None
-        wo = str(task.get("wo_no") or cfg.get("wo_no") or "").strip()
-        code = str(task.get("test_code") or cfg.get("test_code") or "").strip()
+        _p = task.get("params") or {}
+        wo = str(task.get("wo_no") or _p.get("wo_no") or cfg.get("wo_no") or "").strip()
+        code = str(task.get("test_code") or _p.get("test_code")
+                   or cfg.get("test_code") or "").strip()
         if not (cfg.get("base_url") and code):
             return None
         status = task.get("status")
@@ -868,8 +871,11 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         logger.warning(f"IDH 自动回填失败，转入待回传队列: {e}")
         try:
             cfg = _load()
-            q_wo = str(task.get("wo_no") or cfg.get("wo_no") or "").strip()
-            q_code = str(task.get("test_code") or cfg.get("test_code") or "").strip()
+            _p = task.get("params") or {}
+            q_wo = str(task.get("wo_no") or _p.get("wo_no")
+                       or cfg.get("wo_no") or "").strip()
+            q_code = str(task.get("test_code") or _p.get("test_code")
+                         or cfg.get("test_code") or "").strip()
             q_type = ("aging" if "aging" in str(task.get("test_type") or "").lower()
                       else "interface")
             q_fails = ([] if task.get("status") == "completed"
