@@ -165,14 +165,21 @@ tail -f /data/product_test/log/product-test-ui.log
 | `QT_QPA_PLATFORM` | `eglfs` in unit | display QPA backend |
 | `QTWEBENGINE_DISABLE_SANDBOX` | set for root | Chromium sandbox |
 
-`cursor.json` selects the DRM device and HDMI mode.  Adjust the connector name
-and mode for the target:
+`cursor.json` selects the DRM device and HDMI mode.  Qt's EGLFS KMS screen
+name may be `HDMI1` even though the kernel connector is `HDMI-A-1`; if the
+name does not match, Qt silently uses the preferred mode (2560x1440 on the
+current monitor), which makes the software-rendered cursor very slow.
+
+Check the actual name with:
 
 ```bash
-modetest -c -M cvitek
+QT_QPA_EGLFS_DEBUG=1 QT_QPA_EGLFS_KMS_CONFIG=./cursor.json \
+  ./build/product-test-ui --windowed 2>&1 | grep "QPlatformScreen"
 ```
 
-Current template: `/dev/dri/card0`, `HDMI-A-1`, `1920x1080@60`.
+Current template: `/dev/dri/card0`, `HDMI1`, `1280x720@60`.  720p keeps
+LLVMpipe cursor/page rendering responsive; 1080p can be used on faster
+hardware or after enabling a working GPU driver.
 
 ## Camera preview
 
