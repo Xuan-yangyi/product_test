@@ -75,6 +75,36 @@
       </div>
     </el-card>
 
+    <!-- 工单平台（管理员配置，操作员只需在工单任务页输产测码） -->
+    <el-card shadow="never" class="section-card station-card">
+      <template #header>
+        <div class="card-head">
+          <span>工单平台</span>
+          <el-tag size="small" :type="idhCfg.enabled ? 'success' : 'info'">
+            {{ idhCfg.enabled ? '已启用' : '未启用' }}
+          </el-tag>
+        </div>
+      </template>
+      <el-form :inline="true" label-width="90px">
+        <el-form-item label="平台地址">
+          <el-input v-model="idhCfg.base_url" placeholder="http://<平台IP>:<端口>/api"
+                    style="width: 360px" />
+        </el-form-item>
+        <el-form-item label="启用对接">
+          <el-switch v-model="idhCfg.enabled" />
+        </el-form-item>
+        <el-form-item label="自动回填">
+          <el-switch v-model="idhCfg.auto_fill" />
+        </el-form-item>
+        <el-form-item>
+          <el-button size="small" type="primary" :loading="savingIdh" @click="saveIdhConfig">
+            保存平台配置
+          </el-button>
+        </el-form-item>
+      </el-form>
+      <div class="tip">产测码由操作员在「工单任务」页输入，不在这里保存。</div>
+    </el-card>
+
     <div class="profile-layout">
       <!-- 左侧 Profile 列表 -->
       <el-card shadow="never" class="profile-list-card">
@@ -424,6 +454,35 @@ async function saveStations() {
   }
 }
 
+// ---- 工单平台（管理员配置） ----
+const idhCfg = reactive<any>({ base_url: '', enabled: false, auto_fill: true })
+const savingIdh = ref(false)
+
+async function loadIdhConfig() {
+  try {
+    const res: any = await http.get('/idh/config', { silent: true } as any)
+    idhCfg.base_url = res?.base_url || ''
+    idhCfg.enabled = !!res?.enabled
+    idhCfg.auto_fill = res?.auto_fill !== false
+  } catch (e) { /* 忽略 */ }
+}
+
+async function saveIdhConfig() {
+  savingIdh.value = true
+  try {
+    await http.post('/idh/config', {
+      base_url: idhCfg.base_url,
+      enabled: idhCfg.enabled,
+      auto_fill: idhCfg.auto_fill,
+    }, { silent: true } as any)
+    ElMessage.success('工单平台配置已保存')
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '保存平台配置失败')
+  } finally {
+    savingIdh.value = false
+  }
+}
+
 async function saveStorage() {
   if (!storageRoot.value) return
   savingStorage.value = true
@@ -477,6 +536,7 @@ const testCaseGroups = computed(() => {
 onMounted(async () => {
   loadStorage()
   loadStations()
+  loadIdhConfig()
   await loadProfiles()
   loadDtsOptions()
 })
