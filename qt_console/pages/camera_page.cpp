@@ -199,7 +199,7 @@ class VideoWidget : public QWidget {
   void rebuild();
 
   QImage m_source;
-  QPixmap m_pixmap;
+  QImage m_display;
   QString m_placeholder = QStringLiteral("等待画面…");
   bool m_error = false;
   qreal m_brightness = 1.0;
@@ -227,14 +227,14 @@ void VideoWidget::setSource(const QImage &image) {
 
 void VideoWidget::clearSource() {
   m_source = QImage();
-  m_pixmap = QPixmap();
+  m_display = QImage();
   update();
 }
 
 void VideoWidget::setPlaceholder(const QString &text, bool error) {
   m_placeholder = text;
   m_error = error;
-  if (m_pixmap.isNull()) update();
+  if (m_display.isNull()) update();
 }
 
 void VideoWidget::setAdjustments(qreal brightness, qreal contrast) {
@@ -249,41 +249,41 @@ void VideoWidget::setAdjustments(qreal brightness, qreal contrast) {
 
 void VideoWidget::rebuild() {
   if (m_source.isNull()) {
-    m_pixmap = QPixmap();
+    m_display = QImage();
     update();
     return;
   }
 
-  // Apply the tone LUT after downscaling to the widget's on-screen size.  At
-  // 4K/1080p this cuts the per-frame pixel work by an order of magnitude and
-  // loses nothing visible: the widget never shows more pixels than this.
+  // Scale once to the widget's on-screen size, then apply the tone LUT.  At
+  // 25 fps a smooth scale plus a QPixmap conversion per frame saturates the
+  // SE9 software rasterizer, so use the fast scaler and keep the result as a
+  // QImage; paintEvent can then blit it without another scale.
   QImage display = m_source;
   const QSize available = size();
   if (available.width() > 0 && available.height() > 0) {
     const QSize target =
         m_source.size().scaled(available, Qt::KeepAspectRatio);
-    if (target.isValid() && target.width() < m_source.width()) {
+    if (target.isValid() && target != m_source.size()) {
       display = m_source.scaled(target, Qt::KeepAspectRatio,
-                                Qt::SmoothTransformation);
+                                Qt::FastTransformation);
     }
   }
-  m_pixmap =
-      QPixmap::fromImage(applyTone(display, m_brightness, m_contrast));
+  m_display = applyTone(display, m_brightness, m_contrast);
   update();
 }
 
 void VideoWidget::paintEvent(QPaintEvent *) {
   QPainter painter(this);
   painter.fillRect(rect(), Qt::black);
-  painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+  painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
 
-  if (!m_pixmap.isNull()) {
+  if (!m_display.isNull()) {
     const QSize target =
-        m_pixmap.size().scaled(size(), Qt::KeepAspectRatio);
+        m_display.size().scaled(size(), Qt::KeepAspectRatio);
     const QRect destination(QPoint((width() - target.width()) / 2,
                                    (height() - target.height()) / 2),
                             target);
-    painter.drawPixmap(destination, m_pixmap);
+    painter.drawImage(destination, m_display);
     return;
   }
 
@@ -462,6 +462,7 @@ struct CameraPage::Impl {
   // Embedded live preview for the screen camera (hardware H.264 decode).
   std::unique_ptr<BmcvVideoSource> screenLive;
   QTimer *screenLiveWatch = nullptr;
+  int liveStatTicks = 0;
 };
 
 CameraPage::Impl::Impl(CameraPage *page, ApiClient *client)
@@ -1365,15 +1366,32 @@ void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
                           : (name == QStringLiteral("back") ? Back : -1);
     if (index < 0) continue;
     CamRuntime &cam = cams[index];
+    const bool wasOk = cam.sourceOk;
     cam.sourceOk =
         camera.value(QStringLiteral("source_ok")).toBool(false);
     const QString cameraError = camera.value(QStringLiteral("err")).toString();
-    if (!cam.sourceOk && !cameraError.isEmpty() &&
-        lastFrames[index].isNull()) {
+    if (!cam.sourceOk) {
+      // No frames exist upstream: stop the MJPEG reconnect and the 5 fps
+      // snapshot fallback so an offline camera does not burn CPU/log lines.
+      stopStream(index);
+      cam.snapshotTimer->stop();
+      abortReply(cam.snapshotReply);
+      cam.useSnapshot = false;
+      cam.streamOk = false;
+      // Never leave a frozen last frame on screen: it looks like a live feed
+      // that stopped.  Show the explicit offline reason instead.
+      lastFrames[index] = QImage();
+      cam.view->clearSource();
       cam.view->setPlaceholder(
-          QStringLiteral("相机未就绪\n%1").arg(cameraError.left(200)), true);
+          QStringLiteral("相机离线\n%1")
+              .arg(cameraError.isEmpty() ? QStringLiteral("RTSP 源不在线")
+                                         : cameraError.left(200)),
+          true);
+    } else if (!wasOk && !cam.stream && !cam.useSnapshot) {
+      startStream(index);
     }
     updateCamTag(index);
+    updateCamMode(index);
   }
 }
 
@@ -1514,8 +1532,8 @@ void CameraPage::Impl::startScreenLive() {
 
   auto source = std::make_unique<BmcvVideoSource>();
   QString error;
-  const int liveWidth = 960;
-  const int liveHeight = 540;
+  const int liveWidth = 800;
+  const int liveHeight = 450;
   if (!source->startFrames(
           screenRtsp, liveWidth, liveHeight,
           [this](const QImage &image) {
@@ -1711,6 +1729,16 @@ void CameraPage::Impl::updateStats() {
   previewFps = frameCounter;
   frameCounter = 0;
   cpuPercent = systemCpuPercent();
+
+  if (screenLive && screenLive->isRunning()) {
+    if (++liveStatTicks >= 5) {
+      liveStatTicks = 0;
+      qInfo() << "CameraPage: live fps" << previewFps << "cpu" << cpuPercent
+              << "rtsp" << screenRtsp;
+    }
+  } else {
+    liveStatTicks = 0;
+  }
 
   QString text = QStringLiteral("预览 %1 fps").arg(previewFps, 0, 'f', 1);
   if (fpsCap > 0)
