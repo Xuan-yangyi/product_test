@@ -184,9 +184,8 @@ QT_QPA_EGLFS_DEBUG=1 QT_QPA_EGLFS_KMS_CONFIG=./cursor.json \
   ./build/product-test-ui --windowed 2>&1 | grep "QPlatformScreen"
 ```
 
-Current template: `/dev/dri/card0`, `HDMI1`, `1280x720@60`.  720p keeps
-LLVMpipe cursor/page rendering responsive; 1080p can be used on faster
-hardware or after enabling a working GPU driver.
+Current template: `/dev/dri/card0`, `HDMI1`, `1920x1080@60`.  1080p is usable
+but raises LLVMpipe CPU usage; use 720p if the cursor/page becomes sluggish.
 
 ## Camera preview
 
