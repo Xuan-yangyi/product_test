@@ -44,6 +44,20 @@ def _log_dir() -> Path:
     return p
 
 
+_SESSION_MARK = "===== 任务会话开始 ====="
+
+
+def _rotate_task_log(task_id: str) -> None:
+    """工位任务被新一次任务复用时，旧日志改名留存，避免新任务看到上一单日志。"""
+    try:
+        p = _log_dir() / f"{task_id}.log"
+        if p.exists() and p.stat().st_size > 0:
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            p.rename(p.with_name(f"{task_id}.{ts}.log"))
+    except Exception as e:
+        logger.warning("轮转工位任务日志失败（忽略）: %s", e)
+
+
 def _is_pool_conflict(error: str) -> bool:
     """多工位同时取号时，后到的流程会认领失败；这属于正常竞争，不算一轮测试失败。"""
     text = str(error or "")
@@ -206,6 +220,7 @@ class StationTask:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self._log(_SESSION_MARK)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"station-task-{self.task_id}")
         self._thread.start()
@@ -700,6 +715,26 @@ class StationTaskManager:
             p = _log_dir() / f"{task_id}.log"
             if p.exists():
                 lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                # 只展示本次任务会话的日志；工位任务被复用时不带出上一单
+                idx = -1
+                for i, line in enumerate(lines):
+                    if _SESSION_MARK in line:
+                        idx = i
+                if idx >= 0:
+                    lines = lines[idx:]
+                elif d.get("started_at"):
+                    # 兼容升级前没有会话标记的日志：同一日期内只保留任务启动后的行
+                    started = str(d["started_at"])
+                    if started[:10] == datetime.now().strftime("%Y-%m-%d"):
+                        start_hm = started[11:19]
+                        kept = []
+                        for line in lines:
+                            if line.startswith("[") and len(line) >= 10:
+                                hm = line[1:9]
+                                if hm >= start_hm:
+                                    kept.append(line)
+                        if kept:
+                            lines = kept
                 d["logs"] = lines[-200:]
             else:
                 d["logs"] = []
@@ -818,6 +853,7 @@ class StationTaskManager:
                     old = self._tasks.pop(task_id, None)
                 if old:
                     old.cancel()
+                _rotate_task_log(task_id)
                 sets = ",".join(f"{k}=?" for k in fields)
                 con.execute(f"UPDATE station_tasks SET {sets} WHERE id=?",
                             list(fields.values()) + [task_id])
