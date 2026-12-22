@@ -102,7 +102,7 @@
     </el-card>
 
     <!-- 历史工单结果 -->
-    <el-dialog v-model="detailVisible" title="工单测试结果" width="1000px" destroy-on-close>
+    <el-dialog v-model="detailVisible" title="工单测试结果" width="1200px" destroy-on-close>
       <div v-if="detailData">
         <el-descriptions :column="3" border size="small">
           <el-descriptions-item label="产测码">{{ detailData.test_code }}</el-descriptions-item>
@@ -119,7 +119,9 @@
         </div>
         <el-table :data="detailData.items" size="small" height="420" style="margin-top: 12px">
           <el-table-column prop="sn" label="SN" min-width="180" fixed />
-          <el-table-column prop="mac0" label="MAC0" min-width="140" />
+          <el-table-column prop="device_sn" label="Device SN" min-width="180" />
+          <el-table-column prop="mac0" label="MAC0" min-width="150" />
+          <el-table-column prop="mac1" label="MAC1" min-width="150" />
           <el-table-column label="生产测试" min-width="140">
             <template #default="{ row }">
               <template v-if="row.production">
