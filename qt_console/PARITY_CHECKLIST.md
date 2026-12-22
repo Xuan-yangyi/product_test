@@ -80,6 +80,12 @@ aarch64 + BMCV 构建产物用于部署。
   `~/.config/product-test/qt-console.conf` 已写入 `last_route=production`，
   后端日志可见新壳层每 2–3s 请求 `production/loop/tasks` 与
   `tests/interactions/pending`，说明新 MainWindow 与 ProductionPage 已实际运行。
+- 部署后问题与修复：首次启动出现
+  `Wrong JPEG library version: library is 62, caller expects 80` 并 SIGBUS 重启。
+  原因是 libsophon `libbmjpeg.so` 导出的 libjpeg 6.2 符号覆盖了 Qt qjpeg
+  插件编译时使用的 libjpeg8 ABI。已在 unit 中增加
+  `Environment=LD_PRELOAD=/lib/aarch64-linux-gnu/libjpeg.so.8`（本控制台不调用
+  bmcv JPEG 编解码，只用 BMCV 内存/视频接口），重启后服务稳定、无 SIGBUS。
 - 回滚到对齐前 MVP：
   `cp product-test-console.rollback-mvp product-test-console && sudo systemctl restart product-test-console.service`
   （或把 `product-test-console.bak-20261222-1746` 覆盖回去）。

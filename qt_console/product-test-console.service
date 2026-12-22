@@ -22,6 +22,12 @@ Environment=QT_QPA_EGLFS_HIDECURSOR=0
 Environment=MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 Environment=LIBGL_ALWAYS_SOFTWARE=1
 Environment=LD_LIBRARY_PATH=/data/product_test/qt_console/runtime-libs
+# libsophon's libbmjpeg exports libjpeg 6.2 symbols, which shadow the libjpeg8
+# ABI that Qt's qjpeg plugin was built against: decoding any JPEG then aborts
+# with SIGBUS ("library is 62, caller expects 80").  Preloading the system
+# libjpeg8 makes the plugin resolve the ABI it expects; this console does not
+# call the bmcv JPEG encoder/decoder, only BMCV memory/video APIs.
+Environment=LD_PRELOAD=/lib/aarch64-linux-gnu/libjpeg.so.8
 Environment=QTWEBENGINE_DISABLE_SANDBOX=1
 
 ExecStart=/data/product_test/qt_console/build/product-test-console
