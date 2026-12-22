@@ -401,6 +401,16 @@ class StationTask:
             sn = con.execute(
                 f"SELECT * FROM oem_sn_pool WHERE {where} ORDER BY id LIMIT 1",
                 args).fetchone()
+            if not sn and batch:
+                # SN 可能早先由 CSV 导入在别的批次；本工单配对表里有的号仍可使用
+                try:
+                    sn = con.execute(
+                        "SELECT p.* FROM oem_sn_pool p JOIN idh_pairs ip "
+                        "ON ip.line=p.line AND ip.sn0=p.sn0 "
+                        "WHERE ip.batch=? AND p.line=? AND p.status='unused' "
+                        "ORDER BY ip.id LIMIT 1", (batch, line)).fetchone()
+                except sqlite3.OperationalError:
+                    sn = None
             if not sn:
                 return None, None
             # 优先用 IDH 下发的 SN↔MAC 配对；没有配对再取本线/本工单第一个未使用 MAC
@@ -416,14 +426,11 @@ class StationTask:
             except sqlite3.OperationalError:
                 pair = None
             if pair:
-                mac_where = "line=? AND mac0=? AND status='unused'"
-                mac_args: list = [line, pair["mac0"]]
-                if batch:
-                    mac_where += " AND batch=?"
-                    mac_args.append(batch)
+                # 配对表才是 SN↔MAC 的权威来源：MAC 可能早先由 CSV 导入在别的批次，
+                # 不能因为批次不同就判定无号可用。
                 mac = con.execute(
-                    f"SELECT * FROM oem_mac_pool WHERE {mac_where}",
-                    mac_args).fetchone()
+                    "SELECT * FROM oem_mac_pool WHERE line=? AND mac0=? AND status='unused' "
+                    "ORDER BY id LIMIT 1", (line, pair["mac0"])).fetchone()
             if not mac:
                 mac_where = "line=? AND status='unused'"
                 mac_args = [line]
