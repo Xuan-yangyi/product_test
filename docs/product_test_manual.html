@@ -509,7 +509,17 @@ journalctl -u product-test -f</code></pre>
           <li>每轮结束按工位号 + 成功/失败项播放语音。</li>
         </ul>
 
-        <h3>6.3 结果与追溯</h3>
+        <h3>6.3 多工位号池分配</h3>
+        <ul>
+          <li>同一产测码的多个工位共用该工单的 SN/MAC 号池，不是每个工位各一份。</li>
+          <li>每个工位任务独立按顺序取第一个未使用 SN 及其配对 MAC，取到后立即在数据库原子认领
+              （<code>reserved</code>），烧录/测试完成后变为 <code>used</code>，之后不会再被其他工位取到。</li>
+          <li>没有中央排队队列；多工位同时取号时由 SQLite 事务保证只有一个工位认领成功，
+              未抢到的工位立即重新取号，不记为失败、不停机。</li>
+          <li>号池用完后任务暂停等待补号，不会再使用其他工单的 SN/MAC。</li>
+        </ul>
+
+        <h3>6.4 结果与追溯</h3>
         <ul>
           <li>OEM 烧录后写 <code>oem_bindings</code>（SN/MAC/产品/DTS/批次/时间）。</li>
           <li>测试结果写入 <code>web_test_records</code> 与 <code>web_test_step_results</code>。</li>
