@@ -163,6 +163,11 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
         except Exception:
             err = {"code": e.code, "message": raw[:200]}
         msg = err.get("message") or f"HTTP {e.code}"
+        detail = err.get("detail")
+        if isinstance(detail, dict) and detail.get("message"):
+            msg = detail["message"]
+        elif isinstance(detail, str) and detail:
+            msg = detail
         raise RuntimeError(f"IDH 返回错误：{msg}")
     except urllib.error.URLError as e:
         raise RuntimeError(f"无法连接 IDH 平台：{e.reason}")
@@ -186,6 +191,17 @@ def public_config() -> dict:
     }
 
 
+def normalize_test_code(code) -> str:
+    """产测码归一化：允许 4~32 位字母数字，去掉空格/连字符并转大写。"""
+    raw = str(code or "").strip()
+    if not raw:
+        return ""
+    clean = re.sub(r"[\s\-]", "", raw).upper()
+    if not re.fullmatch(r"[0-9A-Z]{4,32}", clean):
+        raise ValueError("产测码为 4~32 位字母数字")
+    return clean
+
+
 def update_config(payload: dict) -> dict:
     cfg = _load()
     for key in ("enabled", "base_url", "wo_no", "auto_fill", "line"):
@@ -195,12 +211,10 @@ def update_config(payload: dict) -> dict:
         cfg["partition"] = _norm_partition(payload["partition"], cfg["partition"])
     if cfg.get("line") not in ("A2", "SE13", "SM13"):
         raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
-    # 产测码：留空表示保持不变
+    # 产测码：留空表示保持不变；新接口支持 8 位字母数字，旧的 6 位数字仍兼容
     code = (payload.get("test_code") or "").strip()
     if code:
-        if not code.isdigit() or len(code) != 6:
-            raise ValueError("产测码为 6 位数字")
-        cfg["test_code"] = code
+        cfg["test_code"] = normalize_test_code(code)
     cfg["base_url"] = (cfg.get("base_url") or "").strip()
     _save(cfg)
     return public_config()
@@ -236,7 +250,7 @@ def _canonical_test_options(raw) -> dict:
             if isinstance(v, str) and v.strip():
                 out[v.strip()] = True
             elif isinstance(v, dict):
-                name = v.get("name") or v.get("case") or v.get("key")
+                name = (v.get("code") or v.get("name") or v.get("case") or v.get("key"))
                 if name:
                     out[str(name).strip()] = bool(v.get("enabled", v.get("value", True)))
         return out
@@ -296,31 +310,53 @@ def get_batch_test_options(wo_no: str) -> dict:
         con.close()
 
 
-def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
-    """拉取工单信息 + 待测 SN 列表。"""
-    cfg = _load()
-    wo_no = (wo_no or cfg.get("wo_no") or "").strip()
-    test_code = (test_code or cfg.get("test_code") or "").strip()
-    if not wo_no:
-        raise ValueError("工单号不能为空")
-    if not test_code:
-        raise ValueError("产测码不能为空")
-    if not test_code.isdigit() or len(test_code) != 6:
-        raise ValueError("产测码为 6 位数字")
-
-    res = _request(cfg, "GET", f"/public/test/{_quote(wo_no)}/{_quote(test_code)}")
-    if res.get("code") != 0:
-        raise RuntimeError(res.get("message") or "拉取工单失败")
-    data = res.get("data") or {}
-    # 兼容：sn_list 里的字符串/对象、独立的 devices 数组、test_options 布尔对象或数组
+def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
+    """把 3.0/3.1 接口返回统一成 items/sn_list/test_options，并保存工单测试选项。"""
     data["items"] = _canonical_items(data)
     data["sn_list"] = [i["sn"] for i in data["items"]]
     data["sn_count"] = len(data["items"])
-    data["test_options"] = _canonical_test_options(data.get("test_options"))
+    data["test_code"] = str(data.get("test_code") or code)
+    data["test_items"] = data.get("test_items") or []
+    data["test_options"] = _canonical_test_options(
+        data.get("test_items") or data.get("test_options"))
+    data["batch_key"] = str(data.get("wo_no") or wo or code)
     try:
-        save_batch_options(data.get("wo_no") or wo_no, data["test_options"])
+        save_batch_options(data["batch_key"], data["test_options"])
     except Exception as e:
         logger.warning(f"保存工单测试选项失败（忽略）: {e}")
+    return data
+
+
+def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
+    """拉取工单信息 + 待测 SN 列表。
+
+    - 只给产测码：GET /public/test/{test_code}（3.0 推荐）
+    - 同时给工单号：GET /public/test/{wo_no}/{test_code}（旧接口兼容）
+    """
+    cfg = _load()
+    wo = (wo_no or cfg.get("wo_no") or "").strip()
+    code = normalize_test_code(test_code or cfg.get("test_code") or "")
+    if not code:
+        raise ValueError("产测码不能为空")
+    path = (f"/public/test/{_quote(wo)}/{_quote(code)}" if wo
+            else f"/public/test/{_quote(code)}")
+    res = _request(cfg, "GET", path)
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "拉取工单失败")
+    return _normalize_order_data(res.get("data") or {}, code, wo)
+
+
+def create_test_task(test_code: str = "") -> dict:
+    """3.0.1：凭产测码在 IDH 侧一键创建测试任务，返回快照配置。"""
+    cfg = _load()
+    code = normalize_test_code(test_code or cfg.get("test_code") or "")
+    if not code:
+        raise ValueError("产测码不能为空")
+    res = _request(cfg, "POST", f"/public/test/{_quote(code)}/task", {})
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "创建测试任务失败")
+    data = _normalize_order_data(res.get("data") or {}, code, "")
+    data["task_message"] = res.get("message") or ""
     return data
 
 
@@ -329,10 +365,10 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> d
     if not results:
         raise ValueError("没有可回填的结果")
     cfg = _load()
-    wo_no = (wo_no or cfg.get("wo_no") or "").strip()
-    test_code = (test_code or cfg.get("test_code") or "").strip()
-    if not wo_no or not test_code:
-        raise ValueError("请先配置工单号与产测码")
+    wo = (wo_no or cfg.get("wo_no") or "").strip()
+    code = normalize_test_code(test_code or cfg.get("test_code") or "")
+    if not code:
+        raise ValueError("请先配置产测码")
 
     payload = {"results": [
         {"sn": str(r.get("sn") or "").strip(),
@@ -342,7 +378,9 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> d
     ]}
     if not payload["results"]:
         raise ValueError("结果中缺少有效 SN")
-    res = _request(cfg, "POST", f"/public/test/{_quote(wo_no)}/{_quote(test_code)}/sn", payload)
+    path = (f"/public/test/{_quote(wo)}/{_quote(code)}/sn" if wo
+            else f"/public/test/{_quote(code)}/sn")
+    res = _request(cfg, "POST", path, payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "回填失败")
     return {"updated": (res.get("data") or {}).get("updated", len(payload["results"])),
@@ -367,7 +405,8 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "") -> dict:
 
     cfg = _load()
     line = cfg.get("line") or "SE13"
-    wo = data.get("wo_no") or wo_no
+    wo = (data.get("wo_no") or data.get("test_code") or wo_no
+          or normalize_test_code(test_code or cfg.get("test_code") or ""))
     batch = f"IDH-{wo}"
     picked, slice_info = select_station_slice(
         sn_list, cfg["partition"], data.get("production_qty") or 0)
@@ -711,7 +750,7 @@ def select_station_slice(sn_list: List[str], part: dict,
 def _sn_in_work_order(sn: str, cfg: dict) -> bool:
     """判断 SN 是否属于当前工单批次且烧录成功（用于自动回填前置校验）。"""
     import sqlite3
-    wo = (cfg.get("wo_no") or "").strip()
+    wo = (cfg.get("wo_no") or cfg.get("test_code") or "").strip()
     if not wo:
         return False
     db = Config.DATA_DIR / "results.db"
@@ -738,7 +777,7 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         cfg = _load()
         if not (cfg.get("enabled") and cfg.get("auto_fill")):
             return None
-        if not (cfg.get("base_url") and cfg.get("wo_no") and cfg.get("test_code")):
+        if not (cfg.get("base_url") and cfg.get("test_code")):
             return None
         status = task.get("status")
         if status not in ("completed", "failed"):
@@ -765,7 +804,7 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         supersede_pending(sn)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
         # 单台回填默认不释放（会把还没测的号一起删掉），仅在显式开启时执行
-        maybe_auto_release(cfg.get("wo_no") or "", trigger="single_fill")
+        maybe_auto_release(cfg.get("wo_no") or cfg.get("test_code") or "", trigger="single_fill")
         return res
     except Exception as e:
         # 产线断网/IDH 不可达时不丢结果：落本地待回传队列，后台自动补传

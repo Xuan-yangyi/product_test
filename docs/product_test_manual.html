@@ -610,38 +610,59 @@ journalctl -u product-test -f</code></pre>
 
         <h3>9.1 配置</h3>
         <p>
-          「IDH 工单」页配置平台地址 <code>base_url</code>、工单号 <code>wo_no</code>、
-          产测码 <code>test_code</code>（<b>6 位数字</b>）和自动回填开关。
-          产测码只保存在 <code>cfg/idh_config.json</code>（0600），接口只返回是否已设置，不回显明文。
+          「IDH 工单」页配置平台地址 <code>base_url</code>、工单号 <code>wo_no</code>（可留空）、
+          产测码 <code>test_code</code> 和自动回填开关。
+          产测码支持 <b>6 位数字</b> 或 <b>8 位字母数字</b>（大小写不敏感，允许空格/连字符），
+          平台会归一化为大写；只保存在 <code>cfg/idh_config.json</code>（0600），不回显明文。
         </p>
 
-        <h3>9.2 拉取接口</h3>
-        <pre><code>GET {base_url}/public/test/{wo_no}/{test_code}</code></pre>
-        <p>平台会兼容以下返回形式，并归一化为 <code>items</code>：</p>
+        <h3>9.2 拉取接口（推荐：仅产测码）</h3>
+        <pre><code>GET {base_url}/public/test/{test_code}
+# 旧接口兼容：GET {base_url}/public/test/{wo_no}/{test_code}</code></pre>
+        <p>返回字段：</p>
         <pre><code>{
   "code": 0,
   "data": {
-    "wo_no": "WO20261222001",
-    "production_qty": 400,
-    "sn_list": [
-      "HQDZTM0BFABBA0001",
-      {"sn": "HQDZTM0BFABBA0002", "device_sn": "...", "mac0": "E0:A5:09:03:0E:6B", "mac1": "E0:A5:09:03:0E:07"}
+    "wo_no": "WO-20261221-001",
+    "product_model": "SM13",
+    "test_code": "K7M2P9QX",
+    "oem_config": {
+      "product_type": "0x16", "module_type": "S64-N3-83-10",
+      "vender": "SOPHGO", "dts_type": "cv84x6_sm13v1_32G",
+      "hw_version": "V1.0", "product": "SM13", "chip": "CV84X6"
+    },
+    "items": [
+      {"sn": "SM13A261200001", "device_sn": "SM13A261200001",
+       "mac0": "E0:A5:09:03:0E:6A", "mac1": "E0:A5:09:03:0E:06", "status": "pending"}
     ],
-    "devices": [
-      {"sn": "...", "device_sn": "...", "mac0": "...", "mac1": "..."}
+    "sn_list": ["SM13A261200001"],
+    "test_items": [
+      {"id": "interface_test.chip_type_check", "code": "chip_type_check",
+       "name": "芯片型号检查", "group": "interface_test"}
     ],
-    "test_options": {"chip_type_check": true, "pcie_loopback_check": false}
+    "sn_count": 1
   }
 }</code></pre>
         <ul>
-          <li><code>sn_list</code> 支持字符串或对象；<code>devices</code> 优先；</li>
-          <li><code>test_options</code> 支持布尔对象或数组，key 与平台用例名一致；</li>
+          <li><code>items</code>：SN / Device SN / MAC0 / MAC1；平台按此导入号池并记录 SN↔MAC 配对；</li>
+          <li><code>oem_config</code>：直接用于任务的产品类型、模块、DTS、CHIP 等字段；</li>
+          <li><code>test_items[].code</code>：转化为任务级 <code>test_options</code>，优先级高于 profile；</li>
           <li>只有 <code>sn_list</code> 时，SN0=SN1=SN，MAC 从本机 MAC 号池分配；</li>
-          <li>有 <code>mac0/mac1</code> 时，写入 MAC 号池并记录 SN↔MAC 配对，循环任务优先按配对取号。</li>
+          <li>未就绪（缺测试项/SN/MAC/OEM）返回 400，并列出缺少项。</li>
         </ul>
 
+        <h3>9.2.1 一键创建测试任务（IDH 侧快照）</h3>
+        <pre><code>POST {base_url}/public/test/{test_code}/task
+{}
+# 返回 task_id / task_no / status + product_model / oem_config / items / test_items</code></pre>
+        <p>
+          同一工单已有 pending/running 任务时幂等返回该任务；任务快照创建时的
+          SN/MAC、测试项和 OEM 配置，后续工单改动不影响已创建任务。
+        </p>
+
         <h3>9.3 回填接口</h3>
-        <pre><code>POST {base_url}/public/test/{wo_no}/{test_code}/sn
+        <pre><code>POST {base_url}/public/test/{test_code}/sn
+# 旧接口兼容：POST {base_url}/public/test/{wo_no}/{test_code}/sn
 {
   "results": [
     {
@@ -651,6 +672,7 @@ journalctl -u product-test -f</code></pre>
     }
   ]
 }</code></pre>
+        <p>工单所有待测 SN 都回填后，IDH 侧进行中的测试任务自动标记 completed。</p>
 
         <h3>9.4 OEM 字段格式（写入 eMMC boot1）</h3>
         <table>
@@ -813,7 +835,7 @@ sudo systemctl enable --now product-test-ui.service</code></pre>
           <tr><td>语音无声音</td><td>确认设备 <code>hw:1,1</code>、tinyplay 存在、WAV 为 16k/2ch；<code>MUTE</code> 控制为 <code>off</code></td></tr>
           <tr><td>语音白噪音</td><td>不要用 aplay/mixer/GPIO 组合；使用 tinyplay + 16k 立体声 + <code>-p 320 -n 4</code></td></tr>
           <tr><td>MediaMTX cam_screen 不工作</td><td>检查 <code>/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg</code> 是否存在，安装脚本会自动替换路径</td></tr>
-          <tr><td>IDH 拉取失败</td><td>检查 <code>base_url</code>、工单号、产测码（6 位数字）、网络连通</td></tr>
+          <tr><td>IDH 拉取失败</td><td>检查 <code>base_url</code>、工单号、产测码（6/8 位字母数字）、网络连通</td></tr>
           <tr><td>批量建任务提示“不在同一网段”</td><td>平台本机到工位 IP 必须同 /24；检查工位 IP、eth0/eth1 路由和网线</td></tr>
           <tr><td>服务起不来</td><td><code>journalctl -u product-test -n 100 --no-pager</code>；检查端口、依赖、权限</td></tr>
           <tr><td>串口 /dev/ttyUSB* 不存在</td><td>安装 cp210x 驱动：<code>deploy/cp210x/install.sh</code>；换内核需重新编译</td></tr>

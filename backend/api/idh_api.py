@@ -70,6 +70,19 @@ def work_order(req: WorkOrderReq):
         raise HTTPException(status_code=502, detail=str(e))
 
 
+@router.post("/task")
+def create_test_task(req: WorkOrderReq):
+    """凭产测码在 IDH 侧一键创建测试任务，返回快照配置。"""
+    try:
+        data = idh_service.create_test_task(req.test_code)
+        return {"code": 0, "message": data.get("task_message") or "success",
+                "data": data}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
 @router.post("/import")
 def import_sns(req: WorkOrderReq):
     """拉取工单并把待测 SN 导入号池（开启本机号段时只导入本机那一段）。"""

@@ -17,12 +17,13 @@
           <el-input v-model="form.base_url" placeholder="http://<平台IP>:<端口>" style="width: 260px" />
         </el-form-item>
         <el-form-item label="工单号">
-          <el-input v-model="form.wo_no" placeholder="WO-20261208-001" style="width: 200px" />
+          <el-input v-model="form.wo_no" placeholder="可留空（仅用产测码接口）" style="width: 200px" />
         </el-form-item>
         <el-form-item label="产测码">
-          <el-input v-model="form.test_code" type="password" show-password
-                    :placeholder="cfg.test_code_set ? '已配置，留空则保持不变' : '6 位数字'"
-                    style="width: 200px" />
+          <el-input v-model="form.test_code" type="password" show-password maxlength="8"
+                    @input="form.test_code = (form.test_code || '').toUpperCase()"
+                    :placeholder="cfg.test_code_set ? '已配置，留空则保持不变' : '6 位数字或 8 位字母数字'"
+                    style="width: 220px" />
         </el-form-item>
         <el-form-item label="产品线">
           <el-select v-model="form.line" style="width: 120px">
@@ -152,11 +153,18 @@
           <el-button size="small" @click="openStationDialog">配置工位</el-button>
         </div>
 
-        <div v-if="order.test_options && Object.keys(order.test_options).length" class="opts">
-          <span class="station-title">测试选项：</span>
-          <el-tag v-for="(v, k) in order.test_options" :key="k" size="small"
-                  :type="v ? 'success' : 'info'" class="opt-tag">
-            {{ k }}: {{ v ? '开' : '关' }}
+        <div v-if="order.oem_config" class="opts">
+          <span class="station-title">OEM 配置：</span>
+          <el-tag v-for="(v, k) in order.oem_config" :key="k" size="small" class="opt-tag">
+            {{ k }}={{ v }}
+          </el-tag>
+        </div>
+
+        <div v-if="order.test_items && order.test_items.length" class="opts">
+          <span class="station-title">测试项（{{ order.test_items.length }}）：</span>
+          <el-tag v-for="it in order.test_items" :key="it.id || it.code" size="small"
+                  type="success" class="opt-tag">
+            {{ it.name || it.code }}
           </el-tag>
         </div>
       </template>
@@ -510,10 +518,19 @@ async function createStationTasks() {
   if (!selectedStations.value.length) { ElMessage.warning('请选择工位'); return }
   creating.value = true
   try {
+    const oem = order.value.oem_config || {}
     const body: any = {
       station_nos: selectedStations.value,
       wo_no: order.value.wo_no || '',
       test_options: order.value.test_options || {},
+      line: oem.product || 'SM13',
+      product_type: oem.product_type || '',
+      module_type: oem.module_type || '',
+      dts_type: oem.dts_type || '',
+      restore_dts: oem.dts_type || '',
+      product: oem.product || '',
+      chip: oem.chip || '',
+      hw_version: oem.hw_version || '',
       firmware: prodCfg.value?.firmware?.file || '',
       profile: prodCfg.value?.test?.profile || '',
       test_type: prodCfg.value?.test?.test_type || '',
