@@ -27,6 +27,30 @@
       </div>
     </el-card>
 
+    <!-- 历史工单 -->
+    <el-card shadow="never" class="section-card">
+      <template #header>
+        <div class="card-head">
+          <span>历史工单（{{ history.length }}）</span>
+          <el-button size="small" :loading="historyLoading" @click="loadHistory">刷新</el-button>
+        </div>
+      </template>
+      <el-empty v-if="!history.length" description="还没有拉取过工单" :image-size="60" />
+      <el-table v-else :data="history" size="small" empty-text="暂无历史工单">
+        <el-table-column prop="test_code" label="产测码" width="130" />
+        <el-table-column prop="wo_no" label="工单号" min-width="170" />
+        <el-table-column prop="product_model" label="产品型号" min-width="120" />
+        <el-table-column prop="sn_count" label="SN 数" width="80" />
+        <el-table-column prop="updated_at" label="最近更新" width="170" />
+        <el-table-column label="操作" width="150" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="openDetail(row.test_code)">查看结果</el-button>
+            <el-button link type="primary" @click="loadSavedOrder(row.test_code)">载入</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
     <!-- 工单信息 -->
     <el-card v-if="order" shadow="never" class="section-card">
       <template #header>
@@ -34,6 +58,7 @@
           <span>工单信息</span>
           <div class="head-actions">
             <el-button size="small" :loading="filling" @click="fillResults">回填结果</el-button>
+            <el-button size="small" @click="openDetail(order.test_code || codeInput)">历史结果</el-button>
             <el-button size="small" type="primary" @click="typeDialog = true">选择测试类型</el-button>
           </div>
         </div>
@@ -75,6 +100,60 @@
         <el-table-column prop="mac1" label="MAC1" min-width="160" />
       </el-table>
     </el-card>
+
+    <!-- 历史工单结果 -->
+    <el-dialog v-model="detailVisible" title="工单测试结果" width="1000px" destroy-on-close>
+      <div v-if="detailData">
+        <el-descriptions :column="3" border size="small">
+          <el-descriptions-item label="产测码">{{ detailData.test_code }}</el-descriptions-item>
+          <el-descriptions-item label="工单号">{{ detailData.wo_no || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="产品型号">{{ detailData.product_model || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="SN 数">{{ detailData.sn_count }}</el-descriptions-item>
+          <el-descriptions-item label="最近更新" :span="2">{{ detailData.updated_at || '-' }}</el-descriptions-item>
+        </el-descriptions>
+        <div v-if="detailData.order?.oem_config" class="opts">
+          <span class="opts-title">OEM 配置：</span>
+          <el-tag v-for="(v, k) in detailData.order.oem_config" :key="k" size="small" class="opt-tag">
+            {{ k }}={{ v }}
+          </el-tag>
+        </div>
+        <el-table :data="detailData.items" size="small" height="420" style="margin-top: 12px">
+          <el-table-column prop="sn" label="SN" min-width="180" fixed />
+          <el-table-column prop="mac0" label="MAC0" min-width="140" />
+          <el-table-column label="生产测试" min-width="140">
+            <template #default="{ row }">
+              <template v-if="row.production">
+                <el-tag size="small" :type="tagType(row.production.state)">{{ row.production.state }}</el-tag>
+                <div class="res-time">{{ row.production.finished_at || '-' }}</div>
+              </template>
+              <span v-else class="res-time">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="接口测试" min-width="140">
+            <template #default="{ row }">
+              <template v-if="row.interface">
+                <el-tag size="small" :type="tagType(row.interface.state)">{{ row.interface.state }}</el-tag>
+                <div class="res-time">{{ row.interface.time || '-' }}</div>
+              </template>
+              <span v-else class="res-time">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="老化测试" min-width="140">
+            <template #default="{ row }">
+              <template v-if="row.aging">
+                <el-tag size="small" :type="tagType(row.aging.state)">{{ row.aging.state }}</el-tag>
+                <div class="res-time">{{ row.aging.time || '-' }}</div>
+              </template>
+              <span v-else class="res-time">-</span>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <el-empty v-else description="加载中..." :image-size="60" />
+      <template #footer>
+        <el-button @click="detailVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 测试类型 -->
     <el-dialog v-model="typeDialog" title="选择测试类型" width="620px" destroy-on-close>
@@ -181,6 +260,10 @@ const agingReboot = ref(0)
 const prodCfg = ref<any>({})
 const createdInfo = ref<any>(null)
 const filling = ref(false)
+const history = ref<any[]>([])
+const historyLoading = ref(false)
+const detailVisible = ref(false)
+const detailData = ref<any>(null)
 
 const enabledStations = computed(() => stations.value.filter((s: any) => s.enabled))
 const oem = computed<any>(() => order.value?.oem_config || {})
@@ -218,6 +301,56 @@ async function loadStations() {
   } catch { stations.value = [] }
 }
 
+async function loadHistory() {
+  historyLoading.value = true
+  try {
+    const r: any = await http.get('/idh/work-orders', { silent: true } as any)
+    history.value = r?.items || []
+  } catch {
+    history.value = []
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+async function openDetail(code: string) {
+  const c = (code || '').trim().toUpperCase()
+  if (!c) { ElMessage.warning('缺少产测码'); return }
+  detailData.value = null
+  detailVisible.value = true
+  try {
+    const r: any = await http.get(`/idh/work-orders/${encodeURIComponent(c)}`,
+      { silent: true } as any)
+    detailData.value = r?.data || null
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '加载工单结果失败'))
+    detailVisible.value = false
+  }
+}
+
+async function loadSavedOrder(code: string) {
+  try {
+    const r: any = await http.get(`/idh/work-orders/${encodeURIComponent(code)}`,
+      { silent: true } as any)
+    const d = r?.data || {}
+    if (!d.order) throw new Error('工单快照为空')
+    order.value = d.order
+    codeInput.value = d.test_code || code
+    importInfo.value = null
+    createdInfo.value = null
+    ElMessage.success(`已载入工单 ${d.wo_no || d.test_code}`)
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '载入工单失败'))
+  }
+}
+
+function tagType(state: string) {
+  if (state === 'PASS') return 'success'
+  if (state === 'FAIL') return 'danger'
+  if (state === 'RUNNING') return 'warning'
+  return 'info'
+}
+
 function resetSelection() {
   selectedStations.value = enabledStations.value.map((s: any) => s.no)
 }
@@ -236,6 +369,7 @@ async function fetchOrder() {
       { timeout: 30000, silent: true } as any)
     order.value = res.data
     ElMessage.success(`工单 ${res.data.wo_no || '-'}，待测 ${res.data.sn_count ?? 0} 个 SN`)
+    await loadHistory()
 
     // 自动导入本工单待测 SN/MAC 到本机号池，生产测试建任务时直接取号
     if ((res.data.sn_count ?? 0) > 0) {
@@ -438,6 +572,7 @@ function copySns() {
 onMounted(() => {
   loadStations()
   loadProdConfig()
+  loadHistory()
 })
 </script>
 
@@ -461,4 +596,5 @@ onMounted(() => {
 .station-tip { font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; }
 .station-list { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .station-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.res-time { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
 </style>

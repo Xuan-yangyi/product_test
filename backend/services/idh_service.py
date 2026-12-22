@@ -310,6 +310,168 @@ def get_batch_test_options(wo_no: str) -> dict:
         con.close()
 
 
+# ---------------------------------------------------------------------------
+# 历史工单：以产测码为唯一键，一个产测码 = 一个工单
+# ---------------------------------------------------------------------------
+
+def _ensure_work_orders_table(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_work_orders(
+            test_code TEXT PRIMARY KEY,
+            wo_no TEXT,
+            wo_id TEXT,
+            product_model TEXT,
+            sn_count INTEGER,
+            payload_json TEXT NOT NULL,
+            created_at TEXT,
+            updated_at TEXT
+        )
+    """)
+
+
+def save_work_order(data: dict) -> None:
+    """保存/更新产测码对应的工单快照（同产测码覆盖工单信息，测试记录另存历史）。"""
+    code = normalize_test_code(data.get("test_code") or "")
+    if not code:
+        return
+    now = datetime.now().isoformat(timespec="seconds")
+    payload = json.dumps(data, ensure_ascii=False)
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        con.execute(
+            "INSERT INTO idh_work_orders(test_code,wo_no,wo_id,product_model,sn_count,"
+            "payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(test_code) DO UPDATE SET wo_no=excluded.wo_no, "
+            "wo_id=excluded.wo_id, product_model=excluded.product_model, "
+            "sn_count=excluded.sn_count, payload_json=excluded.payload_json, "
+            "updated_at=excluded.updated_at",
+            (code, str(data.get("wo_no") or ""), str(data.get("wo_id") or ""),
+             str(data.get("product_model") or (data.get("oem_config") or {}).get("product") or ""),
+             int(data.get("sn_count") or 0), payload, now, now))
+        con.commit()
+    finally:
+        con.close()
+
+
+def list_work_orders(limit: int = 100) -> List[dict]:
+    """历史工单列表（按最近拉取排序）。"""
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        rows = con.execute(
+            "SELECT test_code,wo_no,product_model,sn_count,created_at,updated_at "
+            "FROM idh_work_orders ORDER BY updated_at DESC LIMIT ?",
+            (max(1, min(int(limit or 100), 500)),)).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+    finally:
+        con.close()
+
+
+def _latest_record(con, sql: str, args: tuple) -> Optional[dict]:
+    try:
+        row = con.execute(sql, args).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _result_state(status: str, result: str = "") -> str:
+    s = (result or status or "").lower()
+    if s in ("pass", "passed", "completed", "ok", "success"):
+        return "PASS"
+    if s in ("fail", "failed", "error", "aborted"):
+        return "FAIL"
+    if s in ("running", "paused", "pending", "waiting"):
+        return "RUNNING"
+    if s in ("stopped", "stop", "interrupted", "canceled", "cancelled"):
+        return "STOP"
+    return s.upper() if s else ""
+
+
+def get_work_order_detail(test_code: str) -> dict:
+    """工单快照 + 每个 SN 最近的生产 / 接口 / 老化结果。"""
+    code = normalize_test_code(test_code)
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        row = con.execute(
+            "SELECT * FROM idh_work_orders WHERE test_code=?", (code,)).fetchone()
+        if not row:
+            raise ValueError("没有该产测码的工单记录")
+        try:
+            data = json.loads(row["payload_json"] or "{}")
+        except Exception:
+            data = {}
+        items = data.get("items") or []
+        if not items:
+            items = [{"sn": sn} for sn in (data.get("sn_list") or [])]
+
+        results = []
+        for item in items:
+            sn = str(item.get("sn") or "")
+            if not sn:
+                continue
+            prod = _latest_record(con,
+                "SELECT sn0,result,error,finished_at,test_id,device_ip "
+                "FROM station_task_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (sn,))
+            if not prod:
+                prod = _latest_record(con,
+                    "SELECT sn0,status,error,finished_at,test_id "
+                    "FROM production_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (sn,))
+            if prod:
+                prod = {"state": _result_state(prod.get("status", ""), prod.get("result", "")),
+                        "status": prod.get("status") or prod.get("result") or "",
+                        "error": prod.get("error") or "",
+                        "finished_at": prod.get("finished_at") or "",
+                        "test_id": prod.get("test_id") or ""}
+
+            iface = _latest_record(con,
+                "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
+                "created_at,finished_at FROM web_test_records "
+                "WHERE serial_number=? AND test_type NOT LIKE '%aging%' "
+                "ORDER BY id DESC LIMIT 1", (sn,))
+            if iface:
+                iface = {**iface,
+                         "state": _result_state(iface.get("status", "")),
+                         "time": iface.get("finished_at") or iface.get("created_at") or ""}
+
+            aging = _latest_record(con,
+                "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
+                "created_at,finished_at FROM web_test_records "
+                "WHERE serial_number=? AND test_type LIKE '%aging%' "
+                "ORDER BY id DESC LIMIT 1", (sn,))
+            if aging:
+                aging = {**aging,
+                         "state": _result_state(aging.get("status", "")),
+                         "time": aging.get("finished_at") or aging.get("created_at") or ""}
+
+            results.append({
+                "sn": sn,
+                "device_sn": item.get("device_sn") or "",
+                "mac0": item.get("mac0") or "",
+                "mac1": item.get("mac1") or "",
+                "production": prod,
+                "interface": iface,
+                "aging": aging,
+            })
+
+        return {
+            "test_code": code,
+            "wo_no": row["wo_no"] or "",
+            "wo_id": row["wo_id"] or "",
+            "product_model": row["product_model"] or "",
+            "sn_count": row["sn_count"] or len(results),
+            "updated_at": row["updated_at"] or "",
+            "order": data,
+            "items": results,
+        }
+    finally:
+        con.close()
+
+
 def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
     """把 3.0/3.1 接口返回统一成 items/sn_list/test_options，并保存工单测试选项。"""
     data["items"] = _canonical_items(data)
@@ -326,6 +488,10 @@ def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
         save_batch_options(data["batch_key"], data["test_options"])
     except Exception as e:
         logger.warning(f"保存工单测试选项失败（忽略）: {e}")
+    try:
+        save_work_order(data)
+    except Exception as e:
+        logger.warning(f"保存历史工单失败（忽略）: {e}")
     return data
 
 

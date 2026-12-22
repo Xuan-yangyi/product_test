@@ -74,6 +74,21 @@ def work_order(req: WorkOrderReq):
         raise HTTPException(status_code=502, detail=str(e))
 
 
+@router.get("/work-orders")
+def list_work_orders(limit: int = 100):
+    """历史工单列表：产测码唯一，一个产测码一行。"""
+    return {"items": idh_service.list_work_orders(limit)}
+
+
+@router.get("/work-orders/{test_code}")
+def get_work_order_detail(test_code: str):
+    """工单快照 + 每个 SN 最近的生产/接口/老化结果。"""
+    try:
+        return {"code": 0, "data": idh_service.get_work_order_detail(test_code)}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 @router.post("/task")
 def create_test_task(req: WorkOrderReq):
     """凭产测码在 IDH 侧一键创建测试任务，返回快照配置。"""
