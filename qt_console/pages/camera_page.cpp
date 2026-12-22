@@ -49,7 +49,7 @@ namespace {
 QImage applyTone(const QImage &source, qreal brightness, qreal contrast) {
   if (qFuzzyCompare(brightness, 1.0) && qFuzzyCompare(contrast, 1.0))
     return source;
-  QImage image = source.convertToFormat(QImage::Format_ARGB32);
+  QImage image = source.convertToFormat(QImage::Format_RGB32);
   if (image.isNull()) return source;
   image.detach();
 
@@ -65,8 +65,7 @@ QImage applyTone(const QImage &source, qreal brightness, qreal contrast) {
     QRgb *line = reinterpret_cast<QRgb *>(image.scanLine(y));
     for (int x = 0; x < image.width(); ++x) {
       const QRgb pixel = line[x];
-      line[x] = qRgba(lut[qRed(pixel)], lut[qGreen(pixel)], lut[qBlue(pixel)],
-                      qAlpha(pixel));
+      line[x] = qRgb(lut[qRed(pixel)], lut[qGreen(pixel)], lut[qBlue(pixel)]);
     }
   }
   return image;
@@ -283,6 +282,9 @@ void VideoWidget::paintEvent(QPaintEvent *) {
     const QRect destination(QPoint((width() - target.width()) / 2,
                                    (height() - target.height()) / 2),
                             target);
+    // The toned frame is opaque; Source avoids a per-pixel alpha blend in the
+    // software rasterizer.
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.drawImage(destination, m_display);
     return;
   }
