@@ -1,0 +1,46 @@
+[Unit]
+Description=Product Test HDMI UI (Qt WebEngine kiosk)
+After=product-test.service
+Wants=product-test.service
+StartLimitIntervalSec=0
+
+# HDMI ownership:
+#   The vendor SophonHDMI.service also owns the display.  Disable it before
+#   enabling this unit, or integrate this kiosk into run_hdmi_show.sh:
+#     sudo systemctl disable --now SophonHDMI.service
+#   Only one Qt/framebuffer client can own the HDMI output at a time.
+
+[Service]
+Type=simple
+User=linaro
+Group=linaro
+WorkingDirectory=/data/product_test/qt_kiosk
+
+Environment=PT_KIOSK_URL=http://127.0.0.1:8099/#/production
+Environment=PT_KIOSK_CACHE=/data/product_test/qt_kiosk/cache
+
+# EGLFS + DRM is the preferred path for Qt WebEngine on SE9.
+Environment=QT_QPA_PLATFORM=eglfs
+Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
+Environment=QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_kiosk/cursor.json
+
+# For a board whose card0 is root-only, change User=root above.
+# Running as root also requires this (the program sets it automatically too):
+Environment=QTWEBENGINE_DISABLE_SANDBOX=1
+
+# If EGLFS cannot create a GL context on the target, try the vendor linuxfb
+# path instead (Qt WebEngine support depends on the Qt build):
+#   Environment=QT_QPA_PLATFORM=linuxfb:fb=/dev/dri/card0
+#   Environment=QT_QPA_FB_DRM=1
+#   Environment=QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/aarch64-linux-gnu/qt5/plugins
+
+ExecStart=/data/product_test/qt_kiosk/build/product-test-ui
+
+Restart=always
+RestartSec=3
+KillMode=control-group
+StandardOutput=append:/data/product_test/log/product-test-ui.log
+StandardError=append:/data/product_test/log/product-test-ui.log
+
+[Install]
+WantedBy=multi-user.target
