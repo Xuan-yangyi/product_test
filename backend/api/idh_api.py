@@ -31,13 +31,16 @@ class WorkOrderReq(BaseModel):
 class ResultItem(BaseModel):
     sn: str
     passed: bool = True
+    fail_items: List[str] = []
     result: dict = {}
+    test_type: str = ""          # interface | aging（覆盖整批默认值）
 
 
 class FillReq(BaseModel):
     results: List[ResultItem] = []
     wo_no: str = ""
     test_code: str = ""
+    test_type: str = ""          # ""/interface = /sn，aging = /aging
 
 
 class ReleaseReq(BaseModel):
@@ -128,13 +131,15 @@ def fill(req: FillReq):
     try:
         if req.results:
             data = idh_service.fill_results([r.model_dump() for r in req.results],
-                                            req.wo_no, req.test_code)
+                                            req.wo_no, req.test_code,
+                                            test_type=req.test_type)
             return {"code": 0, "message": data.get("message", "回填成功"), "data": data}
         # 未显式传结果：从烧录绑定中取本工单的成功烧录记录
         results = _collect_results(req.wo_no)
         if not results:
             raise ValueError("没有可回填的测试结果（请先完成测试并烧录 SN）")
-        data = idh_service.fill_results(results, req.wo_no, req.test_code)
+        data = idh_service.fill_results(results, req.wo_no, req.test_code,
+                                        test_type=req.test_type)
         # 整批回填 = 操作员表示本工单收尾；开启本机号段时顺手释放没用掉的号。
         # 单台自动回填不走这里，避免测到一半把号池清空。
         released = idh_service.maybe_auto_release(req.wo_no, trigger="batch_fill")
@@ -196,9 +201,23 @@ def _collect_results(wo_no: str = "") -> List[dict]:
         latest = {}
         for r in rows:
             latest[r["sn0"]] = r          # 后出现的覆盖前面的，即最后一次烧录
+        # 失败项：取这些测试记录里 result=fail 的步骤，供 IDH 展示具体失败事项
+        ids = list({r["test_id"] for r in latest.values()})
+        fails: dict = {}
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            for f in con.execute(
+                    f"SELECT test_id, step_label, step_name, message "
+                    f"FROM web_test_step_results WHERE test_id IN ({marks}) "
+                    f"AND result IN ('fail','failed') ORDER BY step_index", ids):
+                label = (f["step_label"] or f["step_name"] or "").strip()
+                msg = (f["message"] or "").strip()
+                text = f"{label}: {msg}" if label and msg else (label or msg)
+                if text:
+                    fails.setdefault(f["test_id"], []).append(text)
         out = []
         for sn, r in latest.items():
-            out.append({
+            item = {
                 "sn": sn,
                 "passed": (r["status"] == "completed"),
                 "result": {
@@ -212,7 +231,12 @@ def _collect_results(wo_no: str = "") -> List[dict]:
                     "batch": f"IDH-{wo}",
                     "burned_at": r["burned_at"],
                 },
-            })
+            }
+            fi = fails.get(r["test_id"]) or []
+            if fi:
+                item["fail_items"] = fi
+                item["result"]["fail_items"] = fi
+            out.append(item)
         return out
     finally:
         con.close()

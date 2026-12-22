@@ -39,7 +39,7 @@ DEFAULTS = {
     "enabled": False,
     "base_url": "",            # 形如 http://10.80.40.x:8080
     "wo_no": "",
-    "test_code": "",           # 6 位产测码，不回显
+    "test_code": "",           # 8 位产测码，不回显
     "auto_fill": True,         # 测试完成后自动回填
     "timeout": 15,
     "line": "SE13",            # 导入号池时的产品线
@@ -192,13 +192,13 @@ def public_config() -> dict:
 
 
 def normalize_test_code(code) -> str:
-    """产测码归一化：允许 4~32 位字母数字，去掉空格/连字符并转大写。"""
+    """产测码归一化：固定 8 位字母数字，去掉空格/连字符并转大写。"""
     raw = str(code or "").strip()
     if not raw:
         return ""
     clean = re.sub(r"[\s\-]", "", raw).upper()
-    if not re.fullmatch(r"[0-9A-Z]{4,32}", clean):
-        raise ValueError("产测码为 4~32 位字母数字")
+    if not re.fullmatch(r"[0-9A-Z]{8}", clean):
+        raise ValueError("产测码为 8 位字母数字")
     return clean
 
 
@@ -211,7 +211,7 @@ def update_config(payload: dict) -> dict:
         cfg["partition"] = _norm_partition(payload["partition"], cfg["partition"])
     if cfg.get("line") not in ("A2", "SE9", "SE13", "SM13"):
         raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
-    # 产测码：留空表示保持不变；新接口支持 8 位字母数字，旧的 6 位数字仍兼容
+    # 产测码：留空表示保持不变；固定 8 位字母数字
     code = (payload.get("test_code") or "").strip()
     if code:
         cfg["test_code"] = normalize_test_code(code)
@@ -362,8 +362,13 @@ def create_test_task(test_code: str = "") -> dict:
     return data
 
 
-def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> dict:
-    """回填 SN 测试结果（批量）。"""
+def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
+                 test_type: str = "") -> dict:
+    """回填 SN 测试结果（批量）。
+
+    test_type: interface（默认，POST .../sn）| aging（POST .../aging）；
+    每条结果也可自带 test_type 覆盖整批默认值。
+    """
     if not results:
         raise ValueError("没有可回填的结果")
     cfg = _load()
@@ -371,22 +376,36 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> d
     code = normalize_test_code(test_code or cfg.get("test_code") or "")
     if not code:
         raise ValueError("请先配置产测码")
+    batch_type = str(test_type or "").strip().lower()
 
-    payload = {"results": [
-        {"sn": str(r.get("sn") or "").strip(),
-         "passed": bool(r.get("passed", True)),
-         "result": r.get("result") or {}}
-        for r in results if str(r.get("sn") or "").strip()
-    ]}
-    if not payload["results"]:
+    items = []
+    for r in results:
+        sn = str(r.get("sn") or "").strip()
+        if not sn:
+            continue
+        item = {"sn": sn, "passed": bool(r.get("passed", True)),
+                "result": r.get("result") or {}}
+        fails = [str(x).strip() for x in (r.get("fail_items") or []) if str(x).strip()]
+        if fails:
+            item["fail_items"] = fails
+        item_type = str(r.get("test_type") or "").strip().lower()
+        if item_type:
+            item["test_type"] = item_type
+        items.append(item)
+    if not items:
         raise ValueError("结果中缺少有效 SN")
-    path = (f"/public/test/{_quote(wo)}/{_quote(code)}/sn" if wo
-            else f"/public/test/{_quote(code)}/sn")
+
+    payload = {"results": items}
+    if batch_type:
+        payload["test_type"] = batch_type
+    suffix = "aging" if batch_type == "aging" else "sn"
+    path = (f"/public/test/{_quote(wo)}/{_quote(code)}/{suffix}" if wo
+            else f"/public/test/{_quote(code)}/{suffix}")
     res = _request(cfg, "POST", path, payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "回填失败")
     d = res.get("data") or {}
-    return {"updated": d.get("updated", len(payload["results"])),
+    return {"updated": d.get("updated", len(items)),
             "wo_id": d.get("wo_id", ""), "wo_no": d.get("wo_no", ""),
             "test_code": d.get("test_code", ""),
             "message": res.get("message") or "回填成功"}
@@ -773,10 +792,33 @@ def _sn_in_work_order(sn: str, cfg: dict, wo: str = "") -> bool:
         con.close()
 
 
+def _task_fail_items(task: dict) -> List[str]:
+    """从测试记录中提取失败项（步骤名 + 消息），供 IDH 展示具体失败事项。"""
+    items: List[str] = []
+    for raw in task.get("fail_items") or []:
+        text = str(raw or "").strip()
+        if text:
+            items.append(text)
+    for step in task.get("steps") or []:
+        if str(step.get("result") or "").lower() not in ("fail", "failed"):
+            continue
+        label = str(step.get("step_label") or step.get("step_name") or "").strip()
+        msg = str(step.get("message") or "").strip()
+        text = f"{label}: {msg}" if label and msg else (label or msg)
+        if text and text not in items:
+            items.append(text)
+    if not items:
+        err = str(task.get("error_message") or "").strip()
+        if err:
+            items.append(err)
+    return items
+
+
 def auto_fill_on_complete(task: dict) -> Optional[dict]:
     """测试完成时的自动回填入口（失败只记日志，不影响测试主流程）。
 
     只回填「本工单批次烧录成功」的 SN，避免工程调试的测试被当作正式结果上报。
+    test_type 含 aging 的走老化接口，其余走接口测试接口。
     """
     try:
         cfg = _load()
@@ -798,15 +840,23 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
             logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {wo or code} 的烧录批次")
             return None
         passed = (status == "completed")
+        is_aging = "aging" in str(task.get("test_type") or "").lower()
+        test_type = "aging" if is_aging else "interface"
+        fail_items = [] if passed else _task_fail_items(task)
         detail = {
             "test_id": task.get("test_id", ""),
             "product_model": task.get("product_model", ""),
+            "test_type": test_type,
             "total_steps": task.get("total_steps", 0),
             "passed": task.get("passed", 0),
             "failed": task.get("failed", 0),
             "duration_seconds": task.get("duration_seconds", 0),
         }
-        res = fill_results([{"sn": sn, "passed": passed, "result": detail}], wo, code)
+        if fail_items:
+            detail["fail_items"] = fail_items
+        res = fill_results([{"sn": sn, "passed": passed, "result": detail,
+                             "fail_items": fail_items, "test_type": test_type}],
+                           wo, code, test_type=test_type)
         # 直连成功：作废该 SN 在队列里的旧报文体，避免补传时用旧结果覆盖新结果
         supersede_pending(sn)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
@@ -818,6 +868,12 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         logger.warning(f"IDH 自动回填失败，转入待回传队列: {e}")
         try:
             cfg = _load()
+            q_wo = str(task.get("wo_no") or cfg.get("wo_no") or "").strip()
+            q_code = str(task.get("test_code") or cfg.get("test_code") or "").strip()
+            q_type = ("aging" if "aging" in str(task.get("test_type") or "").lower()
+                      else "interface")
+            q_fails = ([] if task.get("status") == "completed"
+                       else _task_fail_items(task))
             _enqueue(
                 test_id=str(task.get("test_id", "")),
                 sn=(task.get("serial_number") or task.get("board_sn") or "").strip(),
@@ -825,13 +881,17 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                 detail={
                     "test_id": task.get("test_id", ""),
                     "product_model": task.get("product_model", ""),
+                    "test_type": q_type,
                     "total_steps": task.get("total_steps", 0),
                     "passed": task.get("passed", 0),
                     "failed": task.get("failed", 0),
                     "duration_seconds": task.get("duration_seconds", 0),
+                    **({"fail_items": q_fails} if q_fails else {}),
                 },
-                wo_no=(cfg.get("wo_no") or "").strip(),
-                test_code=(cfg.get("test_code") or "").strip(),
+                wo_no=q_wo,
+                test_code=q_code,
+                fail_items=q_fails,
+                test_type=q_type,
                 error=str(e),
             )
         except Exception as e2:
@@ -875,7 +935,9 @@ def _ensure_outbox(con) -> None:
 
 
 def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
-             wo_no: str, test_code: str, error: str = "") -> int:
+             wo_no: str, test_code: str, error: str = "",
+             fail_items: Optional[List[str]] = None,
+             test_type: str = "") -> int:
     """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。
 
     主库正忙（database is locked）时重试几次，仍失败则把报文体落盘，
@@ -883,6 +945,10 @@ def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
     """
     item = {"sn": sn, "passed": bool(passed), "result": detail or {},
             "wo_no": wo_no, "test_code": test_code}
+    if fail_items:
+        item["fail_items"] = list(fail_items)
+    if test_type:
+        item["test_type"] = test_type
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     last_exc = None
     for attempt in range(3):
@@ -1020,8 +1086,11 @@ def flush_outbox(force: bool = False) -> dict:
                 try:
                     fill_results(
                         [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
-                          "result": item.get("result") or {}}],
+                          "result": item.get("result") or {},
+                          "fail_items": item.get("fail_items") or [],
+                          "test_type": item.get("test_type") or ""}],
                         wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
+                        test_type=item.get("test_type") or "",
                     )
                     last_error = ""
                 except Exception as e:

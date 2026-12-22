@@ -612,7 +612,7 @@ journalctl -u product-test -f</code></pre>
         <p>
           「IDH 工单」页配置平台地址 <code>base_url</code>、工单号 <code>wo_no</code>（可留空）、
           产测码 <code>test_code</code> 和自动回填开关。
-          产测码支持 <b>4~32 位字母数字</b>（大小写不敏感，允许空格/连字符；兼容旧 6 位数字），
+          产测码固定为 <b>8 位字母数字</b>（大小写不敏感，允许空格/连字符），
           平台会归一化为大写；只保存在 <code>cfg/idh_config.json</code>（0600），不回显明文。
         </p>
         <p>
@@ -671,19 +671,35 @@ journalctl -u product-test -f</code></pre>
           回填时使用保存的工单号（未返回时退回产测码）。
         </p>
 
-        <h3>9.3 回填接口</h3>
-        <pre><code>POST {base_url}/public/test/{test_code}/sn
+        <h3>9.3 回填接口（接口测试 / 老化测试）</h3>
+        <pre><code># 接口测试
+POST {base_url}/public/test/{test_code}/sn
 # 旧接口兼容：POST {base_url}/public/test/{wo_no}/{test_code}/sn
+# 老化测试
+POST {base_url}/public/test/{test_code}/aging
+# 或 /sn + test_type，整批或每条结果均可指定：
+# {"test_type": "aging", "results": [{"sn": "...", "test_type": "aging", ...}]}
 {
   "results": [
     {
       "sn": "HQDZTM0BFABBA0001",
-      "passed": true,
-      "result": {"test_id": "...", "status": "completed", "passed_steps": 18}
+      "passed": false,
+      "fail_items": ["USB: 枚举超时", "DDR 自检失败"],
+      "result": {"test_id": "...", "status": "failed", "failed_steps": 2}
     }
   ]
 }</code></pre>
-        <p>工单所有待测 SN 都回填后，IDH 侧进行中的测试任务自动标记 completed。</p>
+        <ul>
+          <li><code>fail_items</code>：失败项字符串数组；自动回填时从失败步骤的
+              「用例名: 详情」生成，未传时平台也会从 <code>result</code> 推断；</li>
+          <li><code>test_type</code>：<code>interface</code>（默认，走 <code>/sn</code>）或
+              <code>aging</code>（走 <code>/aging</code>），每条结果可覆盖整批；</li>
+          <li>接口测试会更新 SN 状态；老化测试只追加老化历史，不改 SN 测试/发货状态；</li>
+          <li>每次上传都追加历史记录，同一 SN 重测/多次老化全部保留，不覆盖旧记录；</li>
+          <li>本机测试结束自动回填：<code>test_type</code> 含 aging 的任务走 <code>/aging</code>，
+              其余走 <code>/sn</code>；生产流程任务只回填一次，避免历史重复。</li>
+        </ul>
+        <p>工单所有待测 SN 的接口测试都回填后，IDH 侧进行中的测试任务自动标记 completed。</p>
 
         <h3>9.4 OEM 字段格式（写入 eMMC boot1）</h3>
         <table>
@@ -846,7 +862,7 @@ sudo systemctl enable --now product-test-ui.service</code></pre>
           <tr><td>语音无声音</td><td>确认设备 <code>hw:1,1</code>、tinyplay 存在、WAV 为 16k/2ch；<code>MUTE</code> 控制为 <code>off</code></td></tr>
           <tr><td>语音白噪音</td><td>不要用 aplay/mixer/GPIO 组合；使用 tinyplay + 16k 立体声 + <code>-p 320 -n 4</code></td></tr>
           <tr><td>MediaMTX cam_screen 不工作</td><td>检查 <code>/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg</code> 是否存在，安装脚本会自动替换路径</td></tr>
-          <tr><td>IDH 拉取失败</td><td>检查 <code>base_url</code>、工单号、产测码（6/8 位字母数字）、网络连通</td></tr>
+          <tr><td>IDH 拉取失败</td><td>检查 <code>base_url</code>、工单号、产测码（固定 8 位字母数字）、网络连通</td></tr>
           <tr><td>批量建任务提示“不在同一网段”</td><td>平台本机到工位 IP 必须同 /24；检查工位 IP、eth0/eth1 路由和网线</td></tr>
           <tr><td>服务起不来</td><td><code>journalctl -u product-test -n 100 --no-pager</code>；检查端口、依赖、权限</td></tr>
           <tr><td>串口 /dev/ttyUSB* 不存在</td><td>安装 cp210x 驱动：<code>deploy/cp210x/install.sh</code>；换内核需重新编译</td></tr>

@@ -1243,10 +1243,22 @@ class FlowManager:
             if not sn or not batch.startswith("IDH-"):
                 return
             from .. import idh_service
+            fail_items = []
+            if not passed:
+                for s in final.get("steps") or []:
+                    if s.get("result") != "fail":
+                        continue
+                    label = s.get("step_label") or s.get("step_name") or ""
+                    msg = s.get("message") or ""
+                    text = f"{label}: {msg}" if label and msg else (label or msg)
+                    if text:
+                        fail_items.append(text)
             task = {
                 "status": "completed" if passed else "failed",
                 "serial_number": sn,
                 "test_id": flow.get("test_id", ""),
+                "test_type": "interface",
+                "fail_items": fail_items,
                 "product_model": (flow["params"].get("product")
                                   or flow["params"].get("product_type") or "SM13"),
                 "total_steps": final.get("total_steps", 0),

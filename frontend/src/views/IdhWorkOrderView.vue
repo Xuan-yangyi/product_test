@@ -22,7 +22,7 @@
         <el-form-item label="产测码">
           <el-input v-model="form.test_code" type="password" show-password maxlength="8"
                     @input="form.test_code = (form.test_code || '').toUpperCase()"
-                    :placeholder="cfg.test_code_set ? '已配置，留空则保持不变' : '6 位数字或 8 位字母数字'"
+                    :placeholder="cfg.test_code_set ? '已配置，留空则保持不变' : '8 位字母数字'"
                     style="width: 220px" />
         </el-form-item>
         <el-form-item label="产品线">
