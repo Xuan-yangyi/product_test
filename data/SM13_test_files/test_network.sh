@@ -189,22 +189,29 @@ test_eth_basic() {
     fi
     log_info "网关: ${gateway:-无}"
 
-    # 测试每个网口
-    local eth_found=0
+    # eth0、eth1 必须都通过才算成功
+    local eth_ok=0
+    local eth_fail=0
     for eth in eth0 eth1; do
         # 检查接口是否存在
-        ip link show "$eth" >/dev/null 2>&1 || { log_debug "$eth 不存在"; continue; }
+        if ! ip link show "$eth" >/dev/null 2>&1; then
+            log_fail "$eth 不存在"
+            add_result "以太网连通性" "FAIL" "$eth 不存在"
+            eth_fail=$((eth_fail+1))
+            continue
+        fi
 
         # 先拉起链路再判断 CARRIER，避免网口处于 down 状态被误判为无网口
         ip link set "$eth" up 2>/dev/null
         sleep 0.5
         local carrier=$(cat "/sys/class/net/${eth}/carrier" 2>/dev/null)
         if [ "$carrier" != "1" ]; then
-            log_info "$eth: NO-CARRIER，跳过"
+            log_fail "$eth: NO-CARRIER"
+            add_result "以太网连通性" "FAIL" "$eth NO-CARRIER"
+            eth_fail=$((eth_fail+1))
             continue
         fi
 
-        eth_found=1
         log_info "测试 $eth ..."
 
         # Ping 目标优先级：--peer > SD config.txt routeip > 默认值
@@ -233,6 +240,7 @@ test_eth_basic() {
         fi
         if ping_with_retry "$eth" "$ping_target"; then
             log_pass "$eth: ping $ping_target OK"
+            eth_ok=$((eth_ok+1))
 
             # 速率检查
             local speed=$(run_sudo ethtool "$eth" 2>/dev/null | grep Speed | awk '{print $2}')
@@ -247,15 +255,15 @@ test_eth_basic() {
         else
             log_fail "$eth: ping $ping_target 失败"
             add_result "以太网连通性" "FAIL" "$eth ping $ping_target 失败"
+            eth_fail=$((eth_fail+1))
             continue
         fi
     done
 
-    if [ "$eth_found" -eq 0 ]; then
-        log_warn "无可用网口（均已 NO-CARRIER 或不存在）"
-        add_result "以太网连通性" "SKIP" "无可用网口"
-    else
+    if [ "$eth_ok" -eq 2 ] && [ "$eth_fail" -eq 0 ]; then
         add_result "以太网连通性" "PASS" ""
+    else
+        log_fail "eth0 / eth1 未全部通过（通过 $eth_ok/2，失败 $eth_fail）"
     fi
 }
 
