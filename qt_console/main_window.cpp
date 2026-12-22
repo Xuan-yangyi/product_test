@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QBrush>
 #include <QColor>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFont>
@@ -20,6 +21,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSignalBlocker>
@@ -71,7 +73,13 @@ MainWindow::MainWindow(const QString &apiBase, QWidget *parent)
           &MainWindow::pollInteractions);
   m_interactTimer->start();
 
+  m_healthTimer = new QTimer(this);
+  m_healthTimer->setInterval(10000);
+  connect(m_healthTimer, &QTimer::timeout, this, &MainWindow::refreshHealth);
+  m_healthTimer->start();
+
   refreshTasks();
+  refreshHealth();
 }
 
 MainWindow::~MainWindow() { delete m_video; }
@@ -93,9 +101,13 @@ void MainWindow::buildUi() {
   title->setFont(titleFont);
   m_status = new QLabel(QStringLiteral("就绪"), central);
   m_status->setStyleSheet(QStringLiteral("color:#909399;"));
+  m_health = new QLabel(QStringLiteral("后端 ..."), central);
+  m_health->setStyleSheet(QStringLiteral("color:#909399;"));
   header->addWidget(title);
   header->addSpacing(16);
   header->addWidget(m_status);
+  header->addSpacing(12);
+  header->addWidget(m_health);
   header->addStretch();
 
   auto *btnRefresh = new QPushButton(QStringLiteral("刷新"), central);
@@ -226,6 +238,32 @@ void MainWindow::setStatusMessage(const QString &text, bool error) {
                                 : QStringLiteral("color:#909399;"));
 }
 
+void MainWindow::refreshHealth() {
+  // ApiClient resolves "../health" against the ".../api/v1/" base to /api/health.
+  m_api->get(QStringLiteral("../health"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (!ok) {
+                 m_health->setText(QStringLiteral("后端离线"));
+                 m_health->setStyleSheet(QStringLiteral("color:#f56c6c;"));
+                 return;
+               }
+               const QJsonObject health = doc.object();
+               const QString status =
+                   health.value(QStringLiteral("status")).toString();
+               const QString version =
+                   health.value(QStringLiteral("version")).toString();
+               QString text = QStringLiteral("后端");
+               if (!version.isEmpty())
+                 text += QStringLiteral(" v%1").arg(version);
+               if (!status.isEmpty())
+                 text += QStringLiteral(" · %1").arg(status);
+               m_health->setText(text);
+               m_health->setStyleSheet(status == QStringLiteral("ok")
+                                           ? QStringLiteral("color:#67c23a;")
+                                           : QStringLiteral("color:#e6a23c;"));
+             });
+}
+
 void MainWindow::refreshTasks() {
   m_api->get(QStringLiteral("production/loop/tasks"),
              [this](const QJsonDocument &doc, bool ok, const QString &error) {
@@ -285,6 +323,7 @@ void MainWindow::onTaskSelectionChanged() {
   if (id == m_selectedTaskId) return;
   m_selectedTaskId = id;
   m_currentTestId.clear();
+  m_staleTestId.clear();
   m_currentTask = QJsonObject();
   m_cases->setRowCount(0);
   m_runs->setRowCount(0);
@@ -336,7 +375,11 @@ void MainWindow::applyTask(const QJsonObject &task) {
   m_headline->setText(QStringLiteral("%1  [%2]").arg(name, status));
 
   const QString testId = task.value(QStringLiteral("current_test_id")).toString();
-  m_currentTestId = testId;
+  if (testId != m_currentTestId) {
+    // A new test run started (or the previous one ended): drop stale case rows.
+    m_currentTestId = testId;
+    m_cases->setRowCount(0);
+  }
   const QString detail =
       QStringLiteral("工位: %1    轮次: %2    SN: %3    MAC: %4\n"
                      "当前步骤: %5    用例: %6    测试进度: %7\n"
@@ -361,17 +404,29 @@ void MainWindow::applyTask(const QJsonObject &task) {
   m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
   updateButtons();
 
-  if (!testId.isEmpty()) {
-    m_api->get(QStringLiteral("tests/") + testId,
-               [this, testId](const QJsonDocument &doc, bool ok,
-                              const QString &error) {
-                 if (testId != m_currentTestId) return;
-                 if (!ok) {
-                   setStatusMessage(QStringLiteral("测试详情失败: %1").arg(error), true);
-                   return;
-                 }
-                 applyTest(doc.object());
-               });
+  if (!testId.isEmpty() && testId != m_staleTestId) {
+    m_api->getWithStatus(
+        QStringLiteral("tests/") + testId,
+        [this, testId](const QJsonDocument &doc, bool ok,
+                       const QString &error, int httpStatus) {
+          if (testId != m_currentTestId) return;
+          if (httpStatus == 404) {
+            // Old loop tasks keep a current_test_id whose in-memory test is
+            // gone after a backend restart. Drop the detail quietly instead of
+            // showing a permanent "测试详情失败" error.
+            m_staleTestId = testId;
+            m_currentTestId.clear();
+            m_cases->setRowCount(0);
+            if (m_status->text().startsWith(QStringLiteral("测试详情失败")))
+              setStatusMessage(QStringLiteral("就绪"));
+            return;
+          }
+          if (!ok) {
+            setStatusMessage(QStringLiteral("测试详情失败: %1").arg(error), true);
+            return;
+          }
+          applyTest(doc.object());
+        });
   }
 }
 
@@ -438,8 +493,74 @@ void MainWindow::openCreateTask() {
 
   auto *name = new QLineEdit(QStringLiteral("SM13-工位-01"), &dlg);
   auto *ip = new QLineEdit(QStringLiteral("192.168.150.4"), &dlg);
-  auto *firmware = new QLineEdit(QStringLiteral("tftp"), &dlg);
-  auto *profile = new QLineEdit(QStringLiteral("SM13 S64-N3-83-10"), &dlg);
+
+  const QString defaultFirmware = QStringLiteral("tftp");
+  const QString defaultProfile = QStringLiteral("SM13 S64-N3-83-10");
+  auto *firmware = new QComboBox(&dlg);
+  firmware->setEditable(true);
+  firmware->addItem(defaultFirmware);
+  auto *profile = new QComboBox(&dlg);
+  profile->setEditable(true);
+  profile->addItem(defaultProfile);
+
+  // Populate from the same REST API as the web UI. The requests run while the
+  // modal dialog's event loop is active; QPointer guards against the dialog
+  // being closed before a reply arrives.
+  QPointer<QComboBox> firmwareBox(firmware);
+  m_api->get(QStringLiteral("production/firmware"),
+             [firmwareBox, defaultFirmware](const QJsonDocument &doc, bool ok,
+                                            const QString &) {
+               if (!ok || !firmwareBox) return;
+               const QJsonArray items =
+                   doc.object().value(QStringLiteral("items")).toArray();
+               QStringList names;
+               QString defaultName;
+               for (const QJsonValue &v : items) {
+                 const QJsonObject item = v.toObject();
+                 const QString n =
+                     item.value(QStringLiteral("name")).toString().trimmed();
+                 if (n.isEmpty()) continue;
+                 names << n;
+                 if (item.value(QStringLiteral("default")).toBool())
+                   defaultName = n;
+               }
+               if (names.isEmpty()) return;
+               // Keep a value the operator already typed manually.
+               const QString current = firmwareBox->currentText().trimmed();
+               if (!current.isEmpty() && current != defaultFirmware) return;
+               QSignalBlocker blocker(firmwareBox.data());
+               firmwareBox->clear();
+               firmwareBox->addItems(names);
+               int idx = names.indexOf(defaultName);
+               if (idx < 0) idx = names.indexOf(defaultFirmware);
+               if (idx < 0) idx = 0;
+               firmwareBox->setCurrentIndex(idx);
+             });
+
+  QPointer<QComboBox> profileBox(profile);
+  m_api->get(QStringLiteral("config/profiles"),
+             [profileBox, defaultProfile](const QJsonDocument &doc, bool ok,
+                                          const QString &) {
+               if (!ok || !profileBox) return;
+               const QJsonArray items =
+                   doc.object().value(QStringLiteral("profiles")).toArray();
+               QStringList names;
+               for (const QJsonValue &v : items) {
+                 const QString n =
+                     v.toObject().value(QStringLiteral("name")).toString().trimmed();
+                 if (!n.isEmpty()) names << n;
+               }
+               if (names.isEmpty()) return;
+               const QString current = profileBox->currentText().trimmed();
+               if (!current.isEmpty() && current != defaultProfile) return;
+               QSignalBlocker blocker(profileBox.data());
+               profileBox->clear();
+               profileBox->addItems(names);
+               int idx = names.indexOf(defaultProfile);
+               if (idx < 0) idx = 0;
+               profileBox->setCurrentIndex(idx);
+             });
+
   auto *dts = new QLineEdit(QStringLiteral("cv84x6_sm13v1_32G"), &dlg);
   auto *restore = new QLineEdit(QStringLiteral("cv84x6_sm13v1_32G"), &dlg);
   auto *productType = new QLineEdit(QStringLiteral("0x16"), &dlg);
@@ -468,13 +589,30 @@ void MainWindow::openCreateTask() {
   connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
   if (dlg.exec() != QDialog::Accepted) return;
 
+  const QString taskName = name->text().trimmed();
+  const QString deviceIp = ip->text().trimmed();
+  const QString firmwareText = firmware->currentText().trimmed();
+  const QString profileText = profile->currentText().trimmed();
+
+  QStringList missing;
+  if (taskName.isEmpty()) missing << QStringLiteral("工位名称");
+  if (deviceIp.isEmpty()) missing << QStringLiteral("工位 IP");
+  if (firmwareText.isEmpty()) missing << QStringLiteral("固件");
+  if (profileText.isEmpty()) missing << QStringLiteral("Profile");
+  if (!missing.isEmpty()) {
+    QMessageBox::warning(
+        this, QStringLiteral("参数不完整"),
+        QStringLiteral("请填写以下必填项：\n%1").arg(missing.join(QStringLiteral("、"))));
+    return;
+  }
+
   QJsonObject body;
   body[QStringLiteral("line")] = QStringLiteral("SM13");
-  body[QStringLiteral("name")] = name->text().trimmed();
-  body[QStringLiteral("device_ip")] = ip->text().trimmed();
-  body[QStringLiteral("station_ip")] = ip->text().trimmed();
-  body[QStringLiteral("firmware")] = firmware->text().trimmed();
-  body[QStringLiteral("profile")] = profile->text().trimmed();
+  body[QStringLiteral("name")] = taskName;
+  body[QStringLiteral("device_ip")] = deviceIp;
+  body[QStringLiteral("station_ip")] = deviceIp;
+  body[QStringLiteral("firmware")] = firmwareText;
+  body[QStringLiteral("profile")] = profileText;
   body[QStringLiteral("dts_type")] = dts->text().trimmed();
   body[QStringLiteral("restore_dts")] = restore->text().trimmed();
   body[QStringLiteral("product_type")] = productType->text().trimmed();

@@ -22,6 +22,7 @@ class MainWindow : public QMainWindow {
  private slots:
   void refreshTasks();
   void refreshDetail();
+  void refreshHealth();
   void pollInteractions();
   void onTaskSelectionChanged();
   void openCreateTask();
@@ -53,14 +54,17 @@ class MainWindow : public QMainWindow {
   QLabel *m_detailLine = nullptr;
   QLabel *m_videoHost = nullptr;
   QLabel *m_status = nullptr;
+  QLabel *m_health = nullptr;
 
   QTimer *m_taskTimer = nullptr;
   QTimer *m_detailTimer = nullptr;
   QTimer *m_interactTimer = nullptr;
+  QTimer *m_healthTimer = nullptr;
 
   QJsonArray m_taskItems;
   QJsonObject m_currentTask;
   QString m_selectedTaskId;
   QString m_currentTestId;
+  QString m_staleTestId;
   bool m_interactionBusy = false;
 };

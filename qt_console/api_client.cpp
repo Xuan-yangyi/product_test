@@ -13,15 +13,27 @@ ApiClient::ApiClient(const QString &baseUrl, QObject *parent)
 }
 
 void ApiClient::get(const QString &path, Callback cb) {
+  getWithStatus(
+      path, [cb = std::move(cb)](const QJsonDocument &doc, bool ok,
+                                 const QString &error, int) {
+        if (cb) cb(doc, ok, error);
+      });
+}
+
+void ApiClient::getWithStatus(const QString &path, StatusCallback cb) {
   send("GET", path, QJsonDocument(), std::move(cb));
 }
 
 void ApiClient::post(const QString &path, const QJsonObject &body, Callback cb) {
-  send("POST", path, QJsonDocument(body), std::move(cb));
+  send("POST", path, QJsonDocument(body),
+       [cb = std::move(cb)](const QJsonDocument &doc, bool ok,
+                            const QString &error, int) {
+         if (cb) cb(doc, ok, error);
+       });
 }
 
 void ApiClient::send(const QByteArray &method, const QString &path,
-                     const QJsonDocument &body, Callback cb) {
+                     const QJsonDocument &body, StatusCallback cb) {
   QString p = path;
   while (p.startsWith(QLatin1Char('/'))) p.remove(0, 1);
 
@@ -57,7 +69,7 @@ void ApiClient::send(const QByteArray &method, const QString &path,
             } else if (perr.error != QJsonParseError::NoError) {
               err = QStringLiteral("JSON: %1").arg(perr.errorString());
             }
-            if (cb) cb(doc, ok, err);
+            if (cb) cb(doc, ok, err, http);
             reply->deleteLater();
           });
 }
