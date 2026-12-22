@@ -615,6 +615,10 @@ journalctl -u product-test -f</code></pre>
           产测码支持 <b>6 位数字</b> 或 <b>8 位字母数字</b>（大小写不敏感，允许空格/连字符），
           平台会归一化为大写；只保存在 <code>cfg/idh_config.json</code>（0600），不回显明文。
         </p>
+        <p>
+          平台地址示例：<code>http://123.56.73.173:8081/api</code>（公网 nginx 代理）。
+          本地 <code>127.0.0.1:8000</code> 仅用于开发调试，产线请使用公网或设备可达地址。
+        </p>
 
         <h3>9.2 拉取接口（推荐：仅产测码）</h3>
         <pre><code>GET {base_url}/public/test/{test_code}
