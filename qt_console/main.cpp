@@ -3,18 +3,31 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QEventLoop>
+#include <QScreen>
 #include <QTimer>
 
 #include "main_window.h"
 #include "ui/theme.h"
 
 int main(int argc, char *argv[]) {
+  // Render at the panel's native resolution while keeping the 1920x1080
+  // logical layout (the service sets QT_SCALE_FACTOR=1.3333 on a 2560x1440
+  // mode).  Without this the 1440p panel upscales a 1080p framebuffer and
+  // the whole UI looks soft.
+  QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
   QApplication app(argc, argv);
   QCoreApplication::setApplicationName(QStringLiteral("product-test-console"));
   QCoreApplication::setApplicationVersion(QStringLiteral("0.2"));
   QCoreApplication::setOrganizationName(QStringLiteral("product-test"));
 
   Theme::apply(app);
+
+  if (auto *screen = QGuiApplication::primaryScreen()) {
+    qInfo() << "Qt screen" << screen->geometry() << "available"
+            << screen->availableGeometry() << "dpr"
+            << screen->devicePixelRatio() << "dpi"
+            << screen->logicalDotsPerInch();
+  }
 
   QCommandLineParser parser;
   parser.setApplicationDescription(

@@ -19,6 +19,11 @@ Environment=QT_QPA_PLATFORM=eglfs
 Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 Environment=QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_console/cursor.json
 Environment=QT_QPA_EGLFS_HIDECURSOR=0
+# Panel is 2560x1440; keep the 1920x1080 logical layout but render at native
+# resolution.  1.3333 = 2560/1920 = 1440/1080.
+Environment=QT_ENABLE_HIGHDPI_SCALING=1
+Environment=QT_AUTO_SCREEN_SCALE_FACTOR=0
+Environment=QT_SCALE_FACTOR=1.333333
 Environment=MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 Environment=LIBGL_ALWAYS_SOFTWARE=1
 Environment=LD_LIBRARY_PATH=/data/product_test/qt_console/runtime-libs
