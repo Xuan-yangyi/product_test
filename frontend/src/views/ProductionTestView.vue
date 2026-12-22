@@ -201,15 +201,14 @@
             </el-table-column>
           </el-table>
 
-          <div v-if="tftpTransfers.length" class="tftp-panel">
+          <div v-if="tftpStations.length" class="tftp-panel">
             <div class="tftp-head">
               <span>TFTP 升级进度</span>
-              <el-tag size="small" type="warning">{{ tftpTransfers.length }} 台传输中</el-tag>
+              <el-tag size="small" type="warning">{{ tftpStations.length }} 台升级中</el-tag>
             </div>
-            <div v-for="(t, i) in tftpTransfers" :key="t.id || i" class="tftp-row">
+            <div v-for="(t, i) in tftpStations" :key="t.peer_ip || i" class="tftp-row">
               <span class="tftp-station">{{ t.station_name }}</span>
               <span class="tftp-ip">{{ t.peer_ip }}</span>
-              <span class="tftp-file" :title="t.file">{{ t.file }}</span>
               <el-progress :percentage="Math.min(100, t.percent || 0)" :stroke-width="10"
                            style="flex: 1; min-width: 140px" />
               <span class="tftp-meta">
@@ -527,7 +526,7 @@ function showDoneDialog(status: string) {
 }
 
 const tasks = ref<any[]>([])
-const tftpTransfers = ref<any[]>([])
+const tftpStations = ref<any[]>([])
 const taskCreateVisible = ref(false)
 const taskCreating = ref(false)
 const taskDetailVisible = ref(false)
@@ -813,8 +812,8 @@ async function loadTasks() {
 async function loadTftp() {
   try {
     const res: any = await http.get('/production/tftp/status', { silent: true } as any)
-    tftpTransfers.value = res?.transfers || []
-  } catch { tftpTransfers.value = [] }
+    tftpStations.value = res?.stations || []
+  } catch { tftpStations.value = [] }
 }
 
 async function refreshTaskDetail() {
@@ -1062,7 +1061,6 @@ onBeforeUnmount(() => {
 .tftp-row { display: flex; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; }
 .tftp-station { min-width: 110px; font-weight: 600; }
 .tftp-ip { min-width: 110px; color: var(--text-secondary); }
-.tftp-file { min-width: 140px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .tftp-meta { min-width: 190px; text-align: right; color: var(--text-secondary); }
 @keyframes statusFailBlink {
   0%, 100% { opacity: 1; }

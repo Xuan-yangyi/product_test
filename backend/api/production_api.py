@@ -344,12 +344,49 @@ def tftp_status():
             "size_mb": round(size / 1048576, 1),
             "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
         })
+    # 按工位聚合，前端只展示「整个 TFTP 升级进度」，不再逐个文件显示
+    groups: dict[str, dict] = {}
+    for t in transfers:
+        key = t["peer_ip"]
+        g = groups.setdefault(key, {
+            "peer_ip": key,
+            "station_no": t.get("station_no"),
+            "station_name": t.get("station_name"),
+            "task_id": t.get("task_id"),
+            "wo_no": t.get("wo_no"),
+            "files": 0, "sent": 0, "size": 0, "started": 0,
+        })
+        g["files"] += 1
+        g["sent"] += int(t.get("sent") or 0)
+        g["size"] += int(t.get("size") or 0)
+        started = float(t.get("started") or 0)
+        if started and (not g["started"] or started < g["started"]):
+            g["started"] = started
+    stations = []
+    now = time.time()
+    for g in groups.values():
+        size, sent = g["size"], g["sent"]
+        elapsed = max(0.1, now - g["started"]) if g["started"] else 0
+        stations.append({
+            "peer_ip": g["peer_ip"],
+            "station_no": g["station_no"],
+            "station_name": g["station_name"],
+            "task_id": g["task_id"],
+            "wo_no": g["wo_no"],
+            "files": g["files"],
+            "percent": round(sent * 100.0 / size, 1) if size else 0,
+            "sent_mb": round(sent / 1048576, 1),
+            "size_mb": round(size / 1048576, 1),
+            "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
+        })
+    stations.sort(key=lambda x: (x["station_no"] is None, x["station_no"] or 0, x["peer_ip"]))
     return {
         "running": st.get("running"),
         "bind": st.get("bind"),
         "error": st.get("error") or "",
         "max_concurrent": st.get("max_concurrent"),
         "transfers": transfers,
+        "stations": stations,
     }
 
 
