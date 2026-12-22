@@ -1,25 +1,1410 @@
 #include "pages/interface_page.h"
 
+#include "api_client.h"
+#include "ui/product_line.h"
+#include "ui/theme.h"
 #include "ui/widgets.h"
 
+#include <QCheckBox>
+#include <QColor>
+#include <QComboBox>
+#include <QDialog>
+#include <QGridLayout>
+#include <QHash>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLabel>
+#include <QLayoutItem>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QTableWidgetItem>
+#include <QTextDocument>
+#include <QTime>
+#include <QTimer>
 #include <QVBoxLayout>
+#include <QtMath>
+
+#include <algorithm>
+
+namespace {
+
+QString statusText(const QString &status) {
+  if (status == QStringLiteral("running")) return QStringLiteral("运行中");
+  if (status == QStringLiteral("completed")) return QStringLiteral("完成");
+  if (status == QStringLiteral("failed")) return QStringLiteral("失败");
+  if (status == QStringLiteral("stopped")) return QStringLiteral("已停止");
+  if (status == QStringLiteral("pending")) return QStringLiteral("等待");
+  if (status == QStringLiteral("interrupted")) return QStringLiteral("已中断");
+  return status;
+}
+
+QString caseLabelFor(const QString &name, const QString &fallback) {
+  static const QHash<QString, QString> labels = {
+      {QStringLiteral("burn_emmc"), QStringLiteral("烧录eMMC")},
+      {QStringLiteral("chip_type_check"), QStringLiteral("芯片型号检查")},
+      {QStringLiteral("ddr_size_check"), QStringLiteral("DDR容量检查")},
+      {QStringLiteral("firmware_version_check"), QStringLiteral("固件版本检查")},
+      {QStringLiteral("upload_test_files"), QStringLiteral("上传测试文件")},
+      {QStringLiteral("burn_oem"), QStringLiteral("烧录OEM")},
+      {QStringLiteral("led_check"), QStringLiteral("LED检查")},
+      {QStringLiteral("hdmi_check"), QStringLiteral("HDMI检查")},
+      {QStringLiteral("hdmi_camera_check"), QStringLiteral("HDMI自动识别")},
+      {QStringLiteral("i2c_pmbus_check"), QStringLiteral("I2C回环（PMBus）")},
+      {QStringLiteral("i2c_rtc_check"), QStringLiteral("I2C回环（RTC）")},
+      {QStringLiteral("uart_loopback_check"), QStringLiteral("UART1自回环")},
+      {QStringLiteral("can_loopback_check"), QStringLiteral("CAN回环")},
+      {QStringLiteral("fan_tach_check"), QStringLiteral("风扇转速")},
+      {QStringLiteral("pcie_loopback_check"), QStringLiteral("PCIE回环")},
+      {QStringLiteral("usb1_uart0_loopback_check"),
+       QStringLiteral("USB1+UART0回环")},
+      {QStringLiteral("usb0_rtc_uart_loopback_check"),
+       QStringLiteral("USB0+RTC UART回环")},
+      {QStringLiteral("phoenix_check"), QStringLiteral("凤凰端子检查")},
+      {QStringLiteral("power_key_check"), QStringLiteral("电源键检查")},
+      {QStringLiteral("reset_key_check"), QStringLiteral("复位键检查")},
+      {QStringLiteral("rtc_cell_check"), QStringLiteral("RTC电池检查")},
+      {QStringLiteral("audio_check"), QStringLiteral("音频检查")},
+      {QStringLiteral("sdcard_check"), QStringLiteral("SD卡检测")},
+      {QStringLiteral("audio_digital_loopback_check"),
+       QStringLiteral("音频数字回环")},
+      {QStringLiteral("usb_check"), QStringLiteral("USB检查")},
+      {QStringLiteral("drive_check"), QStringLiteral("硬盘检查")},
+      {QStringLiteral("eth_check"), QStringLiteral("以太网检查")},
+      {QStringLiteral("4g_check"), QStringLiteral("4G检查")},
+      {QStringLiteral("5g_check"), QStringLiteral("5G检查")},
+      {QStringLiteral("wifi_check"), QStringLiteral("WiFi检查")},
+      {QStringLiteral("bluetooth_check"), QStringLiteral("蓝牙检查")},
+      {QStringLiteral("emmc_check"), QStringLiteral("eMMC检查")},
+      {QStringLiteral("burn_board_sn"), QStringLiteral("烧录主板SN")},
+      {QStringLiteral("burn_device_sn"), QStringLiteral("烧录设备SN")},
+      {QStringLiteral("set_interface_flag"), QStringLiteral("设置接口标志")},
+      {QStringLiteral("remove_test_files"), QStringLiteral("清理测试文件")},
+      {QStringLiteral("rs232_check"), QStringLiteral("RS232检查")},
+      {QStringLiteral("rs485_check"), QStringLiteral("RS485检查")},
+      {QStringLiteral("io_check"), QStringLiteral("IO检查")},
+      {QStringLiteral("can_check"), QStringLiteral("CAN检测")},
+      {QStringLiteral("ssd_check"), QStringLiteral("SSD检测")},
+  };
+  const QString label = labels.value(name);
+  return label.isEmpty() ? (fallback.isEmpty() ? name : fallback) : label;
+}
+
+QWidget *makeRow(QWidget *parent, QHBoxLayout **layout) {
+  auto *host = new QWidget(parent);
+  auto *row = new QHBoxLayout(host);
+  row->setContentsMargins(0, 0, 0, 0);
+  row->setSpacing(8);
+  if (layout) *layout = row;
+  return host;
+}
+
+}  // namespace
 
 InterfacePage::InterfacePage(ApiClient *api, QWidget *parent)
     : PageWidget(api, parent) {
-  auto *layout = new QVBoxLayout(this);
-  layout->setContentsMargins(20, 20, 20, 20);
-  layout->setSpacing(16);
-  layout->addWidget(new PageHeader(QStringLiteral("接口测试"), this));
-
-  auto *card = new Card(QStringLiteral("开发中"), this);
-  m_content = card;
-  card->addWidget(
-      new EmptyState(QStringLiteral("该页面正在迁移 main 主线功能"), card));
-  layout->addWidget(card, 1);
+  m_line = loadProductLine();
+  m_testType = interfaceTestType(m_line);
+  m_productModel = productModelOf(m_line);
+  buildUi();
+  attachActions();
+  updateDtsUi();
+  updateButtons();
+  connect(m_pollTimer, &QTimer::timeout, this, &InterfacePage::pollCurrentTest);
+  connect(m_autoTimer, &QTimer::timeout, this, &InterfacePage::autoTick);
 }
 
-void InterfacePage::activate() { refresh(); }
+bool InterfacePage::isCv84x6() const {
+  return m_line == ProductLine::X2 || m_line == ProductLine::SM13;
+}
 
-void InterfacePage::deactivate() {}
+ProductLine InterfacePage::currentLineFromDisk() const {
+  return loadProductLine();
+}
 
-void InterfacePage::refresh() {}
+QString InterfacePage::productModelOf(ProductLine line) const {
+  switch (line) {
+    case ProductLine::Athena2:
+      return QStringLiteral("SE9");
+    case ProductLine::X2:
+      return QStringLiteral("SE13");
+    case ProductLine::SM13:
+      return QStringLiteral("SM13");
+  }
+  return QStringLiteral("SM13");
+}
+
+bool InterfacePage::parseIp(const QString &text, quint32 *value) {
+  const QStringList parts = text.trimmed().split(QLatin1Char('.'));
+  if (parts.size() != 4) return false;
+  quint32 result = 0;
+  for (const QString &part : parts) {
+    bool ok = false;
+    const int number = part.toInt(&ok);
+    if (!ok || number < 0 || number > 255) return false;
+    result = (result << 8) | static_cast<quint32>(number);
+  }
+  if (value) *value = result;
+  return true;
+}
+
+QString InterfacePage::ipToString(quint32 value) {
+  return QStringLiteral("%1.%2.%3.%4")
+      .arg((value >> 24) & 0xff)
+      .arg((value >> 16) & 0xff)
+      .arg((value >> 8) & 0xff)
+      .arg(value & 0xff);
+}
+
+void InterfacePage::buildUi() {
+  auto *root = new QVBoxLayout(this);
+  root->setContentsMargins(20, 20, 20, 20);
+  root->setSpacing(16);
+
+  auto *header = new PageHeader(QStringLiteral("接口测试"), this);
+  m_dtsLabel = mutedLabel(QString(), this);
+  m_dtsButton = new QPushButton(QStringLiteral("DTS 配置"), this);
+  header->addAction(m_dtsLabel);
+  header->addAction(m_dtsButton);
+  root->addWidget(header);
+
+  auto *scroll = new QScrollArea(this);
+  scroll->setWidgetResizable(true);
+  scroll->setFrameShape(QFrame::NoFrame);
+  auto *content = new QWidget(scroll);
+  auto *layout = new QVBoxLayout(content);
+  layout->setContentsMargins(0, 0, 4, 0);
+  layout->setSpacing(16);
+  scroll->setWidget(content);
+  root->addWidget(scroll, 1);
+
+  // ---- IP 段扫描 ----
+  auto *scanCard = new Card(QStringLiteral("IP 段扫描"), content);
+  QHBoxLayout *scanRow = nullptr;
+  QWidget *scanHost = makeRow(scanCard, &scanRow);
+  m_dhcp = new QCheckBox(QStringLiteral("DHCP"), scanHost);
+  QSettings settings(QStringLiteral("product-test"),
+                     QStringLiteral("qt-console"));
+  m_dhcp->setChecked(
+      settings.value(QStringLiteral("interface/dhcp"), false).toBool());
+  scanRow->addWidget(m_dhcp);
+  scanRow->addWidget(new QLabel(QStringLiteral("起始 IP"), scanHost));
+  m_startIp = new QLineEdit(scanHost);
+  m_startIp->setPlaceholderText(QStringLiteral("10.80.40.1"));
+  m_startIp->setFixedWidth(150);
+  scanRow->addWidget(m_startIp);
+  scanRow->addWidget(new QLabel(QStringLiteral("结束 IP"), scanHost));
+  m_endIp = new QLineEdit(scanHost);
+  m_endIp->setPlaceholderText(QStringLiteral("10.80.40.254"));
+  m_endIp->setFixedWidth(150);
+  scanRow->addWidget(m_endIp);
+  m_scanButton = new QPushButton(QStringLiteral("扫描设备"), scanHost);
+  m_scanButton->setObjectName(QStringLiteral("primary"));
+  scanRow->addWidget(m_scanButton);
+  scanRow->addStretch(1);
+  scanCard->addWidget(scanHost);
+  m_scanHint = mutedLabel(QString(), scanCard);
+  m_scanHint->setWordWrap(true);
+  scanCard->addWidget(m_scanHint);
+  layout->addWidget(scanCard);
+
+  // ---- 自动测试 ----
+  auto *autoCard = new Card(QStringLiteral("自动测试"), content);
+  QHBoxLayout *autoRow = nullptr;
+  QWidget *autoHost = makeRow(autoCard, &autoRow);
+  autoRow->addWidget(new QLabel(QStringLiteral("配置模板"), autoHost));
+  m_profileCombo = new QComboBox(autoHost);
+  m_profileCombo->setMinimumWidth(240);
+  autoRow->addWidget(m_profileCombo);
+  autoRow->addWidget(new QLabel(QStringLiteral("测试类型"), autoHost));
+  m_testTypeCombo = new QComboBox(autoHost);
+  m_testTypeCombo->setMinimumWidth(220);
+  autoRow->addWidget(m_testTypeCombo);
+  autoRow->addStretch(1);
+  autoCard->addWidget(autoHost);
+
+  QHBoxLayout *autoRow2 = nullptr;
+  QWidget *autoHost2 = makeRow(autoCard, &autoRow2);
+  autoRow2->addWidget(new QLabel(QStringLiteral("扫描范围"), autoHost2));
+  m_autoRange = mutedLabel(QString(), autoHost2);
+  autoRow2->addWidget(m_autoRange);
+  m_resetButton = new QPushButton(QStringLiteral("重置已测记录"), autoHost2);
+  autoRow2->addWidget(m_resetButton);
+  m_autoStartButton = new QPushButton(QStringLiteral("开始自动测试"), autoHost2);
+  m_autoStartButton->setObjectName(QStringLiteral("primary"));
+  autoRow2->addWidget(m_autoStartButton);
+  m_autoStopButton = new QPushButton(QStringLiteral("停止自动测试"), autoHost2);
+  m_autoStopButton->setObjectName(QStringLiteral("danger"));
+  autoRow2->addWidget(m_autoStopButton);
+  autoRow2->addStretch(1);
+  autoCard->addWidget(autoHost2);
+  m_autoState = mutedLabel(QStringLiteral("未启动"), autoCard);
+  m_autoState->setWordWrap(true);
+  autoCard->addWidget(m_autoState);
+  layout->addWidget(autoCard);
+
+  // ---- 发现的设备 ----
+  m_deviceCard = new Card(QStringLiteral("发现设备"), content);
+  QHBoxLayout *deviceRow = nullptr;
+  QWidget *deviceHost = makeRow(m_deviceCard, &deviceRow);
+  deviceRow->addStretch(1);
+  m_selectAllButton = new QPushButton(QStringLiteral("全选"), deviceHost);
+  deviceRow->addWidget(m_selectAllButton);
+  m_deviceCard->addWidget(deviceHost);
+
+  m_deviceTable = new DataTable(m_deviceCard);
+  m_deviceTable->setHeaders({QStringLiteral(""), QStringLiteral("IP 地址"),
+                             QStringLiteral("设备类型"),
+                             QStringLiteral("SDK 版本"),
+                             QStringLiteral("状态")});
+  m_deviceTable->setMinimumHeight(180);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      0, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(0, 42);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      1, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(1, 150);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      2, QHeaderView::Stretch);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      3, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(3, 110);
+  m_deviceTable->horizontalHeader()->setSectionResizeMode(
+      4, QHeaderView::Fixed);
+  m_deviceTable->setColumnWidth(4, 90);
+  m_deviceCard->addWidget(m_deviceTable);
+
+  m_deviceEmpty = new EmptyState(QStringLiteral("尚未扫描设备"), m_deviceCard);
+  m_deviceCard->addWidget(m_deviceEmpty);
+  layout->addWidget(m_deviceCard);
+
+  // ---- 测试项目 ----
+  m_casesCard = new Card(QStringLiteral("测试项目"), content);
+  QHBoxLayout *casesRow = nullptr;
+  QWidget *casesHostRow = makeRow(m_casesCard, &casesRow);
+  auto *casesAll = new QPushButton(QStringLiteral("全选"), casesHostRow);
+  casesAll->setObjectName(QStringLiteral("linkButton"));
+  auto *casesNone = new QPushButton(QStringLiteral("取消全选"), casesHostRow);
+  casesNone->setObjectName(QStringLiteral("linkButton"));
+  connect(casesAll, &QPushButton::clicked, this,
+          [this]() { setAllCases(true); });
+  connect(casesNone, &QPushButton::clicked, this,
+          [this]() { setAllCases(false); });
+  casesRow->addWidget(casesAll);
+  casesRow->addWidget(casesNone);
+  casesRow->addStretch(1);
+  m_casesCard->addWidget(casesHostRow);
+
+  m_casesState = mutedLabel(QStringLiteral("正在加载测试项目…"), m_casesCard);
+  m_casesCard->addWidget(m_casesState);
+
+  m_casesHost = new QWidget(m_casesCard);
+  m_casesGrid = new QGridLayout(m_casesHost);
+  m_casesGrid->setContentsMargins(0, 0, 0, 0);
+  m_casesGrid->setHorizontalSpacing(18);
+  m_casesGrid->setVerticalSpacing(6);
+  m_casesCard->addWidget(m_casesHost);
+
+  QHBoxLayout *startRow = nullptr;
+  QWidget *startHost = makeRow(m_casesCard, &startRow);
+  m_writeOem = new QCheckBox(QStringLiteral("写入 OEM"), startHost);
+  startRow->addWidget(m_writeOem);
+  startRow->addStretch(1);
+  m_startButton = new QPushButton(QStringLiteral("开始接口测试"), startHost);
+  m_startButton->setObjectName(QStringLiteral("primary"));
+  m_stopButton = new QPushButton(QStringLiteral("停止测试"), startHost);
+  m_stopButton->setObjectName(QStringLiteral("danger"));
+  startRow->addWidget(m_startButton);
+  startRow->addWidget(m_stopButton);
+  m_casesCard->addWidget(startHost);
+  layout->addWidget(m_casesCard);
+
+  // ---- 进度 / 日志 ----
+  auto *progressCard = new Card(QStringLiteral("测试进度"), content);
+  m_progressLabel = mutedLabel(QStringLiteral("空闲"), progressCard);
+  m_progressLabel->setWordWrap(true);
+  progressCard->addWidget(m_progressLabel);
+  m_progress = new QProgressBar(progressCard);
+  m_progress->setRange(0, 100);
+  m_progress->setValue(0);
+  m_progress->setTextVisible(true);
+  progressCard->addWidget(m_progress);
+  m_log = new QPlainTextEdit(progressCard);
+  m_log->setObjectName(QStringLiteral("logView"));
+  m_log->setReadOnly(true);
+  m_log->setMinimumHeight(170);
+  m_log->document()->setMaximumBlockCount(2000);
+  progressCard->addWidget(m_log);
+  layout->addWidget(progressCard);
+
+  layout->addStretch(1);
+
+  m_pollTimer = new QTimer(this);
+  m_pollTimer->setInterval(2000);
+  m_autoTimer = new QTimer(this);
+  m_autoTimer->setSingleShot(true);
+
+  applyDhcpRange(m_dhcp->isChecked());
+  updateAutoHint();
+  rebuildDeviceTable();
+  rebuildCaseChecks();
+
+  // Default test type is shown even before /test-types answers.
+  m_testTypeCombo->addItem(m_testType, m_testType);
+}
+
+void InterfacePage::attachActions() {
+  connect(m_dtsButton, &QPushButton::clicked, this,
+          &InterfacePage::openDtsDialog);
+  connect(m_dhcp, &QCheckBox::toggled, this, [this](bool checked) {
+    QSettings settings(QStringLiteral("product-test"),
+                       QStringLiteral("qt-console"));
+    settings.setValue(QStringLiteral("interface/dhcp"), checked);
+    if (checked && m_autoMode) stopAllTests();
+    applyDhcpRange(checked);
+    updateAutoHint();
+  });
+  connect(m_startIp, &QLineEdit::textChanged, this,
+          [this]() { updateAutoHint(); });
+  connect(m_endIp, &QLineEdit::textChanged, this,
+          [this]() { updateAutoHint(); });
+  connect(m_scanButton, &QPushButton::clicked, this,
+          &InterfacePage::scanIpRange);
+  connect(m_resetButton, &QPushButton::clicked, this,
+          &InterfacePage::resetTestedRecords);
+  connect(m_autoStartButton, &QPushButton::clicked, this,
+          &InterfacePage::startAutoTests);
+  connect(m_autoStopButton, &QPushButton::clicked, this,
+          &InterfacePage::stopAllTests);
+  connect(m_selectAllButton, &QPushButton::clicked, this,
+          &InterfacePage::toggleSelectAll);
+  connect(m_startButton, &QPushButton::clicked, this,
+          &InterfacePage::startManualTests);
+  connect(m_stopButton, &QPushButton::clicked, this,
+          &InterfacePage::stopAllTests);
+  connect(m_profileCombo, &QComboBox::currentTextChanged, this,
+          [this](const QString &name) {
+            m_profileName = name;
+            loadProfileDts(name);
+          });
+  connect(m_testTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+          this, [this](int index) {
+            if (index < 0) return;
+            const QString type = m_testTypeCombo->itemData(index).toString();
+            if (type.isEmpty() || type == m_testType) return;
+            m_testType = type;
+            loadTestCases();
+          });
+}
+
+void InterfacePage::activate() {
+  m_active = true;
+  const ProductLine line = currentLineFromDisk();
+  if (line != m_line) {
+    onProductLineChanged(line);
+  } else {
+    updateDtsUi();
+    loadTestTypes();
+    loadTestCases();
+    loadProfiles();
+  }
+  if (!m_currentTestId.isEmpty()) m_pollTimer->start(2000);
+  updateButtons();
+}
+
+void InterfacePage::deactivate() {
+  m_active = false;
+  m_scanSession++;
+  m_scanning = false;
+  m_autoBusy = false;
+  m_pollTimer->stop();
+  m_autoTimer->stop();
+  if (m_autoMode) {
+    m_autoMode = false;
+    m_autoState->setText(QStringLiteral("页面已离开，自动测试已停止"));
+  }
+  updateButtons();
+}
+
+void InterfacePage::onProductLineChanged(ProductLine line) {
+  if (m_autoMode) stopAllTests();
+  m_line = line;
+  m_productModel = productModelOf(line);
+  m_testType = interfaceTestType(line);
+  m_profileName.clear();
+  m_currentDts.clear();
+  updateDtsUi();
+  if (m_testTypeCombo) {
+    const QSignalBlocker blocker(m_testTypeCombo);
+    int index = m_testTypeCombo->findData(m_testType);
+    if (index < 0) {
+      m_testTypeCombo->addItem(m_testType, m_testType);
+      index = m_testTypeCombo->count() - 1;
+    }
+    m_testTypeCombo->setCurrentIndex(index);
+  }
+  updateAutoHint();
+  loadTestTypes();
+  loadTestCases();
+  loadProfiles();
+}
+
+void InterfacePage::updateDtsUi() {
+  const bool show = isCv84x6();
+  if (m_dtsLabel) {
+    m_dtsLabel->setVisible(show);
+    m_dtsLabel->setText(QStringLiteral("当前 DTS：%1")
+                            .arg(m_currentDts.isEmpty()
+                                     ? QStringLiteral("未固定")
+                                     : m_currentDts));
+  }
+  if (m_dtsButton) m_dtsButton->setVisible(show);
+}
+
+void InterfacePage::applyDhcpRange(bool dhcp) {
+  if (!m_startIp || !m_endIp) return;
+  if (dhcp) {
+    m_startIp->setText(QStringLiteral("10.80.40.1"));
+    m_endIp->setText(QStringLiteral("10.80.40.254"));
+  } else {
+    m_startIp->setText(QStringLiteral("192.168.150.1"));
+    m_endIp->setText(QStringLiteral("192.168.150.1"));
+  }
+}
+
+void InterfacePage::updateAutoHint() {
+  if (!m_scanHint) return;
+  const bool dhcp = m_dhcp && m_dhcp->isChecked();
+  m_scanHint->setText(
+      dhcp ? QStringLiteral("扫描局域网内的设备（通过 ping 检测在线状态）。"
+                            "DHCP 模式：动态网段 10.80.40.1 ~ 10.80.40.254")
+           : QStringLiteral("扫描局域网内的设备（通过 ping 检测在线状态）。"
+                            "静态模式（默认）：只扫描 LAN 口 "
+                            "192.168.150.1；多台静态地址不同时请手动修改结束 IP"));
+  if (m_autoRange) {
+    m_autoRange->setText(QStringLiteral("%1 ~ %2")
+                             .arg(m_startIp ? m_startIp->text() : QString(),
+                                  m_endIp ? m_endIp->text() : QString()));
+  }
+}
+
+void InterfacePage::loadTestTypes() {
+  if (!m_testTypeCombo) return;
+  api()->get(QStringLiteral("test-types"), [this](const QJsonDocument &doc,
+                                                   bool ok,
+                                                   const QString &error) {
+    if (!ok) {
+      if (m_testTypeCombo) {
+        m_testTypeCombo->setToolTip(
+            QStringLiteral("测试类型加载失败：%1").arg(error));
+      }
+      return;
+    }
+    const QJsonArray types = doc.object().value(QStringLiteral("types")).toArray();
+    QComboBox *combo = m_testTypeCombo;
+    if (!combo) return;
+    const QSignalBlocker blocker(combo);
+    combo->clear();
+    for (const QJsonValue &value : types) {
+      const QJsonObject type = value.toObject();
+      const QString key = type.value(QStringLiteral("type")).toString();
+      if (key.isEmpty()) continue;
+      const QString label = type.value(QStringLiteral("label")).toString();
+      combo->addItem(label.isEmpty() ? key
+                                     : QStringLiteral("%1 (%2)").arg(label, key),
+                     key);
+    }
+    int index = combo->findData(m_testType);
+    if (index < 0) {
+      combo->addItem(m_testType, m_testType);
+      index = combo->count() - 1;
+    }
+    combo->setCurrentIndex(index);
+  });
+}
+
+void InterfacePage::loadTestCases() {
+  if (!m_casesState) return;
+  m_casesState->setVisible(true);
+  m_casesState->setText(QStringLiteral("正在加载测试项目…"));
+  const QString type = m_testType;
+  api()->get(QStringLiteral("test-types/%1/cases").arg(type),
+             [this, type](const QJsonDocument &doc, bool ok,
+                          const QString &error) {
+               if (type != m_testType) return;
+               m_cases.clear();
+               if (!ok) {
+                 rebuildCaseChecks();
+                 m_casesState->setText(
+                     QStringLiteral("测试项目加载失败：%1").arg(error));
+                 m_casesState->setVisible(true);
+                 return;
+               }
+               const QJsonArray cases =
+                   doc.object().value(QStringLiteral("cases")).toArray();
+               for (const QJsonValue &value : cases) {
+                 QJsonObject item = value.toObject();
+                 const QString name =
+                     item.value(QStringLiteral("name")).toString();
+                 if (name == QStringLiteral("burn_sn") ||
+                     name == QStringLiteral("burn_mac")) {
+                   continue;
+                 }
+                 item.insert(QStringLiteral("label"),
+                             caseLabelFor(name,
+                                          item.value(QStringLiteral("label"))
+                                              .toString()));
+                 m_cases.append(item);
+               }
+               rebuildCaseChecks();
+               m_casesState->setText(m_cases.isEmpty()
+                                         ? QStringLiteral("无测试项目")
+                                         : QString());
+               m_casesState->setVisible(m_cases.isEmpty());
+             });
+}
+
+void InterfacePage::loadProfiles() {
+  api()->get(QStringLiteral("config/profiles"), [this](const QJsonDocument &doc,
+                                                       bool ok, const QString &) {
+    if (!ok) return;
+    QStringList names;
+    const QJsonArray profiles =
+        doc.object().value(QStringLiteral("profiles")).toArray();
+    for (const QJsonValue &value : profiles) {
+      const QString name =
+          value.toObject().value(QStringLiteral("name")).toString();
+      if (!name.isEmpty()) names.append(name);
+    }
+    QComboBox *combo = m_profileCombo;
+    if (!combo) return;
+    QString want = m_profileName;
+    if (want.isEmpty()) {
+      for (const QString &candidate : defaultProfiles(m_line)) {
+        if (names.contains(candidate)) {
+          want = candidate;
+          break;
+        }
+      }
+    }
+    if (want.isEmpty() && !names.isEmpty()) want = names.first();
+    const QSignalBlocker blocker(combo);
+    combo->clear();
+    combo->addItems(names);
+    int index = combo->findText(want);
+    if (index < 0) index = names.isEmpty() ? -1 : 0;
+    combo->setCurrentIndex(index);
+    m_profileName = combo->currentText();
+    loadProfileDts(m_profileName);
+  });
+}
+
+void InterfacePage::loadProfileDts(const QString &name) {
+  if (name.isEmpty()) {
+    m_currentDts.clear();
+    updateDtsUi();
+    return;
+  }
+  api()->get(QStringLiteral("config/profiles/%1").arg(name),
+             [this, name](const QJsonDocument &doc, bool ok,
+                          const QString &) {
+               if (name != m_profileName) return;
+               if (!ok) return;
+               m_currentDts =
+                   doc.object().value(QStringLiteral("dts_type")).toString();
+               updateDtsUi();
+             });
+}
+
+void InterfacePage::openDtsDialog() {
+  if (!isCv84x6()) return;
+
+  auto *dialog = new QDialog(this);
+  dialog->setWindowTitle(QStringLiteral("DTS 配置"));
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->resize(540, 240);
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setContentsMargins(18, 18, 18, 18);
+  layout->setSpacing(12);
+
+  auto *hint = mutedLabel(
+      QStringLiteral("先固定 DTS，后续扫描与测试使用该配置模板的 DTS_TYPE。"),
+      dialog);
+  hint->setWordWrap(true);
+  layout->addWidget(hint);
+
+  auto *form = new QGridLayout();
+  form->setHorizontalSpacing(12);
+  form->setVerticalSpacing(10);
+  auto *profileCombo = new QComboBox(dialog);
+  if (m_profileCombo) {
+    for (int i = 0; i < m_profileCombo->count(); ++i) {
+      profileCombo->addItem(m_profileCombo->itemText(i));
+    }
+    const int index = profileCombo->findText(m_profileName);
+    if (index >= 0) profileCombo->setCurrentIndex(index);
+  }
+  auto *dtsEdit = new QLineEdit(m_currentDts, dialog);
+  dtsEdit->setPlaceholderText(QStringLiteral("例如 sm13v1_sd_emmc"));
+  auto *current = mutedLabel(QStringLiteral("—"), dialog);
+  form->addWidget(new QLabel(QStringLiteral("配置模板"), dialog), 0, 0);
+  form->addWidget(profileCombo, 0, 1);
+  form->addWidget(new QLabel(QStringLiteral("DTS_TYPE"), dialog), 1, 0);
+  form->addWidget(dtsEdit, 1, 1);
+  form->addWidget(new QLabel(QStringLiteral("模板当前 DTS"), dialog), 2, 0);
+  form->addWidget(current, 2, 1);
+  layout->addLayout(form);
+
+  auto *buttons = new QHBoxLayout();
+  buttons->addStretch(1);
+  auto *cancel = new QPushButton(QStringLiteral("取消"), dialog);
+  auto *ok = new QPushButton(QStringLiteral("确定"), dialog);
+  ok->setObjectName(QStringLiteral("primary"));
+  buttons->addWidget(cancel);
+  buttons->addWidget(ok);
+  layout->addLayout(buttons);
+
+  QPointer<QDialog> dialogGuard(dialog);
+  QPointer<QLineEdit> dtsGuard(dtsEdit);
+  QPointer<QLabel> currentGuard(current);
+  QPointer<QPushButton> okGuard(ok);
+
+  auto loadProfile = [this, dialogGuard, dtsGuard, currentGuard](
+                         const QString &name) {
+    if (name.isEmpty()) {
+      if (currentGuard) currentGuard->setText(QStringLiteral("未选择模板"));
+      return;
+    }
+    api()->get(QStringLiteral("config/profiles/%1").arg(name),
+               [this, dialogGuard, dtsGuard, currentGuard, name](
+                   const QJsonDocument &doc, bool ok, const QString &error) {
+                 if (!dialogGuard || !dtsGuard || !currentGuard) return;
+                 if (!ok) {
+                   currentGuard->setText(
+                       QStringLiteral("读取失败：%1").arg(error));
+                   return;
+                 }
+                 const QString dts =
+                     doc.object().value(QStringLiteral("dts_type")).toString();
+                 dtsGuard->setText(dts);
+                 currentGuard->setText(dts.isEmpty() ? QStringLiteral("未配置")
+                                                     : dts);
+               });
+  };
+
+  connect(profileCombo, &QComboBox::currentTextChanged, dialog, loadProfile);
+  if (profileCombo->count() > 0) loadProfile(profileCombo->currentText());
+
+  connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+  connect(ok, &QPushButton::clicked, dialog,
+          [this, profileCombo, dtsEdit, okGuard, dialogGuard]() {
+            if (!dialogGuard || !profileCombo || !dtsEdit || !okGuard) return;
+            const QString name = profileCombo->currentText().trimmed();
+            const QString dts = dtsEdit->text().trimmed();
+            if (name.isEmpty()) {
+              Toast::show(this, QStringLiteral("请先选择配置模板"), true);
+              return;
+            }
+            if (dts.isEmpty()) {
+              Toast::show(this, QStringLiteral("请填写 DTS_TYPE"), true);
+              return;
+            }
+            okGuard->setEnabled(false);
+            api()->put(QStringLiteral("config/profiles/%1/dts").arg(name),
+                       QJsonObject{{QStringLiteral("dts_type"), dts}},
+                       [this, name, dts, dialogGuard, okGuard](
+                           const QJsonDocument &, bool ok,
+                           const QString &error) {
+                         if (!dialogGuard) return;
+                         if (!ok) {
+                           if (okGuard) okGuard->setEnabled(true);
+                           Toast::show(
+                               this,
+                               QStringLiteral("更新 DTS 失败：%1").arg(error),
+                               true);
+                           return;
+                         }
+                         m_profileName = name;
+                         m_currentDts = dts;
+                         if (m_profileCombo) {
+                           const QSignalBlocker blocker(m_profileCombo);
+                           const int index = m_profileCombo->findText(name);
+                           if (index >= 0) m_profileCombo->setCurrentIndex(index);
+                         }
+                         updateDtsUi();
+                         Toast::show(
+                             this, QStringLiteral("已固定 DTS：%1").arg(dts));
+                         dialogGuard->accept();
+                       });
+          });
+}
+
+void InterfacePage::scanIpRange() {
+  if (m_autoMode) {
+    Toast::show(this, QStringLiteral("自动测试运行中，请先停止自动测试"), true);
+    return;
+  }
+  if (m_scanning) return;
+  quint32 first = 0;
+  quint32 last = 0;
+  if (!parseIp(m_startIp->text(), &first) ||
+      !parseIp(m_endIp->text(), &last)) {
+    Toast::show(this, QStringLiteral("IP 格式无效"), true);
+    return;
+  }
+  if (last < first || (last - first) > 65535) {
+    Toast::show(this, QStringLiteral("IP 范围无效或过大（最多 65535 个）"),
+                true);
+    return;
+  }
+  m_scanSession++;
+  const int session = m_scanSession;
+  m_scanning = true;
+  m_devices.clear();
+  m_deviceMessage = QStringLiteral("正在扫描…");
+  rebuildDeviceTable();
+  updateButtons();
+  appendLog(QStringLiteral("开始扫描 %1 ~ %2（%3 个 IP）")
+                .arg(ipToString(first), ipToString(last))
+                .arg(last - first + 1));
+
+  m_scanDone = [this, session](const QVector<QJsonObject> &devices,
+                               const QString &error) {
+    if (session != m_scanSession) return;
+    m_scanning = false;
+    if (!error.isEmpty()) {
+      m_deviceMessage = QStringLiteral("扫描失败：%1").arg(error);
+      rebuildDeviceTable();
+      Toast::show(this, QStringLiteral("扫描失败：%1").arg(error), true);
+      emit statusMessage(QStringLiteral("扫描失败：%1").arg(error), true);
+      updateButtons();
+      return;
+    }
+    m_devices = devices;
+    m_deviceMessage = QStringLiteral("未发现设备");
+    rebuildDeviceTable();
+    appendLog(QStringLiteral("扫描完成，发现 %1 台设备").arg(devices.size()));
+    Toast::show(this,
+                QStringLiteral("扫描完成，发现 %1 台设备").arg(devices.size()));
+    updateButtons();
+  };
+  beginScan(first, last, last == first, std::move(m_scanDone));
+}
+
+void InterfacePage::beginScan(quint32 first, quint32 last, bool light,
+                              ScanDone done) {
+  m_scanNext = static_cast<int>(first);
+  m_scanLast = static_cast<int>(last);
+  m_scanLight = light;
+  m_scanResults.clear();
+  m_scanDone = std::move(done);
+  scanNextBatch();
+}
+
+void InterfacePage::scanNextBatch() {
+  if (!m_scanDone) return;
+  const int session = m_scanSession;
+  if (m_scanNext > m_scanLast) {
+    ScanDone done = std::move(m_scanDone);
+    m_scanDone = nullptr;
+    done(m_scanResults, QString());
+    return;
+  }
+  const int batchEnd = std::min(m_scanNext + 49, m_scanLast);
+  QJsonArray ips;
+  for (int value = m_scanNext; value <= batchEnd; ++value) {
+    ips.append(ipToString(static_cast<quint32>(value)));
+  }
+  api()->post(QStringLiteral("devices/network/scan"),
+              QJsonObject{{QStringLiteral("ips"), ips},
+                          {QStringLiteral("light"), m_scanLight}},
+              [this, session, batchEnd](const QJsonDocument &doc, bool ok,
+                                        const QString &error) {
+                if (session != m_scanSession) return;
+                if (!m_scanDone) return;
+                if (!ok) {
+                  ScanDone done = std::move(m_scanDone);
+                  m_scanDone = nullptr;
+                  done(m_scanResults, error);
+                  return;
+                }
+                const QJsonArray devices = doc.object()
+                                               .value(QStringLiteral("devices"))
+                                               .toArray();
+                for (const QJsonValue &value : devices) {
+                  m_scanResults.append(value.toObject());
+                }
+                m_scanNext = batchEnd + 1;
+                scanNextBatch();
+              });
+}
+
+void InterfacePage::rebuildDeviceTable() {
+  if (!m_deviceTable) return;
+  m_deviceTable->setRowCountSafe(m_devices.size());
+  for (int row = 0; row < m_devices.size(); ++row) {
+    const QJsonObject device = m_devices.at(row);
+    const QString ip = device.value(QStringLiteral("ip")).toString();
+
+    auto *check = new QTableWidgetItem();
+    check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+    check->setCheckState(Qt::Unchecked);
+    m_deviceTable->setItem(row, 0, check);
+
+    auto *ipItem = new QTableWidgetItem(ip);
+    m_deviceTable->setItem(row, 1, ipItem);
+
+    QStringList parts;
+    const QString deviceType =
+        device.value(QStringLiteral("device_type")).toString();
+    const QString chipModel =
+        device.value(QStringLiteral("chip_model")).toString();
+    const QString moduleType =
+        device.value(QStringLiteral("module_type")).toString();
+    const QString ddr =
+        device.value(QStringLiteral("ddr_capacity")).toString();
+    if (!chipModel.isEmpty() || !deviceType.isEmpty()) {
+      parts << (deviceType.isEmpty() ? QStringLiteral("其他") : deviceType);
+      if (!chipModel.isEmpty()) parts << chipModel;
+      if (!moduleType.isEmpty()) parts << moduleType;
+      if (!ddr.isEmpty()) parts << ddr;
+    }
+    m_deviceTable->setItem(
+        row, 2,
+        new QTableWidgetItem(parts.isEmpty() ? QStringLiteral("-")
+                                             : parts.join(QLatin1Char(' '))));
+
+    const QString sdk = device.value(QStringLiteral("sdk_version")).toString();
+    auto *sdkItem =
+        new QTableWidgetItem(sdk.isEmpty() ? QStringLiteral("-") : sdk);
+    sdkItem->setForeground(QColor(QString::fromLatin1(Theme::Accent)));
+    m_deviceTable->setItem(row, 3, sdkItem);
+
+    const bool tested = m_tested.contains(ip);
+    auto *statusItem = new QTableWidgetItem(
+        tested ? QStringLiteral("已测")
+               : (device.value(QStringLiteral("status")).toString() ==
+                          QStringLiteral("online")
+                      ? QStringLiteral("在线")
+                      : QStringLiteral("未知")));
+    statusItem->setForeground(QColor(QString::fromLatin1(
+        tested ? Theme::Info : Theme::Success)));
+    m_deviceTable->setItem(row, 4, statusItem);
+
+    ipItem->setToolTip(ip);
+  }
+
+  m_deviceTable->setVisible(!m_devices.isEmpty());
+  m_deviceEmpty->setVisible(m_devices.isEmpty());
+  if (m_devices.isEmpty()) m_deviceEmpty->setText(m_deviceMessage);
+  m_deviceCard->setTitle(
+      m_devices.isEmpty()
+          ? QStringLiteral("发现设备")
+          : QStringLiteral("发现设备（%1 台）").arg(m_devices.size()));
+}
+
+void InterfacePage::rebuildCaseChecks() {
+  if (!m_casesGrid) return;
+  m_applyingCases = true;
+  while (QLayoutItem *item = m_casesGrid->takeAt(0)) {
+    if (QWidget *widget = item->widget()) {
+      widget->hide();
+      widget->deleteLater();
+    }
+    delete item;
+  }
+  m_caseChecks.clear();
+  for (int i = 0; i < m_cases.size(); ++i) {
+    const QJsonObject item = m_cases.at(i);
+    const QString name = item.value(QStringLiteral("name")).toString();
+    const QString label =
+        item.value(QStringLiteral("label")).toString(name);
+    auto *box = new QCheckBox(label, m_casesHost);
+    box->setToolTip(name);
+    box->setChecked(item.value(QStringLiteral("enabled")).toBool());
+    connect(box, &QCheckBox::toggled, this, [this, i](bool enabled) {
+      if (m_applyingCases) return;
+      if (i < 0 || i >= m_cases.size()) return;
+      QJsonObject item = m_cases.at(i);
+      const QString name = item.value(QStringLiteral("name")).toString();
+      item.insert(QStringLiteral("enabled"), enabled);
+      m_cases[i] = item;
+      updateCaseTitle();
+      const QString type = m_testType;
+      QPointer<QCheckBox> guard(m_caseChecks.value(i));
+      api()->put(QStringLiteral("test-types/%1/cases/%2").arg(type, name),
+                 QJsonObject{{QStringLiteral("enabled"), enabled}},
+                 [this, guard, type, name, enabled](const QJsonDocument &,
+                                                    bool ok,
+                                                    const QString &error) {
+                   if (ok) return;
+                   Toast::show(this,
+                               QStringLiteral("更新用例状态失败：%1").arg(error),
+                               true);
+                   if (!guard || type != m_testType) return;
+                   m_applyingCases = true;
+                   guard->setChecked(!enabled);
+                   m_applyingCases = false;
+                   for (QJsonObject &item : m_cases) {
+                     if (item.value(QStringLiteral("name")).toString() ==
+                         name) {
+                       item.insert(QStringLiteral("enabled"), !enabled);
+                     }
+                   }
+                   updateCaseTitle();
+                 });
+    });
+    m_casesGrid->addWidget(box, i / 3, i % 3);
+    m_caseChecks.append(box);
+  }
+  m_applyingCases = false;
+  m_casesHost->setVisible(!m_cases.isEmpty());
+  updateCaseTitle();
+}
+
+void InterfacePage::updateCaseTitle() {
+  if (!m_casesCard) return;
+  if (m_cases.isEmpty()) {
+    m_casesCard->setTitle(QStringLiteral("测试项目"));
+    return;
+  }
+  int enabled = 0;
+  for (const QJsonObject &item : m_cases) {
+    if (item.value(QStringLiteral("enabled")).toBool()) ++enabled;
+  }
+  m_casesCard->setTitle(QStringLiteral("测试项目（已选 %1/%2）")
+                            .arg(enabled)
+                            .arg(m_cases.size()));
+}
+
+QStringList InterfacePage::checkedIps() const {
+  QStringList ips;
+  if (!m_deviceTable) return ips;
+  for (int row = 0; row < m_devices.size(); ++row) {
+    QTableWidgetItem *item = m_deviceTable->item(row, 0);
+    if (item && item->checkState() == Qt::Checked) {
+      ips.append(m_devices.at(row).value(QStringLiteral("ip")).toString());
+    }
+  }
+  return ips;
+}
+
+void InterfacePage::toggleSelectAll() {
+  if (!m_deviceTable) return;
+  bool allChecked = !m_devices.isEmpty();
+  for (int row = 0; row < m_devices.size(); ++row) {
+    QTableWidgetItem *item = m_deviceTable->item(row, 0);
+    if (!item || item->checkState() != Qt::Checked) {
+      allChecked = false;
+      break;
+    }
+  }
+  for (int row = 0; row < m_devices.size(); ++row) {
+    if (QTableWidgetItem *item = m_deviceTable->item(row, 0)) {
+      item->setCheckState(allChecked ? Qt::Unchecked : Qt::Checked);
+    }
+  }
+}
+
+void InterfacePage::setAllCases(bool enabled) {
+  for (int i = 0; i < m_caseChecks.size(); ++i) {
+    if (QCheckBox *box = m_caseChecks.at(i)) {
+      if (box->isChecked() != enabled) box->setChecked(enabled);
+    }
+  }
+}
+
+void InterfacePage::startManualTests() {
+  if (m_autoMode) {
+    Toast::show(this, QStringLiteral("自动测试运行中，请先停止"), true);
+    return;
+  }
+  if (m_running) return;
+  const QStringList ips = checkedIps();
+  if (ips.isEmpty()) {
+    Toast::show(this, QStringLiteral("请先勾选设备"), true);
+    return;
+  }
+  m_queue = ips;
+  m_stopRequested = false;
+  m_running = true;
+  updateButtons();
+  appendLog(QStringLiteral("开始接口测试：%1 台设备").arg(ips.size()));
+  startNextTest();
+}
+
+void InterfacePage::startAutoTests() {
+  if (m_autoMode) return;
+  if (m_running) {
+    Toast::show(this, QStringLiteral("已有测试在运行，请先停止"), true);
+    return;
+  }
+  if (m_scanning) {
+    Toast::show(this, QStringLiteral("扫描进行中，请稍后再开始自动测试"), true);
+    return;
+  }
+  m_autoMode = true;
+  m_stopRequested = false;
+  m_autoState->setText(QStringLiteral("准备扫描…"));
+  updateButtons();
+  scheduleAutoTick(500);
+}
+
+void InterfacePage::stopAllTests() {
+  m_stopRequested = true;
+  m_queue.clear();
+  if (m_autoMode) {
+    m_autoMode = false;
+    m_autoTimer->stop();
+  }
+  m_scanSession++;
+  m_scanning = false;
+  m_autoBusy = false;
+  m_autoState->setText(QStringLiteral("已停止（本次已测 %1 台）")
+                           .arg(m_tested.size()));
+  if (!m_currentTestId.isEmpty()) {
+    const QString id = m_currentTestId;
+    m_pollTimer->stop();
+    m_currentTestId.clear();
+    m_currentIp.clear();
+    appendLog(QStringLiteral("停止测试任务 %1").arg(id));
+    api()->post(QStringLiteral("tests/%1/stop").arg(id), QJsonObject(),
+                [this, id](const QJsonDocument &, bool ok,
+                           const QString &error) {
+                  appendLog(ok ? QStringLiteral("测试任务 %1 已停止").arg(id)
+                               : QStringLiteral("停止任务失败：%1").arg(error));
+                });
+  }
+  m_running = false;
+  setProgress(m_progressPercent, QStringLiteral("已停止"));
+  appendLog(QStringLiteral("测试已停止"));
+  updateButtons();
+}
+
+void InterfacePage::startNextTest() {
+  if (m_queue.isEmpty()) {
+    m_running = false;
+    updateButtons();
+    if (m_autoMode) {
+      m_autoState->setText(QStringLiteral("等待设备接入…（本次已测 %1 台）")
+                               .arg(m_tested.size()));
+      scheduleAutoTick(3000);
+    } else {
+      appendLog(QStringLiteral("测试队列已完成"));
+      setProgress(100, QStringLiteral("队列已完成"));
+    }
+    return;
+  }
+  const QString ip = m_queue.takeFirst();
+  beginTest(ip);
+}
+
+void InterfacePage::beginTest(const QString &ip) {
+  m_running = true;
+  m_currentIp = ip;
+  m_currentTestId.clear();
+  m_lastLoggedStatus.clear();
+  m_loggedSteps = 0;
+  setProgress(0, QStringLiteral("%1：创建测试任务…").arg(ip));
+  appendLog(QStringLiteral("=== %1 开始测试 ===").arg(ip));
+  updateButtons();
+
+  QJsonObject params;
+  if (m_writeOem && m_writeOem->isChecked()) {
+    params.insert(QStringLiteral("write_oem"), true);
+  }
+  if (!m_profileName.isEmpty()) {
+    params.insert(QStringLiteral("oem_profile"), m_profileName);
+  }
+  const QJsonObject body{
+      {QStringLiteral("test_type"), m_testType},
+      {QStringLiteral("product_model"), m_productModel},
+      {QStringLiteral("device_ip"), ip},
+      {QStringLiteral("device_count"), 1},
+      {QStringLiteral("params"), params},
+  };
+
+  api()->post(QStringLiteral("tests"), body,
+              [this, ip](const QJsonDocument &doc, bool ok,
+                         const QString &error) {
+                if (!ok) {
+                  appendLog(QStringLiteral("创建测试失败：%1").arg(error));
+                  Toast::show(
+                      this, QStringLiteral("创建测试失败：%1").arg(error), true);
+                  emit statusMessage(
+                      QStringLiteral("创建测试失败：%1").arg(error), true);
+                  m_running = false;
+                  if (m_autoMode) {
+                    m_tested.insert(ip);
+                    m_autoState->setText(
+                        QStringLiteral("启动失败：%1").arg(error));
+                    scheduleAutoTick(3000);
+                  } else if (!m_stopRequested) {
+                    startNextTest();
+                  }
+                  updateButtons();
+                  return;
+                }
+                const QString id =
+                    doc.object().value(QStringLiteral("test_id")).toString();
+                if (id.isEmpty()) {
+                  appendLog(QStringLiteral("创建测试失败：缺少 test_id"));
+                  m_running = false;
+                  if (!m_autoMode && !m_stopRequested) startNextTest();
+                  updateButtons();
+                  return;
+                }
+                if (m_stopRequested) {
+                  api()->post(QStringLiteral("tests/%1/stop").arg(id),
+                              QJsonObject(), nullptr);
+                  m_running = false;
+                  updateButtons();
+                  return;
+                }
+                setProgress(0, QStringLiteral("%1：启动 %2…").arg(ip, id));
+                api()->post(QStringLiteral("tests/%1/start").arg(id),
+                            QJsonObject(),
+                            [this, id, ip](const QJsonDocument &, bool started,
+                                           const QString &startError) {
+                              if (!started) {
+                                appendLog(
+                                    QStringLiteral("启动测试失败：%1")
+                                        .arg(startError));
+                                Toast::show(this,
+                                            QStringLiteral("启动测试失败：%1")
+                                                .arg(startError),
+                                            true);
+                                m_running = false;
+                                if (m_autoMode) {
+                                  m_tested.insert(ip);
+                                  m_autoState->setText(
+                                      QStringLiteral("启动失败：%1")
+                                          .arg(startError));
+                                  scheduleAutoTick(3000);
+                                } else if (!m_stopRequested) {
+                                  startNextTest();
+                                }
+                                updateButtons();
+                                return;
+                              }
+                              if (m_stopRequested) {
+                                api()->post(
+                                    QStringLiteral("tests/%1/stop").arg(id),
+                                    QJsonObject(), nullptr);
+                                m_running = false;
+                                updateButtons();
+                                return;
+                              }
+                              m_currentTestId = id;
+                              m_currentIp = ip;
+                              appendLog(QStringLiteral("测试任务 %1 已启动")
+                                            .arg(id));
+                              setProgress(
+                                  0, QStringLiteral("%1 · %2").arg(ip, id));
+                              m_pollTimer->start(2000);
+                              updateButtons();
+                            });
+              });
+}
+
+void InterfacePage::pollCurrentTest() {
+  if (m_currentTestId.isEmpty()) return;
+  const QString id = m_currentTestId;
+  api()->get(QStringLiteral("tests/%1").arg(id),
+             [this, id](const QJsonDocument &doc, bool ok,
+                        const QString &error) {
+               if (id != m_currentTestId) return;
+               if (!ok) {
+                 appendLog(QStringLiteral("获取测试状态失败：%1").arg(error));
+                 return;
+               }
+               const QJsonObject task = doc.object();
+               const int current =
+                   task.value(QStringLiteral("current_step")).toInt();
+               const int total =
+                   task.value(QStringLiteral("total_steps")).toInt();
+               const int percent =
+                   total > 0 ? qRound(current * 100.0 / total) : 0;
+               const QString status =
+                   task.value(QStringLiteral("status")).toString();
+               setProgress(percent,
+                           QStringLiteral("%1 · %2（步骤 %3/%4）")
+                               .arg(m_currentIp, id)
+                               .arg(current)
+                               .arg(total));
+
+               const QJsonArray steps =
+                   task.value(QStringLiteral("steps")).toArray();
+               for (int i = m_loggedSteps; i < steps.size(); ++i) {
+                 const QJsonObject step = steps.at(i).toObject();
+                 const QString label =
+                     step.value(QStringLiteral("step_label")).toString();
+                 const QString result =
+                     step.value(QStringLiteral("result")).toString();
+                 const int duration =
+                     step.value(QStringLiteral("duration_ms")).toInt();
+                 appendLog(QStringLiteral("[%1] %2 %3")
+                               .arg(result.isEmpty() ? QStringLiteral("...")
+                                                     : result,
+                                    label.isEmpty()
+                                        ? step.value(QStringLiteral("step_name"))
+                                              .toString()
+                                        : label)
+                               .arg(duration > 0
+                                        ? QStringLiteral("%1s")
+                                              .arg(duration / 1000.0, 0, 'f', 1)
+                                        : QString()));
+               }
+               m_loggedSteps = steps.size();
+               if (status != m_lastLoggedStatus) {
+                 appendLog(QStringLiteral("状态：%1").arg(statusText(status)));
+                 m_lastLoggedStatus = status;
+               }
+               if (status == QStringLiteral("completed") ||
+                   status == QStringLiteral("failed") ||
+                   status == QStringLiteral("stopped")) {
+                 m_pollTimer->stop();
+                 finishCurrentTest(status);
+               }
+             });
+}
+
+void InterfacePage::finishCurrentTest(const QString &status) {
+  const QString ip = m_currentIp;
+  if (status == QStringLiteral("completed") ||
+      status == QStringLiteral("failed")) {
+    m_tested.insert(ip);
+  }
+  appendLog(QStringLiteral("%1 测试结束：%2").arg(ip, statusText(status)));
+  m_currentTestId.clear();
+  m_currentIp.clear();
+  m_running = false;
+  if (status == QStringLiteral("completed")) {
+    setProgress(100, QStringLiteral("%1：测试完成").arg(ip));
+  } else if (status == QStringLiteral("failed")) {
+    setProgress(m_progressPercent, QStringLiteral("%1：测试失败").arg(ip));
+  } else {
+    setProgress(m_progressPercent, QStringLiteral("%1：已停止").arg(ip));
+  }
+  updateButtons();
+  rebuildDeviceTable();
+
+  if (m_autoMode) {
+    m_autoState->setText(QStringLiteral("%1 %2，本次已测 %3 台")
+                             .arg(ip, statusText(status))
+                             .arg(m_tested.size()));
+    scheduleAutoTick(3000);
+  } else if (!m_stopRequested && !m_queue.isEmpty()) {
+    QTimer::singleShot(300, this, [this]() { startNextTest(); });
+  } else if (!m_queue.isEmpty()) {
+    m_queue.clear();
+    appendLog(QStringLiteral("队列已清空"));
+  } else {
+    appendLog(QStringLiteral("全部设备测试完成"));
+  }
+}
+
+void InterfacePage::scheduleAutoTick(int milliseconds) {
+  if (!m_active || !m_autoMode) return;
+  m_autoTimer->start(milliseconds);
+}
+
+void InterfacePage::autoTick() {
+  if (!m_active || !m_autoMode) return;
+  if (m_running || m_autoBusy) return;
+  if (m_scanning) {
+    scheduleAutoTick(1000);
+    return;
+  }
+  quint32 first = 0;
+  quint32 last = 0;
+  if (!parseIp(m_startIp->text(), &first) ||
+      !parseIp(m_endIp->text(), &last)) {
+    m_autoState->setText(QStringLiteral("IP 范围无效，自动测试暂停"));
+    return;
+  }
+  if (last < first || (last - first) > 65535) {
+    m_autoState->setText(QStringLiteral("IP 范围无效或过大，自动测试暂停"));
+    return;
+  }
+
+  m_autoBusy = true;
+  m_autoState->setText(QStringLiteral("扫描中…"));
+  const int session = m_scanSession;
+  beginScan(first, last, last == first,
+            [this, session](const QVector<QJsonObject> &devices,
+                            const QString &error) {
+              if (session != m_scanSession || !m_autoMode) return;
+              m_autoBusy = false;
+              if (!error.isEmpty()) {
+                m_autoState->setText(
+                    QStringLiteral("扫描失败：%1").arg(error));
+                scheduleAutoTick(5000);
+                return;
+              }
+              m_devices = devices;
+              m_deviceMessage = QStringLiteral("未发现设备");
+              rebuildDeviceTable();
+              QString candidate;
+              for (const QJsonObject &device : devices) {
+                const QString ip =
+                    device.value(QStringLiteral("ip")).toString();
+                if (ip.isEmpty() || m_tested.contains(ip)) continue;
+                candidate = ip;
+                break;
+              }
+              if (candidate.isEmpty()) {
+                m_autoState->setText(
+                    QStringLiteral("等待设备接入…（本次已测 %1 台）")
+                        .arg(m_tested.size()));
+                scheduleAutoTick(3000);
+                return;
+              }
+              m_autoState->setText(
+                  QStringLiteral("%1：接口测试中…").arg(candidate));
+              m_queue = QStringList{candidate};
+              m_stopRequested = false;
+              startNextTest();
+            });
+}
+
+void InterfacePage::resetTestedRecords() {
+  m_tested.clear();
+  m_autoState->setText(QStringLiteral("已重置已测记录（本次已测 0 台）"));
+  rebuildDeviceTable();
+  appendLog(QStringLiteral("已重置已测记录"));
+}
+
+void InterfacePage::updateButtons() {
+  if (!m_startButton) return;
+  m_startButton->setEnabled(!m_running && !m_autoMode);
+  m_stopButton->setEnabled(m_running || m_autoMode ||
+                           !m_currentTestId.isEmpty() || !m_queue.isEmpty());
+  m_autoStartButton->setEnabled(!m_running && !m_autoMode);
+  m_autoStopButton->setEnabled(m_autoMode || m_running ||
+                               !m_currentTestId.isEmpty());
+  m_scanButton->setEnabled(!m_scanning && !m_autoMode);
+}
+
+void InterfacePage::setProgress(int percent, const QString &text) {
+  m_progressPercent = qBound(0, percent, 100);
+  if (m_progress) m_progress->setValue(m_progressPercent);
+  if (m_progressLabel) {
+    m_progressLabel->setText(text.isEmpty() ? QStringLiteral("空闲") : text);
+  }
+}
+
+void InterfacePage::appendLog(const QString &line) {
+  if (!m_log) return;
+  m_log->appendPlainText(QStringLiteral("[%1] %2")
+                             .arg(QTime::currentTime().toString(
+                                 QStringLiteral("HH:mm:ss")))
+                             .arg(line));
+}
