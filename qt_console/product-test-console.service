@@ -20,9 +20,9 @@ Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 Environment=QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_console/cursor.json
 Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
 Environment=QT_QPA_EGLFS_HIDECURSOR=0
-Environment=MESA_LOADER_DRIVER_OVERRIDE=swrast
+Environment=MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 Environment=LIBGL_ALWAYS_SOFTWARE=1
-Environment=LD_LIBRARY_PATH=/opt/sophon/libsophon-current/lib:/opt/sophon/sophon-ffmpeg-latest/lib
+Environment=LD_LIBRARY_PATH=/data/product_test/qt_console/runtime-libs
 Environment=QTWEBENGINE_DISABLE_SANDBOX=1
 
 ExecStart=/data/product_test/qt_console/build/product-test-console

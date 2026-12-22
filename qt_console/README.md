@@ -54,11 +54,11 @@ g++ cmake make qtbase5-dev libdrm-dev
 
 ## Deploy to SE9
 
-Target runtime:
+Runtime setup (installs runtime packages, input group and a dedicated
+libsophon/FFmpeg library directory that does **not** shadow system libdrm/EGL):
 
 ```bash
-sudo apt install -y libqt5widgets5 libqt5network5 libdrm2 fonts-noto-cjk
-sudo usermod -aG input linaro
+sudo ./setup_runtime.sh
 ```
 
 Copy:
@@ -76,8 +76,9 @@ export PT_CONSOLE_API=http://127.0.0.1:8099/api/v1
 export QT_QPA_PLATFORM=eglfs
 export QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 export QT_QPA_EGLFS_KMS_CONFIG=/data/product_test/qt_console/cursor.json
-export MESA_LOADER_DRIVER_OVERRIDE=swrast
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 export LIBGL_ALWAYS_SOFTWARE=1
+export LD_LIBRARY_PATH=/data/product_test/qt_console/runtime-libs
 
 ./build/product-test-console --windowed
 ```
