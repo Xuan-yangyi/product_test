@@ -1,6 +1,9 @@
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QDir>
+#include <QEventLoop>
+#include <QTimer>
 
 #include "main_window.h"
 #include "ui/theme.h"
@@ -36,6 +39,12 @@ int main(int argc, char *argv[]) {
       QStringLiteral("Initial page (production, aging, interface-test, ...)"),
       QStringLiteral("name"));
   parser.addOption(routeOption);
+
+  QCommandLineOption screenshotOption(
+      QStringLiteral("screenshot"),
+      QStringLiteral("Render every main page into PNGs in <dir> and exit"),
+      QStringLiteral("dir"));
+  parser.addOption(screenshotOption);
   parser.process(app);
 
   MainWindow window(parser.value(apiOption));
@@ -49,6 +58,25 @@ int main(int argc, char *argv[]) {
         break;
       }
     }
+  }
+  if (parser.isSet(screenshotOption)) {
+    const QString dir = parser.value(screenshotOption);
+    QDir().mkpath(dir);
+    window.show();
+    const Route routes[] = {
+        Route::Production, Route::Aging,  Route::InterfaceTest,
+        Route::Results,    Route::Oem,    Route::SnCapture,
+        Route::Camera,     Route::Idh,    Route::Config,
+        Route::Devices,    Route::ProductModel};
+    for (Route route : routes) {
+      window.goTo(route);
+      QEventLoop loop;
+      QTimer::singleShot(900, &loop, &QEventLoop::quit);
+      loop.exec();
+      window.grab().save(
+          QStringLiteral("%1/%2.png").arg(dir, routeKey(route)));
+    }
+    return 0;
   }
   if (parser.isSet(windowedOption))
     window.show();

@@ -118,7 +118,8 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
 void MainWindow::applyProductLine(ProductLine line) {
   m_productLine = line;
   m_nav->setProductLine(line);
-  if (auto *page = m_pages.value(static_cast<int>(m_current))) {
+  // Every page must see the new line, not only the one currently visible.
+  for (PageWidget *page : m_pages) {
     page->onProductLineChanged(line);
   }
   if (line != ProductLine::SM13 && m_current == Route::Production) {

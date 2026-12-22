@@ -658,7 +658,8 @@ QWidget *ProductionPage::buildTasksCard() {
   header->setStretchLastSection(false);
   header->setSectionResizeMode(QHeaderView::Interactive);
   header->setSectionResizeMode(5, QHeaderView::Stretch);
-  m_taskTable->setColumnWidth(0, 150);
+  m_taskTable->verticalHeader()->setDefaultSectionSize(46);
+  m_taskTable->setColumnWidth(0, 200);
   m_taskTable->setColumnWidth(1, 90);
   m_taskTable->setColumnWidth(2, 60);
   m_taskTable->setColumnWidth(3, 150);

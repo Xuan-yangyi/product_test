@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
@@ -195,6 +196,14 @@ QWidget *OemPage::buildPoolTab(const QString &kind, PoolUi *ui) {
        isSn ? QStringLiteral("SN1") : QStringLiteral("MAC1"),
        QStringLiteral("状态"), QStringLiteral("批次"),
        QStringLiteral("使用时间"), QStringLiteral("使用产品线")});
+  {
+    auto *header = ui->table->horizontalHeader();
+    header->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(1, QHeaderView::Stretch);
+    header->setSectionResizeMode(2, QHeaderView::Stretch);
+    for (int column = 3; column < 7; ++column)
+      header->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+  }
   layout->addWidget(ui->table, 1);
   ui->page = page;
 
@@ -253,6 +262,14 @@ QWidget *OemPage::buildBindingsTab() {
        QStringLiteral("PRODUCT_TYPE"), QStringLiteral("MODULE_TYPE"),
        QStringLiteral("DTS_TYPE"), QStringLiteral("设备IP"),
        QStringLiteral("操作员")});
+  {
+    auto *header = m_bindTable->horizontalHeader();
+    header->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    for (int column = 1; column < 5; ++column)
+      header->setSectionResizeMode(column, QHeaderView::Stretch);
+    for (int column = 5; column < 10; ++column)
+      header->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+  }
   layout->addWidget(m_bindTable, 1);
 
   connect(query, &QPushButton::clicked, this, &OemPage::loadBindings);
