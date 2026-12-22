@@ -186,6 +186,13 @@ bool BmcvVideoSource::start(const QString &rtspUrl, int x, int y, int w,
                             int h, QString *error) {
   stop();
   m_impl->error.clear();
+  w &= ~1;
+  h &= ~1;
+  if (w < 2 || h < 2) {
+    if (error)
+      *error = QStringLiteral("video size must be positive even pixels");
+    return false;
+  }
   if (rtspUrl.trimmed().isEmpty()) {
     if (error) *error = QStringLiteral("RTSP URL is empty");
     return false;

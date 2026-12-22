@@ -821,9 +821,16 @@ void MainWindow::toggleCameraPreview() {
   m_video->hide();
   const QPoint pos = m_videoHost->mapToGlobal(QPoint(0, 0));
   const QSize size = m_videoHost->size();
+  // YUV420/DRM requires even dimensions; rounded layout sizes can be odd.
+  int videoW = size.width() & ~1;
+  int videoH = size.height() & ~1;
+  if (videoW < 2 || videoH < 2) {
+    videoW = 1280;
+    videoH = 720;
+  }
   QString error;
-  if (!m_camera->start(url.trimmed(), pos.x(), pos.y(), size.width(),
-                       size.height(), &error)) {
+  if (!m_camera->start(url.trimmed(), pos.x(), pos.y(), videoW, videoH,
+                       &error)) {
     QMessageBox::warning(this, QStringLiteral("相机预览"),
                          QStringLiteral("启动失败：%1").arg(error));
     return;
