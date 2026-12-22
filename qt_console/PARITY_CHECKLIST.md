@@ -27,6 +27,12 @@ aarch64 + BMCV 构建产物用于部署。
 - [x] 从调机预览切到其他页不再卡 6 秒：`BmcvVideoSource` 的 RTSP 连接/读取
       增加了 `AVIOInterruptCB`，相机不可达（丢 SYN）时 `stop()` 从 2075 ms
       降到 0 ms；UI 探针实测 camera→OEM `goTo` 79 ms（之前要等 RTSP 超时）
+- [x] 100 行 SN/MAC 表点击/重绘不卡：列模式从 `ResizeToContents` 改为固定宽度
+      + SN/MAC 列 Stretch；SE9 实测 fill 3 ms / repaint 0 ms（旧模式首次重绘
+      在负载下到 6.3 s，离屏基准 142 ms -> 56 ms）
+- [x] 状态栏时钟 1 s -> 10 s：2560x1440 EGLFS/LLVMpipe 下每秒整屏合成会让
+      控制台常驻 ~28-34% CPU，改后空闲 ~5%，点击响应明显改善；时钟显示
+      `HH:mm`，可用 `PT_CLOCK_INTERVAL_MS` 调整
 - [x] OEM 打开不再卡屏：由“同时拉取 SN/MAC/绑定并一次性插入”改为只加载当前
       tab，其余 tab 首次切换时加载；填充时关闭 view 更新。SE9 实测
       `filled pool "sn" 100 rows in 3 ms`，打开时只请求 `oem/pool/sn`。

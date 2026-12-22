@@ -128,7 +128,10 @@ logical layout therefore stays 1920x1080 on every panel:
 1280x720  -> 1.000 (layout minimum)
 ```
 
-Override the detected mode with `PT_SCREEN_MODE=WxH` for testing.  The camera
+Override the detected mode with `PT_SCREEN_MODE=WxH` for testing.  The
+status-bar clock defaults to a 10 s cadence (`PT_CLOCK_INTERVAL_MS`) because
+a 1 s tick forces a full-screen LLVMpipe composite at 2560x1440; at the slow
+cadence it displays `HH:mm`.  The camera
 card's embedded frame size follows the widget's physical size, and
 `--size WxH` renders the app at a fixed window size for layout checks.
 
