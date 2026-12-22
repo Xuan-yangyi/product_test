@@ -109,6 +109,11 @@ ssh linaro@10.80.40.31 \
 `/data/product_test/qt_console/build/product-test-console.bak-*` back over
 `product-test-console`, then `sudo systemctl restart product-test-console.service`.
 
+The pre-parity MVP binary is also kept on the board as
+`product-test-console.rollback-mvp` (256 KB, the single-page production MVP);
+use it if the full console cannot start on a board without the matching Qt /
+libsophon runtime.
+
 ## Display ownership
 
 Only one client may own HDMI at a time:
