@@ -68,27 +68,36 @@ aarch64 + BMCV 构建产物用于部署。
 ## 构建与部署
 
 - aarch64 构建：`pt-qtbuilder:arm64`（Ubuntu 22.04 + Qt 5.15 + libdrm + SDK
-  libsophon 0.4.16 / sophon-ffmpeg），`PT_WITH_BMCV=ON`，产物 1,923,872 字节，
+  libsophon 0.4.16 / sophon-ffmpeg），`PT_WITH_BMCV=ON`，最新产物 1,924,760 字节，
+  md5 `c9bc6fcdbeae641efdad488b40286053`（含 FFmpeg JPEG 解码修复）。
+- 部署：2026-12-22 18:01 覆盖 `/data/product_test/qt_console/build/product-test-console`
+  （md5 `c9bc6fcdbeae641efdad488b40286053`）；17:46 的首版对齐构建为
   md5 `84372b62ba4e0614114e63d4b12e71ed`。
-- 部署：2026-12-22 17:46 覆盖 `/data/product_test/qt_console/build/product-test-console`
-  （当前 md5 `84372b62ba4e0614114e63d4b12e71ed`）。
-- 回滚文件（均为对齐前 MVP，256,072 字节，md5
-  `4c26746f1d67b4cb9418126710cae29d`）：
-  `product-test-console.rollback-mvp` 与
-  `product-test-console.bak-20261222-1746`。
-- 服务：`product-test-console.service` `active`，`NRestarts=0`，CPU ~20%，内存 7.1%；
-  `~/.config/product-test/qt-console.conf` 已写入 `last_route=production`，
-  后端日志可见新壳层每 2–3s 请求 `production/loop/tasks` 与
-  `tests/interactions/pending`，说明新 MainWindow 与 ProductionPage 已实际运行。
-- 部署后问题与修复：首次启动出现
-  `Wrong JPEG library version: library is 62, caller expects 80` 并 SIGBUS 重启。
-  原因是 libsophon `libbmjpeg.so` 导出的 libjpeg 6.2 符号覆盖了 Qt qjpeg
-  插件编译时使用的 libjpeg8 ABI。已在 unit 中增加
-  `Environment=LD_PRELOAD=/lib/aarch64-linux-gnu/libjpeg.so.8`（本控制台不调用
-  bmcv JPEG 编解码，只用 BMCV 内存/视频接口），重启后服务稳定、无 SIGBUS。
-- 回滚到对齐前 MVP：
-  `cp product-test-console.rollback-mvp product-test-console && sudo systemctl restart product-test-console.service`
-  （或把 `product-test-console.bak-20261222-1746` 覆盖回去）。
+- 回滚文件：
+  - 对齐前 MVP（256,072 字节，md5 `4c26746f1d67b4cb9418126710cae29d`）：
+    `product-test-console.rollback-mvp`、`product-test-console.bak-20261222-1746`；
+  - 首版对齐构建、无 JPEG 修复（1,923,872 字节，md5
+    `84372b62ba4e0614114e63d4b12e71ed`）：`product-test-console.bak-20261222-1801`。
+- 服务：`product-test-console.service` `active`，`NRestarts=0`，内存 ~7%；
+  `~/.config/product-test/qt-console.conf` 为 `last_route=production /
+  product_line=SM13`，后端日志可见新壳层每 2–3s 请求
+  `production/loop/tasks` 与 `tests/interactions/pending`，说明新 MainWindow
+  与 ProductionPage 已实际运行。
+- SE9 libjpeg 兼容问题与修复：
+  1. 现象：首次进入调机预览/SN 抓拍（任何 Qt JPEG 解码）时进程 exit(1)，
+     日志 `Wrong JPEG library version: library is 62, caller expects 80`，
+     服务进入重启循环（`last_route=camera` 会把整个控制台拖进循环）。
+  2. 原因：libsophon `libbmjpeg.so` 导出的 libjpeg62 符号覆盖了 Qt qjpeg
+     插件编译时使用的 libjpeg8 ABI，版本检查直接退出。
+  3. 代码修复：新增 `ui/image_decode.*`，`PT_WITH_BMCV` 构建改用 FFmpeg
+     解码 JPEG/PNG，并缓存解码器与 sws；调机预览和 SN 抓拍不再调用
+     `QImage::fromData`。已在板上用 arm64 测试程序连续解码 3 帧成功，并在
+     调机预览页真实解码 `/camera/screen/snapshot` 的 JPEG（HTTP 200）。
+  4. 环境兜底：unit 增加
+     `Environment=LD_PRELOAD=/lib/aarch64-linux-gnu/libjpeg.so.8`，
+     保护其他仍走 Qt qjpeg 的路径。
+  5. 回归：`last_route=camera` 启动 12s，服务 `active`、`NRestarts=0`，
+     日志无 JPEG 错误；恢复 `last_route=production` 后持续稳定。
 
 ## 5 分钟无闪烁验证步骤
 
