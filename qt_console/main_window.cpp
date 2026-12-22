@@ -796,6 +796,7 @@ void MainWindow::toggleCameraPreview() {
   auto *btn = findChild<QPushButton *>(QStringLiteral("btnCamera"));
   if (m_camera && m_camera->isRunning()) {
     m_camera->stop();
+    if (m_cameraTimer) m_cameraTimer->stop();
     if (btn) btn->setText(QStringLiteral("相机预览"));
     setStatusMessage(QStringLiteral("相机预览已停止"));
     return;
@@ -836,5 +837,19 @@ void MainWindow::toggleCameraPreview() {
     return;
   }
   if (btn) btn->setText(QStringLiteral("停止相机"));
+  if (m_cameraTimer) m_cameraTimer->start();
   setStatusMessage(QStringLiteral("相机预览中"));
+}
+
+void MainWindow::pollCameraState() {
+  if (!m_camera) return;
+  if (m_camera->isRunning()) return;
+  if (m_cameraTimer) m_cameraTimer->stop();
+  if (auto *btn = findChild<QPushButton *>(QStringLiteral("btnCamera")))
+    btn->setText(QStringLiteral("相机预览"));
+  const QString err = m_camera->lastError();
+  setStatusMessage(QStringLiteral("相机预览失败"), true);
+  QMessageBox::warning(
+      this, QStringLiteral("相机预览"),
+      err.isEmpty() ? QStringLiteral("视频线程已退出") : err);
 }

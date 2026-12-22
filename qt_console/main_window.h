@@ -32,6 +32,7 @@ class MainWindow : public QMainWindow {
   void cancelSelected();
   void testVideoOverlay();
   void toggleCameraPreview();
+  void pollCameraState();
 
  private:
   void buildUi();
@@ -63,6 +64,7 @@ class MainWindow : public QMainWindow {
   QTimer *m_detailTimer = nullptr;
   QTimer *m_interactTimer = nullptr;
   QTimer *m_healthTimer = nullptr;
+  QTimer *m_cameraTimer = nullptr;
 
   QJsonArray m_taskItems;
   QJsonObject m_currentTask;

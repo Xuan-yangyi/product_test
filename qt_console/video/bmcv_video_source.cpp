@@ -1,5 +1,6 @@
 #include "bmcv_video_source.h"
 
+#include <QDebug>
 #include <QString>
 
 #include <atomic>
@@ -57,6 +58,7 @@ struct BmcvVideoSource::Impl {
     int dstLine[4] = {0, 0, 0, 0};
 
     auto fail = [&](const QString &e) {
+      qWarning() << "BmcvVideoSource:" << e;
       setError(e);
       running = false;
     };
@@ -197,7 +199,10 @@ bool BmcvVideoSource::start(const QString &rtspUrl, int x, int y, int w,
     if (error) *error = QStringLiteral("RTSP URL is empty");
     return false;
   }
-  if (!m_impl->presenter.init(x, y, w, h, error)) return false;
+  if (!m_impl->presenter.init(x, y, w, h, error)) {
+    qWarning() << "BmcvVideoSource: presenter init failed:" << (error ? *error : QString());
+    return false;
+  }
   if (bm_dev_request(&m_impl->handle, 0) != BM_SUCCESS) {
     if (error) *error = QStringLiteral("bm_dev_request failed");
     m_impl->presenter.close();
