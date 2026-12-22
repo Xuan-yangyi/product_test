@@ -1551,14 +1551,21 @@ void CameraPage::Impl::startScreenLive() {
   auto source = std::make_unique<BmcvVideoSource>();
   QString error;
   // Match the card's physical size so the hardware scaler does the resize
-  // once; this follows 1080p/1440p/4K panels instead of a fixed size.
+  // once; this follows 1080p/1440p/4K panels instead of a fixed size.  At
+  // startup the page may not be laid out yet (width < 400), so derive the
+  // half-width card from the screen and the shell metrics instead.
   const qreal dpr = owner->devicePixelRatioF();
-  int liveWidth = qRound(screenView->width() * dpr);
-  int liveHeight = qRound(screenView->height() * dpr);
-  if (liveWidth < 640 || liveHeight < 360) {
-    liveWidth = 960;
-    liveHeight = 540;
+  int logicalWidth = screenView->width();
+  if (logicalWidth < 400) {
+    if (QScreen *screen = QGuiApplication::primaryScreen()) {
+      logicalWidth =
+          qMax(320, (screen->availableGeometry().width() - Theme::NavWidth -
+                     2 * Theme::ContentPadding - 14) /
+                        2);
+    }
   }
+  int liveWidth = qRound(logicalWidth * dpr);
+  int liveHeight = qRound(liveWidth * 9.0 / 16.0);
   liveWidth = qBound(640, liveWidth & ~7, 1280);
   liveHeight = qBound(360, liveHeight & ~1, 720);
   if (!source->startFrames(
@@ -1591,7 +1598,8 @@ void CameraPage::Impl::startScreenLive() {
   screenMeta->setText(QStringLiteral("实时流 · %1x%2 · H.264 硬解")
                           .arg(liveWidth)
                           .arg(liveHeight));
-  qInfo() << "CameraPage: screen RTSP live started" << screenRtsp;
+  qInfo() << "CameraPage: screen RTSP live started" << screenRtsp << liveWidth
+          << "x" << liveHeight;
 }
 
 void CameraPage::Impl::stopScreenLive() {
