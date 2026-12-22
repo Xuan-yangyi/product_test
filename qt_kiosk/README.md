@@ -12,27 +12,75 @@ product-test-ui.service   this kiosk -> http://127.0.0.1:8099/#/production
 The kiosk is only a display shell.  Images and the 1080p camera preview are
 rendered by Chromium; this is **not** the `1688player` VO/DRM-overlay path.
 
-## Build on the target (SE9)
+## Build on the server (do not compile on SE9)
 
-Ubuntu 22.04 / aarch64:
+The build server uses an arm64 Ubuntu 22.04 container (qemu binfmt).  The
+server does not install Qt dev packages and SE9 is never used as a compiler.
+
+Requirements:
+
+```text
+docker
+qemu-aarch64 binfmt registered
+```
+
+Build:
 
 ```bash
-sudo apt update
-sudo apt install -y \
-  g++ cmake \
-  qtbase5-dev qtwebengine5-dev \
-  libqt5webenginewidgets5
-
-cd /data/product_test/qt_kiosk
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j"$(nproc)"
+cd qt_kiosk
+chmod +x build_aarch64.sh
+./build_aarch64.sh
 ```
 
 Output:
 
 ```text
-build/product-test-ui
+qt_kiosk/dist/product-test-ui
 ```
+
+Deploy only the binary to SE9 (runtime libraries only, no `-dev` packages):
+
+```bash
+scp qt_kiosk/dist/product-test-ui \
+  linaro@10.80.40.31:/data/product_test/qt_kiosk/build/product-test-ui
+```
+
+The target needs the Qt WebEngine runtime and CJK fonts.  The helper script
+does the runtime setup:
+
+```bash
+sudo ./setup_runtime.sh
+```
+
+It installs `libqt5webenginewidgets5` and `fonts-noto-cjk`, installs the
+fontconfig preference for Noto CJK, and adds `linaro` to the `input` group.
+
+Equivalent manual commands:
+
+```bash
+sudo apt install -y libqt5webenginewidgets5 fonts-noto-cjk
+sudo install -m 0644 99-cjk-fonts.conf /etc/fonts/conf.d/99-cjk-fonts.conf
+sudo fc-cache -f
+sudo usermod -aG input linaro
+```
+
+The systemd unit also uses `SupplementaryGroups=input`.  Re-login or restart
+the service after changing group membership.
+
+Qt EGLFS uses libinput for keyboard/mouse.  Check the devices:
+
+```bash
+ls -l /dev/input/event*
+udevadm info --query=property --name=/dev/input/event0 | grep ID_INPUT
+```
+
+If the keyboard is plugged in after the kiosk starts and is not picked up,
+restart `product-test-ui.service`.  A USB mouse alone is enough to verify the
+cursor; plug a USB keyboard for text input.
+
+For an air-gapped target, install the matching `.deb` files or copy the
+runtime libraries from the build image.  Do not copy the build directory from
+the server's container; only the executable is needed.
 
 ## First run (debug, don't take over HDMI yet)
 
