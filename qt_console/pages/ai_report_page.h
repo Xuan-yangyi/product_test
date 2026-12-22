@@ -2,8 +2,13 @@
 
 #include "pages/page_widget.h"
 
-// Placeholder scaffold. The AI 分析报告 implementation replaces this body while
-// keeping the class name and constructor signature.
+class QLabel;
+class QPushButton;
+class QTextBrowser;
+class Card;
+class EmptyState;
+
+// AI 汇总报告页，对齐 frontend/src/views/AiReportView.vue。
 class AiReportPage : public PageWidget {
   Q_OBJECT
 
@@ -15,6 +20,12 @@ class AiReportPage : public PageWidget {
 
  private:
   void refresh();
+  void renderReport(const QJsonObject &report);
+  void showEmpty(const QString &text);
 
-  QWidget *m_content = nullptr;
+  QString m_id;
+  QTextBrowser *m_browser = nullptr;
+  EmptyState *m_empty = nullptr;
+  Card *m_reportCard = nullptr;
+  QPushButton *m_refreshButton = nullptr;
 };
