@@ -70,12 +70,17 @@ aarch64 + BMCV 构建产物用于部署。
 - aarch64 构建：`pt-qtbuilder:arm64`（Ubuntu 22.04 + Qt 5.15 + libdrm + SDK
   libsophon 0.4.16 / sophon-ffmpeg），`PT_WITH_BMCV=ON`，产物 1,923,872 字节，
   md5 `84372b62ba4e0614114e63d4b12e71ed`。
-- 部署：2026-12-22 17:46 覆盖 `/data/product_test/qt_console/build/product-test-console`，
-  备份 `product-test-console.bak-20261222-1746`（旧文件 256,072 字节）。
+- 部署：2026-12-22 17:46 覆盖 `/data/product_test/qt_console/build/product-test-console`。
+  **注意**：`product-test-console.bak-20261222-1746` 是部署后的新二进制副本
+  （1,923,872 字节，md5 与当前文件相同），不是旧 MVP；部署前的 256,072 字节
+  MVP 已单独保存为 `product-test-console.rollback-mvp`
+  （md5 `4c26746f1d67b4cb9418126710cae29d`）。
 - 服务：`product-test-console.service` `active`，`NRestarts=0`，CPU ~20%，内存 7.1%；
   `~/.config/product-test/qt-console.conf` 已写入 `last_route=production`，
-  说明新 MainWindow 壳层已实际运行。
-- 回滚：`cp product-test-console.bak-20261222-1746 product-test-console && sudo systemctl restart product-test-console.service`。
+  后端日志可见新壳层每 2–3s 请求 `production/loop/tasks` 与
+  `tests/interactions/pending`，说明新 MainWindow 与 ProductionPage 已实际运行。
+- 回滚到对齐前 MVP：
+  `cp product-test-console.rollback-mvp product-test-console && sudo systemctl restart product-test-console.service`。
 
 ## 5 分钟无闪烁验证步骤
 
