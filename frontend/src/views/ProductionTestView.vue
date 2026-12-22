@@ -144,6 +144,15 @@
                 <div class="tip">{{ row.station_ip }}</div>
               </template>
             </el-table-column>
+            <el-table-column label="工单/任务号" min-width="170">
+              <template #default="{ row }">
+                <template v-if="row.wo_no || row.idh_task_no">
+                  <div>{{ row.wo_no || '-' }}</div>
+                  <div class="tip">{{ row.idh_task_no || '' }}</div>
+                </template>
+                <span v-else class="tip">-</span>
+              </template>
+            </el-table-column>
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
                 <el-tag size="small"
@@ -348,6 +357,9 @@
           </el-descriptions-item>
           <el-descriptions-item label="成功/失败">{{ taskDetail.total_pass || 0 }} / {{ taskDetail.total_fail || 0 }}</el-descriptions-item>
           <el-descriptions-item label="连续失败">{{ taskDetail.consecutive_failures || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="工单号">{{ taskDetail.wo_no || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="产测码">{{ taskDetail.test_code || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="IDH 任务号">{{ taskDetail.idh_task_no || '-' }}</el-descriptions-item>
           <el-descriptions-item label="消息" :span="3">{{ taskDetail.message || '-' }}</el-descriptions-item>
           <el-descriptions-item label="错误" :span="3">
             <div style="color: var(--el-color-danger); white-space: pre-line; max-height: 160px; overflow-y: auto">

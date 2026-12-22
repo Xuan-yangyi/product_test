@@ -57,6 +57,11 @@ def ensure_task_tables() -> None:
                 tftp_root TEXT,
                 station_no TEXT,
                 test_options TEXT,
+                wo_no TEXT,
+                wo_id TEXT,
+                test_code TEXT,
+                idh_task_no TEXT,
+                idh_task_id TEXT,
                 profile TEXT,
                 product_type TEXT,
                 module_type TEXT,
@@ -124,7 +129,10 @@ def ensure_task_tables() -> None:
                          ("test_failed", "INTEGER DEFAULT 0"),
                          ("hidden", "INTEGER DEFAULT 0"),
                          ("current_test_id", "TEXT"), ("tftp_root", "TEXT"),
-                         ("station_no", "TEXT"), ("test_options", "TEXT")):
+                         ("station_no", "TEXT"), ("test_options", "TEXT"),
+                         ("wo_no", "TEXT"), ("wo_id", "TEXT"),
+                         ("test_code", "TEXT"), ("idh_task_no", "TEXT"),
+                         ("idh_task_id", "TEXT")):
             if col not in cols:
                 con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
         con.commit()
@@ -323,6 +331,11 @@ class StationTask:
             "tftp_root": self.cfg.get("tftp_root", ""),
             "station_no": self.cfg.get("station_no", ""),
             "test_options": opts if isinstance(opts, dict) else {},
+            "wo_no": self.cfg.get("wo_no", ""),
+            "wo_id": self.cfg.get("wo_id", ""),
+            "test_code": self.cfg.get("test_code", ""),
+            "idh_task_no": self.cfg.get("idh_task_no", ""),
+            "idh_task_id": self.cfg.get("idh_task_id", ""),
             "device_ip": self.cfg.get("station_ip", ""),
             "server_ip": self.cfg.get("server_ip", ""),
             "sn_id": sn["id"],
@@ -645,6 +658,11 @@ class StationTaskManager:
                 "tftp_root": cfg.get("tftp_root", ""),
                 "station_no": cfg.get("station_no", ""),
                 "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
+                "wo_no": cfg.get("wo_no", ""),
+                "wo_id": cfg.get("wo_id", ""),
+                "test_code": cfg.get("test_code", ""),
+                "idh_task_no": cfg.get("idh_task_no", ""),
+                "idh_task_id": cfg.get("idh_task_id", ""),
                 "profile": cfg.get("profile", ""),
                 "product_type": cfg.get("product_type", ""),
                 "module_type": cfg.get("module_type", ""),

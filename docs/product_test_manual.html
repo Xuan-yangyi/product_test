@@ -612,7 +612,7 @@ journalctl -u product-test -f</code></pre>
         <p>
           「IDH 工单」页配置平台地址 <code>base_url</code>、工单号 <code>wo_no</code>（可留空）、
           产测码 <code>test_code</code> 和自动回填开关。
-          产测码支持 <b>6 位数字</b> 或 <b>8 位字母数字</b>（大小写不敏感，允许空格/连字符），
+          产测码支持 <b>4~32 位字母数字</b>（大小写不敏感，允许空格/连字符；兼容旧 6 位数字），
           平台会归一化为大写；只保存在 <code>cfg/idh_config.json</code>（0600），不回显明文。
         </p>
         <p>
@@ -662,6 +662,13 @@ journalctl -u product-test -f</code></pre>
         <p>
           同一工单已有 pending/running 任务时幂等返回该任务；任务快照创建时的
           SN/MAC、测试项和 OEM 配置，后续工单改动不影响已创建任务。
+        </p>
+        <p>
+          页面「创建任务」会先调用本接口，再把返回的工单标识保存进本地循环任务：
+          <code>wo_no</code>（工单号）、<code>wo_id</code>、<code>test_code</code>、
+          <code>idh_task_no</code> / <code>idh_task_id</code>（IDH 测试任务）。
+          生产测试页任务列表展示「工单/任务号」，详情页展示完整字段；
+          回填时使用保存的工单号（未返回时退回产测码）。
         </p>
 
         <h3>9.3 回填接口</h3>

@@ -35,6 +35,11 @@ class FlowRequest(BaseModel):
     profile: str = ""
     test_timeout: int = 3600
     test_options: dict = {}      # 任务级测试选项（产测码接口下发）
+    wo_no: str = ""              # IDH 工单号
+    wo_id: str = ""              # IDH 工单 ID
+    test_code: str = ""          # IDH 产测码
+    idh_task_no: str = ""        # IDH 产测任务号
+    idh_task_id: str = ""        # IDH 产测任务 ID
 
 
 class LoopRequest(FlowRequest):
@@ -68,6 +73,10 @@ class BatchTasksRequest(BaseModel):
     max_consecutive_failures: int = 3
     wait_down_timeout: int = 600
     wo_no: str = ""
+    wo_id: str = ""
+    test_code: str = ""
+    idh_task_no: str = ""
+    idh_task_id: str = ""
     test_options: dict = {}
     dry_run: bool = False        # 只解析工位/IP/参数，不真正建任务
 
@@ -323,13 +332,21 @@ def create_loop_tasks_batch(req: BatchTasksRequest):
         "wait_down_timeout": int(req.wait_down_timeout or 600),
     }
     opts = req.test_options or {}
-    if not opts and req.wo_no:
+    batch_key = req.wo_no or req.test_code
+    if not opts and batch_key:
         try:
             from ..services import idh_service
-            opts = idh_service.get_batch_test_options(req.wo_no)
+            opts = idh_service.get_batch_test_options(batch_key)
         except Exception:
             opts = {}
     base["test_options"] = opts if isinstance(opts, dict) else {}
+    base.update({
+        "wo_no": req.wo_no,
+        "wo_id": req.wo_id,
+        "test_code": req.test_code,
+        "idh_task_no": req.idh_task_no,
+        "idh_task_id": req.idh_task_id,
+    })
 
     from ..services.network_service import get_ip_for_peer
     mgr = get_station_task_manager()

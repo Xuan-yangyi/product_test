@@ -96,7 +96,9 @@
       <el-empty v-if="!order" description="点击「拉取工单」获取生产信息与待测 SN" :image-size="80" />
       <template v-else>
         <el-descriptions :column="3" border size="small">
-          <el-descriptions-item label="工单号">{{ order.wo_no }}</el-descriptions-item>
+          <el-descriptions-item label="工单号">{{ order.wo_no || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="产测码">{{ order.test_code || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="产测任务号">{{ order.task_no || '-' }}</el-descriptions-item>
           <el-descriptions-item label="IDH 生产商">{{ order.idh_id || '-' }}</el-descriptions-item>
           <el-descriptions-item label="终端客户">{{ order.customer_id || '-' }}</el-descriptions-item>
           <el-descriptions-item label="生产型号">{{ order.product_model || '-' }}</el-descriptions-item>
@@ -519,11 +521,25 @@ async function createStationTasks() {
   if (!selectedStations.value.length) { ElMessage.warning('请选择工位'); return }
   creating.value = true
   try {
-    const oem = order.value.oem_config || {}
+    // 3.0.1：先在 IDH 侧创建产测任务，拿到 task_no/task_id 与最新配置快照
+    let snap: any = order.value
+    try {
+      const t: any = await http.post('/idh/task', {}, { timeout: 30000, silent: true } as any)
+      snap = t?.data || snap
+      order.value = { ...order.value, ...snap }
+    } catch (e: any) {
+      // 老平台无 /task 接口时，退回用当前工单快照建本地任务
+      ElMessage.warning(`IDH 创建测试任务失败，使用当前工单信息：${errMsg(e, '未知错误')}`)
+    }
+    const oem = snap.oem_config || {}
     const body: any = {
       station_nos: selectedStations.value,
-      wo_no: order.value.wo_no || '',
-      test_options: order.value.test_options || {},
+      wo_no: snap.wo_no || order.value.wo_no || '',
+      wo_id: snap.wo_id || '',
+      test_code: snap.test_code || '',
+      idh_task_no: snap.task_no || '',
+      idh_task_id: snap.task_id || '',
+      test_options: snap.test_options || {},
       line: oem.product || 'SM13',
       product_type: oem.product_type || '',
       module_type: oem.module_type || '',

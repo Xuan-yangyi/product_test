@@ -316,6 +316,8 @@ def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
     data["sn_list"] = [i["sn"] for i in data["items"]]
     data["sn_count"] = len(data["items"])
     data["test_code"] = str(data.get("test_code") or code)
+    data["wo_id"] = str(data.get("wo_id") or "")
+    data["wo_no"] = str(data.get("wo_no") or wo or "")
     data["test_items"] = data.get("test_items") or []
     data["test_options"] = _canonical_test_options(
         data.get("test_items") or data.get("test_options"))
@@ -383,7 +385,10 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "") -> d
     res = _request(cfg, "POST", path, payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "回填失败")
-    return {"updated": (res.get("data") or {}).get("updated", len(payload["results"])),
+    d = res.get("data") or {}
+    return {"updated": d.get("updated", len(payload["results"])),
+            "wo_id": d.get("wo_id", ""), "wo_no": d.get("wo_no", ""),
+            "test_code": d.get("test_code", ""),
             "message": res.get("message") or "回填成功"}
 
 
@@ -747,10 +752,10 @@ def select_station_slice(sn_list: List[str], part: dict,
     return picked, stats
 
 
-def _sn_in_work_order(sn: str, cfg: dict) -> bool:
+def _sn_in_work_order(sn: str, cfg: dict, wo: str = "") -> bool:
     """判断 SN 是否属于当前工单批次且烧录成功（用于自动回填前置校验）。"""
     import sqlite3
-    wo = (cfg.get("wo_no") or cfg.get("test_code") or "").strip()
+    wo = (wo or cfg.get("wo_no") or cfg.get("test_code") or "").strip()
     if not wo:
         return False
     db = Config.DATA_DIR / "results.db"
@@ -777,7 +782,9 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         cfg = _load()
         if not (cfg.get("enabled") and cfg.get("auto_fill")):
             return None
-        if not (cfg.get("base_url") and cfg.get("test_code")):
+        wo = str(task.get("wo_no") or cfg.get("wo_no") or "").strip()
+        code = str(task.get("test_code") or cfg.get("test_code") or "").strip()
+        if not (cfg.get("base_url") and code):
             return None
         status = task.get("status")
         if status not in ("completed", "failed"):
@@ -787,8 +794,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         if not sn:
             logger.info("IDH 自动回填跳过：测试记录中无 SN")
             return None
-        if not _sn_in_work_order(sn, cfg):
-            logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {cfg.get('wo_no')} 的烧录批次")
+        if not _sn_in_work_order(sn, cfg, wo or code):
+            logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {wo or code} 的烧录批次")
             return None
         passed = (status == "completed")
         detail = {
@@ -799,12 +806,12 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
             "failed": task.get("failed", 0),
             "duration_seconds": task.get("duration_seconds", 0),
         }
-        res = fill_results([{"sn": sn, "passed": passed, "result": detail}])
+        res = fill_results([{"sn": sn, "passed": passed, "result": detail}], wo, code)
         # 直连成功：作废该 SN 在队列里的旧报文体，避免补传时用旧结果覆盖新结果
         supersede_pending(sn)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
         # 单台回填默认不释放（会把还没测的号一起删掉），仅在显式开启时执行
-        maybe_auto_release(cfg.get("wo_no") or cfg.get("test_code") or "", trigger="single_fill")
+        maybe_auto_release(wo or code or "", trigger="single_fill")
         return res
     except Exception as e:
         # 产线断网/IDH 不可达时不丢结果：落本地待回传队列，后台自动补传

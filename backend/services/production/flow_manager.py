@@ -1253,6 +1253,8 @@ class FlowManager:
                 "passed": final.get("passed", 0),
                 "failed": final.get("failed", 0),
                 "duration_seconds": final.get("duration_seconds", 0),
+                "wo_no": flow["params"].get("wo_no", ""),
+                "test_code": flow["params"].get("test_code", ""),
             }
             res = idh_service.auto_fill_on_complete(task)
             if res:
