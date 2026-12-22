@@ -403,20 +403,23 @@ def tftp_status():
             g["started"] = started
 
     # 文件之间会有短暂空档（上一个传完、下一个还没开始），
-    # 用处于升级阶段的工位任务补一行，保证进度条持续显示不闪。
+    # 用处于升级阶段的工位任务补一行，保证进度条持续显示到文件全部传完。
     for t in tasks:
         if t.get("status") not in ("running", "pausing", "paused", "interrupted"):
             continue
         step = str(t.get("current_step") or "")
-        if not (int(t.get("tftp_total") or 0) > 0
+        t_done = int(t.get("tftp_done") or 0)
+        t_total = int(t.get("tftp_total") or 0)
+        # 只要还没传完就保留；传完后仅在仍处于升级阶段时保留 100% 行
+        if not ((t_total > 0 and t_done < t_total)
                 or step in ("uboot", "upgrading", "preparing")):
             continue
         ip = str(t.get("station_ip") or t.get("device_ip") or "").strip()
         if not ip or ip in groups:
             continue
         done, total = peer_files.get(ip, (0, total_files))
-        done = max(done, int(t.get("tftp_done") or 0))
-        total = int(t.get("tftp_total") or 0) or total
+        done = max(done, t_done)
+        total = t_total or total
         groups[ip] = {
             "peer_ip": ip,
             "station_no": t.get("station_no"),
