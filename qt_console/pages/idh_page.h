@@ -1,86 +1,104 @@
 #pragma once
 
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QStringList>
+#include <QVector>
+
 #include "pages/page_widget.h"
 
-#include <QJsonObject>
-
+class ApiClient;
+class Card;
 class DataTable;
-class EmptyState;
 class QCheckBox;
-class QComboBox;
-class QGridLayout;
 class QLabel;
 class QLineEdit;
 class QPushButton;
-class QSpinBox;
-class StatusTag;
+class QVBoxLayout;
 
-// IDH 工单页（对齐 frontend/src/views/IdhWorkOrderView.vue）：
-// 协同平台配置、拉取工单/号段/导入/释放/回填，以及待回传队列。
+// 工单任务页，对齐 main IdhWorkOrderView.vue（v2.1.17 产测码驱动版）：
+//   产测码 -> 获取工单/自动导入 SN -> 选择测试类型/工位 -> 批量建任务
+//   历史工单 -> 查看每个 SN 的生产/接口/老化结果
 class IdhPage : public PageWidget {
   Q_OBJECT
 
  public:
   explicit IdhPage(ApiClient *api, QWidget *parent = nullptr);
+
   void activate() override;
   void deactivate() override;
 
  private:
-  QWidget *buildConfigCard();
-  QWidget *buildOrderCard();
-  QWidget *buildOutboxCard();
+  void buildUi();
+  Card *buildCodeCard();
+  Card *buildHistoryCard();
+  Card *buildOrderCard();
 
-  void loadConfig();
-  void applyConfig(const QJsonObject &config);
-  void saveConfig();
+  void loadStations();
+  void loadProdConfig();
+  void loadHistory();
   void fetchOrder();
-  void previewSegment();
-  void importSns();
-  void releasePool();
+  void showOrder();
+  void clearOrder();
+
+  void openTypeDialog();
+  void openStationDialog(const QString &kind);
+  void createTasks();
+  void openHistoryDetail(const QString &testCode);
+  void loadSavedOrder(const QString &testCode);
   void fillResults();
-  void loadOutbox();
-  void retryOutbox();
+  void copySns();
 
-  void populateOrder(const QJsonObject &order);
-  void setSegment(const QJsonObject &data);
-  void updateButtonState();
+  QString orderCode() const;
+  QString poolLine() const;
+  QString inferLine() const;
+  QString testTypeFor(const QString &kind) const;
+  QString kindLabel(const QString &kind) const;
+  QJsonObject ensureIdhTask();
 
-  // 配置
-  QLineEdit *m_baseUrl = nullptr;
-  QLineEdit *m_woNo = nullptr;
-  QLineEdit *m_testCode = nullptr;
-  QComboBox *m_line = nullptr;
-  QCheckBox *m_autoFill = nullptr;
-  QCheckBox *m_partitionEnabled = nullptr;
-  QCheckBox *m_autoRelease = nullptr;
-  QCheckBox *m_enabled = nullptr;
-  QSpinBox *m_index = nullptr;
-  QSpinBox *m_total = nullptr;
-  QSpinBox *m_segmentSize = nullptr;
-  QPushButton *m_save = nullptr;
-  bool m_testCodeSet = false;
+  void setBusy(bool busy);
+  void setHistoryState(const QString &text, bool error = false);
+  void addInfoRow(class QGridLayout *grid, int row, int column,
+                  const QString &label, QLabel **valueOut);
+  void showError(const QString &text);
 
-  // 工单
-  QPushButton *m_fetch = nullptr;
-  QPushButton *m_preview = nullptr;
-  QPushButton *m_import = nullptr;
-  QPushButton *m_release = nullptr;
-  QPushButton *m_fill = nullptr;
-  QWidget *m_orderEmpty = nullptr;
-  QWidget *m_orderBody = nullptr;
-  QGridLayout *m_orderGrid = nullptr;
-  QLabel *m_material = nullptr;
-  QLabel *m_segment = nullptr;
-  QLabel *m_snTitle = nullptr;
-  QLabel *m_fillResult = nullptr;
+  // 产测码
+  QLineEdit *m_codeInput = nullptr;
+  QPushButton *m_fetchButton = nullptr;
+  QLabel *m_codeHint = nullptr;
+
+  // 历史工单
+  DataTable *m_historyTable = nullptr;
+  QLabel *m_historyState = nullptr;
+  QPushButton *m_historyRefresh = nullptr;
+
+  // 工单信息
+  Card *m_orderCard = nullptr;
+  QLabel *m_infoWo = nullptr;
+  QLabel *m_infoCode = nullptr;
+  QLabel *m_infoModel = nullptr;
+  QLabel *m_infoSnCount = nullptr;
+  QLabel *m_infoIdh = nullptr;
+  QLabel *m_infoCustomer = nullptr;
+  QLabel *m_infoBom = nullptr;
+  QLabel *m_infoFirmware = nullptr;
+  QLabel *m_infoImport = nullptr;
+  QLabel *m_oemConfig = nullptr;
+  QLabel *m_snHead = nullptr;
   DataTable *m_snTable = nullptr;
-  QJsonObject m_order;
+  QPushButton *m_fillButton = nullptr;
+  QPushButton *m_historyResultButton = nullptr;
+  QPushButton *m_typeButton = nullptr;
 
-  // 待回传
-  DataTable *m_outboxTable = nullptr;
-  StatusTag *m_outboxTag = nullptr;
-  EmptyState *m_outboxEmpty = nullptr;
-  QPushButton *m_outboxRefresh = nullptr;
-  QPushButton *m_retry = nullptr;
-  int m_outboxPending = 0;
+  // 数据
+  QJsonObject m_order;
+  QJsonArray m_history;
+  QJsonArray m_stations;
+  QJsonObject m_prodConfig;
+  QJsonObject m_importInfo;
+  QJsonObject m_createdInfo;
+  QString m_testKind;  // production / interface / aging
+  QVector<int> m_selectedStations;
+  bool m_busy = false;
+  int m_agingHours = 24;
 };

@@ -1,19 +1,27 @@
 #include "pages/idh_page.h"
 
 #include "api_client.h"
-#include "ui/dialogs.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
 #include <QApplication>
+
+#include <memory>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QGridLayout>
 #include <QHBoxLayout>
-#include <QJsonArray>
+#include <QHeaderView>
+#include <QJsonDocument>
+#include <QJsonValue>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -22,832 +30,1028 @@
 
 namespace {
 
-QString detailText(const QJsonDocument &doc, const QString &fallback) {
+QString jstr(const QJsonObject &object, const char *key,
+             const QString &fallback = QString()) {
+  return object.value(QString::fromLatin1(key)).toString(fallback);
+}
+
+int jint(const QJsonObject &object, const char *key, int fallback = 0) {
+  return object.value(QString::fromLatin1(key)).toInt(fallback);
+}
+
+QString apiError(const QJsonDocument &doc, const QString &fallback) {
   const QJsonValue detail = doc.object().value(QStringLiteral("detail"));
   if (detail.isString() && !detail.toString().isEmpty())
     return detail.toString();
-  if (detail.isArray()) {
-    QStringList parts;
-    for (const QJsonValue &value : detail.toArray()) {
-      if (value.isObject()) {
-        const QString msg =
-            value.toObject().value(QStringLiteral("msg")).toString();
-        if (!msg.isEmpty()) parts << msg;
-      } else if (value.isString()) {
-        parts << value.toString();
-      }
-    }
-    if (!parts.isEmpty()) return parts.join(QStringLiteral("；"));
+  if (detail.isObject()) {
+    const QString message =
+        detail.toObject().value(QStringLiteral("message")).toString();
+    if (!message.isEmpty()) return message;
   }
-  QString message = fallback;
-  const int brace = message.indexOf(QLatin1Char('{'));
-  if (brace >= 0) {
-    const QJsonDocument embedded =
-        QJsonDocument::fromJson(message.mid(brace).toUtf8());
-    const QJsonValue embeddedDetail =
-        embedded.object().value(QStringLiteral("detail"));
-    if (embeddedDetail.isString()) return embeddedDetail.toString();
-  }
-  return message.isEmpty() ? QStringLiteral("未知错误") : message;
+  return fallback;
 }
 
-QTableWidgetItem *cell(const QString &text) {
-  auto *item = new QTableWidgetItem(text);
-  item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-  return item;
+QTableWidgetItem *item(const QString &text, bool muted = false) {
+  auto *cell = new QTableWidgetItem(text);
+  cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
+  if (muted) cell->setForeground(QColor(QString::fromLatin1(Theme::Info)));
+  return cell;
 }
 
-QString fieldText(const QJsonObject &object, const QString &key) {
-  const QJsonValue value = object.value(key);
-  if (value.isUndefined() || value.isNull()) return QStringLiteral("-");
-  if (value.isDouble()) {
-    const double number = value.toDouble();
-    if (number == qint64(number)) return QString::number(qint64(number));
+QString stateColor(const QString &state) {
+  if (state == QStringLiteral("PASS")) return QString::fromLatin1(Theme::Success);
+  if (state == QStringLiteral("FAIL")) return QString::fromLatin1(Theme::Danger);
+  if (state == QStringLiteral("RUNNING"))
+    return QString::fromLatin1(Theme::Warning);
+  return QString::fromLatin1(Theme::Info);
+}
+
+QString joinStrings(const QJsonArray &values) {
+  QStringList parts;
+  for (const QJsonValue &value : values) {
+    const QString text = value.toString();
+    if (!text.isEmpty()) parts << text;
   }
-  const QString text = value.toVariant().toString();
-  return text.isEmpty() ? QStringLiteral("-") : text;
+  return parts.join(QStringLiteral("；"));
+}
+
+QString resultText(const QJsonObject &result) {
+  if (result.isEmpty()) return QStringLiteral("-");
+  QStringList parts;
+  parts << jstr(result, "state");
+  const QString time = jstr(result, "time", jstr(result, "finished_at"));
+  if (!time.isEmpty()) parts << time;
+  const QString error = jstr(result, "error");
+  if (!error.isEmpty()) parts << error;
+  const QString fails =
+      joinStrings(result.value(QStringLiteral("fail_items")).toArray());
+  if (!fails.isEmpty()) parts << fails;
+  return parts.join(QStringLiteral(" · "));
 }
 
 }  // namespace
 
 IdhPage::IdhPage(ApiClient *api, QWidget *parent) : PageWidget(api, parent) {
-  auto *layout = new QVBoxLayout(this);
-  layout->setContentsMargins(20, 20, 20, 20);
-  layout->setSpacing(12);
-  layout->addWidget(new PageHeader(QStringLiteral("IDH 工单"), this));
+  buildUi();
+}
+
+void IdhPage::buildUi() {
+  auto *root = new QVBoxLayout(this);
+  root->setContentsMargins(20, 20, 20, 20);
+  root->setSpacing(16);
+
+  auto *header = new PageHeader(QStringLiteral("工单任务"), this);
+  header->setTitlePixelSize(24);
+  root->addWidget(header);
 
   auto *scroll = new QScrollArea(this);
   scroll->setWidgetResizable(true);
   scroll->setFrameShape(QFrame::NoFrame);
-  auto *host = new QWidget(scroll);
-  auto *content = new QVBoxLayout(host);
-  content->setContentsMargins(0, 0, 0, 0);
-  content->setSpacing(12);
-  content->addWidget(buildConfigCard());
-  content->addWidget(buildOrderCard());
-  content->addWidget(buildOutboxCard());
-  content->addStretch(1);
-  scroll->setWidget(host);
-  layout->addWidget(scroll, 1);
-
-  updateButtonState();
+  auto *content = new QWidget(scroll);
+  auto *layout = new QVBoxLayout(content);
+  layout->setContentsMargins(0, 0, 4, 0);
+  layout->setSpacing(16);
+  layout->addWidget(buildCodeCard());
+  layout->addWidget(buildHistoryCard());
+  layout->addWidget(buildOrderCard());
+  layout->addStretch(1);
+  scroll->setWidget(content);
+  root->addWidget(scroll, 1);
 }
 
-QWidget *IdhPage::buildConfigCard() {
-  auto *card = new Card(QStringLiteral("协同平台配置"), this);
-  auto *grid = new QGridLayout();
+Card *IdhPage::buildCodeCard() {
+  auto *card = new Card(QStringLiteral("输入产测码"), this);
+  auto *row = new QWidget(card);
+  auto *layout = new QHBoxLayout(row);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(12);
+  layout->addWidget(new QLabel(QStringLiteral("产测码"), row));
+  m_codeInput = new QLineEdit(row);
+  m_codeInput->setMaxLength(8);
+  m_codeInput->setPlaceholderText(QStringLiteral("请输入 8 位产测码"));
+  m_codeInput->setFixedWidth(260);
+  layout->addWidget(m_codeInput);
+  m_fetchButton = new QPushButton(QStringLiteral("获取工单"), row);
+  m_fetchButton->setObjectName(QStringLiteral("primary"));
+  layout->addWidget(m_fetchButton);
+  layout->addStretch(1);
+  card->addWidget(row);
+
+  m_codeHint = mutedLabel(
+      QStringLiteral("输入产测码后自动获取工单号、产品型号、SN、MAC 和 OEM 配置，"
+                     "并把本机待测 SN 导入号池。"),
+      card);
+  m_codeHint->setWordWrap(true);
+  card->addWidget(m_codeHint);
+
+  connect(m_fetchButton, &QPushButton::clicked, this, &IdhPage::fetchOrder);
+  connect(m_codeInput, &QLineEdit::returnPressed, this, &IdhPage::fetchOrder);
+  connect(m_codeInput, &QLineEdit::textChanged, this, [this](const QString &) {
+    const QString upper = m_codeInput->text().toUpper();
+    if (upper != m_codeInput->text()) {
+      const QSignalBlocker blocker(m_codeInput);
+      m_codeInput->setText(upper);
+    }
+  });
+  return card;
+}
+
+Card *IdhPage::buildHistoryCard() {
+  auto *card = new Card(QStringLiteral("历史工单"), this);
+  auto *head = new QWidget(card);
+  auto *headLayout = new QHBoxLayout(head);
+  headLayout->setContentsMargins(0, 0, 0, 0);
+  headLayout->setSpacing(8);
+  m_historyState = mutedLabel(QStringLiteral("加载中…"), head);
+  m_historyRefresh = new QPushButton(QStringLiteral("刷新"), head);
+  headLayout->addWidget(m_historyState, 1);
+  headLayout->addWidget(m_historyRefresh);
+  card->addWidget(head);
+
+  m_historyTable = new DataTable(card);
+  m_historyTable->setHeaders(
+      {QStringLiteral("产测码"), QStringLiteral("工单号"),
+       QStringLiteral("产品型号"), QStringLiteral("SN 数"),
+       QStringLiteral("最近更新"), QStringLiteral("操作")});
+  m_historyTable->setMinimumHeight(160);
+  m_historyTable->horizontalHeader()->setSectionResizeMode(
+      2, QHeaderView::Stretch);
+  m_historyTable->setColumnWidth(0, 120);
+  m_historyTable->setColumnWidth(1, 180);
+  m_historyTable->setColumnWidth(3, 70);
+  m_historyTable->setColumnWidth(4, 170);
+  m_historyTable->setColumnWidth(5, 150);
+  m_historyTable->hide();
+  card->addWidget(m_historyTable);
+
+  connect(m_historyRefresh, &QPushButton::clicked, this, &IdhPage::loadHistory);
+  return card;
+}
+
+Card *IdhPage::buildOrderCard() {
+  m_orderCard = new Card(QStringLiteral("工单信息"), this);
+  m_orderCard->hide();
+
+  auto *head = new QWidget(m_orderCard);
+  auto *headLayout = new QHBoxLayout(head);
+  headLayout->setContentsMargins(0, 0, 0, 0);
+  headLayout->setSpacing(8);
+  headLayout->addStretch(1);
+  m_fillButton = new QPushButton(QStringLiteral("回填结果"), head);
+  m_historyResultButton = new QPushButton(QStringLiteral("历史结果"), head);
+  m_typeButton = new QPushButton(QStringLiteral("选择测试类型"), head);
+  m_typeButton->setObjectName(QStringLiteral("primary"));
+  headLayout->addWidget(m_fillButton);
+  headLayout->addWidget(m_historyResultButton);
+  headLayout->addWidget(m_typeButton);
+  m_orderCard->addWidget(head);
+
+  auto *gridHost = new QWidget(m_orderCard);
+  auto *grid = new QGridLayout(gridHost);
+  grid->setContentsMargins(0, 0, 0, 0);
   grid->setHorizontalSpacing(12);
   grid->setVerticalSpacing(8);
+  addInfoRow(grid, 0, 0, QStringLiteral("工单号"), &m_infoWo);
+  addInfoRow(grid, 0, 1, QStringLiteral("产测码"), &m_infoCode);
+  addInfoRow(grid, 0, 2, QStringLiteral("产品型号"), &m_infoModel);
+  addInfoRow(grid, 1, 0, QStringLiteral("待测 SN"), &m_infoSnCount);
+  addInfoRow(grid, 1, 1, QStringLiteral("IDH 生产商"), &m_infoIdh);
+  addInfoRow(grid, 1, 2, QStringLiteral("终端客户"), &m_infoCustomer);
+  addInfoRow(grid, 2, 0, QStringLiteral("BOM 版本"), &m_infoBom);
+  addInfoRow(grid, 2, 1, QStringLiteral("固件版本"), &m_infoFirmware);
+  addInfoRow(grid, 2, 2, QStringLiteral("本机导入"), &m_infoImport);
   grid->setColumnStretch(1, 1);
   grid->setColumnStretch(3, 1);
+  grid->setColumnStretch(5, 1);
+  m_orderCard->addWidget(gridHost);
 
-  m_baseUrl = new QLineEdit(card);
-  m_baseUrl->setPlaceholderText(QStringLiteral("http://<平台IP>:<端口>"));
-  m_baseUrl->setMinimumWidth(240);
-  m_woNo = new QLineEdit(card);
-  m_woNo->setPlaceholderText(QStringLiteral("WO-20261208-001"));
-  m_testCode = new QLineEdit(card);
-  m_testCode->setEchoMode(QLineEdit::Password);
-  m_testCode->setPlaceholderText(QStringLiteral("6 位数字"));
-  m_line = new QComboBox(card);
-  m_line->addItem(QStringLiteral("SE13"), QStringLiteral("SE13"));
-  m_line->addItem(QStringLiteral("A2"), QStringLiteral("A2"));
-  m_line->addItem(QStringLiteral("SM13"), QStringLiteral("SM13"));
+  m_oemConfig = mutedLabel(QString(), m_orderCard);
+  m_oemConfig->setWordWrap(true);
+  m_orderCard->addWidget(m_oemConfig);
 
-  m_autoFill = new QCheckBox(card);
-  m_autoFill->setChecked(true);
-  m_partitionEnabled = new QCheckBox(card);
-  m_autoRelease = new QCheckBox(card);
-  m_autoRelease->setChecked(true);
-  m_enabled = new QCheckBox(card);
-
-  m_index = new QSpinBox(card);
-  m_index->setRange(1, 999);
-  m_index->setValue(1);
-  m_total = new QSpinBox(card);
-  m_total->setRange(1, 999);
-  m_total->setValue(1);
-  m_segmentSize = new QSpinBox(card);
-  m_segmentSize->setRange(0, 99999);
-  m_segmentSize->setValue(0);
-
-  auto *sequence = new QWidget(card);
-  auto *sequenceLayout = new QHBoxLayout(sequence);
-  sequenceLayout->setContentsMargins(0, 0, 0, 0);
-  sequenceLayout->setSpacing(6);
-  sequenceLayout->addWidget(mutedLabel(QStringLiteral("第"), sequence));
-  sequenceLayout->addWidget(m_index);
-  sequenceLayout->addWidget(mutedLabel(QStringLiteral("/ 共"), sequence));
-  sequenceLayout->addWidget(m_total);
-  sequenceLayout->addWidget(mutedLabel(QStringLiteral("台"), sequence));
-  sequenceLayout->addStretch(1);
-
-  auto *segment = new QWidget(card);
-  auto *segmentLayout = new QHBoxLayout(segment);
-  segmentLayout->setContentsMargins(0, 0, 0, 0);
-  segmentLayout->setSpacing(6);
-  segmentLayout->addWidget(m_segmentSize);
-  segmentLayout->addWidget(
-      mutedLabel(QStringLiteral("0 = 自动（生产数量 ÷ 台数）"), segment));
-  segmentLayout->addStretch(1);
-
-  grid->addWidget(mutedLabel(QStringLiteral("平台地址"), card), 0, 0);
-  grid->addWidget(m_baseUrl, 0, 1);
-  grid->addWidget(mutedLabel(QStringLiteral("工单号"), card), 0, 2);
-  grid->addWidget(m_woNo, 0, 3);
-
-  grid->addWidget(mutedLabel(QStringLiteral("产测码"), card), 1, 0);
-  grid->addWidget(m_testCode, 1, 1);
-  grid->addWidget(mutedLabel(QStringLiteral("产品线"), card), 1, 2);
-  grid->addWidget(m_line, 1, 3);
-
-  grid->addWidget(mutedLabel(QStringLiteral("自动回填"), card), 2, 0);
-  grid->addWidget(m_autoFill, 2, 1);
-  grid->addWidget(mutedLabel(QStringLiteral("启用对接"), card), 2, 2);
-  grid->addWidget(m_enabled, 2, 3);
-
-  grid->addWidget(mutedLabel(QStringLiteral("本机分段"), card), 3, 0);
-  grid->addWidget(m_partitionEnabled, 3, 1);
-  grid->addWidget(mutedLabel(QStringLiteral("回填后释放"), card), 3, 2);
-  grid->addWidget(m_autoRelease, 3, 3);
-
-  grid->addWidget(mutedLabel(QStringLiteral("本机序号"), card), 4, 0);
-  grid->addWidget(sequence, 4, 1);
-  grid->addWidget(mutedLabel(QStringLiteral("段长"), card), 4, 2);
-  grid->addWidget(segment, 4, 3);
-
-  m_save = new QPushButton(QStringLiteral("保存配置"), card);
-  m_save->setObjectName(QStringLiteral("primary"));
-  grid->addWidget(m_save, 5, 1, 1, 1);
-  card->body()->addLayout(grid);
-
-  auto *testHint = mutedLabel(
-      QStringLiteral("产测码为平台唯一凭证，保存后不回显；建议启用「自动回填」，"
-                     "测试完成后自动上报结果。"),
-      card);
-  testHint->setWordWrap(true);
-  card->addWidget(testHint);
-
-  auto *partitionHint = mutedLabel(
-      QStringLiteral("本机分段：同一工单每台盒子必须填不同序号，否则会抢同一个 "
-                     "SN。归属按 SN 尾号判定，刷新页面重新拉取也不会错位。"),
-      card);
-  partitionHint->setWordWrap(true);
-  card->addWidget(partitionHint);
-
-  connect(m_save, &QPushButton::clicked, this, &IdhPage::saveConfig);
-  connect(m_baseUrl, &QLineEdit::textChanged, this,
-          [this](const QString &) { updateButtonState(); });
-  connect(m_partitionEnabled, &QCheckBox::toggled, this, [this](bool on) {
-    for (QWidget *widget :
-         {static_cast<QWidget *>(m_index), static_cast<QWidget *>(m_total),
-          static_cast<QWidget *>(m_segmentSize),
-          static_cast<QWidget *>(m_autoRelease)})
-      widget->setEnabled(on);
-    updateButtonState();
-  });
-  connect(m_total, QOverload<int>::of(&QSpinBox::valueChanged), this,
-          [this](int value) {
-            m_index->setMaximum(value);
-            if (m_index->value() > value) m_index->setValue(value);
-          });
-  // 初始未启用本机分段时禁用细分项。
-  m_partitionEnabled->setChecked(false);
-  for (QWidget *widget :
-       {static_cast<QWidget *>(m_index), static_cast<QWidget *>(m_total),
-        static_cast<QWidget *>(m_segmentSize),
-        static_cast<QWidget *>(m_autoRelease)})
-    widget->setEnabled(false);
-  return card;
-}
-
-QWidget *IdhPage::buildOrderCard() {
-  auto *card = new Card(QStringLiteral("工单信息"), this);
-
-  auto *actions = new QHBoxLayout();
-  m_fetch = new QPushButton(QStringLiteral("拉取工单"), card);
-  m_preview = new QPushButton(QStringLiteral("预览号段"), card);
-  m_import = new QPushButton(QStringLiteral("导入待测 SN"), card);
-  m_import->setObjectName(QStringLiteral("primary"));
-  m_release = new QPushButton(QStringLiteral("释放本机号段"), card);
-  m_release->setObjectName(QStringLiteral("warning"));
-  m_fill = new QPushButton(QStringLiteral("回填测试结果"), card);
-  m_fill->setObjectName(QStringLiteral("success"));
-  actions->addWidget(m_fetch);
-  actions->addWidget(m_preview);
-  actions->addWidget(m_import);
-  actions->addWidget(m_release);
-  actions->addWidget(m_fill);
-  actions->addStretch(1);
-  card->body()->addLayout(actions);
-
-  m_orderEmpty =
-      new EmptyState(QStringLiteral("点击「拉取工单」获取生产信息与待测 SN"),
-                     card);
-  card->addWidget(m_orderEmpty);
-
-  m_orderBody = new QWidget(card);
-  auto *body = new QVBoxLayout(m_orderBody);
-  body->setContentsMargins(0, 0, 0, 0);
-  body->setSpacing(8);
-
-  m_orderGrid = new QGridLayout();
-  m_orderGrid->setHorizontalSpacing(12);
-  m_orderGrid->setVerticalSpacing(6);
-  m_orderGrid->setColumnStretch(1, 1);
-  m_orderGrid->setColumnStretch(3, 1);
-  body->addLayout(m_orderGrid);
-
-  m_material = new QLabel(m_orderBody);
-  m_material->setObjectName(QStringLiteral("muted"));
-  m_material->setWordWrap(true);
-  m_material->hide();
-  body->addWidget(m_material);
-
-  m_segment = new QLabel(m_orderBody);
-  m_segment->setWordWrap(true);
-  m_segment->hide();
-  body->addWidget(m_segment);
-
-  auto *snHead = new QHBoxLayout();
-  m_snTitle = new QLabel(QStringLiteral("待测 SN（0）"), m_orderBody);
-  m_snTitle->setStyleSheet(QStringLiteral("font-weight:600;"));
-  auto *copy = new QPushButton(QStringLiteral("复制全部"), m_orderBody);
+  auto *snHead = new QWidget(m_orderCard);
+  auto *snLayout = new QHBoxLayout(snHead);
+  snLayout->setContentsMargins(0, 0, 0, 0);
+  snLayout->setSpacing(8);
+  m_snHead = new QLabel(QStringLiteral("SN / MAC"), snHead);
+  m_snHead->setObjectName(QStringLiteral("sectionTitle"));
+  auto *copy = new QPushButton(QStringLiteral("复制 SN"), snHead);
   copy->setObjectName(QStringLiteral("linkButton"));
-  snHead->addWidget(m_snTitle);
-  snHead->addStretch(1);
-  snHead->addWidget(copy);
-  body->addLayout(snHead);
+  snLayout->addWidget(m_snHead);
+  snLayout->addStretch(1);
+  snLayout->addWidget(copy);
+  m_orderCard->addWidget(snHead);
 
-  m_snTable = new DataTable(m_orderBody);
-  m_snTable->setHeaders({QStringLiteral("#"), QStringLiteral("SN")});
-  m_snTable->setMinimumHeight(260);
-  body->addWidget(m_snTable);
+  m_snTable = new DataTable(m_orderCard);
+  m_snTable->setHeaders({QStringLiteral("#"), QStringLiteral("SN"),
+                         QStringLiteral("Device SN"), QStringLiteral("MAC0"),
+                         QStringLiteral("MAC1")});
+  m_snTable->setMinimumHeight(220);
+  m_snTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  m_snTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+  m_snTable->setColumnWidth(0, 50);
+  m_snTable->setColumnWidth(3, 160);
+  m_snTable->setColumnWidth(4, 160);
+  m_orderCard->addWidget(m_snTable);
 
-  m_fillResult = new QLabel(m_orderBody);
-  m_fillResult->setWordWrap(true);
-  m_fillResult->hide();
-  body->addWidget(m_fillResult);
-
-  m_orderBody->setVisible(false);
-  card->addWidget(m_orderBody);
-
-  connect(m_fetch, &QPushButton::clicked, this, &IdhPage::fetchOrder);
-  connect(m_preview, &QPushButton::clicked, this, &IdhPage::previewSegment);
-  connect(m_import, &QPushButton::clicked, this, &IdhPage::importSns);
-  connect(m_release, &QPushButton::clicked, this, &IdhPage::releasePool);
-  connect(m_fill, &QPushButton::clicked, this, &IdhPage::fillResults);
-  connect(copy, &QPushButton::clicked, this, [this]() {
-    QStringList sns;
-    for (const QJsonValue &value :
-         m_order.value(QStringLiteral("sn_list")).toArray())
-      sns << value.toString();
-    if (sns.isEmpty()) return;
-    QApplication::clipboard()->setText(sns.join(QLatin1Char('\n')));
-    emit statusMessage(QStringLiteral("SN 列表已复制"), false);
+  connect(copy, &QPushButton::clicked, this, &IdhPage::copySns);
+  connect(m_fillButton, &QPushButton::clicked, this, &IdhPage::fillResults);
+  connect(m_typeButton, &QPushButton::clicked, this, &IdhPage::openTypeDialog);
+  connect(m_historyResultButton, &QPushButton::clicked, this, [this]() {
+    openHistoryDetail(orderCode());
   });
-  return card;
+  return m_orderCard;
 }
 
-QWidget *IdhPage::buildOutboxCard() {
-  auto *card = new Card(QStringLiteral("待回传"), this);
-  auto *head = new QHBoxLayout();
-  m_outboxTag = new StatusTag(StatusTag::Success, QStringLiteral("0 条"), card);
-  head->addWidget(m_outboxTag);
-  head->addStretch(1);
-  m_outboxRefresh = new QPushButton(QStringLiteral("刷新"), card);
-  m_retry = new QPushButton(QStringLiteral("立即补传"), card);
-  m_retry->setObjectName(QStringLiteral("primary"));
-  m_retry->setEnabled(false);
-  head->addWidget(m_outboxRefresh);
-  head->addWidget(m_retry);
-  card->body()->addLayout(head);
-
-  auto *hint = mutedLabel(
-      QStringLiteral("产线无网络时回填报文不会丢：先存本机数据库并在这里排队，"
-                     "网络恢复后每 60 秒自动补传。"),
-      card);
-  hint->setWordWrap(true);
-  card->addWidget(hint);
-
-  m_outboxEmpty = new EmptyState(QStringLiteral("没有待回传记录"), card);
-  card->addWidget(m_outboxEmpty);
-
-  m_outboxTable = new DataTable(card);
-  m_outboxTable->setHeaders({QStringLiteral("SN"), QStringLiteral("状态"),
-                             QStringLiteral("次数"),
-                             QStringLiteral("下次重试"),
-                             QStringLiteral("失败原因")});
-  m_outboxTable->setMinimumHeight(160);
-  m_outboxTable->setMaximumHeight(260);
-  m_outboxTable->hide();
-  card->addWidget(m_outboxTable);
-
-  connect(m_outboxRefresh, &QPushButton::clicked, this, &IdhPage::loadOutbox);
-  connect(m_retry, &QPushButton::clicked, this, &IdhPage::retryOutbox);
-  return card;
+void IdhPage::addInfoRow(QGridLayout *grid, int row, int column,
+                         const QString &label, QLabel **valueOut) {
+  auto *key = mutedLabel(label, m_orderCard);
+  auto *value = new QLabel(QStringLiteral("-"), m_orderCard);
+  value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  value->setWordWrap(true);
+  grid->addWidget(key, row, column * 2);
+  grid->addWidget(value, row, column * 2 + 1);
+  *valueOut = value;
 }
 
 void IdhPage::activate() {
-  loadConfig();
-  loadOutbox();
+  loadStations();
+  loadProdConfig();
+  loadHistory();
 }
 
 void IdhPage::deactivate() {}
 
-void IdhPage::loadConfig() {
-  api()->get(QStringLiteral("idh/config"),
-             [this](const QJsonDocument &doc, bool ok, const QString &error) {
-               if (!ok) {
-                 emit statusMessage(
-                     QStringLiteral("读取 IDH 配置失败：%1")
-                         .arg(detailText(doc, error)),
-                     true);
-                 return;
-               }
-               applyConfig(doc.object());
+void IdhPage::loadStations() {
+  api()->get(QStringLiteral("production/stations"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (!ok) return;
+               m_stations =
+                   doc.object().value(QStringLiteral("stations")).toArray();
              });
 }
 
-void IdhPage::applyConfig(const QJsonObject &config) {
-  m_enabled->setChecked(
-      config.value(QStringLiteral("enabled")).toBool(false));
-  m_baseUrl->setText(
-      config.value(QStringLiteral("base_url")).toString());
-  m_woNo->setText(config.value(QStringLiteral("wo_no")).toString());
-  m_testCode->clear();
-  m_testCodeSet =
-      config.value(QStringLiteral("test_code_set")).toBool(false);
-  m_testCode->setPlaceholderText(
-      m_testCodeSet ? QStringLiteral("已配置，留空则保持不变")
-                    : QStringLiteral("6 位数字"));
-  m_autoFill->setChecked(
-      config.value(QStringLiteral("auto_fill")).toBool(true));
-
-  const QString line = config.value(QStringLiteral("line")).toString();
-  const int lineIndex = m_line->findData(line);
-  if (lineIndex >= 0) m_line->setCurrentIndex(lineIndex);
-
-  const QJsonObject partition =
-      config.value(QStringLiteral("partition")).toObject();
-  m_partitionEnabled->setChecked(
-      partition.value(QStringLiteral("enabled")).toBool(false));
-  m_total->setValue(
-      qMax(1, partition.value(QStringLiteral("total")).toInt(1)));
-  m_index->setMaximum(m_total->value());
-  m_index->setValue(
-      qBound(1, partition.value(QStringLiteral("index")).toInt(1),
-             m_total->value()));
-  m_segmentSize->setValue(
-      partition.value(QStringLiteral("segment_size")).toInt(0));
-  m_autoRelease->setChecked(
-      partition.value(QStringLiteral("auto_release")).toBool(true));
-  // setChecked 值未变化时不会触发 toggled，这里显式同步一次。
-  const bool partitionOn = m_partitionEnabled->isChecked();
-  for (QWidget *widget :
-       {static_cast<QWidget *>(m_index), static_cast<QWidget *>(m_total),
-        static_cast<QWidget *>(m_segmentSize),
-        static_cast<QWidget *>(m_autoRelease)})
-    widget->setEnabled(partitionOn);
-  updateButtonState();
+void IdhPage::loadProdConfig() {
+  api()->get(QStringLiteral("production/config"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (ok) m_prodConfig = doc.object();
+             });
 }
 
-void IdhPage::saveConfig() {
-  const QString code = m_testCode->text().trimmed();
-  const QJsonObject partition{
-      {QStringLiteral("enabled"), m_partitionEnabled->isChecked()},
-      {QStringLiteral("index"), m_index->value()},
-      {QStringLiteral("total"), m_total->value()},
-      {QStringLiteral("segment_size"), m_segmentSize->value()},
-      {QStringLiteral("mode"), QStringLiteral("auto")},
-      {QStringLiteral("auto_release"), m_autoRelease->isChecked()},
-      {QStringLiteral("release_on_single_fill"), false}};
-  QJsonObject body{
-      {QStringLiteral("enabled"), m_enabled->isChecked()},
-      {QStringLiteral("base_url"), m_baseUrl->text().trimmed()},
-      {QStringLiteral("wo_no"), m_woNo->text().trimmed()},
-      {QStringLiteral("auto_fill"), m_autoFill->isChecked()},
-      {QStringLiteral("line"), m_line->currentData().toString()},
-      {QStringLiteral("partition"), partition}};
-  // 产测码留空 = 保持原值（后端约定）。
-  if (!code.isEmpty()) body.insert(QStringLiteral("test_code"), code);
+void IdhPage::loadHistory() {
+  setHistoryState(QStringLiteral("加载中…"));
+  api()->get(QStringLiteral("idh/work-orders"),
+             [this](const QJsonDocument &doc, bool ok, const QString &error) {
+               if (!ok) {
+                 setHistoryState(QStringLiteral("加载失败：%1").arg(error), true);
+                 return;
+               }
+               m_history =
+                   doc.object().value(QStringLiteral("items")).toArray();
+               if (m_history.isEmpty()) {
+                 m_historyTable->hide();
+                 setHistoryState(QStringLiteral("还没有拉取过工单"));
+                 return;
+               }
+               m_historyTable->setUpdatesEnabled(false);
+               m_historyTable->setRowCountSafe(m_history.size());
+               for (int row = 0; row < m_history.size(); ++row) {
+                 const QJsonObject order = m_history.at(row).toObject();
+                 const QString code = jstr(order, "test_code");
+                 m_historyTable->setItem(row, 0, item(code));
+                 m_historyTable->setItem(
+                     row, 1, item(jstr(order, "wo_no", QStringLiteral("-"))));
+                 m_historyTable->setItem(
+                     row, 2,
+                     item(jstr(order, "product_model", QStringLiteral("-"))));
+                 m_historyTable->setItem(
+                     row, 3,
+                     item(QString::number(jint(order, "sn_count"))));
+                 m_historyTable->setItem(
+                     row, 4,
+                     item(jstr(order, "updated_at", QStringLiteral("-")), true));
 
-  m_save->setEnabled(false);
-  api()->post(QStringLiteral("idh/config"), body,
-              [this](const QJsonDocument &doc, bool ok,
-                     const QString &error) {
-                m_save->setEnabled(true);
-                if (!ok) {
-                  emit statusMessage(
-                      QStringLiteral("保存配置失败：%1")
-                          .arg(detailText(doc, error)),
-                      true);
-                  return;
-                }
-                applyConfig(doc.object());
-                emit statusMessage(QStringLiteral("配置已保存"), false);
-              });
+                 auto *ops = new QWidget(m_historyTable);
+                 auto *opsLayout = new QHBoxLayout(ops);
+                 opsLayout->setContentsMargins(2, 2, 2, 2);
+                 opsLayout->setSpacing(6);
+                 auto *detail = new QPushButton(QStringLiteral("查看结果"), ops);
+                 detail->setObjectName(QStringLiteral("linkButton"));
+                 auto *load = new QPushButton(QStringLiteral("载入"), ops);
+                 load->setObjectName(QStringLiteral("linkButton"));
+                 connect(detail, &QPushButton::clicked, this,
+                         [this, code]() { openHistoryDetail(code); });
+                 connect(load, &QPushButton::clicked, this,
+                         [this, code]() { loadSavedOrder(code); });
+                 opsLayout->addWidget(detail);
+                 opsLayout->addWidget(load);
+                 opsLayout->addStretch(1);
+                 m_historyTable->setCellWidget(row, 5, ops);
+               }
+               m_historyTable->setUpdatesEnabled(true);
+               m_historyTable->show();
+               setHistoryState(QStringLiteral("共 %1 个工单")
+                                   .arg(m_history.size()));
+             });
+}
+
+void IdhPage::setHistoryState(const QString &text, bool error) {
+  if (!m_historyState) return;
+  m_historyState->setText(text);
+  m_historyState->setStyleSheet(
+      QStringLiteral("color:%1;")
+          .arg(QString::fromLatin1(error ? Theme::Danger : Theme::Info)));
 }
 
 void IdhPage::fetchOrder() {
-  if (m_baseUrl->text().trimmed().isEmpty()) {
-    emit statusMessage(QStringLiteral("请先配置平台地址"), true);
+  const QString code = m_codeInput->text().trimmed().toUpper();
+  if (code.isEmpty()) {
+    showError(QStringLiteral("请输入产测码"));
     return;
   }
-  // 后端 WorkOrderReq 的字段名是 wo_no（frontend 直接传空对象用配置值）。
-  const QJsonObject body{
-      {QStringLiteral("wo_no"), m_woNo->text().trimmed()}};
-  m_fetch->setEnabled(false);
-  api()->post(QStringLiteral("idh/work-order"), body,
-              [this](const QJsonDocument &doc, bool ok,
-                     const QString &error) {
-                updateButtonState();
-                if (!ok) {
-                  emit statusMessage(
-                      QStringLiteral("拉取工单失败：%1")
-                          .arg(detailText(doc, error)),
-                      true);
-                  return;
-                }
-                const QJsonObject data =
-                    doc.object().value(QStringLiteral("data")).toObject();
-                if (data.isEmpty()) {
-                  emit statusMessage(
-                      QStringLiteral("拉取工单失败：后端未返回工单数据"), true);
-                  return;
-                }
-                m_order = data;
-                populateOrder(data);
-                updateButtonState();
-                emit statusMessage(
-                    QStringLiteral("工单 %1，待测 %2 个 SN")
-                        .arg(data.value(QStringLiteral("wo_no")).toString())
-                        .arg(data.value(QStringLiteral("sn_count")).toInt()),
-                    false);
-              });
+  setBusy(true);
+  clearOrder();
+  api()->post(
+      QStringLiteral("idh/work-order"),
+      QJsonObject{{QStringLiteral("test_code"), code}},
+      [this, code](const QJsonDocument &doc, bool ok, const QString &error) {
+        if (!ok) {
+          showError(QStringLiteral("获取工单失败：%1")
+                        .arg(apiError(doc, error)));
+          setBusy(false);
+          return;
+        }
+        const QJsonObject data =
+            doc.object().value(QStringLiteral("data")).toObject();
+        m_order = data;
+        m_order.insert(QStringLiteral("test_code"), code);
+        m_importInfo = QJsonObject();
+        showOrder();
+        loadHistory();
+        emit statusMessage(
+            QStringLiteral("工单 %1，待测 %2 个 SN")
+                .arg(jstr(data, "wo_no", QStringLiteral("-")))
+                .arg(jint(data, "sn_count")),
+            false);
+        const int snCount = jint(data, "sn_count");
+        if (snCount > 0) {
+          const QJsonObject importBody{
+              {QStringLiteral("wo_no"), jstr(data, "wo_no")},
+              {QStringLiteral("test_code"), code},
+              {QStringLiteral("line"), poolLine()}};
+          api()->post(QStringLiteral("idh/import"), importBody,
+                      [this](const QJsonDocument &importDoc, bool importOk,
+                             const QString &importError) {
+                        if (!importOk) {
+                          emit statusMessage(
+                              QStringLiteral("SN 导入失败：%1")
+                                  .arg(apiError(importDoc, importError)),
+                              true);
+                          setBusy(false);
+                          openTypeDialog();
+                          return;
+                        }
+                        m_importInfo =
+                            importDoc.object()
+                                .value(QStringLiteral("data"))
+                                .toObject();
+                        showOrder();
+                        setBusy(false);
+                        openTypeDialog();
+                      });
+        } else {
+          setBusy(false);
+          openTypeDialog();
+        }
+      });
 }
 
-void IdhPage::populateOrder(const QJsonObject &order) {
-  while (QLayoutItem *item = m_orderGrid->takeAt(0)) {
-    delete item->widget();
-    delete item;
+void IdhPage::showOrder() {
+  if (!m_orderCard) return;
+  m_orderCard->show();
+  m_infoWo->setText(jstr(m_order, "wo_no", QStringLiteral("-")));
+  m_infoCode->setText(orderCode().isEmpty() ? QStringLiteral("-")
+                                            : orderCode());
+  m_infoModel->setText(
+      jstr(m_order, "product_model", QStringLiteral("-")));
+  m_infoSnCount->setText(QString::number(jint(m_order, "sn_count")));
+  m_infoIdh->setText(jstr(m_order, "idh_id", QStringLiteral("-")));
+  m_infoCustomer->setText(
+      jstr(m_order, "customer_id", QStringLiteral("-")));
+  m_infoBom->setText(jstr(m_order, "bom_ver", QStringLiteral("-")));
+  m_infoFirmware->setText(
+      jstr(m_order, "firmware_ver", QStringLiteral("-")));
+  if (!m_importInfo.isEmpty()) {
+    m_infoImport->setText(
+        QStringLiteral("新增 %1 / 跳过 %2")
+            .arg(jint(m_importInfo, "inserted"))
+            .arg(jint(m_importInfo, "skipped")));
+  } else {
+    m_infoImport->setText(QStringLiteral("-"));
+  }
+  const QJsonObject oem =
+      m_order.value(QStringLiteral("oem_config")).toObject();
+  if (oem.isEmpty()) {
+    m_oemConfig->clear();
+    m_oemConfig->hide();
+  } else {
+    QStringList parts;
+    for (auto it = oem.begin(); it != oem.end(); ++it)
+      parts << QStringLiteral("%1=%2").arg(it.key(), it.value().toVariant().toString());
+    m_oemConfig->setText(QStringLiteral("OEM 配置：%1").arg(parts.join(QStringLiteral("  "))));
+    m_oemConfig->show();
   }
 
-  struct Field {
-    QString label;
-    QString value;
-  };
-  const QList<Field> fields = {
-      {QStringLiteral("工单号"), fieldText(order, QStringLiteral("wo_no"))},
-      {QStringLiteral("IDH 生产商"),
-       fieldText(order, QStringLiteral("idh_id"))},
-      {QStringLiteral("终端客户"),
-       fieldText(order, QStringLiteral("customer_id"))},
-      {QStringLiteral("生产型号"),
-       fieldText(order, QStringLiteral("product_model"))},
-      {QStringLiteral("BOM 版本"),
-       fieldText(order, QStringLiteral("bom_ver"))},
-      {QStringLiteral("固件版本"),
-       fieldText(order, QStringLiteral("firmware_ver"))},
-      {QStringLiteral("生产数量"),
-       fieldText(order, QStringLiteral("production_qty"))},
-      {QStringLiteral("待测 SN"),
-       fieldText(order, QStringLiteral("sn_count"))}};
-
-  int row = 0;
-  int column = 0;
-  for (const Field &field : fields) {
-    m_orderGrid->addWidget(mutedLabel(field.label, m_orderBody), row, column);
-    auto *value = new QLabel(field.value, m_orderBody);
-    value->setWordWrap(true);
-    value->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_orderGrid->addWidget(value, row, column + 1);
-    column += 2;
-    if (column >= 4) {
-      column = 0;
-      ++row;
+  QJsonArray rows = m_order.value(QStringLiteral("items")).toArray();
+  if (rows.isEmpty()) {
+    for (const QJsonValue &value :
+         m_order.value(QStringLiteral("sn_list")).toArray()) {
+      rows.append(QJsonObject{{QStringLiteral("sn"), value.toString()}});
     }
   }
-  const QString notes = fieldText(order, QStringLiteral("production_notes"));
-  m_orderGrid->addWidget(mutedLabel(QStringLiteral("备注"), m_orderBody), row,
-                         0);
-  auto *notesValue = new QLabel(notes, m_orderBody);
-  notesValue->setWordWrap(true);
-  notesValue->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  m_orderGrid->addWidget(notesValue, row, 1, 1, 3);
-
-  QStringList materials;
-  for (const QJsonValue &value :
-       order.value(QStringLiteral("lines")).toArray()) {
-    const QJsonObject line = value.toObject();
-    materials << QStringLiteral("%1 × %2")
-                     .arg(line.value(QStringLiteral("material_code"))
-                              .toString())
-                     .arg(fieldText(line, QStringLiteral("qty_ordered")));
+  m_snHead->setText(QStringLiteral("SN / MAC（%1）").arg(rows.size()));
+  m_snTable->setUpdatesEnabled(false);
+  m_snTable->setRowCountSafe(rows.size());
+  for (int row = 0; row < rows.size(); ++row) {
+    const QJsonObject entry = rows.at(row).toObject();
+    m_snTable->setItem(row, 0, item(QString::number(row + 1), true));
+    m_snTable->setItem(row, 1, item(jstr(entry, "sn")));
+    m_snTable->setItem(row, 2, item(jstr(entry, "device_sn")));
+    m_snTable->setItem(row, 3, item(jstr(entry, "mac0")));
+    m_snTable->setItem(row, 4, item(jstr(entry, "mac1")));
   }
-  if (materials.isEmpty()) {
-    m_material->hide();
-  } else {
-    m_material->setText(QStringLiteral("物料明细：") +
-                        materials.join(QStringLiteral("；")));
-    m_material->show();
-  }
-
-  const QJsonArray sns = order.value(QStringLiteral("sn_list")).toArray();
-  m_snTitle->setText(QStringLiteral("待测 SN（%1）").arg(sns.size()));
-  m_snTable->setRowCountSafe(sns.size());
-  for (int index = 0; index < sns.size(); ++index) {
-    m_snTable->setItem(index, 0, cell(QString::number(index + 1)));
-    m_snTable->setItem(index, 1, cell(sns.at(index).toString()));
-  }
-
-  m_segment->hide();
-  m_fillResult->hide();
-  m_orderEmpty->hide();
-  m_orderBody->show();
+  m_snTable->setUpdatesEnabled(true);
 }
 
-void IdhPage::previewSegment() {
-  m_preview->setEnabled(false);
-  api()->get(QStringLiteral("idh/segment"),
-             [this](const QJsonDocument &doc, bool ok, const QString &error) {
-               updateButtonState();
-               if (!ok) {
-                 emit statusMessage(
-                     QStringLiteral("预览号段失败：%1")
-                         .arg(detailText(doc, error)),
-                     true);
-                 return;
-               }
-               const QJsonObject data =
-                   doc.object().value(QStringLiteral("data")).toObject();
-               setSegment(data);
-               const QJsonObject slice =
-                   data.value(QStringLiteral("slice")).toObject();
-               emit statusMessage(
-                   QStringLiteral("本机第 %1/%2 台，本段待测 %3 个")
-                       .arg(slice.value(QStringLiteral("index")).toInt(1))
-                       .arg(slice.value(QStringLiteral("total")).toInt(1))
-                       .arg(slice.value(QStringLiteral("matched")).toInt()),
-                   false);
-             });
+void IdhPage::clearOrder() {
+  m_order = QJsonObject();
+  m_importInfo = QJsonObject();
+  if (m_orderCard) m_orderCard->hide();
 }
 
-void IdhPage::setSegment(const QJsonObject &data) {
-  const QJsonObject slice = data.value(QStringLiteral("slice")).toObject();
-  if (slice.isEmpty()) {
-    m_segment->hide();
+QString IdhPage::orderCode() const {
+  return jstr(m_order, "test_code").isEmpty()
+             ? m_codeInput->text().trimmed().toUpper()
+             : jstr(m_order, "test_code");
+}
+
+QString IdhPage::inferLine() const {
+  const QJsonObject oem =
+      m_order.value(QStringLiteral("oem_config")).toObject();
+  const QString text = QStringLiteral("%1 %2 %3")
+                           .arg(jstr(oem, "product"), jstr(oem, "chip"),
+                                jstr(m_order, "product_model"))
+                           .toUpper();
+  if (text.contains(QStringLiteral("SM13")) ||
+      text.contains(QStringLiteral("S64-N3")))
+    return QStringLiteral("SM13");
+  if (text.contains(QStringLiteral("SE13")) ||
+      text.contains(QStringLiteral("CV84")))
+    return QStringLiteral("X2");
+  return productLineKey(loadProductLine());
+}
+
+QString IdhPage::poolLine() const {
+  const QJsonObject oem =
+      m_order.value(QStringLiteral("oem_config")).toObject();
+  const QString product = jstr(oem, "product");
+  if (!product.isEmpty()) return product;
+  const QString line = inferLine();
+  if (line == QStringLiteral("SM13")) return QStringLiteral("SM13");
+  if (line == QStringLiteral("X2")) return QStringLiteral("SE13");
+  return QStringLiteral("SE9");
+}
+
+QString IdhPage::testTypeFor(const QString &kind) const {
+  const QString line = inferLine();
+  const bool aging = kind == QStringLiteral("aging");
+  if (line == QStringLiteral("SM13"))
+    return aging ? QStringLiteral("sm13_aging_test")
+                 : QStringLiteral("sm13_interface_test");
+  if (line == QStringLiteral("X2"))
+    return aging ? QStringLiteral("se13_aging_test")
+                 : QStringLiteral("se13_interface_test");
+  return aging ? QStringLiteral("se9_aging_test")
+               : QStringLiteral("se9_interface_test");
+}
+
+QString IdhPage::kindLabel(const QString &kind) const {
+  if (kind == QStringLiteral("production")) return QStringLiteral("生产测试");
+  if (kind == QStringLiteral("aging")) return QStringLiteral("老化测试");
+  return QStringLiteral("接口测试");
+}
+
+QJsonObject IdhPage::ensureIdhTask() {
+  return m_order;
+}
+
+void IdhPage::openTypeDialog() {
+  QDialog dialog(this);
+  dialog.setWindowTitle(QStringLiteral("选择测试类型"));
+  dialog.setMinimumWidth(620);
+  auto *layout = new QVBoxLayout(&dialog);
+  layout->setContentsMargins(20, 18, 20, 16);
+  layout->setSpacing(10);
+  auto *hint = mutedLabel(
+      QStringLiteral("选择要为该工单创建的测试类型，下一步选择工位。"), &dialog);
+  layout->addWidget(hint);
+  struct Option {
+    const char *kind;
+    const char *name;
+    const char *desc;
+  };
+  const Option options[] = {
+      {"production", "生产测试",
+       "烧录 OEM、切换 DTS、执行整机生产流程，按工位创建循环任务"},
+      {"interface", "接口测试", "按工位执行接口测试用例，结果自动回填 IDH"},
+      {"aging", "老化测试", "按工位启动老化任务，老化结果单独回填 IDH"},
+  };
+  QString chosen;
+  for (const Option &option : options) {
+    auto *button = new QPushButton(&dialog);
+    button->setText(QStringLiteral("%1\n%2")
+                        .arg(QString::fromUtf8(option.name),
+                             QString::fromUtf8(option.desc)));
+    button->setStyleSheet(QStringLiteral("text-align:left;padding:10px 14px;"));
+    layout->addWidget(button);
+    const QString kind = QString::fromLatin1(option.kind);
+    connect(button, &QPushButton::clicked, &dialog, [&dialog, &chosen, kind]() {
+      chosen = kind;
+      dialog.accept();
+    });
+  }
+  auto *cancel = new QPushButton(QStringLiteral("取消"), &dialog);
+  auto *buttons = new QHBoxLayout();
+  buttons->addStretch(1);
+  buttons->addWidget(cancel);
+  layout->addLayout(buttons);
+  connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+  if (dialog.exec() == QDialog::Accepted && !chosen.isEmpty()) {
+    m_testKind = chosen;
+    openStationDialog(chosen);
+  }
+}
+
+void IdhPage::openStationDialog(const QString &kind) {
+  QDialog dialog(this);
+  dialog.setWindowTitle(
+      QStringLiteral("选择%1工位").arg(kindLabel(kind)));
+  dialog.setMinimumWidth(680);
+  dialog.setMinimumHeight(420);
+  auto *layout = new QVBoxLayout(&dialog);
+  layout->setContentsMargins(20, 18, 20, 16);
+  layout->setSpacing(10);
+
+  QVector<QJsonObject> enabled;
+  for (const QJsonValue &value : m_stations) {
+    const QJsonObject station = value.toObject();
+    if (station.value(QStringLiteral("enabled")).toBool(true))
+      enabled.append(station);
+  }
+  if (enabled.isEmpty()) {
+    auto *empty = mutedLabel(
+        QStringLiteral("还没有配置工位 IP。请到「配置管理 → 工位/平台」添加。"),
+        &dialog);
+    empty->setWordWrap(true);
+    layout->addWidget(empty);
+    auto *go = new QPushButton(QStringLiteral("去配置管理"), &dialog);
+    go->setObjectName(QStringLiteral("primary"));
+    layout->addWidget(go);
+    connect(go, &QPushButton::clicked, &dialog, [this, &dialog]() {
+      dialog.accept();
+      emit navigate(Route::Config, QJsonObject());
+    });
+    dialog.exec();
     return;
   }
-  QStringList parts;
-  parts << QStringLiteral("本机第 %1/%2 台")
-               .arg(slice.value(QStringLiteral("index")).toInt(1))
-               .arg(slice.value(QStringLiteral("total")).toInt(1));
-  const QJsonArray range = slice.value(QStringLiteral("range")).toArray();
-  if (range.size() == 2) {
-    parts << QStringLiteral("尾号 %1~%2")
-                 .arg(range.at(0).toInt())
-                 .arg(range.at(1).toInt());
-  } else if (slice.value(QStringLiteral("mode")).toString() ==
-             QStringLiteral("mod")) {
-    parts << QStringLiteral("哈希分片");
+
+  auto *tip = mutedLabel(
+      QStringLiteral("工位 IP 在「配置管理 → 工位/平台」中维护，创建后按固定 IP 下发任务。"),
+      &dialog);
+  tip->setWordWrap(true);
+  layout->addWidget(tip);
+
+  auto *listHost = new QWidget(&dialog);
+  auto *listLayout = new QVBoxLayout(listHost);
+  listLayout->setContentsMargins(0, 0, 0, 0);
+  listLayout->setSpacing(4);
+  QVector<QCheckBox *> checks;
+  for (const QJsonObject &station : enabled) {
+    auto *box = new QCheckBox(
+        QStringLiteral("%1（%2）")
+            .arg(jstr(station, "name"),
+                 jstr(station, "ip")),
+        listHost);
+    box->setChecked(true);
+    box->setProperty("stationNo", jint(station, "no"));
+    listLayout->addWidget(box);
+    checks.append(box);
   }
-  parts << QStringLiteral("本段待测 %1 个 / 工单待测 %2 个")
-               .arg(slice.value(QStringLiteral("matched")).toInt())
-               .arg(data.value(QStringLiteral("pending_total")).toInt());
-  if (data.contains(QStringLiteral("in_pool"))) {
-    parts << QStringLiteral("已在本地号池 %1 个")
-                 .arg(data.value(QStringLiteral("in_pool")).toInt());
+  auto *scroll = new QScrollArea(&dialog);
+  scroll->setWidgetResizable(true);
+  scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setWidget(listHost);
+  layout->addWidget(scroll, 1);
+
+  QSpinBox *agingHours = nullptr;
+  if (kind == QStringLiteral("aging")) {
+    auto *row = new QHBoxLayout();
+    row->addWidget(new QLabel(QStringLiteral("老化时长（小时）"), &dialog));
+    agingHours = new QSpinBox(&dialog);
+    agingHours->setRange(1, 240);
+    agingHours->setValue(24);
+    row->addWidget(agingHours);
+    row->addStretch(1);
+    layout->addLayout(row);
   }
-  m_segment->setText(parts.join(QStringLiteral(" · ")));
-  m_segment->show();
+
+  auto *actions = new QHBoxLayout();
+  auto *all = new QPushButton(QStringLiteral("全选"), &dialog);
+  auto *none = new QPushButton(QStringLiteral("取消全选"), &dialog);
+  auto *create = new QPushButton(QStringLiteral("创建任务"), &dialog);
+  create->setObjectName(QStringLiteral("primary"));
+  actions->addWidget(all);
+  actions->addWidget(none);
+  actions->addStretch(1);
+  actions->addWidget(create);
+  layout->addLayout(actions);
+  connect(all, &QPushButton::clicked, &dialog,
+          [checks]() { for (auto *box : checks) box->setChecked(true); });
+  connect(none, &QPushButton::clicked, &dialog,
+          [checks]() { for (auto *box : checks) box->setChecked(false); });
+  connect(create, &QPushButton::clicked, &dialog, [&dialog, checks]() {
+    dialog.accept();
+  });
+  if (dialog.exec() != QDialog::Accepted) return;
+
+  m_selectedStations.clear();
+  for (QCheckBox *box : checks) {
+    if (box->isChecked())
+      m_selectedStations.append(box->property("stationNo").toInt());
+  }
+  if (m_selectedStations.isEmpty()) {
+    showError(QStringLiteral("请选择至少一个工位"));
+    return;
+  }
+  m_agingHours = agingHours ? agingHours->value() : 24;
+  createTasks();
 }
 
-void IdhPage::importSns() {
-  m_import->setEnabled(false);
-  api()->post(QStringLiteral("idh/import"), QJsonObject(),
-              [this](const QJsonDocument &doc, bool ok,
-                     const QString &error) {
-                updateButtonState();
-                if (!ok) {
-                  emit statusMessage(
-                      QStringLiteral("导入待测 SN 失败：%1")
-                          .arg(detailText(doc, error)),
-                      true);
-                  return;
-                }
-                const QJsonObject data =
-                    doc.object().value(QStringLiteral("data")).toObject();
-                if (data.contains(QStringLiteral("slice"))) setSegment(data);
-                const QString message =
-                    data.value(QStringLiteral("message"))
-                        .toString(QStringLiteral("导入完成"));
-                emit statusMessage(message, false);
-              });
-}
+void IdhPage::createTasks() {
+  if (m_order.isEmpty()) {
+    showError(QStringLiteral("请先获取工单"));
+    return;
+  }
+  QVector<QJsonObject> rows;
+  for (const QJsonValue &value : m_stations) {
+    const QJsonObject station = value.toObject();
+    if (!station.value(QStringLiteral("enabled")).toBool(true)) continue;
+    if (!m_selectedStations.contains(jint(station, "no"))) continue;
+    rows.append(station);
+  }
+  if (rows.isEmpty()) {
+    showError(QStringLiteral("请选择至少一个工位"));
+    return;
+  }
+  setBusy(true);
+  const QString code = orderCode();
+  const QString kind = m_testKind;
+  emit statusMessage(
+      QStringLiteral("正在为 %1 创建%2任务…").arg(code, kindLabel(kind)),
+      false);
 
-void IdhPage::releasePool() {
-  m_release->setEnabled(false);
-  api()->post(QStringLiteral("idh/release"),
-              QJsonObject{{QStringLiteral("dry_run"), true}},
-              [this](const QJsonDocument &doc, bool ok,
-                     const QString &error) {
-                updateButtonState();
-                if (!ok) {
+  // IDH 3.0.1：先创建/复用 IDH 测试任务，拿到工单标识与配置快照。
+  api()->post(QStringLiteral("idh/task"),
+              QJsonObject{{QStringLiteral("test_code"), code}},
+              [this, rows, code, kind](const QJsonDocument &taskDoc, bool taskOk,
+                                       const QString &taskError) {
+                QJsonObject snap =
+                    taskDoc.object().value(QStringLiteral("data")).toObject();
+                if (!taskOk) {
                   emit statusMessage(
-                      QStringLiteral("释放失败：%1")
-                          .arg(detailText(doc, error)),
+                      QStringLiteral("IDH 创建测试任务失败，使用当前工单信息：%1")
+                          .arg(apiError(taskDoc, taskError)),
                       true);
+                  snap = m_order;
+                }
+                for (auto it = snap.begin(); it != snap.end(); ++it)
+                  m_order.insert(it.key(), it.value());
+                showOrder();
+                const QJsonObject oem =
+                    m_order.value(QStringLiteral("oem_config")).toObject();
+                const QString line = jstr(oem, "product", poolLine());
+                const QString testType =
+                    jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
+                         "test_type", testTypeFor(kind));
+
+                if (kind == QStringLiteral("production")) {
+                  QJsonArray stationNos;
+                  for (const QJsonObject &station : rows)
+                    stationNos.append(jint(station, "no"));
+                  QJsonObject body{
+                      {QStringLiteral("station_nos"), stationNos},
+                      {QStringLiteral("wo_no"),
+                       jstr(snap, "wo_no", jstr(m_order, "wo_no"))},
+                      {QStringLiteral("wo_id"),
+                       jstr(snap, "wo_id", jstr(m_order, "wo_id"))},
+                      {QStringLiteral("test_code"), code},
+                      {QStringLiteral("idh_task_no"), jstr(snap, "task_no")},
+                      {QStringLiteral("idh_task_id"), jstr(snap, "task_id")},
+                      {QStringLiteral("test_options"),
+                       snap.value(QStringLiteral("test_options"))},
+                      {QStringLiteral("line"), line},
+                      {QStringLiteral("product_type"),
+                       jstr(oem, "product_type")},
+                      {QStringLiteral("module_type"), jstr(oem, "module_type")},
+                      {QStringLiteral("dts_type"), jstr(oem, "dts_type")},
+                      {QStringLiteral("restore_dts"), jstr(oem, "dts_type")},
+                      {QStringLiteral("product"), jstr(oem, "product")},
+                      {QStringLiteral("chip"), jstr(oem, "chip")},
+                      {QStringLiteral("hw_version"), jstr(oem, "hw_version")},
+                      {QStringLiteral("firmware"),
+                       jstr(m_prodConfig.value(QStringLiteral("firmware"))
+                                .toObject(),
+                            "file")},
+                      {QStringLiteral("profile"),
+                       jstr(m_prodConfig.value(QStringLiteral("test"))
+                                .toObject(),
+                            "profile")},
+                      {QStringLiteral("test_type"), testType}};
+                  api()->post(
+                      QStringLiteral("production/loop/tasks/batch"), body,
+                      [this](const QJsonDocument &doc, bool ok,
+                             const QString &error) {
+                        setBusy(false);
+                        if (!ok) {
+                          showError(QStringLiteral("创建生产任务失败：%1")
+                                        .arg(apiError(doc, error)));
+                          return;
+                        }
+                        const QJsonObject data =
+                            doc.object().value(QStringLiteral("data")).toObject();
+                        const QJsonArray items =
+                            data.value(QStringLiteral("items")).toArray();
+                        const QJsonArray errors =
+                            data.value(QStringLiteral("errors")).toArray();
+                        QString message =
+                            QStringLiteral("已创建 %1 个生产测试任务")
+                                .arg(items.size());
+                        if (!errors.isEmpty())
+                          message += QStringLiteral("，失败 %1 个")
+                                         .arg(errors.size());
+                        emit statusMessage(message, !errors.isEmpty());
+                        if (!items.isEmpty()) emit navigate(Route::Production, {});
+                      });
                   return;
                 }
-                const QJsonObject dry =
-                    doc.object().value(QStringLiteral("data")).toObject();
-                const int toRelease =
-                    dry.value(QStringLiteral("to_release")).toInt();
-                if (toRelease <= 0) {
-                  emit statusMessage(
-                      QStringLiteral("本机号池没有未使用的号需要释放"), false);
-                  return;
+
+                QJsonArray devices;
+                for (const QJsonObject &station : rows) {
+                  QJsonObject params{
+                      {QStringLiteral("wo_no"),
+                       jstr(snap, "wo_no", jstr(m_order, "wo_no"))},
+                      {QStringLiteral("test_code"), code}};
+                  if (kind == QStringLiteral("aging")) {
+                    params.insert(QStringLiteral("aging_time"),
+                                  m_agingHours * 3600);
+                    params.insert(QStringLiteral("chip_model"),
+                                  QStringLiteral("cv84x6"));
+                  } else {
+                    params.insert(
+                        QStringLiteral("profile"),
+                        jstr(m_prodConfig.value(QStringLiteral("test"))
+                                 .toObject(),
+                             "profile"));
+                    params.insert(QStringLiteral("test_options"),
+                                  snap.value(QStringLiteral("test_options")));
+                    params.insert(QStringLiteral("source"),
+                                  QStringLiteral("idh"));
+                  }
+                  devices.append(QJsonObject{
+                      {QStringLiteral("ip"), jstr(station, "ip")},
+                      {QStringLiteral("params"), params}});
                 }
-                const QString text =
-                    QStringLiteral(
-                        "将释放 %1 个未使用 SN（已用 %2 个与全部绑定记录保留）。\n"
-                        "删除前会先落一份 CSV，确认继续？")
-                        .arg(toRelease)
-                        .arg(dry.value(QStringLiteral("kept_used")).toInt());
-                if (!ConfirmDialog::ask(this, QStringLiteral("释放本机号段"),
-                                        text))
-                  return;
+                QJsonObject cluster{
+                    {QStringLiteral("test_type"), testTypeFor(kind)},
+                    {QStringLiteral("product_model"),
+                     jstr(oem, "product", jstr(m_order, "product_model"))},
+                    {QStringLiteral("devices"), devices},
+                    {QStringLiteral("write_oem"), false},
+                    {QStringLiteral("oem_profile"),
+                     jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
+                          "profile")}};
                 api()->post(
-                    QStringLiteral("idh/release"),
-                    QJsonObject{{QStringLiteral("dry_run"), false}},
-                    [this](const QJsonDocument &result, bool released,
-                           const QString &releaseError) {
-                      if (!released) {
-                        emit statusMessage(
-                            QStringLiteral("释放失败：%1")
-                                .arg(detailText(result, releaseError)),
-                            true);
+                    QStringLiteral("tests/cluster"), cluster,
+                    [this, kind](const QJsonDocument &doc, bool ok,
+                                 const QString &error) {
+                      if (!ok) {
+                        setBusy(false);
+                        showError(QStringLiteral("创建%1任务失败：%2")
+                                      .arg(kindLabel(kind),
+                                           apiError(doc, error)));
                         return;
                       }
-                      const QJsonObject data =
-                          result.object()
-                              .value(QStringLiteral("data"))
-                              .toObject();
-                      emit statusMessage(
-                          QStringLiteral("已释放 %1 个未使用 SN")
-                              .arg(data.value(QStringLiteral("released"))
-                                       .toInt()),
-                          false);
+                      const QString clusterId =
+                          jstr(doc.object(), "cluster_id");
+                      api()->post(
+                          QStringLiteral("tests/cluster/") + clusterId +
+                              QStringLiteral("/start"),
+                          QJsonObject(),
+                          [this, kind, clusterId](const QJsonDocument &startDoc,
+                                                  bool startOk,
+                                                  const QString &startError) {
+                            setBusy(false);
+                            if (!startOk) {
+                              showError(QStringLiteral("启动%1任务失败：%2")
+                                            .arg(kindLabel(kind),
+                                                 apiError(startDoc, startError)));
+                              return;
+                            }
+                            emit statusMessage(
+                                QStringLiteral("已创建并启动%1集群 %2")
+                                    .arg(kindLabel(kind), clusterId),
+                                false);
+                            emit navigate(
+                                kind == QStringLiteral("aging") ? Route::Aging
+                                                                : Route::InterfaceTest,
+                                {});
+                          });
                     });
               });
 }
 
+void IdhPage::openHistoryDetail(const QString &testCode) {
+  const QString code = testCode.trimmed().toUpper();
+  if (code.isEmpty()) {
+    showError(QStringLiteral("缺少产测码"));
+    return;
+  }
+  auto *dialog = new QDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QStringLiteral("工单测试结果"));
+  dialog->resize(1100, 620);
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setContentsMargins(20, 18, 20, 16);
+  layout->setSpacing(10);
+  auto *summary = mutedLabel(QStringLiteral("加载中…"), dialog);
+  summary->setWordWrap(true);
+  layout->addWidget(summary);
+  auto *table = new DataTable(dialog);
+  table->setHeaders({QStringLiteral("SN"), QStringLiteral("Device SN"),
+                     QStringLiteral("MAC0"), QStringLiteral("MAC1"),
+                     QStringLiteral("生产测试"), QStringLiteral("接口测试"),
+                     QStringLiteral("老化测试")});
+  table->setMinimumHeight(360);
+  table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+  table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  table->setColumnWidth(2, 140);
+  table->setColumnWidth(3, 140);
+  layout->addWidget(table, 1);
+  auto *buttons = new QHBoxLayout();
+  auto *refresh = new QPushButton(QStringLiteral("刷新"), dialog);
+  auto *close = new QPushButton(QStringLiteral("关闭"), dialog);
+  buttons->addStretch(1);
+  buttons->addWidget(refresh);
+  buttons->addWidget(close);
+  layout->addLayout(buttons);
+  connect(close, &QPushButton::clicked, dialog, &QDialog::accept);
+
+  auto load = std::make_shared<std::function<void()>>();
+  QPointer<QDialog> dialogGuard(dialog);
+  QPointer<QLabel> summaryGuard(summary);
+  QPointer<DataTable> tableGuard(table);
+  *load = [this, code, dialogGuard, summaryGuard, tableGuard]() {
+    if (!dialogGuard || !summaryGuard || !tableGuard) return;
+    summaryGuard->setText(QStringLiteral("加载中…"));
+    api()->get(
+        QStringLiteral("idh/work-orders/") + code,
+        [this, dialogGuard, summaryGuard, tableGuard](
+            const QJsonDocument &doc, bool ok, const QString &error) {
+          if (!dialogGuard || !summaryGuard || !tableGuard) return;
+          if (!ok) {
+            summaryGuard->setText(QStringLiteral("加载失败：%1")
+                                      .arg(apiError(doc, error)));
+            summaryGuard->setStyleSheet(QStringLiteral("color:%1;")
+                                            .arg(QString::fromLatin1(Theme::Danger)));
+            return;
+          }
+          const QJsonObject data =
+              doc.object().value(QStringLiteral("data")).toObject();
+          summaryGuard->setText(
+              QStringLiteral("产测码 %1 ｜ 工单 %2 ｜ 产品型号 %3 ｜ SN 数 %4 ｜ 最近更新 %5")
+                  .arg(jstr(data, "test_code"),
+                       jstr(data, "wo_no", QStringLiteral("-")),
+                       jstr(data, "product_model", QStringLiteral("-")),
+                       QString::number(jint(data, "sn_count")),
+                       jstr(data, "updated_at", QStringLiteral("-"))));
+          const QJsonArray items =
+              data.value(QStringLiteral("items")).toArray();
+          tableGuard->setUpdatesEnabled(false);
+          tableGuard->setRowCountSafe(items.size());
+          for (int row = 0; row < items.size(); ++row) {
+            const QJsonObject entry = items.at(row).toObject();
+            tableGuard->setItem(row, 0, item(jstr(entry, "sn")));
+            tableGuard->setItem(row, 1, item(jstr(entry, "device_sn")));
+            tableGuard->setItem(row, 2, item(jstr(entry, "mac0")));
+            tableGuard->setItem(row, 3, item(jstr(entry, "mac1")));
+            const char *kinds[] = {"production", "interface", "aging"};
+            for (int column = 0; column < 3; ++column) {
+              auto *cell = new QTableWidgetItem();
+              cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
+              const QJsonObject result =
+                  entry.value(QString::fromLatin1(kinds[column])).toObject();
+              cell->setText(resultText(result));
+              cell->setForeground(
+                  QColor(stateColor(jstr(result, "state"))));
+              tableGuard->setItem(row, 4 + column, cell);
+            }
+          }
+          tableGuard->setUpdatesEnabled(true);
+        });
+  };
+  connect(refresh, &QPushButton::clicked, dialog, [load]() { (*load)(); });
+  (*load)();
+  dialog->exec();
+}
+
+void IdhPage::loadSavedOrder(const QString &testCode) {
+  const QString code = testCode.trimmed().toUpper();
+  if (code.isEmpty()) return;
+  api()->get(
+      QStringLiteral("idh/work-orders/") + code,
+      [this, code](const QJsonDocument &doc, bool ok, const QString &error) {
+        if (!ok) {
+          showError(QStringLiteral("载入工单失败：%1")
+                        .arg(apiError(doc, error)));
+          return;
+        }
+        const QJsonObject data =
+            doc.object().value(QStringLiteral("data")).toObject();
+        const QJsonObject order =
+            data.value(QStringLiteral("order")).toObject();
+        if (order.isEmpty()) {
+          showError(QStringLiteral("工单快照为空"));
+          return;
+        }
+        m_order = order;
+        m_order.insert(QStringLiteral("test_code"),
+                       jstr(data, "test_code", code));
+        m_importInfo = QJsonObject();
+        m_codeInput->setText(code);
+        showOrder();
+        emit statusMessage(QStringLiteral("已载入工单 %1").arg(code), false);
+      });
+}
+
 void IdhPage::fillResults() {
-  m_fill->setEnabled(false);
-  m_fillResult->hide();
-  api()->post(QStringLiteral("idh/fill"), QJsonObject(),
-              [this](const QJsonDocument &doc, bool ok,
-                     const QString &error) {
-                updateButtonState();
-                if (!ok) {
-                  const QString message =
-                      QStringLiteral("回填失败：%1")
-                          .arg(detailText(doc, error));
-                  m_fillResult->setStyleSheet(
-                      QStringLiteral("color:%1;")
-                          .arg(QString::fromLatin1(Theme::Danger)));
-                  m_fillResult->setText(message);
-                  m_fillResult->show();
-                  emit statusMessage(message, true);
-                  return;
-                }
-                const QJsonObject root = doc.object();
-                const QJsonObject data =
-                    root.value(QStringLiteral("data")).toObject();
-                QStringList details;
-                if (data.contains(QStringLiteral("updated")))
-                  details << QStringLiteral("已回填 %1 个 SN")
-                                 .arg(data.value(QStringLiteral("updated"))
-                                          .toInt());
-                const QJsonObject release =
-                    data.value(QStringLiteral("release")).toObject();
-                if (!release.isEmpty())
-                  details << QStringLiteral("已释放 %1 个未使用 SN")
-                                 .arg(release.value(QStringLiteral("released"))
-                                          .toInt());
-                const QString message =
-                    root.value(QStringLiteral("message"))
-                        .toString(QStringLiteral("回填成功"));
-                m_fillResult->setStyleSheet(
-                    QStringLiteral("color:%1;")
-                        .arg(QString::fromLatin1(Theme::Success)));
-                m_fillResult->setText(
-                    details.isEmpty()
-                        ? message
-                        : message + QStringLiteral("：") +
-                              details.join(QStringLiteral("；")));
-                m_fillResult->show();
-                emit statusMessage(QStringLiteral("回填成功"), false);
-              });
+  if (m_order.isEmpty()) return;
+  api()->post(
+      QStringLiteral("idh/fill"),
+      QJsonObject{{QStringLiteral("wo_no"), jstr(m_order, "wo_no")},
+                  {QStringLiteral("test_code"), orderCode()}},
+      [this](const QJsonDocument &doc, bool ok, const QString &error) {
+        if (!ok) {
+          showError(QStringLiteral("回填失败：%1").arg(apiError(doc, error)));
+          return;
+        }
+        const QJsonObject data =
+            doc.object().value(QStringLiteral("data")).toObject();
+        emit statusMessage(
+            QStringLiteral("已回填 %1 个 SN 测试结果")
+                .arg(jint(data, "updated")),
+            false);
+      });
 }
 
-void IdhPage::loadOutbox() {
-  api()->get(QStringLiteral("idh/outbox"),
-             [this](const QJsonDocument &doc, bool ok,
-                    const QString &error) {
-               if (!ok) {
-                 m_outboxTag->setTextAndKind(
-                     QStringLiteral("读取失败"), StatusTag::Danger);
-                 return;
-               }
-               const QJsonObject root = doc.object();
-               m_outboxPending =
-                   root.value(QStringLiteral("pending")).toInt();
-               m_outboxTag->setTextAndKind(
-                   QStringLiteral("%1 条").arg(m_outboxPending),
-                   m_outboxPending > 0 ? StatusTag::Warning
-                                       : StatusTag::Success);
-
-               const QJsonArray items =
-                   root.value(QStringLiteral("items")).toArray();
-               m_outboxTable->setRowCountSafe(items.size());
-               for (int row = 0; row < items.size(); ++row) {
-                 const QJsonObject item = items.at(row).toObject();
-                 const QString status =
-                     item.value(QStringLiteral("status")).toString();
-                 const int attempts =
-                     item.value(QStringLiteral("attempts")).toInt();
-                 QString statusText;
-                 if (status == QStringLiteral("sent"))
-                   statusText = QStringLiteral("已回传");
-                 else if (status == QStringLiteral("dead"))
-                   statusText = QStringLiteral("已失败");
-                 else if (attempts > 0)
-                   statusText = QStringLiteral("重试中");
-                 else
-                   statusText = QStringLiteral("待回传");
-
-                 m_outboxTable->setItem(
-                     row, 0,
-                     cell(item.value(QStringLiteral("sn")).toString()));
-                 m_outboxTable->setItem(row, 1, cell(statusText));
-                 m_outboxTable->setItem(row, 2,
-                                        cell(QString::number(attempts)));
-                 m_outboxTable->setItem(
-                     row, 3,
-                     cell(item.value(QStringLiteral("next_retry_at"))
-                              .toString()));
-                 m_outboxTable->setItem(
-                     row, 4,
-                     cell(item.value(QStringLiteral("last_error"))
-                              .toString()));
-               }
-               const bool empty = items.isEmpty();
-               m_outboxEmpty->setVisible(empty);
-               m_outboxTable->setVisible(!empty);
-               updateButtonState();
-             });
+void IdhPage::copySns() {
+  QJsonArray rows = m_order.value(QStringLiteral("items")).toArray();
+  QStringList sns;
+  if (!rows.isEmpty()) {
+    for (const QJsonValue &value : rows) {
+      const QString sn = jstr(value.toObject(), "sn");
+      if (!sn.isEmpty()) sns << sn;
+    }
+  } else {
+    for (const QJsonValue &value :
+         m_order.value(QStringLiteral("sn_list")).toArray()) {
+      if (!value.toString().isEmpty()) sns << value.toString();
+    }
+  }
+  if (sns.isEmpty()) return;
+  QApplication::clipboard()->setText(sns.join(QLatin1Char('\n')));
+  emit statusMessage(QStringLiteral("SN 列表已复制"), false);
 }
 
-void IdhPage::retryOutbox() {
-  m_retry->setEnabled(false);
-  api()->post(QStringLiteral("idh/outbox/retry"), QJsonObject(),
-              [this](const QJsonDocument &doc, bool ok,
-                     const QString &error) {
-                if (!ok) {
-                  emit statusMessage(
-                      QStringLiteral("补传失败：%1")
-                          .arg(detailText(doc, error)),
-                      true);
-                  updateButtonState();
-                  return;
-                }
-                const QJsonObject data =
-                    doc.object().value(QStringLiteral("data")).toObject();
-                const QString message =
-                    data.value(QStringLiteral("message"))
-                        .toString(QStringLiteral("补传完成：成功 %1，失败 %2")
-                                      .arg(data.value(QStringLiteral("sent"))
-                                               .toInt())
-                                      .arg(data.value(QStringLiteral("failed"))
-                                               .toInt()));
-                emit statusMessage(message, false);
-                loadOutbox();
-              });
+void IdhPage::setBusy(bool busy) {
+  m_busy = busy;
+  if (m_fetchButton) m_fetchButton->setEnabled(!busy);
+  if (m_typeButton) m_typeButton->setEnabled(!busy);
+  if (m_fetchButton)
+    m_fetchButton->setText(busy ? QStringLiteral("处理中…")
+                                : QStringLiteral("获取工单"));
 }
 
-void IdhPage::updateButtonState() {
-  const bool configured = m_baseUrl && !m_baseUrl->text().trimmed().isEmpty();
-  const bool hasOrder = !m_order.isEmpty();
-  const bool partition = m_partitionEnabled && m_partitionEnabled->isChecked();
-  if (m_fetch) m_fetch->setEnabled(configured);
-  if (m_preview)
-    m_preview->setEnabled(configured && hasOrder && partition);
-  if (m_import) m_import->setEnabled(configured && hasOrder);
-  if (m_release)
-    m_release->setEnabled(configured && hasOrder && partition);
-  if (m_fill) m_fill->setEnabled(configured && m_testCodeSet);
-  if (m_retry)
-    m_retry->setEnabled(configured && m_outboxPending > 0);
+void IdhPage::showError(const QString &text) {
+  emit statusMessage(text, true);
+  Toast::show(this, text, true, 4000);
 }

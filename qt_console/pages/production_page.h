@@ -19,6 +19,7 @@ class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QTimer;
+class QVBoxLayout;
 class StatusTag;
 
 // 生产测试页：完整对齐 main 主线 ProductionTestView.vue。
@@ -103,6 +104,8 @@ class ProductionPage : public PageWidget {
   QJsonObject selectedMac() const;
   QJsonObject findPoolItem(const QJsonArray &items, int id) const;
   QJsonObject buildFlowBody() const;
+  void pollTftp();
+  void renderTftpOrders(const QJsonArray &orders);
   QString lineKey() const;
   QString currentProfile() const;
 
@@ -114,6 +117,8 @@ class ProductionPage : public PageWidget {
   QLineEdit *m_testTypeEdit = nullptr;
   QLineEdit *m_ubootIpEdit = nullptr;
   QLineEdit *m_deviceIpEdit = nullptr;
+  QLineEdit *m_stationNoEdit = nullptr;
+  QLineEdit *m_tftpRootEdit = nullptr;
   QComboBox *m_profileCombo = nullptr;
   QComboBox *m_snCombo = nullptr;
   QComboBox *m_macCombo = nullptr;
@@ -130,9 +135,16 @@ class ProductionPage : public PageWidget {
   QLabel *m_serialTip = nullptr;
   QLabel *m_flashTip = nullptr;
 
+  QWidget *m_prepareCard = nullptr;
+  QPushButton *m_prepToggle = nullptr;
+
   Card *m_tasksCard = nullptr;
   DataTable *m_taskTable = nullptr;
   QLabel *m_tasksState = nullptr;
+  QWidget *m_tftpPanel = nullptr;
+  QLabel *m_tftpHead = nullptr;
+  QVBoxLayout *m_tftpOrdersLayout = nullptr;
+  QByteArray m_tftpLastJson;
 
   Card *m_statusCard = nullptr;
   QLabel *m_statusContext = nullptr;
@@ -160,6 +172,8 @@ class ProductionPage : public PageWidget {
   QTimer *m_detailTimer = nullptr;
   QTimer *m_flowTimer = nullptr;
   QTimer *m_interactionTimer = nullptr;
+  QTimer *m_tftpTimer = nullptr;
+  qint64 m_tftpLastGood = 0;
 
   // ---- 数据 ----
   ProductLine m_line = ProductLine::SM13;

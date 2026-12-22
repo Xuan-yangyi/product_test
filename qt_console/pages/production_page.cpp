@@ -22,6 +22,8 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QDateTime>
+#include <QSettings>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QTimer>
@@ -48,6 +50,23 @@ int jint(const QJsonObject &object, const char *key, int fallback = 0) {
 
 bool jbool(const QJsonObject &object, const char *key, bool fallback = false) {
   return object.value(QString::fromLatin1(key)).toBool(fallback);
+}
+
+QString stepText(const QString &step) {
+  if (step == QStringLiteral("prepare")) return QStringLiteral("准备");
+  if (step == QStringLiteral("preparing")) return QStringLiteral("准备（固件/OEM）");
+  if (step == QStringLiteral("uboot")) return QStringLiteral("u-boot");
+  if (step == QStringLiteral("upgrading")) return QStringLiteral("TFTP 升级固件");
+  if (step == QStringLiteral("booting")) return QStringLiteral("启动检测");
+  if (step == QStringLiteral("testing")) return QStringLiteral("接口测试");
+  if (step == QStringLiteral("restore_dts")) return QStringLiteral("恢复 DTS");
+  if (step == QStringLiteral("waiting_power_off")) return QStringLiteral("等待上电");
+  if (step == QStringLiteral("idle")) return QStringLiteral("空闲");
+  if (step == QStringLiteral("done")) return QStringLiteral("完成");
+  if (step == QStringLiteral("failed")) return QStringLiteral("失败");
+  if (step == QStringLiteral("paused")) return QStringLiteral("已暂停");
+  if (step == QStringLiteral("stopped")) return QStringLiteral("已停止");
+  return step.isEmpty() ? QStringLiteral("-") : step;
 }
 
 QString html(const QString &text) { return text.toHtmlEscaped(); }
@@ -285,6 +304,10 @@ class TaskCreateDialog : public QDialog {
     m_deviceIp->setPlaceholderText(QStringLiteral("u-boot 会把它设为 ipaddr"));
     form->addRow(QStringLiteral("工位设备 IP"), m_deviceIp);
 
+    m_stationNo = new QLineEdit(jstr(prefill, "station_no"), this);
+    m_stationNo->setPlaceholderText(QStringLiteral("如 1；留空按 IP 末段"));
+    form->addRow(QStringLiteral("工位号"), m_stationNo);
+
     m_firmware = new QComboBox(this);
     m_firmware->addItems(firmwares);
     if (firmwares.isEmpty()) m_firmware->addItem(QStringLiteral("暂无固件"));
@@ -293,6 +316,11 @@ class TaskCreateDialog : public QDialog {
       m_firmware->setCurrentText(firmwareName);
     }
     form->addRow(QStringLiteral("固件"), m_firmware);
+
+    m_tftpRoot = new QLineEdit(jstr(prefill, "tftp_root"), this);
+    m_tftpRoot->setPlaceholderText(
+        QStringLiteral("留空=固件包目录，如 .../Firmware/cv84x6/tftp"));
+    form->addRow(QStringLiteral("TFTP Root"), m_tftpRoot);
 
     m_profile = new QLineEdit(jstr(prefill, "profile"), this);
     m_profile->setPlaceholderText(QStringLiteral("可选"));
@@ -359,6 +387,8 @@ class TaskCreateDialog : public QDialog {
 
   QString name() const { return m_name->text().trimmed(); }
   QString deviceIp() const { return m_deviceIp->text().trimmed(); }
+  QString stationNo() const { return m_stationNo->text().trimmed(); }
+  QString tftpRoot() const { return m_tftpRoot->text().trimmed(); }
   QString firmware() const {
     const QString text = m_firmware->currentText().trimmed();
     return text == QStringLiteral("暂无固件") ? QString() : text;
@@ -377,6 +407,8 @@ class TaskCreateDialog : public QDialog {
 
   QLineEdit *m_name = nullptr;
   QLineEdit *m_deviceIp = nullptr;
+  QLineEdit *m_stationNo = nullptr;
+  QLineEdit *m_tftpRoot = nullptr;
   QComboBox *m_firmware = nullptr;
   QLineEdit *m_profile = nullptr;
   QLineEdit *m_dtsType = nullptr;
@@ -420,6 +452,13 @@ ProductionPage::ProductionPage(ApiClient *api, QWidget *parent)
     if (!m_active || !isVisible()) return;
     pollInteractions();
   });
+
+  m_tftpTimer = new QTimer(this);
+  m_tftpTimer->setInterval(2000);
+  connect(m_tftpTimer, &QTimer::timeout, this, [this]() {
+    if (!m_active || !isVisible()) return;
+    pollTftp();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -461,8 +500,28 @@ void ProductionPage::buildUi() {
   columns->setAlignment(Qt::AlignTop);
 
   auto *prepare = buildPrepareCard();
+  m_prepareCard = prepare;
   prepare->setFixedWidth(420);
   columns->addWidget(prepare, 0, Qt::AlignTop);
+
+  QSettings prepSettings(QStringLiteral("product-test"),
+                         QStringLiteral("qt-console"));
+  const bool prepOpen =
+      prepSettings.value(QStringLiteral("production/prep_open"), true).toBool();
+  m_prepareCard->setVisible(prepOpen);
+  m_prepToggle = new QPushButton(this);
+  m_prepToggle->setText(prepOpen ? QStringLiteral("收起工位准备")
+                                 : QStringLiteral("展开工位准备"));
+  m_header->addAction(m_prepToggle);
+  connect(m_prepToggle, &QPushButton::clicked, this, [this]() {
+    const bool show = !m_prepareCard->isVisible();
+    m_prepareCard->setVisible(show);
+    m_prepToggle->setText(show ? QStringLiteral("收起工位准备")
+                               : QStringLiteral("展开工位准备"));
+    QSettings settings(QStringLiteral("product-test"),
+                       QStringLiteral("qt-console"));
+    settings.setValue(QStringLiteral("production/prep_open"), show);
+  });
 
   auto *right = new QWidget(content);
   auto *rightLayout = new QVBoxLayout(right);
@@ -514,6 +573,12 @@ QWidget *ProductionPage::buildPrepareCard() {
   m_deviceIpEdit->setPlaceholderText(
       QStringLiteral("SSH/接口测试用，如 192.168.150.1 或 10.80.40.24"));
   form->addRow(QStringLiteral("系统 IP"), m_deviceIpEdit);
+
+  m_stationNoEdit = new QLineEdit(card);
+  m_stationNoEdit->setPlaceholderText(
+      QStringLiteral("语音播报用，如 1；留空按 IP 末段"));
+  m_stationNoEdit->setMaximumWidth(200);
+  form->addRow(QStringLiteral("工位号"), m_stationNoEdit);
 
   m_profileCombo = new QComboBox(card);
   m_profileCombo->setEditable(true);
@@ -572,6 +637,11 @@ QWidget *ProductionPage::buildPrepareCard() {
   connect(m_firmwareCombo,
           QOverload<int>::of(&QComboBox::currentIndexChanged), this,
           [this](int) { updateFlashHint(); });
+
+  m_tftpRootEdit = new QLineEdit(card);
+  m_tftpRootEdit->setPlaceholderText(
+      QStringLiteral("留空=固件包目录，如 /data/product_test/data/Firmware/cv84x6/tftp"));
+  form->addRow(QStringLiteral("TFTP Root"), m_tftpRootEdit);
 
   m_productTypeEdit = new QLineEdit(card);
   form->addRow(QStringLiteral("PRODUCT_TYPE"), m_productTypeEdit);
@@ -654,32 +724,53 @@ QWidget *ProductionPage::buildTasksCard() {
   m_tasksCard->addWidget(head);
 
   m_taskTable = new DataTable(m_tasksCard);
-  m_taskTable->setHeaders({QStringLiteral("工位"), QStringLiteral("状态"),
-                           QStringLiteral("轮次"), QStringLiteral("当前 SN"),
-                           QStringLiteral("当前 MAC"), QStringLiteral("测试进度"),
-                           QStringLiteral("当前步骤"),
-                           QStringLiteral("成功/失败"), QStringLiteral("操作")});
-  m_taskTable->setMinimumHeight(250);
-  m_taskTable->setMaximumHeight(320);
+  m_taskTable->setHeaders(
+      {QStringLiteral("工位"), QStringLiteral("工单/任务号"),
+       QStringLiteral("状态"), QStringLiteral("轮次"),
+       QStringLiteral("当前 SN"), QStringLiteral("当前 MAC"),
+       QStringLiteral("测试进度"), QStringLiteral("当前步骤"),
+       QStringLiteral("成功/失败"), QStringLiteral("操作")});
+  m_taskTable->setMinimumHeight(260);
+  m_taskTable->setMaximumHeight(360);
   auto *header = m_taskTable->horizontalHeader();
   header->setStretchLastSection(false);
   header->setSectionResizeMode(QHeaderView::Interactive);
-  header->setSectionResizeMode(5, QHeaderView::Stretch);
-  m_taskTable->verticalHeader()->setDefaultSectionSize(46);
-  m_taskTable->setColumnWidth(0, 200);
-  m_taskTable->setColumnWidth(1, 90);
-  m_taskTable->setColumnWidth(2, 60);
-  m_taskTable->setColumnWidth(3, 150);
-  m_taskTable->setColumnWidth(4, 140);
-  m_taskTable->setColumnWidth(6, 110);
-  m_taskTable->setColumnWidth(7, 85);
-  m_taskTable->setColumnWidth(8, 200);
+  header->setSectionResizeMode(6, QHeaderView::Stretch);
+  m_taskTable->verticalHeader()->setDefaultSectionSize(58);
+  m_taskTable->setColumnWidth(0, 160);
+  m_taskTable->setColumnWidth(1, 140);
+  m_taskTable->setColumnWidth(2, 78);
+  m_taskTable->setColumnWidth(3, 46);
+  m_taskTable->setColumnWidth(4, 120);
+  m_taskTable->setColumnWidth(5, 120);
+  m_taskTable->setColumnWidth(7, 140);
+  m_taskTable->setColumnWidth(8, 70);
+  m_taskTable->setColumnWidth(9, 190);
   m_tasksCard->addWidget(m_taskTable);
 
   m_tasksState = mutedLabel(QStringLiteral("加载中…"), m_tasksCard);
   m_tasksState->setWordWrap(true);
   m_tasksState->setAlignment(Qt::AlignCenter);
   m_tasksCard->addWidget(m_tasksState);
+
+  m_tftpPanel = new QWidget(m_tasksCard);
+  m_tftpPanel->setObjectName(QStringLiteral("tftpPanel"));
+  m_tftpPanel->setStyleSheet(
+      QStringLiteral("QWidget#tftpPanel{background:#16213e;"
+                     "border:1px solid #2a2a4a;border-radius:4px;}"));
+  auto *tftpPanelLayout = new QVBoxLayout(m_tftpPanel);
+  tftpPanelLayout->setContentsMargins(10, 8, 10, 8);
+  tftpPanelLayout->setSpacing(6);
+  m_tftpHead = new QLabel(QStringLiteral("TFTP 升级进度（按工单）"), m_tftpPanel);
+  m_tftpHead->setStyleSheet(
+      QStringLiteral("font-size:13px;font-weight:bold;color:#e0e0e0;"));
+  tftpPanelLayout->addWidget(m_tftpHead);
+  m_tftpOrdersLayout = new QVBoxLayout();
+  m_tftpOrdersLayout->setContentsMargins(0, 0, 0, 0);
+  m_tftpOrdersLayout->setSpacing(4);
+  tftpPanelLayout->addLayout(m_tftpOrdersLayout);
+  m_tftpPanel->hide();
+  m_tasksCard->addWidget(m_tftpPanel);
   m_taskTable->hide();
 
   connect(m_taskTable, &QTableWidget::cellDoubleClicked, this,
@@ -817,11 +908,13 @@ void ProductionPage::activate() {
   if (!m_detailTaskId.isEmpty()) pollTaskDetail();
   pollFlow();
   pollInteractions();
+  pollTftp();
 
   m_taskTimer->start();
   m_detailTimer->start();
   m_flowTimer->start();
   m_interactionTimer->start();
+  m_tftpTimer->start();
 }
 
 void ProductionPage::deactivate() {
@@ -830,6 +923,7 @@ void ProductionPage::deactivate() {
   m_detailTimer->stop();
   m_flowTimer->stop();
   m_interactionTimer->stop();
+  m_tftpTimer->stop();
 }
 
 void ProductionPage::onProductLineChanged(ProductLine line) {
@@ -1299,6 +1393,8 @@ QJsonObject ProductionPage::buildFlowBody() const {
   body.insert(QStringLiteral("firmware"),
               m_firmwareCombo->currentData().toString());
   body.insert(QStringLiteral("profile"), currentProfile());
+  body.insert(QStringLiteral("station_no"), m_stationNoEdit->text().trimmed());
+  body.insert(QStringLiteral("tftp_root"), m_tftpRootEdit->text().trimmed());
   body.insert(QStringLiteral("server_ip"), QString());
   const QJsonObject sn = selectedSn();
   const QJsonObject mac = selectedMac();
@@ -1357,6 +1453,100 @@ void ProductionPage::openMacPicker() {
 // 循环任务
 // ---------------------------------------------------------------------------
 
+void ProductionPage::pollTftp() {
+  if (!m_active || !isVisible()) return;
+  api()->get(QStringLiteral("production/tftp/status"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (!m_active) return;
+               const qint64 now = QDateTime::currentMSecsSinceEpoch();
+               if (!ok) {
+                 if (m_tftpPanel && now - m_tftpLastGood > 15000)
+                   m_tftpPanel->hide();
+                 return;
+               }
+               const QJsonArray orders =
+                   doc.object().value(QStringLiteral("orders")).toArray();
+               if (!orders.isEmpty()) {
+                 m_tftpLastGood = now;
+                 renderTftpOrders(orders);
+               } else if (now - m_tftpLastGood > 15000) {
+                 if (m_tftpPanel) m_tftpPanel->hide();
+                 if (m_tftpOrdersLayout) {
+                   while (QLayoutItem *item = m_tftpOrdersLayout->takeAt(0)) {
+                     if (QWidget *widget = item->widget())
+                       widget->deleteLater();
+                     delete item;
+                   }
+                 }
+                 m_tftpLastJson.clear();
+               }
+             });
+}
+
+void ProductionPage::renderTftpOrders(const QJsonArray &orders) {
+  if (!m_tftpPanel || !m_tftpOrdersLayout) return;
+  const QByteArray signature =
+      QJsonDocument(orders).toJson(QJsonDocument::Compact);
+  if (signature == m_tftpLastJson) {
+    m_tftpPanel->show();
+    return;
+  }
+  m_tftpLastJson = signature;
+
+  while (QLayoutItem *item = m_tftpOrdersLayout->takeAt(0)) {
+    if (QWidget *widget = item->widget()) widget->deleteLater();
+    delete item;
+  }
+  for (const QJsonValue &value : orders) {
+    const QJsonObject order = value.toObject();
+    auto *row = new QWidget(m_tftpPanel);
+    auto *layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(10);
+
+    const QString wo = jstr(order, "wo_no",
+                            QStringLiteral("未关联工单"));
+    auto *woLabel = new QLabel(wo, row);
+    woLabel->setMinimumWidth(170);
+    woLabel->setStyleSheet(QStringLiteral("font-weight:bold;"));
+    layout->addWidget(woLabel);
+
+    const QString stations = jstr(order, "station_names");
+    auto *stationLabel = new QLabel(
+        stations.isEmpty() ? QStringLiteral("-") : stations, row);
+    stationLabel->setObjectName(QStringLiteral("muted"));
+    stationLabel->setToolTip(stations);
+    stationLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    layout->addWidget(stationLabel, 1);
+
+    auto *bar = new QProgressBar(row);
+    bar->setRange(0, 100);
+    bar->setValue(qBound(
+        0, qRound(order.value(QStringLiteral("percent")).toDouble()), 100));
+    bar->setFixedWidth(220);
+    bar->setTextVisible(true);
+    layout->addWidget(bar);
+
+    auto *meta = new QLabel(
+        QStringLiteral("%1/%2 个文件 · %3 MB · %4 MiB/s")
+            .arg(jint(order, "files_done"))
+            .arg(jint(order, "files_total"))
+            .arg(QString::number(
+                order.value(QStringLiteral("sent_mb")).toDouble(), 'f', 1))
+            .arg(QString::number(
+                order.value(QStringLiteral("speed_mibps")).toDouble(), 'f', 1)),
+        row);
+    meta->setObjectName(QStringLiteral("muted"));
+    meta->setMinimumWidth(190);
+    layout->addWidget(meta);
+    m_tftpOrdersLayout->addWidget(row);
+  }
+  m_tftpHead->setText(
+      QStringLiteral("TFTP 升级进度（按工单） · %1 个工单升级中")
+          .arg(orders.size()));
+  m_tftpPanel->show();
+}
+
 void ProductionPage::loadTasks() {
   if (!m_tasksLoaded) setTasksState(QStringLiteral("加载中…"), false);
   api()->get(QStringLiteral("production/loop/tasks"),
@@ -1412,7 +1602,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
     const QString status = jstr(task, "status");
     const QString name = jstr(task, "name", jstr(task, "station_ip"));
     const QString ip = jstr(task, "station_ip");
-    m_taskTable->setRowHeight(row, 54);
+    m_taskTable->setRowHeight(row, 58);
 
     auto *station = new QWidget(m_taskTable);
     auto *stationLayout = new QVBoxLayout(station);
@@ -1423,21 +1613,33 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
     stationLayout->addWidget(stationName);
     stationLayout->addWidget(stationIp);
     m_taskTable->setCellWidget(row, 0, station);
-    // The station cell is painted by the widget above; keep a text-less item
-    // only to carry the task id for double-click handling, otherwise the
-    // table would paint the item text underneath the widget (doubled rows).
     auto *nameItem = new QTableWidgetItem();
     nameItem->setData(Qt::UserRole, id);
     m_taskTable->setItem(row, 0, nameItem);
 
+    // 工单/IDH 任务号
+    const QString woNo = jstr(task, "wo_no");
+    const QString idhTaskNo = jstr(task, "idh_task_no");
+    auto *orderHost = new QWidget(m_taskTable);
+    auto *orderLayout = new QVBoxLayout(orderHost);
+    orderLayout->setContentsMargins(4, 2, 4, 2);
+    orderLayout->setSpacing(0);
+    auto *woLabel = new QLabel(
+        woNo.isEmpty() ? QStringLiteral("-") : woNo, orderHost);
+    woLabel->setTextFormat(Qt::PlainText);
+    orderLayout->addWidget(woLabel);
+    if (!idhTaskNo.isEmpty())
+      orderLayout->addWidget(mutedLabel(idhTaskNo, orderHost));
+    m_taskTable->setCellWidget(row, 1, orderHost);
+    auto *orderItem = new QTableWidgetItem();
+    orderItem->setData(Qt::UserRole, id);
+    m_taskTable->setItem(row, 1, orderItem);
+
     const bool failed =
         status == QStringLiteral("failed") ||
         jstr(task, "last_result") == QStringLiteral("fail");
-    QString statusText = taskStatusText(status);
-    if (status == QStringLiteral("running") &&
-        jstr(task, "last_result") == QStringLiteral("fail")) {
-      statusText = QStringLiteral("FAIL");
-    }
+    const QString statusText =
+        failed ? QStringLiteral("FAIL") : taskStatusText(status);
     auto *tagHost = new QWidget(m_taskTable);
     auto *tagLayout = new QHBoxLayout(tagHost);
     tagLayout->setContentsMargins(4, 3, 4, 3);
@@ -1446,14 +1648,14 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
                               statusText, tagHost);
     tagLayout->addWidget(tag);
     tagLayout->addStretch(1);
-    m_taskTable->setCellWidget(row, 1, tagHost);
+    m_taskTable->setCellWidget(row, 2, tagHost);
 
     m_taskTable->setItem(
-        row, 2, textItem(QString::number(jint(task, "current_cycle"))));
-    m_taskTable->setItem(row, 3,
+        row, 3, textItem(QString::number(jint(task, "current_cycle"))));
+    m_taskTable->setItem(row, 4,
                          textItem(jstr(task, "current_sn", QStringLiteral("-"))));
     m_taskTable->setItem(
-        row, 4, textItem(jstr(task, "current_mac", QStringLiteral("-"))));
+        row, 5, textItem(jstr(task, "current_mac", QStringLiteral("-"))));
 
     auto *progressHost = new QWidget(m_taskTable);
     auto *progressLayout = new QVBoxLayout(progressHost);
@@ -1478,13 +1680,42 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
                          Theme::Danger)));
     progressLayout->addWidget(messageLabel);
     progressLayout->addWidget(counts);
-    m_taskTable->setCellWidget(row, 5, progressHost);
+    m_taskTable->setCellWidget(row, 6, progressHost);
+
+    // 当前步骤 + TFTP 文件进度
+    auto *stepHost = new QWidget(m_taskTable);
+    auto *stepLayout = new QVBoxLayout(stepHost);
+    stepLayout->setContentsMargins(4, 2, 4, 2);
+    stepLayout->setSpacing(2);
+    auto *stepLabel = new QLabel(stepText(jstr(task, "current_step")), stepHost);
+    stepLabel->setTextFormat(Qt::PlainText);
+    stepLayout->addWidget(stepLabel);
+    const int tftpTotal = jint(task, "tftp_total");
+    if (tftpTotal > 0) {
+      const int done = jint(task, "tftp_done");
+      auto *bar = new QProgressBar(stepHost);
+      bar->setRange(0, 100);
+      bar->setValue(qBound(0, qRound(done * 100.0 / tftpTotal), 100));
+      bar->setTextVisible(false);
+      bar->setFixedHeight(7);
+      bar->setStyleSheet(
+          QStringLiteral("QProgressBar{background:#1a1a2e;border:1px solid "
+                         "#2a2a4a;border-radius:3px;}"
+                         "QProgressBar::chunk{background:#409eff;"
+                         "border-radius:2px;}"));
+      stepLayout->addWidget(bar);
+      auto *num = mutedLabel(
+          QStringLiteral("%1 / %2 个文件").arg(done).arg(tftpTotal), stepHost);
+      num->setStyleSheet(QStringLiteral("font-size:11px;"));
+      stepLayout->addWidget(num);
+    }
+    m_taskTable->setCellWidget(row, 7, stepHost);
+    auto *stepItem = new QTableWidgetItem();
+    stepItem->setData(Qt::UserRole, id);
+    m_taskTable->setItem(row, 7, stepItem);
 
     m_taskTable->setItem(
-        row, 6,
-        textItem(jstr(task, "current_step", QStringLiteral("-"))));
-    m_taskTable->setItem(
-        row, 7,
+        row, 8,
         textItem(QStringLiteral("%1 / %2")
                      .arg(jint(task, "total_pass"))
                      .arg(jint(task, "total_fail"))));
@@ -1506,15 +1737,15 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
       opsLayout->addWidget(pause);
     }
     if (status == QStringLiteral("paused") ||
-        status == QStringLiteral("pausing")) {
+        status == QStringLiteral("pausing") ||
+        status == QStringLiteral("failed")) {
       auto *resume = new QPushButton(QStringLiteral("恢复"), ops);
       resume->setObjectName(QStringLiteral("linkButton"));
       connect(resume, &QPushButton::clicked, this,
               [this, id]() { resumeTask(id); });
       opsLayout->addWidget(resume);
     }
-    if (status != QStringLiteral("stopped") &&
-        status != QStringLiteral("failed")) {
+    if (status != QStringLiteral("stopped")) {
       auto *cancel = new QPushButton(QStringLiteral("取消"), ops);
       cancel->setObjectName(QStringLiteral("linkButton"));
       cancel->setStyleSheet(
@@ -1525,7 +1756,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
       opsLayout->addWidget(cancel);
     }
     opsLayout->addStretch(1);
-    m_taskTable->setCellWidget(row, 8, ops);
+    m_taskTable->setCellWidget(row, 9, ops);
   }
 }
 
@@ -1699,6 +1930,10 @@ void ProductionPage::openTaskCreate() {
                      : m_dtsTypeEdit->text().trimmed());
   prefill.insert(QStringLiteral("restore_dts"),
                  m_restoreDtsCombo->currentText().trimmed());
+  prefill.insert(QStringLiteral("station_no"),
+                 m_stationNoEdit->text().trimmed());
+  prefill.insert(QStringLiteral("tftp_root"),
+                 m_tftpRootEdit->text().trimmed());
   prefill.insert(QStringLiteral("max_cycles"), 0);
   prefill.insert(QStringLiteral("max_consecutive_failures"), 3);
 
@@ -1713,6 +1948,8 @@ void ProductionPage::openTaskCreate() {
   QJsonObject body;
   body.insert(QStringLiteral("name"), dialog.name());
   body.insert(QStringLiteral("device_ip"), dialog.deviceIp());
+  body.insert(QStringLiteral("station_no"), dialog.stationNo());
+  body.insert(QStringLiteral("tftp_root"), dialog.tftpRoot());
   body.insert(QStringLiteral("firmware"), dialog.firmware());
   body.insert(QStringLiteral("profile"), dialog.profile());
   body.insert(QStringLiteral("dts_type"), dialog.dtsType());
@@ -2003,8 +2240,14 @@ void ProductionPage::renderStatusCard() {
         QStringLiteral("循环任务：%1（%2） · %3")
             .arg(name, jstr(task, "station_ip", QStringLiteral("-")),
                  m_detailTaskId));
-    m_statusTag->setTextAndKind(taskStatusText(jstr(task, "status")),
-                                taskStatusKind(jstr(task, "status")));
+    const bool taskFailed =
+        jstr(task, "status") == QStringLiteral("failed") ||
+        jstr(task, "last_result") == QStringLiteral("fail");
+    m_statusTag->setTextAndKind(
+        taskFailed ? QStringLiteral("FAIL")
+                   : taskStatusText(jstr(task, "status")),
+        taskFailed ? StatusTag::Danger
+                   : taskStatusKind(jstr(task, "status")));
     m_closeDetailButton->show();
     m_statusCard->setTitle(QStringLiteral("流程状态（循环任务）"));
   } else if (!m_flow.isEmpty()) {
@@ -2029,10 +2272,25 @@ void ProductionPage::renderStatusCard() {
             .arg(jint(task, "current_cycle"))
             .arg(html(jstr(task, "current_sn", QStringLiteral("-"))))
             .arg(html(jstr(task, "current_mac", QStringLiteral("-"))))
-            .arg(html(jstr(task, "current_step", QStringLiteral("-"))))
+            .arg(html(stepText(jstr(task, "current_step", QStringLiteral("-")))))
             .arg(jint(task, "total_pass"))
             .arg(jint(task, "total_fail"))
             .arg(jint(task, "consecutive_failures"));
+    const int tftpTotal = jint(task, "tftp_total");
+    if (tftpTotal > 0) {
+      summary += QStringLiteral(" ｜ TFTP <b>%1 / %2</b> 个文件")
+                     .arg(jint(task, "tftp_done"))
+                     .arg(tftpTotal);
+    }
+    const QString woNo = jstr(task, "wo_no");
+    const QString testCode = jstr(task, "test_code");
+    const QString idhTaskNo = jstr(task, "idh_task_no");
+    if (!woNo.isEmpty() || !testCode.isEmpty() || !idhTaskNo.isEmpty()) {
+      summary += QStringLiteral("<br/>工单 <b>%1</b> ｜ 产测码 <b>%2</b> ｜ IDH 任务 <b>%3</b>")
+                     .arg(html(woNo.isEmpty() ? QStringLiteral("-") : woNo),
+                          html(testCode.isEmpty() ? QStringLiteral("-") : testCode),
+                          html(idhTaskNo.isEmpty() ? QStringLiteral("-") : idhTaskNo));
+    }
     const QString lastResult = jstr(task, "last_result");
     if (!lastResult.isEmpty()) {
       summary += QStringLiteral(" ｜ 最近结果 <b>%1</b>").arg(html(lastResult));

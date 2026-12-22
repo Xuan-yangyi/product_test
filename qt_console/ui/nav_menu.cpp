@@ -19,6 +19,8 @@ struct NavEntry {
 };
 
 const NavEntry kEntries[] = {
+    // Main v2.1.17: 工单任务 is pinned above the product-line pages.
+    {Route::Idh, "工单任务", false},
     {Route::Production, "生产测试", true},
     {Route::Aging, "老化测试", false},
     {Route::InterfaceTest, "接口测试", false},
@@ -26,7 +28,6 @@ const NavEntry kEntries[] = {
     {Route::Oem, "OEM 数据", false},
     {Route::SnCapture, "SN 抓拍", false},
     {Route::Camera, "调机预览", false},
-    {Route::Idh, "IDH 工单", false},
     {Route::Config, "配置管理", false},
 };
 }  // namespace

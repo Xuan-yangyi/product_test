@@ -8,6 +8,7 @@
 #include "pages/page_widget.h"
 
 class Card;
+class DataTable;
 class EmptyState;
 class StatusTag;
 class QCheckBox;
@@ -46,7 +47,14 @@ class ConfigPage : public PageWidget {
   QWidget *buildAiTab();
   QWidget *buildNetworkTab();
   QWidget *buildStorageTab();
+  QWidget *buildStationTab();
   void refresh();
+  void loadStations();
+  void saveStations();
+  void addStationRow();
+  void removeStationRow();
+  void loadIdhPlatform();
+  void saveIdhPlatform();
 
   // ---- profiles ----
   void loadProfiles(const QString &selectAfter = QString());
@@ -109,6 +117,10 @@ class ConfigPage : public PageWidget {
   StatusTag *m_moduleTag = nullptr;
   QPushButton *m_deleteBtn = nullptr;
   QTabWidget *m_tabs = nullptr;
+  DataTable *m_stationTable = nullptr;
+  QLineEdit *m_idhBaseUrl = nullptr;
+  QCheckBox *m_idhEnabled = nullptr;
+  QCheckBox *m_idhAutoFill = nullptr;
 
   // Detail tab
   QStackedWidget *m_detailStack = nullptr;

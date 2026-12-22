@@ -6,6 +6,7 @@
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -16,6 +17,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
+#include <QHeaderView>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QLabel>
@@ -33,6 +35,7 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTabWidget>
+#include <QTableWidgetItem>
 #include <QTemporaryFile>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -420,6 +423,7 @@ void ConfigPage::buildUi() {
   m_tabs->addTab(buildAiTab(), QStringLiteral("AI 配置"));
   m_tabs->addTab(buildNetworkTab(), QStringLiteral("网络配置"));
   m_tabs->addTab(buildStorageTab(), QStringLiteral("存储配置"));
+  m_tabs->addTab(buildStationTab(), QStringLiteral("工位/平台"));
   rightLayout->addWidget(m_tabs, 1);
   body->addWidget(m_rightCard, 1);
 
@@ -785,7 +789,11 @@ QWidget *ConfigPage::buildStorageTab() {
   return page;
 }
 
-void ConfigPage::activate() { refresh(); }
+void ConfigPage::activate() {
+  refresh();
+  loadStations();
+  loadIdhPlatform();
+}
 
 void ConfigPage::deactivate() {}
 
@@ -800,6 +808,236 @@ void ConfigPage::refresh() {
   loadStorage();
   loadNetwork();
   loadAiConfig();
+}
+
+QWidget *ConfigPage::buildStationTab() {
+  auto *page = new QWidget(this);
+  auto *layout = new QVBoxLayout(page);
+  layout->setContentsMargins(16, 16, 16, 16);
+  layout->setSpacing(12);
+
+  layout->addWidget(new SectionTitle(QStringLiteral("工位 IP 配置"), page));
+  auto *hint = mutedLabel(
+      QStringLiteral("最多 10 个工位，IP 固定；批量创建生产任务时按工位号下发。"),
+      page);
+  hint->setWordWrap(true);
+  layout->addWidget(hint);
+
+  m_stationTable = new DataTable(page);
+  m_stationTable->setHeaders({QStringLiteral("工位号"), QStringLiteral("名称"),
+                              QStringLiteral("固定 IP"), QStringLiteral("启用")});
+  m_stationTable->setEditTriggers(QAbstractItemView::DoubleClicked |
+                                  QAbstractItemView::SelectedClicked |
+                                  QAbstractItemView::EditKeyPressed);
+  m_stationTable->horizontalHeader()->setSectionResizeMode(
+      0, QHeaderView::ResizeToContents);
+  m_stationTable->horizontalHeader()->setSectionResizeMode(1,
+                                                           QHeaderView::Stretch);
+  m_stationTable->setColumnWidth(2, 180);
+  m_stationTable->horizontalHeader()->setSectionResizeMode(
+      3, QHeaderView::ResizeToContents);
+  m_stationTable->setMinimumHeight(180);
+  layout->addWidget(m_stationTable, 1);
+
+  auto *toolbar = new QHBoxLayout();
+  auto *add = new QPushButton(QStringLiteral("添加工位"), page);
+  auto *remove = new QPushButton(QStringLiteral("删除选中"), page);
+  auto *save = new QPushButton(QStringLiteral("保存工位配置"), page);
+  save->setObjectName(QStringLiteral("primary"));
+  toolbar->addWidget(add);
+  toolbar->addWidget(remove);
+  toolbar->addStretch(1);
+  toolbar->addWidget(save);
+  layout->addLayout(toolbar);
+  connect(add, &QPushButton::clicked, this, &ConfigPage::addStationRow);
+  connect(remove, &QPushButton::clicked, this, &ConfigPage::removeStationRow);
+  connect(save, &QPushButton::clicked, this, &ConfigPage::saveStations);
+
+  layout->addSpacing(12);
+  layout->addWidget(new SectionTitle(QStringLiteral("工单平台"), page));
+  auto *idhHint = mutedLabel(
+      QStringLiteral("管理员配置；操作员在「IDH 工单」页输入产测码。"),
+      page);
+  idhHint->setWordWrap(true);
+  layout->addWidget(idhHint);
+
+  auto *form = new QFormLayout();
+  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  form->setHorizontalSpacing(12);
+  form->setVerticalSpacing(10);
+  m_idhBaseUrl = new QLineEdit(page);
+  m_idhBaseUrl->setPlaceholderText(
+      QStringLiteral("http://<平台IP>:<端口>/api"));
+  form->addRow(QStringLiteral("平台地址"), m_idhBaseUrl);
+  m_idhEnabled = new QCheckBox(QStringLiteral("启用对接"), page);
+  form->addRow(QStringLiteral("启用"), m_idhEnabled);
+  m_idhAutoFill = new QCheckBox(QStringLiteral("测试完成后自动回填"), page);
+  m_idhAutoFill->setChecked(true);
+  form->addRow(QStringLiteral("自动回填"), m_idhAutoFill);
+  layout->addLayout(form);
+
+  auto *idhRow = new QHBoxLayout();
+  idhRow->addStretch(1);
+  auto *saveIdh = new QPushButton(QStringLiteral("保存平台配置"), page);
+  saveIdh->setObjectName(QStringLiteral("primary"));
+  idhRow->addWidget(saveIdh);
+  layout->addLayout(idhRow);
+  connect(saveIdh, &QPushButton::clicked, this, &ConfigPage::saveIdhPlatform);
+
+  layout->addStretch(1);
+  return page;
+}
+
+void ConfigPage::loadStations() {
+  if (!m_stationTable) return;
+  api()->get(QStringLiteral("production/stations"),
+             [this](const QJsonDocument &doc, bool ok, const QString &error) {
+               if (!ok) {
+                 showStatus(QStringLiteral("工位配置加载失败：%1").arg(error),
+                            true);
+                 return;
+               }
+               const QJsonArray stations =
+                   doc.object().value(QStringLiteral("stations")).toArray();
+               m_stationTable->setUpdatesEnabled(false);
+               m_stationTable->setRowCountSafe(stations.size());
+               for (int row = 0; row < stations.size(); ++row) {
+                 const QJsonObject station = stations.at(row).toObject();
+                 auto *no = new QTableWidgetItem(
+                     QString::number(station.value(QStringLiteral("no")).toInt()));
+                 auto *name = new QTableWidgetItem(
+                     station.value(QStringLiteral("name")).toString());
+                 auto *ip = new QTableWidgetItem(
+                     station.value(QStringLiteral("ip")).toString());
+                 auto *enabled = new QTableWidgetItem();
+                 enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable |
+                                   Qt::ItemIsUserCheckable);
+                 enabled->setCheckState(
+                     station.value(QStringLiteral("enabled")).toBool(true)
+                         ? Qt::Checked
+                         : Qt::Unchecked);
+                 for (QTableWidgetItem *item : {no, name, ip})
+                   item->setFlags(item->flags() | Qt::ItemIsEditable);
+                 m_stationTable->setItem(row, 0, no);
+                 m_stationTable->setItem(row, 1, name);
+                 m_stationTable->setItem(row, 2, ip);
+                 m_stationTable->setItem(row, 3, enabled);
+               }
+               m_stationTable->setUpdatesEnabled(true);
+             });
+}
+
+void ConfigPage::addStationRow() {
+  if (!m_stationTable) return;
+  if (m_stationTable->rowCount() >= 10) {
+    showStatus(QStringLiteral("最多配置 10 个工位"), true);
+    return;
+  }
+  QSet<int> used;
+  for (int row = 0; row < m_stationTable->rowCount(); ++row) {
+    if (auto *item = m_stationTable->item(row, 0))
+      used.insert(item->text().toInt());
+  }
+  int no = 1;
+  while (used.contains(no) && no <= 10) ++no;
+  const int row = m_stationTable->rowCount();
+  m_stationTable->insertRow(row);
+  auto *noItem = new QTableWidgetItem(QString::number(qMin(no, 10)));
+  auto *nameItem = new QTableWidgetItem(
+      QStringLiteral("工位%1").arg(qMin(no, 10)));
+  auto *ipItem = new QTableWidgetItem();
+  auto *enabled = new QTableWidgetItem();
+  enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable |
+                    Qt::ItemIsUserCheckable);
+  enabled->setCheckState(Qt::Checked);
+  for (QTableWidgetItem *item : {noItem, nameItem, ipItem})
+    item->setFlags(item->flags() | Qt::ItemIsEditable);
+  m_stationTable->setItem(row, 0, noItem);
+  m_stationTable->setItem(row, 1, nameItem);
+  m_stationTable->setItem(row, 2, ipItem);
+  m_stationTable->setItem(row, 3, enabled);
+  m_stationTable->setCurrentCell(row, 0);
+  m_stationTable->editItem(noItem);
+}
+
+void ConfigPage::removeStationRow() {
+  if (!m_stationTable) return;
+  const int row = m_stationTable->currentRow();
+  if (row < 0) return;
+  m_stationTable->removeRow(row);
+}
+
+void ConfigPage::saveStations() {
+  if (!m_stationTable) return;
+  QJsonArray stations;
+  for (int row = 0; row < m_stationTable->rowCount(); ++row) {
+    const QString no = m_stationTable->item(row, 0)
+                           ? m_stationTable->item(row, 0)->text().trimmed()
+                           : QString();
+    const QString name = m_stationTable->item(row, 1)
+                             ? m_stationTable->item(row, 1)->text().trimmed()
+                             : QString();
+    const QString ip = m_stationTable->item(row, 2)
+                           ? m_stationTable->item(row, 2)->text().trimmed()
+                           : QString();
+    if (no.isEmpty() && name.isEmpty() && ip.isEmpty()) continue;
+    stations.append(QJsonObject{
+        {QStringLiteral("no"), no.toInt()},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("ip"), ip},
+        {QStringLiteral("enabled"),
+         m_stationTable->item(row, 3) &&
+             m_stationTable->item(row, 3)->checkState() == Qt::Checked}});
+  }
+  api()->put(QStringLiteral("production/stations"),
+             QJsonObject{{QStringLiteral("stations"), stations}},
+             [this](const QJsonDocument &doc, bool ok, const QString &error) {
+               if (!ok) {
+                 showStatus(QStringLiteral("保存工位配置失败：%1")
+                                .arg(error),
+                            true);
+                 return;
+               }
+               showStatus(QStringLiteral("工位 IP 配置已保存"), false);
+               loadStations();
+             });
+}
+
+void ConfigPage::loadIdhPlatform() {
+  api()->get(QStringLiteral("idh/config"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (!ok) return;
+               const QJsonObject obj = doc.object();
+               if (m_idhBaseUrl)
+                 m_idhBaseUrl->setText(
+                     obj.value(QStringLiteral("base_url")).toString());
+               if (m_idhEnabled)
+                 m_idhEnabled->setChecked(
+                     obj.value(QStringLiteral("enabled")).toBool(false));
+               if (m_idhAutoFill)
+                 m_idhAutoFill->setChecked(
+                     obj.value(QStringLiteral("auto_fill")).toBool(true));
+             });
+}
+
+void ConfigPage::saveIdhPlatform() {
+  QJsonObject body;
+  if (m_idhBaseUrl)
+    body.insert(QStringLiteral("base_url"), m_idhBaseUrl->text().trimmed());
+  if (m_idhEnabled)
+    body.insert(QStringLiteral("enabled"), m_idhEnabled->isChecked());
+  if (m_idhAutoFill)
+    body.insert(QStringLiteral("auto_fill"), m_idhAutoFill->isChecked());
+  api()->post(QStringLiteral("idh/config"), body,
+              [this](const QJsonDocument &doc, bool ok, const QString &error) {
+                if (!ok) {
+                  showStatus(QStringLiteral("保存平台配置失败：%1")
+                                 .arg(error),
+                             true);
+                  return;
+                }
+                showStatus(QStringLiteral("工单平台配置已保存"), false);
+              });
 }
 
 void ConfigPage::switchTab(int index) { m_tabs->setCurrentIndex(index); }
