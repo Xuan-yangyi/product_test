@@ -783,11 +783,16 @@ ethrotate=no
 ipaddr=192.168.150.1
 serverip=192.168.150.223
 netmask=255.255.255.0
+routeip=192.168.150.223
+eth1ip=192.168.150.2
 tftpblocksize=1468
 tftpwindowsize=16</code></pre>
         <ul>
           <li><code>ethact</code> 需与实际网口一致：SM13 实测 eth0 对应 <code>ethernet@290d0000</code>；</li>
           <li><code>ipaddr</code> 必须与工位配置一致；<code>serverip</code> 为平台生产网 IP；</li>
+          <li><code>routeip</code>：eth 测试脚本 ping 的目标；<code>eth1ip</code>：eth1 测试时通过
+              <code>ifconfig eth1</code> 临时设置的 IP，脚本结束会自动移除；</li>
+          <li>eth0 与 eth1 都会测试；eth1 无 carrier 时才跳过。</li>
           <li>服务启动时会在固件目录/共享目录生成 <code>config.txt.example</code>，可作模板。</li>
         </ul>
 

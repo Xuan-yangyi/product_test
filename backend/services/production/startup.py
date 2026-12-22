@@ -71,8 +71,11 @@ def _server_ip(cfg: dict) -> str:
 def _config_txt(cfg: dict, server_ip: str, station_ip: str) -> str:
     ub = cfg.get("uboot", {}) or {}
     tf = cfg.get("tftp", {}) or {}
+    net = cfg.get("network", {}) or {}
     blocksize = int(tf.get("blocksize") or 1468)
     windowsize = int(tf.get("windowsize") or 1)
+    routeip = str(net.get("routeip") or server_ip or "")
+    eth1ip = str(net.get("eth1_ip") or "")
     return (
         f"{GEN_MARK}: SM13 u-boot auto TFTP；放到 SD 卡根目录（FAT）\n"
         "# ipaddr 必须与该工位在 product_test 里配置的工位 IP 一致\n"
@@ -81,6 +84,8 @@ def _config_txt(cfg: dict, server_ip: str, station_ip: str) -> str:
         f"ipaddr={station_ip}\n"
         f"serverip={server_ip}\n"
         "netmask=255.255.255.0\n"
+        f"routeip={routeip}\n"
+        f"eth1ip={eth1ip}\n"
         f"tftpblocksize={blocksize}\n"
         f"tftpwindowsize={windowsize}\n"
     )
