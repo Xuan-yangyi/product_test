@@ -73,6 +73,31 @@ def station_oem_name(device_ip: str) -> str:
     return f"oem_{sid}.bin"
 
 
+def expected_tftp_files(root: str | Path) -> list[str]:
+    """从固件包的 u-boot .cmd 脚本解析本轮 TFTP 会拉取的文件列表。"""
+    root = Path(root)
+    names: set[str] = set()
+    try:
+        cmd_files = list(root.glob("*.cmd"))
+    except Exception:
+        return []
+    for p in cmd_files:
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for line in text.splitlines():
+            if "tftp " not in line:
+                continue
+            for token in line.split():
+                name = token.rstrip(";'\"").rsplit("/", 1)[-1]
+                if "$" in name or "." not in name:
+                    continue
+                if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+                    names.add(name)
+    return sorted(names)
+
+
 def load_config() -> dict:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     try:
@@ -209,6 +234,7 @@ class FlowManager:
             "progress": flow.get("progress") or {},
             "firmware": flow.get("firmware", {}),
             "md5": flow.get("md5", {}),
+            "tftp_expected": flow.get("tftp_expected") or [],
             "started_at": flow["started_at"],
             "finished_at": flow["finished_at"],
         }
@@ -589,6 +615,15 @@ class FlowManager:
                 self._log(flow, f"TFTP 就绪 {self._tftp.status()['bind']}:{self._tftp.status()['port']} -> {_root_display}")
                 if not _tftp_root:
                     self._tftp_selftest(flow, tftp_cfg, fw_name, fw_path.is_dir())
+                try:
+                    _root = Path(self._tftp.status().get("root") or "")
+                    _exp = set(expected_tftp_files(_root))
+                    _exp.add(flow.get("oem_file") or "oem.bin")
+                    flow["tftp_expected"] = sorted(_exp)
+                    self._log(flow, f"TFTP 预计文件数: {len(flow['tftp_expected'])}")
+                except Exception as e:
+                    flow["tftp_expected"] = []
+                    self._log(flow, f"计算 TFTP 文件数失败（忽略）: {e}")
         except Exception as e:
             self._fail(flow, f"准备失败: {e}")
             return False

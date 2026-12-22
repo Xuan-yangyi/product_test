@@ -57,6 +57,8 @@ class TFTPServer:
         self._life_lock = threading.RLock()
         self._transfer = {"active": False}   # 最近一次传输（兼容旧状态字段）
         self._transfers: dict[int, dict] = {}  # 正在进行的并发传输
+        # 每个对端本次启动周期内已完成的文件名（用于按文件数计算升级进度）
+        self._completed: dict[str, set[str]] = {}
         self._xfer_seq = 0
         self._max_concurrent = 32            # 多工位上电时的并发上限
         self._error = ""
@@ -102,6 +104,8 @@ class TFTPServer:
             self._sock = sock
             self._stop.clear()
             self._error = ""
+            with self._lock:
+                self._completed = {}
             self._thread = threading.Thread(target=self._loop, daemon=True, name="tftp-server")
             self._thread.start()
             self._emit({"type": "server_start", "bind": self._bind, "port": self._port,
@@ -147,6 +151,7 @@ class TFTPServer:
         with self._lock:
             last = dict(self._transfer)
             active = [dict(t) for t in self._transfers.values()]
+            completed = {ip: sorted(names) for ip, names in self._completed.items()}
         return {
             "running": self.running,
             "bind": self._bind,
@@ -155,6 +160,7 @@ class TFTPServer:
             "error": self._error,
             "transfer": last,
             "transfers": active,
+            "completed": completed,
             "max_concurrent": self._max_concurrent,
         }
 
@@ -247,7 +253,11 @@ class TFTPServer:
             pass
 
         size = os.path.getsize(path)
+        base_name = Path(filename).name
         with self._lock:
+            # u-boot 每轮升级先拉 oem_<ip>.bin；看到它说明是新的一轮，清空上一轮完成记录
+            if base_name.startswith("oem_"):
+                self._completed[addr[0]] = set()
             self._xfer_seq += 1
             xfer_id = self._xfer_seq
             xfer = {"id": xfer_id, "active": True, "file": filename, "size": size,
@@ -325,6 +335,7 @@ class TFTPServer:
         with self._lock:
             xfer.update({"active": False, "done": True, "sent": sent_total,
                          "finished": time.time()})
+            self._completed.setdefault(addr[0], set()).add(Path(filename).name)
         self._emit({"type": "transfer_done", "file": filename, "size": size,
                     "sent": sent_total, "ok": sent_total == size,
                     "seconds": round(time.time() - xfer.get("started", time.time()), 1)})

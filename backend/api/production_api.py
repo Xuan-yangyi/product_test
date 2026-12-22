@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from ..services.production import firmware_service, station_config
-from ..services.production.flow_manager import get_flow_manager, load_config, save_config
+from ..services.production.flow_manager import (
+    expected_tftp_files, get_flow_manager, load_config, save_config,
+)
 from ..services.production.station_loop import get_station_task_manager
 
 router = APIRouter(prefix="/api/v1/production", tags=["production"])
@@ -306,8 +309,10 @@ def tftp_status():
             ip = str(t.get(k) or "").strip()
             if ip:
                 ip_map[ip] = {**ip_map.get(ip, {}), **info}
+    flows = []
     try:
-        for f in get_flow_manager().list(50):
+        flows = get_flow_manager().list(50)
+        for f in flows:
             if f.get("status") != "running":
                 continue
             p = f.get("params") or {}
@@ -318,6 +323,21 @@ def tftp_status():
                 ip_map[key_ip] = {**ip_map.get(key_ip, {}), **info}
     except Exception:
         pass
+
+    # 本轮 TFTP 预期文件清单（从 u-boot .cmd 解析），按文件完成数计算进度
+    expected = []
+    for f in flows:
+        if f.get("tftp_expected"):
+            expected = [str(x) for x in f["tftp_expected"]]
+            break
+    if not expected:
+        try:
+            expected = expected_tftp_files(st.get("root") or "")
+        except Exception:
+            expected = []
+    base_expected = {Path(x).name for x in expected if not Path(x).name.startswith("oem_")}
+    total_files = len(base_expected) + 1 if expected else 0
+    completed_map = st.get("completed") or {}
 
     transfers = []
     for x in st.get("transfers") or []:
@@ -347,9 +367,23 @@ def tftp_status():
             "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
         })
     # 按工位聚合，前端只展示「整个 TFTP 升级进度」，不再逐个文件显示
+    peer_files: dict[str, tuple[int, int]] = {}
+    for t in transfers:
+        ip = t["peer_ip"]
+        if ip in peer_files:
+            continue
+        comp = set((completed_map or {}).get(ip) or [])
+        done = sum(1 for n in comp if n in base_expected)
+        if any(str(n).startswith("oem_") for n in comp):
+            done += 1
+        if total_files and done > total_files:
+            done = total_files
+        peer_files[ip] = (done, total_files)
+
     groups: dict[str, dict] = {}
     for t in transfers:
         key = t["peer_ip"]
+        done, total = peer_files.get(key, (0, total_files))
         g = groups.setdefault(key, {
             "peer_ip": key,
             "station_no": t.get("station_no"),
@@ -358,6 +392,7 @@ def tftp_status():
             "wo_no": t.get("wo_no"),
             "test_code": t.get("test_code"),
             "files": 0, "sent": 0, "size": 0, "started": 0,
+            "files_done": done, "files_total": total,
         })
         g["files"] += 1
         g["sent"] += int(t.get("sent") or 0)
@@ -378,7 +413,11 @@ def tftp_status():
             "wo_no": g["wo_no"],
             "test_code": g["test_code"],
             "files": g["files"],
-            "percent": round(sent * 100.0 / size, 1) if size else 0,
+            "files_done": g.get("files_done", 0),
+            "files_total": g.get("files_total", 0),
+            "percent": (round(g["files_done"] * 100.0 / g["files_total"], 1)
+                        if g.get("files_total") else
+                        (round(sent * 100.0 / size, 1) if size else 0)),
             "sent_mb": round(sent / 1048576, 1),
             "size_mb": round(size / 1048576, 1),
             "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
@@ -387,36 +426,33 @@ def tftp_status():
 
     # 再按工单聚合：一个工单一段升级进展，多工单同时生产时互不混淆
     order_map: dict[str, dict] = {}
-    for t in transfers:
-        key = t.get("wo_no") or t.get("test_code") or "__unknown__"
+    for s in stations:
+        key = s.get("wo_no") or s.get("test_code") or "__unknown__"
         o = order_map.setdefault(key, {
-            "wo_no": t.get("wo_no") or "",
-            "test_code": t.get("test_code") or "",
+            "wo_no": s.get("wo_no") or "",
+            "test_code": s.get("test_code") or "",
             "stations": {},
-            "files": 0, "sent": 0, "size": 0, "started": 0,
+            "files_done": 0, "files_total": 0,
+            "sent_mb": 0.0, "speed": 0.0,
         })
-        name = t.get("station_name") or t.get("peer_ip")
-        o["stations"][t.get("peer_ip")] = name
-        o["files"] += 1
-        o["sent"] += int(t.get("sent") or 0)
-        o["size"] += int(t.get("size") or 0)
-        started = float(t.get("started") or 0)
-        if started and (not o["started"] or started < o["started"]):
-            o["started"] = started
+        o["stations"][s["peer_ip"]] = s.get("station_name") or s["peer_ip"]
+        o["files_done"] += int(s.get("files_done") or 0)
+        o["files_total"] += int(s.get("files_total") or 0)
+        o["sent_mb"] += float(s.get("sent_mb") or 0)
+        o["speed"] += float(s.get("speed_mibps") or 0)
     orders = []
     for o in order_map.values():
-        size, sent = o["size"], o["sent"]
-        elapsed = max(0.1, now - o["started"]) if o["started"] else 0
+        done, total = o["files_done"], o["files_total"]
         orders.append({
             "wo_no": o["wo_no"] or "未关联工单",
             "test_code": o["test_code"],
             "station_count": len(o["stations"]),
             "station_names": "、".join(sorted(o["stations"].values())),
-            "files": o["files"],
-            "percent": round(sent * 100.0 / size, 1) if size else 0,
-            "sent_mb": round(sent / 1048576, 1),
-            "size_mb": round(size / 1048576, 1),
-            "speed_mibps": round(sent / 1048576 / elapsed, 1) if elapsed else 0,
+            "files_done": done,
+            "files_total": total,
+            "percent": round(done * 100.0 / total, 1) if total else 0,
+            "sent_mb": round(o["sent_mb"], 1),
+            "speed_mibps": round(o["speed"], 1),
         })
     orders.sort(key=lambda x: x["wo_no"])
     return {

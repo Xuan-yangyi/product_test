@@ -182,8 +182,16 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="当前步骤" min-width="120" show-overflow-tooltip>
-              <template #default="{ row }">{{ stepLabel(row.current_step) }}</template>
+            <el-table-column label="当前步骤" min-width="180">
+              <template #default="{ row }">
+                <div>{{ stepLabel(row.current_step) }}</div>
+                <el-progress v-if="row.tftp_total"
+                             :percentage="tftpPercent(row)" :stroke-width="8"
+                             :status="row.status === 'failed' ? 'exception' : undefined" />
+                <div v-if="row.tftp_total" class="tftp-step-num">
+                  {{ row.tftp_done || 0 }} / {{ row.tftp_total }} 个文件
+                </div>
+              </template>
             </el-table-column>
             <el-table-column label="成功/失败" width="90">
               <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
@@ -212,7 +220,7 @@
               <el-progress :percentage="Math.min(100, o.percent || 0)" :stroke-width="10"
                            style="flex: 1; min-width: 140px" />
               <span class="tftp-meta">
-                {{ o.station_count }} 台 · {{ o.sent_mb }} / {{ o.size_mb }} MB · {{ o.speed_mibps }} MiB/s
+                {{ o.files_done }}/{{ o.files_total }} 个文件 · {{ o.sent_mb }} MB · {{ o.speed_mibps }} MiB/s
               </span>
             </div>
           </div>
@@ -372,7 +380,15 @@
           <el-descriptions-item label="轮次">{{ taskDetail.current_cycle || 0 }}</el-descriptions-item>
           <el-descriptions-item label="当前 SN">{{ taskDetail.current_sn || '-' }}</el-descriptions-item>
           <el-descriptions-item label="当前 MAC">{{ taskDetail.current_mac || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="当前步骤">{{ stepLabel(taskDetail.current_step) }}</el-descriptions-item>
+          <el-descriptions-item label="当前步骤">
+            <div>{{ stepLabel(taskDetail.current_step) }}</div>
+            <el-progress v-if="taskDetail.tftp_total"
+                         :percentage="tftpPercent(taskDetail)" :stroke-width="8"
+                         :status="taskDetail.status === 'failed' ? 'exception' : undefined" />
+            <div v-if="taskDetail.tftp_total" class="tftp-step-num">
+              {{ taskDetail.tftp_done || 0 }} / {{ taskDetail.tftp_total }} 个文件
+            </div>
+          </el-descriptions-item>
           <el-descriptions-item label="测试进度">{{ taskDetail.test_step || '-' }}</el-descriptions-item>
           <el-descriptions-item label="用例 PASS/FAIL">{{ taskDetail.test_passed || 0 }} / {{ taskDetail.test_failed || 0 }}</el-descriptions-item>
           <el-descriptions-item label="最近结果">
@@ -505,6 +521,11 @@ const STAGE_LABEL: Record<string, string> = {
 }
 function stepLabel(s: string) {
   return STAGE_LABEL[s] || s || '-'
+}
+function tftpPercent(row: any) {
+  const total = Number(row?.tftp_total || 0)
+  const done = Number(row?.tftp_done || 0)
+  return total ? Math.min(100, Math.round(done * 1000 / total) / 10) : 0
 }
 const doneDialog = reactive({
   visible: false, ok: false, sn0: '', sn1: '', mac0: '', mac1: '',
@@ -1062,6 +1083,7 @@ onBeforeUnmount(() => {
 .tftp-station { min-width: 170px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tftp-ip { min-width: 140px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .tftp-meta { min-width: 190px; text-align: right; color: var(--text-secondary); }
+.tftp-step-num { font-size: 11px; color: var(--text-secondary); }
 @keyframes statusFailBlink {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.2; }

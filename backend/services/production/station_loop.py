@@ -155,6 +155,8 @@ def ensure_task_tables() -> None:
                 test_step TEXT,
                 test_passed INTEGER DEFAULT 0,
                 test_failed INTEGER DEFAULT 0,
+                tftp_done INTEGER DEFAULT 0,
+                tftp_total INTEGER DEFAULT 0,
                 created_at TEXT,
                 updated_at TEXT,
                 started_at TEXT,
@@ -193,7 +195,9 @@ def ensure_task_tables() -> None:
                          ("station_no", "TEXT"), ("test_options", "TEXT"),
                          ("wo_no", "TEXT"), ("wo_id", "TEXT"),
                          ("test_code", "TEXT"), ("idh_task_no", "TEXT"),
-                         ("idh_task_id", "TEXT")):
+                         ("idh_task_id", "TEXT"),
+                         ("tftp_done", "INTEGER DEFAULT 0"),
+                         ("tftp_total", "INTEGER DEFAULT 0")):
             if col not in cols:
                 con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
         con.commit()
@@ -532,25 +536,41 @@ class StationTask:
                 best = x
         return best
 
-    def _tftp_stage(self, flow: dict) -> tuple[str, str] | None:
-        """把 TFTP 传输进度转成任务阶段文案；没有传输时返回 None。"""
+    def _tftp_stage(self, flow: dict) -> tuple[str, str, int, int] | None:
+        """按本工位已完成的 TFTP 文件数 / 总文件数生成升级进度。"""
         ip = str(flow["params"].get("uboot_ip")
                  or flow["params"].get("device_ip")
                  or self.cfg.get("station_ip") or "").strip()
-        x = self._tftp_transfer(ip)
-        if not x:
+        try:
+            status = get_tftp_server().status()
+        except Exception:
             return None
-        size = int(x.get("size") or 0)
-        sent = int(x.get("sent") or 0)
+        expected = [Path(x).name for x in (flow.get("tftp_expected") or [])]
+        base = {x for x in expected if not x.startswith("oem_")}
+        total = len(base) + 1 if expected else 0
+        completed = set((status.get("completed") or {}).get(ip) or [])
+        done = sum(1 for x in completed if x in base)
+        if any(x.startswith("oem_") for x in completed):
+            done += 1
+        if total:
+            if done > total:
+                done = total
+            return ("upgrading", f"TFTP 升级固件：{done}/{total} 个文件", done, total)
+
+        # 没有文件清单时退回按当前文件字节进度显示
+        best = None
+        for x in status.get("transfers") or []:
+            peer = str(x.get("peer") or "")
+            peer_ip = peer.rsplit(":", 1)[0] if ":" in peer else peer
+            if peer_ip == ip and (best is None or int(x.get("size") or 0) > int(best.get("size") or 0)):
+                best = x
+        if not best:
+            return None
+        size = int(best.get("size") or 0)
+        sent = int(best.get("sent") or 0)
         pct = round(sent * 100.0 / size, 1) if size else 0
         mb = f"{sent / 1048576:.1f}/{size / 1048576:.1f} MB" if size else f"{sent} B"
-        speed = ""
-        started = float(x.get("started") or 0)
-        if started:
-            sec = max(0.1, time.time() - started)
-            speed = f"，{sent / 1048576 / sec:.1f} MiB/s"
-        return ("upgrading",
-                f"TFTP 升级固件 {pct}%（{mb}{speed}）")
+        return ("upgrading", f"TFTP 升级固件 {pct}%（{mb}）", 0, 0)
 
     def _run(self) -> None:
         fm = get_flow_manager()
@@ -577,7 +597,8 @@ class StationTask:
                              current_mac_id=mac["id"], current_flow_id="",
                              current_test_id="", current_step="preparing", last_error="",
                              last_result="", test_step="", test_passed=0,
-                             test_failed=0, message="正在准备本轮 OEM")
+                             test_failed=0, tftp_done=0, tftp_total=0,
+                             message="正在准备本轮 OEM")
                 self._log(f"第 {self._cycle} 轮取号 SN id={sn['id']} {sn['sn0']} / "
                           f"MAC id={mac['id']} {mac['mac0']}")
 
@@ -611,7 +632,11 @@ class StationTask:
                     prog = cur.get("progress") or {}
                     tftp_stage = self._tftp_stage(cur) if step in ("uboot", "preparing") else None
                     if tftp_stage:
-                        self._update(current_step=tftp_stage[0], message=tftp_stage[1])
+                        kw = {"current_step": tftp_stage[0], "message": tftp_stage[1]}
+                        if tftp_stage[3]:
+                            kw["tftp_done"] = tftp_stage[2]
+                            kw["tftp_total"] = tftp_stage[3]
+                        self._update(**kw)
                     elif prog:
                         last_step = prog.get("last_step") or prog.get("step") or ""
                         last_res = prog.get("last_result") or ""
@@ -892,6 +917,8 @@ class StationTaskManager:
                 "test_step": "",
                 "test_passed": 0,
                 "test_failed": 0,
+                "tftp_done": 0,
+                "tftp_total": 0,
                 "created_at": now,
                 "updated_at": now,
                 "started_at": now,
