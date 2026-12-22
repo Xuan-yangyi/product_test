@@ -193,12 +193,17 @@ QWidget *OemPage::buildPoolTab(const QString &kind, PoolUi *ui) {
        QStringLiteral("状态"), QStringLiteral("批次"),
        QStringLiteral("使用时间"), QStringLiteral("使用产品线")});
   {
+    // ResizeToContents scans every row for every column; with 100+ pool rows
+    // on SE9 the first repaint after a fill took 6.3 s.  Use fixed widths for
+    // the narrow columns and let the two SN/MAC columns stretch instead.
     auto *header = ui->table->horizontalHeader();
-    header->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(QHeaderView::Interactive);
+    ui->table->setColumnWidth(0, 60);
+    ui->table->setColumnWidth(3, 90);
+    ui->table->setColumnWidth(4, 170);
+    ui->table->setColumnWidth(5, 170);
     header->setSectionResizeMode(1, QHeaderView::Stretch);
     header->setSectionResizeMode(2, QHeaderView::Stretch);
-    for (int column = 3; column < 7; ++column)
-      header->setSectionResizeMode(column, QHeaderView::ResizeToContents);
   }
   layout->addWidget(ui->table, 1);
   ui->page = page;
@@ -260,11 +265,15 @@ QWidget *OemPage::buildBindingsTab() {
        QStringLiteral("操作员")});
   {
     auto *header = m_bindTable->horizontalHeader();
-    header->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(QHeaderView::Interactive);
+    m_bindTable->setColumnWidth(0, 60);
+    m_bindTable->setColumnWidth(5, 110);
+    m_bindTable->setColumnWidth(6, 140);
+    m_bindTable->setColumnWidth(7, 120);
+    m_bindTable->setColumnWidth(8, 110);
+    m_bindTable->setColumnWidth(9, 90);
     for (int column = 1; column < 5; ++column)
       header->setSectionResizeMode(column, QHeaderView::Stretch);
-    for (int column = 5; column < 10; ++column)
-      header->setSectionResizeMode(column, QHeaderView::ResizeToContents);
   }
   layout->addWidget(m_bindTable, 1);
 
@@ -435,10 +444,13 @@ void OemPage::loadPool(const QString &kind) {
           row, 6,
           cell(item.value(QStringLiteral("used_line")).toString()));
     }
+    const qint64 fillMs = fillTimer.elapsed();
+    QElapsedTimer repaintTimer;
+    repaintTimer.start();
     pool->table->setUpdatesEnabled(true);
     blocker.unblock();
-    qInfo() << "OemPage: filled pool" << kind << items.size() << "rows in"
-            << fillTimer.elapsed() << "ms";
+    qInfo() << "OemPage: filled pool" << kind << items.size() << "rows fill"
+            << fillMs << "ms repaint" << repaintTimer.elapsed() << "ms";
   });
 }
 
@@ -488,10 +500,13 @@ void OemPage::loadBindings() {
       for (int column = 0; column < fields.size(); ++column)
         m_bindTable->setItem(row, column, cell(fields.at(column)));
     }
+    const qint64 fillMs = fillTimer.elapsed();
+    QElapsedTimer repaintTimer;
+    repaintTimer.start();
     m_bindTable->setUpdatesEnabled(true);
     blocker.unblock();
-    qInfo() << "OemPage: filled bindings" << items.size() << "rows in"
-            << fillTimer.elapsed() << "ms";
+    qInfo() << "OemPage: filled bindings" << items.size() << "rows fill"
+            << fillMs << "ms repaint" << repaintTimer.elapsed() << "ms";
   });
 }
 

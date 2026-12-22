@@ -58,7 +58,13 @@ StatusBar::StatusBar(ApiClient *api, QWidget *parent)
   layout->addWidget(m_time);
 
   m_clockTimer = new QTimer(this);
-  m_clockTimer->setInterval(1000);
+  // Every clock tick damages the status bar and, on EGLFS/LLVMpipe, forces a
+  // full-screen composite (~0.5 s at 2560x1440).  Allow a slower cadence for
+  // panels where the 1 s repaint makes the UI feel sluggish.
+  bool clockOk = false;
+  const int clockMs =
+      qEnvironmentVariableIntValue("PT_CLOCK_INTERVAL_MS", &clockOk);
+  m_clockTimer->setInterval(clockOk && clockMs >= 1000 ? clockMs : 1000);
   connect(m_clockTimer, &QTimer::timeout, this, &StatusBar::tick);
   m_clockTimer->start();
   tick();
