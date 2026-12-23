@@ -35,7 +35,7 @@ from pathlib import Path
 # ---- 固定路径（两端部署约定，来自仓库 README/service）----
 SE9_RESULTS_DIR = "/data/soph_SN/sn_results"
 SE9_LOG = "/data/soph_SN/logs/sn_monitor.service.log"
-SE9_UNIT = "sn-monitor-big"              # 当前档位；small 档时改这里
+SE9_UNIT = "product-test-sn-monitor"      # 合并后统一用这个服务
 WEB_DB = "/media/cvitek/xiaohao.liu/product_test/data/results.db"
 
 # soak 期间识别进程频繁断联的中文日志关键字（英文 reconnect/wedge 在本工程计数恒为 0）

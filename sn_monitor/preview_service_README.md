@@ -110,7 +110,7 @@ V3.0 换了思路：**让预览和识别跑在同一个进程里，共享同一�
 | 与识别关系 | 互斥，二选一 | 同时，共享解码 |
 | 相机连接数 | 1（但独占总线） | 1（与识别共享） |
 | 抓拍回显 | 无 | 有（读 `sn_results/`，不入库） |
-| 启动方式 | `systemctl start sn-preview` | `systemctl start sn-monitor-big` |
+| 启动方式 | `systemctl start product-test-sn-preview` | `systemctl start product-test-sn-monitor` |
 
 **保留了什么**：脚本本身、它的 HTTP 接口约定、`CameraPuller` 的 latest-slot 设计、
 Bmcv 编解码链路的实测数据。这些在 V3.0 里全部沿用，
