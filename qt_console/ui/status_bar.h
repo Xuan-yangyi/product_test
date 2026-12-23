@@ -4,6 +4,7 @@
 
 class ApiClient;
 class QLabel;
+class QPushButton;
 class QTimer;
 
 // Top status bar, 36px tall, mirrors frontend/src/components/StatusBar.vue.
@@ -22,7 +23,9 @@ class StatusBar : public QWidget {
   void refreshHealth();
   void refreshSerials();
   void refreshRunning();
+  void refreshNetwork();
   void tick();
+  void showNetworkDialog();
 
  private:
   void setOnline(bool online);
@@ -32,6 +35,7 @@ class StatusBar : public QWidget {
   QLabel *m_system = nullptr;
   QLabel *m_serials = nullptr;
   QLabel *m_running = nullptr;
+  QPushButton *m_network = nullptr;
   QLabel *m_message = nullptr;
   QLabel *m_time = nullptr;
   QTimer *m_healthTimer = nullptr;
@@ -39,6 +43,10 @@ class StatusBar : public QWidget {
   QTimer *m_runningTimer = nullptr;
   QTimer *m_clockTimer = nullptr;
   QTimer *m_messageTimer = nullptr;
+  QTimer *m_networkTimer = nullptr;
   bool m_online = false;
+  bool m_networkOk = true;
+  bool m_networkLogged = false;
+  QString m_lastNetworkSummary;
   QString m_clockFormat = QStringLiteral("yyyy-MM-dd HH:mm:ss");
 };

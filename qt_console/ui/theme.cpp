@@ -114,6 +114,17 @@ QWidget#statusBar {
   background-color: #16213e;
   border-bottom: 1px solid #2a2a4a;
 }
+QPushButton#statusLink {
+  background-color: transparent;
+  border: none;
+  color: #b9c6de;
+  font-size: 12px;
+  padding: 0 4px;
+  text-align: left;
+}
+QPushButton#statusLink:hover {
+  color: #409eff;
+}
 
 /* ---------- buttons ---------- */
 QPushButton {

@@ -27,6 +27,7 @@ add_executable(product-test-console
     ui/status_bar.cpp
     ui/product_line.cpp
     ui/image_decode.cpp
+    ui/network_info.cpp
     ui/dialogs.cpp
     ui/charts.cpp
     pages/page_widget.cpp
