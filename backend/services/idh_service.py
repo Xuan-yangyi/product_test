@@ -840,8 +840,9 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
                           line: str = "") -> dict:
     """把工单的待测 SN 导入本地号池。
 
-    号池按 SN0/SN1 成对使用，而工单只下发每台一个 SN，故 SN0=SN1=工单 SN；
-    成对的 MAC 仍由操作员在选号弹窗中从 MAC 号池选择。
+    号池按 SN0/SN1 成对使用：SN0 取工单的 sn；SN1（OEM 的 DEVICE_SN）优先取
+    device_sn，工单只有 Device SN 时两者相同。MAC 仍由操作员在选号弹窗中从
+    MAC 号池选择，或按平台下发的配对自动写入。
 
     开启「本机号段」时只导入本机那一段，其余 SN 留给其它盒子/后续拉取。
     """
@@ -890,6 +891,10 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
             )
         """)
         for sn in picked:
+            # SE13 等 Device SN-only 工单：SN1（OEM 的 DEVICE_SN）必须取平台下发的
+            # device_sn，而不是拿 SN0 顶上；工单同时给 SN 和 Device SN 时两者不同。
+            item = item_by_sn.get(sn) or {}
+            device_sn = str(item.get("device_sn") or "").strip() or sn
             # 与 CSV 导入同一套跨产品线判定：他线已用/占用中的号不能再进本线，
             # 否则同一 SN 会被两台设备各烧一次
             action, detail = svc._pool_conflict(con, "oem_sn_pool", "sn0", line, sn)
@@ -901,7 +906,7 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
             try:
                 con.execute(
                     "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
-                    (line, sn, sn, batch))
+                    (line, sn, device_sn, batch))
                 inserted += 1
             except sqlite3.IntegrityError:
                 # 唯一约束冲突 = 该 SN 已在本线号池
@@ -909,7 +914,6 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
                 continue
 
             # 平台下发的 MAC：写入 MAC 号池，并记录 SN↔MAC 配对（循环任务按配对取号）
-            item = item_by_sn.get(sn) or {}
             m0_raw = str(item.get("mac0") or "").strip()
             if not m0_raw:
                 continue

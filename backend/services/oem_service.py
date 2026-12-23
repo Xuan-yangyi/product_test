@@ -40,6 +40,31 @@ def _now() -> str:
 _STATUS_CN = {"unused": "未使用", "reserved": "被占用", "burning": "烧录中",
               "used": "已使用", "failed": "烧录失败"}
 
+
+def build_burn_fields(line: str, sn_row, mac_row, pdef: dict, rules: dict,
+                      ptype: str, module_type: str, dts_type: str) -> list:
+    """OEM 烧录字段列表（顺序即执行顺序）。
+
+    SE13：板上默认已有 SN/MAC0/MAC1，只写 DEVICE_SN（脚本字段 SN1）和产品信息，
+    避免把设备原有的 SN/MAC 覆盖掉。其它产品线仍写完整的 SN0/SN1/MAC0/MAC1。
+    """
+    fields = [
+        ("PRODUCT", pdef.get("product", "SE13")),
+        ("VENDER", rules.get("fixed", {}).get("vender", "SOPHGO")),
+        ("CHIP", pdef.get("chip", "CV84X6")),
+        ("HW_VERSION", pdef.get("hw_version", "V1.0")),
+        ("PRODUCT_TYPE", ptype),
+        ("MODULE_TYPE", module_type),
+        ("DTS_TYPE", dts_type),
+    ]
+    if str(line).upper() == "SE13":
+        # DEVICE_SN 在 OEM 区 offset 32，burn_oem.sh 的字段名是 SN1
+        fields.append(("SN1", sn_row["sn1"]))
+    else:
+        fields += [("SN0", sn_row["sn0"]), ("SN1", sn_row["sn1"]),
+                   ("MAC0", mac_row["mac0"]), ("MAC1", mac_row["mac1"])]
+    return fields
+
 # 号池唯一约束迁移：失败后 60s 内不再重试，避免每个请求都去抢写锁
 _MIGRATION_STATE = {"last_try": 0.0, "failed": False}
 _MIGRATION_RETRY_SECONDS = 60.0
@@ -697,22 +722,8 @@ class OemService:
 
         sn = sn_rows[0]
         mac = mac_rows[0] if mac_rows else None
-        fields = [
-            ("PRODUCT", pdef.get("product", "SE13")),
-            ("VENDER", rules.get("fixed", {}).get("vender", "SOPHGO")),
-            ("CHIP", pdef.get("chip", "CV84X6")),
-            ("HW_VERSION", pdef.get("hw_version", "V1.0")),
-            ("PRODUCT_TYPE", ptype),
-            ("MODULE_TYPE", module_type),
-            ("DTS_TYPE", dts_type),
-        ]
-        if is_se13:
-            # SE13：板上已有 SN/MAC0/MAC1，不重写这些字段；
-            # 只更新 DEVICE_SN（OEM 区 offset 32，脚本字段名 SN1）及其它产品信息。
-            fields.append(("SN1", sn["sn1"]))
-        else:
-            fields += [("SN0", sn["sn0"]), ("SN1", sn["sn1"]),
-                       ("MAC0", mac["mac0"]), ("MAC1", mac["mac1"])]
+        fields = build_burn_fields(
+            line, sn, mac, pdef, rules, ptype, module_type, dts_type)
 
         results, success, message = [], False, ""
         identity_result = None
