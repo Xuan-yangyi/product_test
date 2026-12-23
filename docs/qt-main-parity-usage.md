@@ -289,6 +289,11 @@ sudo systemctl restart product-test-console.service
   页面传空或传全局 `/data/tftp` 都会落到产品目录。产品目录只放本产品的
   `oem_<IP>.bin`，`boot.scr`/固件分片由 TFTP 服务的固件包 extra root 提供，
   不需要复制整包固件。
+- **SE13 OEM SN 校验**：设备启动、SSH 就绪后读取 `/factory/OEMconfig.ini`
+  的 `DEVICE_SN`，与本轮产测认领的 Device SN 比较。不一致时立即断开本次
+  SSH，等 20 秒重连重读，首次不一致后最多重试 3 次（共 4 次读取）；
+  仍不一致则本轮测试 FAIL。
+  SM13 保持原来的 4 次 / 5 秒校验。
 
 ### 8.3 配置管理
 

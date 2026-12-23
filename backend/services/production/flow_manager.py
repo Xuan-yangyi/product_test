@@ -1127,12 +1127,16 @@ class FlowManager:
                        boot_timeout: float) -> None:
         """SSH 就绪后校验板上 OEMconfig.ini 的 SN/MAC 与本轮写入一致。
 
-        读取失败或与实际不符时断开 SSH，等待 5s 后重新连接；最多尝试 4 次，
-        第 4 次仍不一致直接报「OEM 检查失败」。
+        SE13：只校验 DEVICE_SN。不一致时立即断开本次 SSH，等 20 秒重连再读，
+        首次不一致后最多重试 3 次（共 4 次读取）；仍不一致直接让流程 FAIL。
+        SM13：保持原行为（最多 4 次，间隔 5 秒）。
         """
         p = flow["params"]
         device_sn = (p.get("sn1") or p.get("sn0") or "").strip()
-        if str(p.get("line") or "").upper() == "SE13":
+        is_se13 = str(p.get("line") or "").upper() == "SE13"
+        attempts = 4                     # 首次 + 3 次重试
+        retry_wait = 20 if is_se13 else 5
+        if is_se13:
             # SE13 的 SN/MAC 是设备出厂值，平台只写 DEVICE_SN，只校验它
             expected = [("DEVICE_SN", device_sn)] if device_sn else []
         else:
@@ -1149,7 +1153,7 @@ class FlowManager:
         svc = get_oem_service()
 
         last_diff: list[str] = []
-        for attempt in range(1, 5):
+        for attempt in range(1, attempts + 1):
             if self._should_stop(flow):
                 raise RuntimeError("已中止")
             actual = {}
@@ -1174,14 +1178,16 @@ class FlowManager:
                                     f"SN={actual.get('SN')} DEVICE_SN={actual.get('DEVICE_SN')} "
                                     f"MAC0={actual.get('MAC0')} MAC1={actual.get('MAC1')}")
                     return
-                self._log(flow, f"OEM 检查不一致（第 {attempt}/4 次）: " + "；".join(last_diff))
+                self._log(flow, f"OEM 检查不一致（第 {attempt}/{attempts} 次）: " + "；".join(last_diff))
             else:
                 last_diff = [f"读取 /factory/OEMconfig.ini 失败: {err}"]
-                self._log(flow, f"OEM 读取失败（第 {attempt}/4 次）: {err}")
+                self._log(flow, f"OEM 读取失败（第 {attempt}/{attempts} 次）: {err}")
 
-            if attempt < 4:
-                self._log(flow, "断开 SSH，5 秒后重新连接再校验")
-                time.sleep(5)
+            if attempt < attempts:
+                # read_device_oem 已经关闭本次连接；等一会再重新 SSH 读取
+                self._log(flow, f"OEM 不一致，断开 SSH，{retry_wait} 秒后重新连接再校验 "
+                                f"({attempt}/{attempts})")
+                time.sleep(retry_wait)
 
         detail = "；".join(last_diff) or "SN/MAC 不一致"
         raise RuntimeError(f"OEM 检查失败：{detail}")

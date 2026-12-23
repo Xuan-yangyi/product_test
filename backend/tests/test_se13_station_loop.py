@@ -231,3 +231,49 @@ def test_tftp_resolve_falls_back_to_firmware_package(tmp_path):
     assert server._resolve("oem_10_0_0_5.bin") == prod / "oem_10_0_0_5.bin"
     assert server._resolve("boot.scr") == pkg / "boot.scr"
     assert server._resolve("missing.bin") is None
+
+
+def _se13_flow(sn1="DEV1"):
+    return {"params": {"line": "SE13", "sn0": "SN0", "sn1": sn1,
+                       "mac0": "", "mac1": ""}}
+
+
+def test_se13_oem_check_retries_20s_three_times_then_fails(mocker):
+    from backend.services.production.flow_manager import FlowManager
+
+    fm = object.__new__(FlowManager)
+    fm._log = lambda *a, **k: None
+    mocker.patch.object(fm, "_should_stop", return_value=False)
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = {"sn0": "X", "sn1": "OTHER",
+                                        "mac0": "", "mac1": ""}
+    mocker.patch("backend.services.oem_service.get_oem_service", return_value=svc)
+    sleep = mocker.patch("backend.services.production.flow_manager.time.sleep")
+
+    import pytest
+    with pytest.raises(RuntimeError, match="OEM 检查失败"):
+        fm._ensure_oem_sn(_se13_flow(), {}, "10.0.0.5", 1)
+
+    # 首次 + 3 次重试，三次等待都是 20 秒
+    assert svc.read_device_oem.call_count == 4
+    assert [c.args[0] for c in sleep.call_args_list] == [20, 20, 20]
+
+
+def test_se13_oem_check_passes_after_reconnect(mocker):
+    from backend.services.production.flow_manager import FlowManager
+
+    fm = object.__new__(FlowManager)
+    fm._log = lambda *a, **k: None
+    mocker.patch.object(fm, "_should_stop", return_value=False)
+    svc = mocker.Mock()
+    svc.read_device_oem.side_effect = [
+        {"sn0": "X", "sn1": "OTHER", "mac0": "", "mac1": ""},
+        {"sn0": "X", "sn1": "DEV1", "mac0": "", "mac1": ""},
+    ]
+    mocker.patch("backend.services.oem_service.get_oem_service", return_value=svc)
+    sleep = mocker.patch("backend.services.production.flow_manager.time.sleep")
+
+    fm._ensure_oem_sn(_se13_flow(), {}, "10.0.0.5", 1)
+
+    assert svc.read_device_oem.call_count == 2
+    assert [c.args[0] for c in sleep.call_args_list] == [20]
