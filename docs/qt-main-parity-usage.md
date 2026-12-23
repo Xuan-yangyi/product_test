@@ -457,3 +457,111 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 6. 接口测试是扁平 tests 队列，没有 main 的接口集群卡片。
 7. 旧 IDH 号段预览/释放/outbox 入口按新 main 移除；后端接口仍保留。
 8. 硬件相关（相机源、产测设备、老化设备）的实机行为需要现场条件验证。
+
+## 13. 接口测试按工位循环（Web 后端，Qt 页面接入说明）
+
+接口循环与生产循环平行，但**不占号池、不走 TFTP**：每个工位固定 IP，worker 通过 SSH
+读取 `/factory/OEMconfig.ini` 的 `DEVICE_SN`，换板后创建并启动一个普通接口测试，
+等待结果、记录 run，再进入下一轮。服务重启后 `running` 任务自动恢复。
+
+### 13.1 数据表
+
+- `interface_loop_tasks`：任务/工位/状态/计数/当前 Device SN/上次通过 SN/当前 test_id
+- `interface_loop_runs`：每轮 `cycle/device_sn/test_id/passed/fail_items/error/时间`
+
+### 13.2 HTTP API（前缀 `/api/v1/interface/loop`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/tasks/batch` | 按 `station_nos` 批量创建并启动；响应 `{code:0,data:{items:[task],errors:[{station_no,error}]}}` |
+| GET | `/tasks` | 任务列表（按创建时间倒序） |
+| GET | `/tasks/{id}` | 任务详情，含最近 30 条 `runs` |
+| GET | `/tasks/{id}/runs` | 仅轮次记录 |
+| POST | `/tasks/{id}/start` | 重新启动 worker（暂停/异常后可用） |
+| POST | `/tasks/{id}/pause` | 暂停；正在跑的测试结束后停在两轮之间 |
+| POST | `/tasks/{id}/resume` | 恢复运行 |
+| POST | `/tasks/{id}/stop` | 停止并中止当前测试 |
+| DELETE | `/tasks/{id}` | 停止并隐藏任务 |
+
+批量创建请求字段：
+
+```json
+{
+  "station_nos": [1, 2, 3],
+  "test_code": "ABCD1234",
+  "wo_no": "WO-20261223-001",
+  "profile": "SE13-S64",
+  "test_type": "se13_interface_test",
+  "product_model": "SE13",
+  "test_options": {},
+  "max_cycles": 0,
+  "max_consecutive_failures": 3,
+  "sn_same_wait_seconds": 30,
+  "sn_same_retries": 3,
+  "test_timeout": 3600,
+  "dry_run": false
+}
+```
+
+`test_options` 为空且带 `wo_no/test_code` 时自动取 IDH 批次配置。`dry_run=true`
+只解析工位/IP 并返回 `items/errors`，不创建任务。
+
+### 13.3 状态与字段（Qt 页面直接用）
+
+`status` 枚举：
+
+| 值 | 含义 | Qt 建议显示/按钮 |
+|---|---|---|
+| `running` | 运行中 | 绿色，可暂停/停止 |
+| `pausing` | 当前测试完成后暂停 | 黄色，可停止 |
+| `paused` | 已暂停（含连续失败、Device SN 未更换、SSH 不可达、启动失败） | 黄色，可恢复/停止 |
+| `stopped` | 已停止/达到计划轮次 | 灰色，可恢复/删除 |
+
+失败原因看 `current_step` 与 `message`：`current_step=error` 表示 worker 异常
+（如 SSH 连接工位失败），`current_step=paused` 且 `last_error=device_sn_not_changed`
+表示换板检测超时。`last_error` 保存最近错误文本。
+
+任务字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | string | 任务 ID |
+| `name` / `station_no` / `station_ip` | string/int/string | 工位信息 |
+| `test_code` / `wo_no` / `profile` / `test_type` / `product_model` | string | 测试参数 |
+| `current_device_sn` | string | 本轮读到的 DEVICE_SN |
+| `last_passed_sn` | string | 上一次通过的 DEVICE_SN，换板判断基准 |
+| `current_cycle` | int | 已开始轮次 |
+| `total_pass` / `total_fail` | int | 累计通过/失败 |
+| `consecutive_failures` | int | 当前连续失败数 |
+| `last_result` | `pass`/`fail`/空 | 最近一轮结果 |
+| `current_test_id` | string | 当前接口测试 ID（可跳测试详情） |
+| `current_step` / `message` | string | 当前步骤/中文说明 |
+| `runs` | array | 详情接口返回的最近轮次 |
+
+`runs[]` 字段：`cycle/device_sn/test_id/passed/fail_items/error/started_at/finished_at`。
+
+### 13.4 测试记录 / IDH 回填使用的 SN
+
+接口循环启动测试时把本轮读到的 `DEVICE_SN` 作为 `params.serial_number` 传入，
+`TestManager.create_test()` 直接写入 `task.serial_number`，采集设备信息时不会再用
+`fw_printenv serial_number` 覆盖。
+
+普通接口测试（非循环）从 `/factory/OEMconfig.ini` 同时读 `SN` 和 `DEVICE_SN`，
+并按当前工单号池 `IDH-<wo_no>` 的实际 `sn0` 选择：Device-SN-only 工单选
+`DEVICE_SN`，同时下发 SN/Device SN 的工单选 `SN`；查不到号池时 SE13 优先
+`DEVICE_SN`，其它线优先 `SN`。这样 `auto_fill_on_complete()` 的
+`_sn_in_work_order()` 才能匹配到绑定并回填 IDH。
+
+### 13.5 换板判断
+
+上次通过 `last_passed_sn=SN_A` 时，worker 再读到同一 SN，会等待
+`sn_same_wait_seconds`（默认 30s）后重读，最多重试 `sn_same_retries`（默认 3）次；
+期间任一读数变化即继续测试新板，仍相同则 `paused` 并提示换板。
+没有 `last_passed_sn`（首轮）时直接测试。连续失败达到
+`max_consecutive_failures` 也会 `paused`；`max_cycles>0` 达到轮次后 `stopped`。
+
+### 13.6 Web 入口
+
+- 「工单任务 → 接口测试 → 勾选循环任务（按工位）」调用批量接口；
+- 「接口测试」页顶部显示循环任务表，3s 轮询，支持暂停/恢复/停止。
+

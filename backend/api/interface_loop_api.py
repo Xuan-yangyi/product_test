@@ -1,0 +1,172 @@
+"""接口测试按工位循环任务 API。
+
+路由前缀 /api/v1/interface/loop，与生产循环 /api/v1/production/loop 平行。
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from ..services.interface_loop import get_interface_loop_manager
+from ..services.production import station_config
+
+router = APIRouter(prefix="/api/v1/interface/loop", tags=["interface-loop"])
+
+
+class InterfaceLoopBatchReq(BaseModel):
+    station_nos: list[int] = []
+    test_code: str = ""
+    wo_no: str = ""
+    profile: str = ""
+    test_type: str = ""
+    product_model: str = ""
+    test_options: dict = {}
+    max_cycles: int = 0
+    max_consecutive_failures: int = 3
+    sn_same_wait_seconds: int = 30
+    sn_same_retries: int = 3
+    test_timeout: int = 3600
+    dry_run: bool = False
+
+
+def _stations_by_no() -> dict[int, dict]:
+    out = {}
+    for s in station_config.load().get("stations") or []:
+        try:
+            out[int(s["no"])] = s
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+@router.post("/tasks/batch")
+def create_batch(req: InterfaceLoopBatchReq):
+    """按工位号批量创建接口循环任务。
+
+    每个工位只允许一个活动任务；单个工位失败不影响其它工位。
+    """
+    stations = _stations_by_no()
+    nos = []
+    for n in req.station_nos:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= station_config.MAX_STATIONS and n not in nos:
+            nos.append(n)
+    if not nos:
+        raise HTTPException(status_code=400, detail="请选择至少一个有效工位（1~10）")
+    if len(nos) > 10:
+        raise HTTPException(status_code=400, detail="最多同时创建 10 个工位任务")
+    if not req.test_type:
+        raise HTTPException(status_code=400, detail="缺少接口测试类型 test_type")
+
+    opts = req.test_options or {}
+    if not opts and (req.wo_no or req.test_code):
+        try:
+            from ..services import idh_service
+            opts = idh_service.get_batch_test_options(req.wo_no or req.test_code)
+        except Exception:
+            opts = {}
+
+    plan = []
+    errors = []
+    for no in nos:
+        s = stations.get(int(no))
+        if not s:
+            errors.append({"station_no": no, "error": "工位未配置"})
+            continue
+        if not s.get("enabled", True):
+            errors.append({"station_no": no, "error": "工位已禁用"})
+            continue
+        plan.append({
+            "station_no": s.get("no"),
+            "station_ip": s.get("ip"),
+            "name": s.get("name") or f"工位{s.get('no')}",
+            "test_code": req.test_code,
+            "wo_no": req.wo_no,
+            "profile": req.profile,
+            "test_type": req.test_type,
+            "product_model": req.product_model,
+            "test_options": opts if isinstance(opts, dict) else {},
+            "max_cycles": req.max_cycles,
+            "max_consecutive_failures": req.max_consecutive_failures,
+            "sn_same_wait_seconds": req.sn_same_wait_seconds,
+            "sn_same_retries": req.sn_same_retries,
+            "test_timeout": req.test_timeout,
+        })
+    if req.dry_run:
+        return {"code": 0, "data": {"items": plan, "errors": errors}}
+
+    mgr = get_interface_loop_manager()
+    items = []
+    for cfg in plan:
+        try:
+            items.append(mgr.create(cfg))
+        except ValueError as e:
+            errors.append({"station_no": cfg.get("station_no"),
+                           "station_ip": cfg.get("station_ip"), "error": str(e)})
+    return {"code": 0, "data": {"items": items, "errors": errors}}
+
+
+@router.get("/tasks")
+def list_tasks():
+    return {"items": get_interface_loop_manager().list()}
+
+
+@router.get("/tasks/{task_id}")
+def get_task(task_id: str):
+    task = get_interface_loop_manager().get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task
+
+
+@router.get("/tasks/{task_id}/runs")
+def get_runs(task_id: str):
+    task = get_interface_loop_manager().get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"items": task.get("runs") or []}
+
+
+@router.post("/tasks/{task_id}/start")
+def start_task(task_id: str):
+    task = get_interface_loop_manager().start(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"code": 0, "data": task}
+
+
+@router.post("/tasks/{task_id}/pause")
+def pause_task(task_id: str):
+    task = get_interface_loop_manager().pause(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"code": 0, "data": task}
+
+
+@router.post("/tasks/{task_id}/resume")
+def resume_task(task_id: str):
+    task = get_interface_loop_manager().resume(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"code": 0, "data": task}
+
+
+@router.post("/tasks/{task_id}/stop")
+def stop_task(task_id: str):
+    task = get_interface_loop_manager().stop(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"code": 0, "data": task}
+
+
+@router.delete("/tasks/{task_id}")
+def delete_task(task_id: str):
+    r = get_interface_loop_manager().delete(task_id)
+    if not r:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"code": 0, "data": r}

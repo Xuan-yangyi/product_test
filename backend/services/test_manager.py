@@ -16,6 +16,24 @@ from .result_service import ResultService
 logger = logging.getLogger(__name__)
 
 
+def pick_serial_number(sn: str, device_sn: str, batch_sn0: str = "",
+                       prefer_device_sn: bool = False) -> str:
+    """选择用于测试记录/IDH 回填的 SN。
+
+    SE13 Device-SN-only 工单的号池 sn0 就是 DEVICE_SN；同时下发 SN 和 Device SN
+    的工单 sn0 是 SN。优先采用号池里该批次实际的 sn0（batch_sn0），没有批次
+    信息时才按产品线偏好兜底。
+    """
+    sn = str(sn or "").strip()
+    device_sn = str(device_sn or "").strip()
+    batch_sn0 = str(batch_sn0 or "").strip()
+    if batch_sn0:
+        return batch_sn0
+    if prefer_device_sn:
+        return device_sn or sn
+    return sn or device_sn
+
+
 class TestManager:
     """测试任务管理器"""
 
@@ -66,6 +84,11 @@ class TestManager:
             "current_step": 0,
             "total_steps": 0,
         }
+        # 调用方已知设备 SN 时（接口循环按工位读取 DEVICE_SN）直接沿用，
+        # 避免启动阶段再从板上 grep 到 SN/MAC 表中的其他字段。
+        preset_sn = str((params or {}).get("serial_number") or "").strip()
+        if preset_sn:
+            task["serial_number"] = preset_sn
 
         self._tests[test_id] = task
         # 烧录发生在建测试之前（选号弹窗先烧再启动），这里把本次绑定关联到 test_id，
@@ -428,7 +451,7 @@ class TestManager:
                 sn = ops.get_device_sn()
                 board_sn = ops.get_board_sn()
                 chip_type = ops.get_chip_type()
-                if sn:
+                if sn and not task.get("serial_number"):
                     task["serial_number"] = sn
                     logger.info(f"[{test_id}] 设备 SN: {sn}")
                 if board_sn:
@@ -440,29 +463,62 @@ class TestManager:
 
         if ssh_client and not task.get("serial_number"):
             try:
-                # 方法1: fw_printenv
-                stdout, stderr, code = ssh_client.exec_cmd(
-                    "fw_printenv serial_number 2>/dev/null", timeout=10,
-                    sudo=True, sudo_password="linaro"
-                )
-                logger.info(f"[{test_id}] fw_printenv serial_number: stdout={stdout.strip()!r}, stderr={stderr.strip()!r}")
                 import re
-                match = re.search(r"serial_number[= ](\S+)", stdout)
-                if match:
-                    task["serial_number"] = match.group(1).strip()
-                    logger.info(f"[{test_id}] 设备 SN (fw_printenv): {task['serial_number']}")
+                import sqlite3
+                from ..config import Config
 
-                # 方法2: 如果 fw_printenv 没拿到，尝试从 OEMconfig.ini 读取
+                # 优先读 OEM 区：SE13 的 DEVICE_SN 与 SN 不同，必须和工单号池
+                # 的 sn0 对齐，否则 IDH 自动回填匹配不到。
+                oem_out, _, _ = ssh_client.exec_cmd(
+                    "cat /factory/OEMconfig.ini 2>/dev/null || echo ''",
+                    timeout=10, sudo=True, sudo_password="linaro")
+                fields = {}
+                for line in (oem_out or "").splitlines():
+                    m = re.match(r"^\s*(\w+)\s*=\s*(.*)$", line)
+                    if m:
+                        fields[m.group(1)] = m.group(2).strip()
+                sn = (fields.get("SN") or fields.get("SERIAL_NUMBER")
+                      or fields.get("SERIAL") or "").strip()
+                device_sn = (fields.get("DEVICE_SN") or "").strip()
+
+                batch_sn0 = ""
+                params = task.get("params") or {}
+                wo = str(params.get("wo_no") or params.get("test_code") or "").strip()
+                if wo and (sn or device_sn):
+                    try:
+                        con = sqlite3.connect(
+                            str(Config.DATA_DIR / "results.db"), timeout=10)
+                        try:
+                            row = con.execute(
+                                "SELECT sn0 FROM oem_sn_pool WHERE batch=? AND "
+                                "(sn0=? OR sn1=? OR sn0=? OR sn1=?) LIMIT 1",
+                                (f"IDH-{wo}", sn, sn, device_sn, device_sn)).fetchone()
+                            if row:
+                                batch_sn0 = str(row[0] or "")
+                        finally:
+                            con.close()
+                    except Exception as e:
+                        logger.warning(f"[{test_id}] 查询工单号池失败（忽略）: {e}")
+
+                prefer_ds = ("se13" in str(task.get("test_type") or "").lower()
+                             or str(task.get("product_model") or "").upper() == "SE13")
+                picked = pick_serial_number(sn, device_sn, batch_sn0, prefer_ds)
+                if picked:
+                    task["serial_number"] = picked
+                    logger.info(f"[{test_id}] 设备 SN (OEMconfig): {picked} "
+                                f"(SN={sn!r}, DEVICE_SN={device_sn!r}, batch_sn0={batch_sn0!r})")
+
+                # 老设备 OEMconfig 没有 SN 时回退 fw_printenv
                 if not task.get("serial_number"):
-                    stdout2, _, _ = ssh_client.exec_cmd(
-                        "cat /factory/OEMconfig.ini 2>/dev/null | grep -i 'serial_number\\|SN' || echo ''",
-                        timeout=10, sudo=True, sudo_password="linaro"
-                    )
-                    logger.info(f"[{test_id}] OEMconfig SN: {stdout2.strip()!r}")
-                    match_sn = re.search(r'(?:serial_number|SN)\s*[=:]\s*(\S+)', stdout2, re.IGNORECASE)
-                    if match_sn:
-                        task["serial_number"] = match_sn.group(1).strip()
-                        logger.info(f"[{test_id}] 设备 SN (OEMconfig): {task['serial_number']}")
+                    stdout, stderr, code = ssh_client.exec_cmd(
+                        "fw_printenv serial_number 2>/dev/null", timeout=10,
+                        sudo=True, sudo_password="linaro")
+                    logger.info(f"[{test_id}] fw_printenv serial_number: "
+                                f"stdout={stdout.strip()!r}, stderr={stderr.strip()!r}")
+                    match = re.search(r"serial_number[= ](\S+)", stdout)
+                    if match:
+                        task["serial_number"] = match.group(1).strip()
+                        logger.info(f"[{test_id}] 设备 SN (fw_printenv): {task['serial_number']}")
 
                 # 主板 SN
                 stdout3, _, _ = ssh_client.exec_cmd(
@@ -476,8 +532,6 @@ class TestManager:
 
                 if not task.get("serial_number"):
                     logger.warning(f"[{test_id}] 未能获取设备 SN，fw_printenv 和 OEMconfig 均未找到")
-            except Exception as e:
-                logger.warning(f"[{test_id}] SSH 采集设备信息失败: {e}")
             except Exception as e:
                 logger.warning(f"[{test_id}] SSH 采集设备信息失败: {e}")
 

@@ -1,0 +1,562 @@
+"""接口测试按工位循环任务
+
+每个工位一个独立 worker：
+  读取 DEVICE_SN → 判断是否换板 → 创建/启动接口测试 → 等待结果 → 记录 run → 下一轮
+
+设计取舍：
+- 测试任务仍走本机现有 REST `/api/v1/tests`，避免直接操作 TestManager 的事件循环；
+- 任务持久化到 results.db，服务重启后恢复 running 任务；
+- 与生产循环不同：不需要号池/TFTP，只按工位固定 IP 读取 Device SN。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from datetime import datetime
+from typing import Optional
+
+import httpx
+
+from ..config import Config
+from .oem_service import get_oem_service
+
+logger = logging.getLogger(__name__)
+
+API_BASE = "http://127.0.0.1:8099/api/v1"
+MAX_TASKS = 10
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _db():
+    import sqlite3
+    con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=20)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def ensure_tables() -> None:
+    con = _db()
+    try:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS interface_loop_tasks (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                station_no TEXT,
+                station_ip TEXT,
+                test_code TEXT,
+                wo_no TEXT,
+                profile TEXT,
+                test_type TEXT,
+                product_model TEXT,
+                test_options TEXT,
+                max_cycles INTEGER DEFAULT 0,
+                max_consecutive_failures INTEGER DEFAULT 3,
+                sn_same_wait_seconds INTEGER DEFAULT 30,
+                sn_same_retries INTEGER DEFAULT 3,
+                test_timeout INTEGER DEFAULT 3600,
+                status TEXT DEFAULT 'running',
+                pause_requested INTEGER DEFAULT 0,
+                hidden INTEGER DEFAULT 0,
+                current_cycle INTEGER DEFAULT 0,
+                current_device_sn TEXT,
+                last_passed_sn TEXT,
+                current_test_id TEXT,
+                current_step TEXT,
+                message TEXT,
+                total_pass INTEGER DEFAULT 0,
+                total_fail INTEGER DEFAULT 0,
+                consecutive_failures INTEGER DEFAULT 0,
+                last_result TEXT,
+                last_error TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                started_at TEXT,
+                finished_at TEXT
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS interface_loop_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT,
+                cycle INTEGER,
+                device_sn TEXT,
+                test_id TEXT,
+                passed INTEGER,
+                fail_items TEXT,
+                error TEXT,
+                started_at TEXT,
+                finished_at TEXT
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_if_loop_runs_task "
+                    "ON interface_loop_runs(task_id, id)")
+        con.commit()
+    finally:
+        con.close()
+
+
+def decide_device_sn(last_passed_sn: str, observations: list[str]) -> tuple[str, str]:
+    """纯函数：根据连续读取到的 Device SN 判断继续还是暂停。
+
+    返回 (decision, device_sn)：
+    - observations 中出现与上次通过不同的 SN → ("continue", 新SN)
+    - 全部与上次通过相同 → ("pause", 相同SN)
+    - 没有上次通过记录 → ("continue", 第一次读数)
+    """
+    obs = [str(x or "").strip() for x in observations if str(x or "").strip()]
+    if not obs:
+        return "pause", ""
+    if not str(last_passed_sn or "").strip():
+        return "continue", obs[0]
+    for sn in obs:
+        if sn != str(last_passed_sn).strip():
+            return "continue", sn
+    return "pause", obs[-1]
+
+
+class InterfaceLoopTask:
+    def __init__(self, manager: "InterfaceLoopManager", row: dict):
+        self.manager = manager
+        self.task_id = row["id"]
+        self.cfg = dict(row)
+        self._stop = threading.Event()
+        self._pause = threading.Event()
+        self._resume = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._current_test_id = ""
+
+    # ---------------------------------------------------------------- 状态
+    def _update(self, **kw) -> None:
+        kw["updated_at"] = _now()
+        self.cfg.update(kw)
+        sets = ",".join(f"{k}=?" for k in kw)
+        con = _db()
+        try:
+            con.execute(f"UPDATE interface_loop_tasks SET {sets} WHERE id=?",
+                        list(kw.values()) + [self.task_id])
+            con.commit()
+        finally:
+            con.close()
+
+    def _log(self, msg: str) -> None:
+        logger.info("[%s] %s", self.task_id, msg)
+
+    # ---------------------------------------------------------------- 控制
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._pause.clear()
+        self._resume.clear()
+        self._update(status="running", message="接口循环任务运行中",
+                     finished_at=None, last_error="", consecutive_failures=0)
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name=f"if-loop-{self.task_id}")
+        self._thread.start()
+
+    def pause(self) -> dict:
+        self._resume.clear()
+        self._pause.set()
+        status = "pausing" if self._thread and self._thread.is_alive() else "paused"
+        self._update(pause_requested=1, status=status,
+                     message="当前测试完成后暂停" if status == "pausing" else "已暂停")
+        return self.manager.get(self.task_id) or {}
+
+    def resume(self) -> dict:
+        self._pause.clear()
+        self._resume.set()
+        if not self._thread or not self._thread.is_alive():
+            self.start()
+        else:
+            self._update(status="running", pause_requested=0, message="已恢复")
+        return self.manager.get(self.task_id) or {}
+
+    def stop(self) -> dict:
+        self._stop.set()
+        self._resume.set()
+        tid = self._current_test_id
+        if tid:
+            try:
+                httpx.post(f"{API_BASE}/tests/{tid}/stop", timeout=10)
+            except Exception:
+                pass
+        self._update(status="stopped", message="已停止", finished_at=_now(),
+                     current_step="stopped", current_test_id="")
+        return self.manager.get(self.task_id) or {}
+
+    def delete(self) -> None:
+        self.stop()
+        con = _db()
+        try:
+            con.execute("UPDATE interface_loop_tasks SET hidden=1 WHERE id=?", (self.task_id,))
+            con.commit()
+        finally:
+            con.close()
+
+    def _wait_if_paused(self) -> bool:
+        if not self._pause.is_set():
+            return not self._stop.is_set()
+        self._update(status="paused", message="已暂停")
+        self._log("任务暂停，等待恢复")
+        self._resume.wait()
+        if self._stop.is_set():
+            return False
+        self._pause.clear()
+        self._update(status="running", pause_requested=0, message="已恢复")
+        return True
+
+    def _sleep(self, seconds: float) -> bool:
+        end = time.time() + max(0, seconds)
+        while time.time() < end:
+            if self._stop.is_set():
+                return False
+            time.sleep(min(0.5, end - time.time()))
+        return not self._stop.is_set()
+
+    # ---------------------------------------------------------------- 设备
+    def _read_device_sn(self) -> str:
+        oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
+        ds = str(oem.get("sn1") or "").strip()
+        if not ds:
+            raise RuntimeError("设备 OEM 区没有 DEVICE_SN")
+        return ds
+
+    def _wait_for_new_sn(self, first: str) -> tuple[str, str]:
+        last_passed = str(self.cfg.get("last_passed_sn") or "").strip()
+        attempts = max(1, int(self.cfg.get("sn_same_retries") or 3))
+        wait_s = float(self.cfg.get("sn_same_wait_seconds") or 30)
+        obs = [first]
+        decision, ds = decide_device_sn(last_passed, obs)
+        if decision == "continue":
+            return decision, ds
+        for i in range(1, attempts + 1):
+            if not self._sleep(wait_s):
+                return "stop", first
+            self._update(message=f"等待换板：第 {i}/{attempts} 次重试读取 Device SN")
+            try:
+                obs.append(self._read_device_sn())
+            except Exception as e:
+                self._log(f"换板检测读取失败: {e}")
+            decision, ds = decide_device_sn(last_passed, obs)
+            if decision == "continue":
+                return decision, ds
+        return "pause", obs[-1]
+
+    # ---------------------------------------------------------------- 测试
+    def _start_test(self, device_sn: str) -> str:
+        opts = self.cfg.get("test_options") or {}
+        if isinstance(opts, str):
+            try:
+                opts = json.loads(opts)
+            except Exception:
+                opts = {}
+        payload = {
+            "test_type": self.cfg.get("test_type") or "se13_interface_test",
+            "product_model": self.cfg.get("product_model") or "",
+            "device_ip": self.cfg["station_ip"],
+            "params": {
+                "profile": self.cfg.get("profile") or "",
+                "oem_profile": self.cfg.get("profile") or "",
+                "test_options": opts if isinstance(opts, dict) else {},
+                "wo_no": self.cfg.get("wo_no") or "",
+                "test_code": self.cfg.get("test_code") or "",
+                "source": "interface_loop",
+                "serial_number": device_sn,
+            },
+        }
+        with httpx.Client(timeout=30) as c:
+            r = c.post(f"{API_BASE}/tests", json=payload)
+            r.raise_for_status()
+            test_id = r.json()["test_id"]
+            r2 = c.post(f"{API_BASE}/tests/{test_id}/start")
+            if r2.status_code != 200:
+                raise RuntimeError(f"启动接口测试失败 HTTP {r2.status_code}: {r2.text[:200]}")
+        self._current_test_id = test_id
+        self._update(current_test_id=test_id)
+        return test_id
+
+    def _wait_test(self, test_id: str) -> tuple[bool, list[str], str]:
+        deadline = time.time() + float(self.cfg.get("test_timeout") or 3600)
+        final = {}
+        timed_out = True
+        with httpx.Client(timeout=15) as c:
+            while time.time() < deadline:
+                if self._stop.is_set():
+                    try:
+                        c.post(f"{API_BASE}/tests/{test_id}/stop")
+                    except Exception:
+                        pass
+                    return False, [], "已停止"
+                r = c.get(f"{API_BASE}/tests/{test_id}")
+                if r.status_code != 200:
+                    time.sleep(2)
+                    continue
+                final = r.json()
+                status = final.get("status", "")
+                current = final.get("current_step_name") or ""
+                if current:
+                    self._update(current_step=current)
+                if status in ("completed", "failed", "stopped"):
+                    timed_out = False
+                    break
+                time.sleep(2)
+        if timed_out:
+            try:
+                with httpx.Client(timeout=10) as c:
+                    c.post(f"{API_BASE}/tests/{test_id}/stop")
+            except Exception:
+                pass
+            return False, [], "等待接口测试超时"
+        status = final.get("status", "")
+        fails = []
+        for s in final.get("steps") or []:
+            if s.get("result") in ("fail", "failed"):
+                label = s.get("step_label") or s.get("step_name") or "case"
+                msg = s.get("message") or ""
+                fails.append(f"{label}: {msg}" if msg else str(label))
+        return status == "completed", fails, final.get("error_message") or ""
+
+    # ---------------------------------------------------------------- 主循环
+    def _run(self) -> None:
+        max_cycles = int(self.cfg.get("max_cycles") or 0)
+        max_fail = max(1, int(self.cfg.get("max_consecutive_failures") or 3))
+        try:
+            while not self._stop.is_set():
+                if not self._wait_if_paused():
+                    break
+                cycle = int(self.cfg.get("current_cycle") or 0) + 1
+                self._update(current_cycle=cycle, current_step="reading_sn",
+                             message="读取设备 Device SN")
+                ds = self._read_device_sn()
+                self._update(current_device_sn=ds)
+                decision, ds = self._wait_for_new_sn(ds)
+                if decision == "stop":
+                    break
+                if decision == "pause":
+                    self._update(status="paused", current_step="paused",
+                                 message=f"Device SN 未更换（{ds}），已暂停，请换板后恢复",
+                                 last_error="device_sn_not_changed")
+                    self._log(f"Device SN 未更换（{ds}），任务暂停")
+                    return
+                self._update(current_device_sn=ds, current_step="starting_test",
+                             message=f"启动接口测试 Device SN={ds}")
+                started = _now()
+                test_id = self._start_test(ds)
+                passed, fails, err = self._wait_test(test_id)
+                if self._stop.is_set():
+                    return
+                finished = _now()
+                con = _db()
+                try:
+                    con.execute(
+                        "INSERT INTO interface_loop_runs(task_id,cycle,device_sn,test_id,"
+                        "passed,fail_items,error,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (self.task_id, cycle, ds, test_id, 1 if passed else 0,
+                         json.dumps(fails, ensure_ascii=False), err, started, finished))
+                    con.commit()
+                finally:
+                    con.close()
+                self._current_test_id = ""
+                if passed:
+                    self._update(last_passed_sn=ds, consecutive_failures=0,
+                                 total_pass=int(self.cfg.get("total_pass") or 0) + 1,
+                                 last_result="pass", last_error="", current_test_id="",
+                                 current_step="idle", message=f"Device SN {ds} 测试通过")
+                else:
+                    cons = int(self.cfg.get("consecutive_failures") or 0) + 1
+                    self._update(consecutive_failures=cons,
+                                 total_fail=int(self.cfg.get("total_fail") or 0) + 1,
+                                 last_result="fail", last_error=err,
+                                 current_test_id="", current_step="idle",
+                                 message=(f"Device SN {ds} 测试失败"
+                                          + (f"：{fails[0]}" if fails else "")))
+                    if cons >= max_fail:
+                        self._update(status="paused", current_step="paused",
+                                     message=f"连续失败 {cons} 次，已暂停")
+                        self._log(f"连续失败 {cons} 次，任务暂停")
+                        return
+                if max_cycles and cycle >= max_cycles:
+                    self._update(status="stopped", current_step="done",
+                                 message=f"达到计划轮次 {max_cycles}", finished_at=_now())
+                    return
+                self._update(current_step="waiting_next", message="等待下一轮")
+        except Exception as e:
+            logger.exception("接口循环任务异常")
+            self._update(status="paused", current_step="error",
+                         message=f"任务异常：{e}", last_error=str(e))
+        finally:
+            self._current_test_id = ""
+
+
+class InterfaceLoopManager:
+    def __init__(self):
+        ensure_tables()
+        self._lock = threading.Lock()
+        self._tasks: dict[str, InterfaceLoopTask] = {}
+        self._recover()
+
+    def _recover(self) -> None:
+        con = _db()
+        try:
+            rows = con.execute(
+                "SELECT * FROM interface_loop_tasks WHERE status IN ('running','pausing') "
+                "AND COALESCE(hidden,0)=0").fetchall()
+        finally:
+            con.close()
+        for row in rows:
+            t = InterfaceLoopTask(self, dict(row))
+            with self._lock:
+                self._tasks[t.task_id] = t
+            t.start()
+
+    def list(self) -> list[dict]:
+        con = _db()
+        try:
+            rows = con.execute(
+                "SELECT * FROM interface_loop_tasks WHERE COALESCE(hidden,0)=0 "
+                "ORDER BY created_at DESC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            con.close()
+
+    def get(self, task_id: str) -> Optional[dict]:
+        con = _db()
+        try:
+            row = con.execute("SELECT * FROM interface_loop_tasks WHERE id=?",
+                              (task_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            runs = con.execute(
+                "SELECT * FROM interface_loop_runs WHERE task_id=? ORDER BY id DESC LIMIT 30",
+                (task_id,)).fetchall()
+            d["runs"] = [dict(r) for r in runs]
+            return d
+        finally:
+            con.close()
+
+    def create(self, cfg: dict) -> dict:
+        ip = str(cfg.get("station_ip") or "").strip()
+        if not ip:
+            raise ValueError("station_ip 不能为空")
+        con = _db()
+        try:
+            exists = con.execute(
+                "SELECT * FROM interface_loop_tasks WHERE station_ip=? "
+                "AND status IN ('running','pausing','paused') AND COALESCE(hidden,0)=0",
+                (ip,)).fetchone()
+            if exists:
+                raise ValueError(f"工位 {ip} 已有循环任务（{exists['id']}）")
+            active = con.execute(
+                "SELECT COUNT(*) FROM interface_loop_tasks WHERE status IN "
+                "('running','pausing','paused') AND COALESCE(hidden,0)=0").fetchone()[0]
+            if active >= MAX_TASKS:
+                raise ValueError(f"最多同时运行 {MAX_TASKS} 个工位循环任务")
+            task_id = uuid.uuid4().hex[:12]
+            now = _now()
+            fields = {
+                "id": task_id,
+                "name": cfg.get("name") or f"工位{cfg.get('station_no') or ''}" or ip,
+                "station_no": str(cfg.get("station_no") or ""),
+                "station_ip": ip,
+                "test_code": str(cfg.get("test_code") or ""),
+                "wo_no": str(cfg.get("wo_no") or ""),
+                "profile": str(cfg.get("profile") or ""),
+                "test_type": str(cfg.get("test_type") or ""),
+                "product_model": str(cfg.get("product_model") or ""),
+                "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
+                "max_cycles": int(cfg.get("max_cycles") or 0),
+                "max_consecutive_failures": max(1, int(cfg.get("max_consecutive_failures") or 3)),
+                "sn_same_wait_seconds": max(1, int(cfg.get("sn_same_wait_seconds") or 30)),
+                "sn_same_retries": max(1, int(cfg.get("sn_same_retries") or 3)),
+                "test_timeout": int(cfg.get("test_timeout") or 3600),
+                "status": "running",
+                "pause_requested": 0,
+                "hidden": 0,
+                "current_cycle": 0,
+                "current_step": "starting",
+                "message": "任务已创建",
+                "total_pass": 0,
+                "total_fail": 0,
+                "consecutive_failures": 0,
+                "created_at": now,
+                "updated_at": now,
+                "started_at": now,
+            }
+            cols = ",".join(fields.keys())
+            marks = ",".join("?" for _ in fields)
+            con.execute(f"INSERT INTO interface_loop_tasks({cols}) VALUES({marks})",
+                        list(fields.values()))
+            con.commit()
+            row = con.execute("SELECT * FROM interface_loop_tasks WHERE id=?",
+                              (task_id,)).fetchone()
+        finally:
+            con.close()
+        task = InterfaceLoopTask(self, dict(row))
+        with self._lock:
+            self._tasks[task_id] = task
+        task.start()
+        return self.get(task_id) or {}
+
+    def _task(self, task_id: str) -> Optional[InterfaceLoopTask]:
+        with self._lock:
+            t = self._tasks.get(task_id)
+        if t:
+            return t
+        con = _db()
+        try:
+            row = con.execute("SELECT * FROM interface_loop_tasks WHERE id=?",
+                              (task_id,)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return None
+        t = InterfaceLoopTask(self, dict(row))
+        with self._lock:
+            self._tasks[task_id] = t
+        return t
+
+    def start(self, task_id: str) -> Optional[dict]:
+        t = self._task(task_id)
+        if not t:
+            return None
+        t.start()
+        return self.get(task_id)
+
+    def pause(self, task_id: str) -> Optional[dict]:
+        t = self._task(task_id)
+        return t.pause() if t else None
+
+    def resume(self, task_id: str) -> Optional[dict]:
+        t = self._task(task_id)
+        return t.resume() if t else None
+
+    def stop(self, task_id: str) -> Optional[dict]:
+        t = self._task(task_id)
+        return t.stop() if t else None
+
+    def delete(self, task_id: str) -> Optional[dict]:
+        t = self._task(task_id)
+        if not t:
+            return None
+        t.delete()
+        return {"id": task_id, "status": "deleted"}
+
+
+_manager: Optional[InterfaceLoopManager] = None
+_manager_lock = threading.Lock()
+
+
+def get_interface_loop_manager() -> InterfaceLoopManager:
+    global _manager
+    if _manager is None:
+        with _manager_lock:
+            if _manager is None:
+                _manager = InterfaceLoopManager()
+    return _manager

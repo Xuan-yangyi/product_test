@@ -13,6 +13,7 @@ from .api.camera import router as camera_router
 from .api.oem_api import router as oem_router
 from .api.idh_api import router as idh_router
 from .api.production_api import router as production_router
+from .api.interface_loop_api import router as interface_loop_router
 from .api.system_api import router as system_router
 from .services import update_service
 import os as _os
@@ -64,6 +65,7 @@ app.include_router(camera_router)
 app.include_router(oem_router)
 app.include_router(idh_router)
 app.include_router(production_router)
+app.include_router(interface_loop_router)
 app.include_router(system_router)
 
 _outbox_task = None

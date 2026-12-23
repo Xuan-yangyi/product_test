@@ -232,6 +232,14 @@
         <el-alert v-if="testKind === 'production'" type="warning" :closable="false" show-icon
                   style="margin-top: 12px"
                   title="生产测试会占用 SN/MAC 号池，并按工位持续循环，直到手动停止或号池用完。" />
+        <el-form v-if="testKind === 'interface'" style="margin-top: 12px">
+          <el-form-item>
+            <el-checkbox v-model="interfaceLoop">循环任务（按工位）</el-checkbox>
+            <span class="hint" style="margin-left: 8px">
+              每个工位持续读取 DEVICE_SN，换板后自动执行下一轮接口测试
+            </span>
+          </el-form-item>
+        </el-form>
       </template>
       <template #footer>
         <el-button @click="stationDialog = false">取消</el-button>
@@ -282,6 +290,7 @@ const selectedStations = ref<number[]>([])
 const creating = ref(false)
 const agingValue = ref(24)
 const agingReboot = ref(0)
+const interfaceLoop = ref(true)
 const prodCfg = ref<any>({})
 const createdInfo = ref<any>(null)
 const filling = ref(false)
@@ -536,6 +545,32 @@ async function createTasks() {
     }
 
     const snap = testKind.value === 'interface' ? await ensureIdhTask() : (order.value || {})
+    if (testKind.value === 'interface' && interfaceLoop.value) {
+      const body: any = {
+        station_nos: rows.map((s: any) => s.no),
+        test_code: snap.test_code || code,
+        wo_no: snap.wo_no || order.value.wo_no || '',
+        test_type: testTypeFor('interface'),
+        product_model: oem.value.product || order.value.product_model || '',
+        profile: prodCfg.value?.test?.profile || '',
+        test_options: snap.test_options || order.value.test_options || {},
+      }
+      const r: any = await http.post('/interface/loop/tasks/batch', body,
+        { timeout: 60000 } as any)
+      const d = r?.data || r || {}
+      const items = d.items || []
+      const errors = d.errors || []
+      createdInfo.value = {
+        ok: errors.length === 0,
+        message: `已创建 ${items.length} 个接口循环任务${errors.length ? `，失败 ${errors.length} 个` : ''}`,
+        detail: errors.map((e: any) => `工位${e.station_no}：${e.error}`).join('；'),
+      }
+      if (errors.length) ElMessage.warning(createdInfo.value.message)
+      else ElMessage.success(createdInfo.value.message)
+      stationDialog.value = false
+      if (items.length) router.push('/interface-test')
+      return
+    }
     const devices = rows.map((s: any) => ({
       ip: s.ip,
       params: testKind.value === 'aging'

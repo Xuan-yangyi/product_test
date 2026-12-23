@@ -8,6 +8,58 @@
       </template>
     </div>
 
+    <!-- 按工位接口循环任务 -->
+    <el-card shadow="never" class="section-card" v-if="loopTasks.length">
+      <template #header>
+        <div class="auto-header">
+          <span>接口循环任务（{{ loopTasks.length }}）</span>
+          <el-button size="small" @click="loadLoopTasks">刷新</el-button>
+        </div>
+      </template>
+      <el-table :data="loopTasks" size="small" empty-text="暂无循环任务">
+        <el-table-column label="工位" width="110">
+          <template #default="{ row }">{{ row.name || row.station_no }}</template>
+        </el-table-column>
+        <el-table-column prop="station_ip" label="IP" width="130" />
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" :type="loopTagType(row.status)">{{ loopStatusText(row.status) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="Device SN" min-width="170">
+          <template #default="{ row }">
+            <span>{{ row.current_device_sn || '-' }}</span>
+            <div v-if="row.last_passed_sn" class="hint">上次通过：{{ row.last_passed_sn }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="轮次" width="90">
+          <template #default="{ row }">{{ row.current_cycle || 0 }}</template>
+        </el-table-column>
+        <el-table-column label="通过/失败" width="100">
+          <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
+        </el-table-column>
+        <el-table-column label="最近结果" width="100">
+          <template #default="{ row }">
+            <el-tag v-if="row.last_result" size="small"
+                    :type="row.last_result === 'pass' ? 'success' : 'danger'">
+              {{ row.last_result === 'pass' ? 'PASS' : 'FAIL' }}
+            </el-tag>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="message" label="说明" min-width="220" show-overflow-tooltip />
+        <el-table-column label="操作" width="210" fixed="right">
+          <template #default="{ row }">
+            <el-button v-if="row.status === 'running' || row.status === 'pausing'"
+                       link type="warning" @click="loopAction(row, 'pause')">暂停</el-button>
+            <el-button v-if="row.status === 'paused' || row.status === 'stopped'"
+                       link type="primary" @click="loopAction(row, 'resume')">恢复</el-button>
+            <el-button v-if="row.status !== 'stopped'"
+                       link type="danger" @click="loopAction(row, 'stop')">停止</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
 
     <!-- IP 段扫描 -->
     <el-card shadow="never" class="section-card">
@@ -351,7 +403,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'InterfaceTestView' })
 import { ref, reactive, computed, watch, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Refresh, Delete } from '@element-plus/icons-vue'
 import LogViewer from '@/components/LogViewer.vue'
 import InteractDialog from '@/components/InteractDialog.vue'
@@ -448,6 +500,45 @@ const nodeSteps = ref<any[]>([])
 let refreshTimer: any = null
 let detailRefreshTimer: any = null
 let interactionTimer: any = null
+let loopTimer: any = null
+const loopTasks = ref<any[]>([])
+
+function loopStatusText(s: string) {
+  return ({ running: '运行中', pausing: '暂停中', paused: '已暂停',
+    stopped: '已停止', error: '异常' } as Record<string, string>)[s] || (s || '-')
+}
+function loopTagType(s: string) {
+  if (s === 'running') return 'success'
+  if (s === 'pausing') return 'warning'
+  if (s === 'paused') return 'warning'
+  if (s === 'stopped') return 'info'
+  return 'danger'
+}
+async function loadLoopTasks() {
+  try {
+    const r: any = await http.get('/interface/loop/tasks', { silent: true } as any)
+    loopTasks.value = r?.items || []
+  } catch {
+    // 接口不可用时保留上一帧，避免表格闪空
+  }
+}
+async function loopAction(row: any, action: string) {
+  if (action === 'stop') {
+    try {
+      await ElMessageBox.confirm(
+        `停止工位 ${row.name || row.station_no} 的接口循环任务？`, '确认',
+        { type: 'warning' })
+    } catch { return }
+  }
+  try {
+    await http.post(`/interface/loop/tasks/${row.id}/${action}`, {})
+    ElMessage.success(action === 'stop' ? '已停止' :
+      action === 'pause' ? '已请求暂停' : '已恢复')
+    await loadLoopTasks()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || e?.message || '操作失败')
+  }
+}
 const currentInteraction = ref<any>(null)
 const oemVisible = ref(false)
 const oemDeviceIp = ref('')
@@ -934,6 +1025,8 @@ onMounted(async () => {
   applyScanRange()
   await fetchTestCases()
   await loadExistingClusters()
+  await loadLoopTasks()
+  loopTimer = setInterval(loadLoopTasks, 3000)
   await loadDtsRules()
   // SE13 进入接口测试页时先弹窗固定 DTS
   if (isCv84x6Line.value && !autoMode.value) dtsConfigVisible.value = true
@@ -944,6 +1037,8 @@ onMounted(async () => {
 // keep-alive 下再次进入页面时 onMounted 不会触发，需在 onActivated 补一次
 onActivated(async () => {
   await loadExistingClusters()
+  await loadLoopTasks()
+  if (!loopTimer) loopTimer = setInterval(loadLoopTasks, 3000)
   if (isCv84x6Line.value && !autoMode.value) {
     await loadDtsRules()
     dtsConfigVisible.value = true
@@ -978,12 +1073,16 @@ watch(currentLine, (line) => {
   }
 })
 
-onDeactivated(() => stopAutoMode('页面已离开'))
+onDeactivated(() => {
+  if (loopTimer) { clearInterval(loopTimer); loopTimer = null }
+  stopAutoMode('页面已离开')
+})
 
 onUnmounted(() => {
   if (refreshTimer) clearInterval(refreshTimer)
   if (detailRefreshTimer) clearInterval(detailRefreshTimer)
   if (interactionTimer) clearInterval(interactionTimer)
+  if (loopTimer) clearInterval(loopTimer)
   stopAutoMode('页面已关闭')
 })
 
