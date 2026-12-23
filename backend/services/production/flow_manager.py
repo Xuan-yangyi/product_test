@@ -670,14 +670,25 @@ class FlowManager:
                 s.close()
 
         try:
-            n = fetch("oem.bin")
+            oem_name = str(flow.get("oem_file") or "oem.bin")
+            n = fetch(oem_name)
             if n != 512:
-                raise RuntimeError(f"oem.bin 大小异常: {n}")
+                raise RuntimeError(f"{oem_name} 大小异常: {n}")
             if is_package:
-                n2 = fetch(f"{fw_name}/boot.scr")
+                # auto_tftp 的 root 就是固件包目录，boot.scr 在根目录；
+                # 兼容旧的非 auto 会话目录结构（tftp/boot.scr）。
+                n2 = 0
+                last_err = None
+                for boot_name in ("boot.scr", f"{fw_name}/boot.scr"):
+                    try:
+                        n2 = fetch(boot_name)
+                        if n2 > 0:
+                            break
+                    except Exception as e:
+                        last_err = e
                 if n2 <= 0:
-                    raise RuntimeError("boot.scr 为空")
-            self._log(flow, "TFTP 自检通过（oem.bin" + ("/boot.scr" if is_package else "") + "）")
+                    raise RuntimeError(f"boot.scr 拉取失败: {last_err or '为空'}")
+            self._log(flow, f"TFTP 自检通过（{oem_name}" + ("/boot.scr" if is_package else "") + "）")
         except Exception as e:
             raise RuntimeError(f"TFTP 自检失败（板子会拉不到文件）: {e}")
 
