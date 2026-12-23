@@ -1,0 +1,426 @@
+# feature/qt-main-parity 分支使用说明
+
+本文件说明 Qt 原生控制台分支的定位、构建、运行、部署、页面使用和排障方法。
+更细的逐项验收记录见 [`qt_console/PARITY_CHECKLIST.md`](../qt_console/PARITY_CHECKLIST.md)，
+视频路径细节见 [`qt_console/VIDEO_BMCV.md`](../qt_console/VIDEO_BMCV.md)。
+
+## 1. 分支定位
+
+| 项目 | 内容 |
+|---|---|
+| 仓库 | `/media/cvitek2/martin.xuan/edge_sdk/product_test/product_test` |
+| 分支 | `feature/qt-main-parity` |
+| 远端 | `origin/feature/qt-main-parity`（GitHub: `Xuan-yangyi/product_test`） |
+| 起点 | `feature/qt-native-console-v2`（main `182b2ab`） |
+| 当前同步的 main | `991ef1f`（v2.2.1 `ef70564` + 二维码识别/Vatilon 相机路径/cam_screen 超时等 6 个提交） |
+| 当前 HEAD | 以 `git log -1 --oneline` 为准；本文档提交在功能基线 `991ef1f` 之上 |
+| 用途 | SE9 HDMI 上替代 Vue/WebEngine kiosk 的原生 Qt 控制台 |
+
+分支只改 `qt_console/` 和必要的 `docs/`；后端/前端/脚本/资源通过合并 main 同步。
+远程分支已推送：`origin/feature/qt-main-parity`，PR 入口由 GitHub 生成。
+`main` 分支和 `product_test_main` 参考仓库不会被本分支修改。
+
+## 2. 已验证环境
+
+- 板子：SE9 `10.80.40.31`，aarch64，Ubuntu 22.04 用户态
+- Qt：5.15.3（系统 Qt），EGLFS + KMS，软件光栅化（LLVMpipe）
+- libsophon：0.4.16；sophon-ffmpeg：2.2.0（硬件 H.264/HEVC/JPEG 编解码）
+- 显示器：DELL P2723D，原生 **2560x1440**
+- 后端：main v2.2.1，`http://127.0.0.1:8099/api/v1`
+- 服务：`product-test-console.service`（本控制台）、`product-test.service`（FastAPI）
+
+## 3. 功能概览
+
+导航顺序与 main v2.2.1 一致：
+
+| 导航 | 页面内容 |
+|---|---|
+| 工单任务 | 8 位产测码获取工单、自动导入 SN、历史工单、SN 结果、选测试类型/工位、批量建任务、回填 |
+| 生产测试 | 工位准备（可折叠）、SN/MAC 选号、固件/TFTP Root、单次流程、循环任务、TFTP 进度、FAIL/恢复/取消、人工交互、日志 |
+| 老化测试 | IP 扫描、集群创建/启动/停止/恢复、温度/轮耗时曲线 |
+| 接口测试 | IP 扫描、用例勾选、自动测试、DTS 配置、进度/日志 |
+| 测试结果 / 详情 / AI 报告 | 统计、筛选、CSV、步骤/日志/syslog/AI |
+| OEM 数据 | SN/MAC 号池、CSV 导入、绑定查询/导出 |
+| 外观检测（原 SN 抓拍） | 正/反面抓拍配对、缩略图、大图 |
+| 调机预览 | 前/后 MJPEG→快照、屏幕相机、亮度/对比度、最近抓拍、DRM 全屏、硬件 RTSP 实时内嵌 |
+| 配置管理 | Profile/DTS/OEM/测试选项/AI/网络/存储、工位 IP、工单平台、软件升级（OTA） |
+| 设备管理 / 新建产品型号 | 串口/网络/资源池、产品型号创建 |
+
+壳层：200px 导航、36px 状态栏、20px 内容边距、暗色 token（`#1a1a2e/#16213e/#0f3460/#409eff` 等）。
+状态栏时钟默认 **10 秒**刷新（1440p 软件合成下 1 秒一次会常驻 ~28% CPU，可用 `PT_CLOCK_INTERVAL_MS` 调整）。
+
+## 4. 代码结构
+
+```text
+qt_console/
+  main.cpp              入口：--api / --route / --size / --screenshot / --windowed
+  main_window.*         壳层：NavMenu + StatusBar + QStackedWidget + Route 注册
+  api_client.*          异步 JSON / multipart / 下载客户端
+  run_console.sh        读取 HDMI 首选模式并设置 QT_SCALE_FACTOR 后启动
+  cursor.json           EGLFS KMS 输出配置（不再强制 mode）
+  product-test-console.service
+  ui/                   theme、widgets、nav_menu、status_bar、product_line、dialogs、charts、image_decode
+  pages/                page_widget + 13 个业务页面
+  video/                BmcvVideoSource（硬件解码/DRM overlay/内嵌帧）、DrmBmcvPresenter
+  tests/                QtTest：theme、api_client
+  build_aarch64.sh      aarch64 UI-only 构建（Docker）
+  build_aarch64_bmcv.sh aarch64 + BMCV/FFmpeg 构建（Docker）
+```
+
+## 5. 构建
+
+### 5.1 aarch64（部署用）
+
+不要在 SE9 上编译。构建在开发服务器的 arm64 Ubuntu 22.04 Docker 中完成：
+
+```bash
+cd qt_console
+./build_aarch64.sh          # UI only，BMCV OFF
+./build_aarch64_bmcv.sh     # UI + 硬件视频，BMCV ON
+```
+
+- 输出：`dist/product-test-console` 或 **`dist-bmcv/product-test-console`**
+- `build_aarch64_bmcv.sh` 会只读挂载 SDK 到 `/sdk`，默认：
+  - libsophon：`/sdk/libsophon/build/install/libsophon-0.4.16`
+  - FFmpeg：`/sdk/sophon_media/install/ffmpeg/usr/local`
+- 需要本机 docker 支持 `--platform linux/arm64`（qemu binfmt）
+
+### 5.2 x86 快速编译 / 单元测试
+
+```bash
+cmake -S qt_console -B /tmp/qt-build -DCMAKE_BUILD_TYPE=Release -DPT_BUILD_TESTS=ON
+cmake --build /tmp/qt-build -j"$(nproc)"
+cd /tmp/qt-build && ctest --output-on-failure
+```
+
+x86 构建 `PT_WITH_BMCV=OFF`，只用于编译检查、单元测试和离屏截图。
+
+### 5.3 可复用的 Docker 镜像（可选）
+
+`build_aarch64*.sh` 每次都会在容器内 `apt-get install`，第一次较慢。
+如需加速，可自行构建一个包含 `g++ cmake make pkg-config qtbase5-dev libdrm-dev` 的
+arm64 镜像，然后用同样的挂载方式运行 CMake。
+
+## 6. 运行
+
+### 6.1 直接运行（调试）
+
+```bash
+# 全屏（默认）
+./product-test-console --api http://127.0.0.1:8099/api/v1
+
+# 窗口模式
+./product-test-console --windowed --api http://127.0.0.1:8099/api/v1
+
+# 指定初始页面
+./product-test-console --route production --api http://127.0.0.1:8099/api/v1
+
+# 指定窗口尺寸（布局检查）
+./product-test-console --size 1280x720 --windowed
+```
+
+### 6.2 离屏截图（无需显示器）
+
+```bash
+QT_QPA_PLATFORM=offscreen ./product-test-console \
+  --screenshot /tmp/shots --size 1920x1080 \
+  --api http://127.0.0.1:8099/api/v1
+```
+
+每个主页面会生成 `production.png`、`aging.png`、`interface-test.png` 等。
+
+### 6.3 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `PT_CONSOLE_API` | 后端 base URL（`--api` 的默认值） |
+| `PT_CLOCK_INTERVAL_MS` | 状态栏时钟刷新间隔，默认 1000；≥5000 时只显示 `HH:mm` |
+| `PT_SCREEN_MODE` | 覆盖 `run_console.sh` 探测到的面板模式，如 `1920x1080` |
+| `PT_CONSOLE_BIN` | 覆盖 `run_console.sh` 启动的二进制路径 |
+| `PT_CAMERA_SCREEN_RTSP` | 覆盖屏幕相机 RTSP（默认 `rtsp://192.168.150.10:554/stream1`） |
+| `PT_DRM_SOAK_MS` | 无键盘 DRM 全屏 soak 时长（毫秒，调试用） |
+| `PT_DRM_SOAK_RTSP` | soak 使用的 RTSP |
+| `PT_GUI_PROBE=1` | 打印事件循环卡顿 >100ms |
+| `PT_AUTO_PAGE=oem` | 启动数秒后自动跳到页面（配合 `PT_AUTO_DELAY_MS`） |
+| `PT_AUTO_DELAY_MS` | 自动跳页延迟，默认 4000 |
+
+### 6.4 分辨率自适应
+
+服务通过 `run_console.sh` 启动：
+
+1. 从 `/sys/class/drm/card0-*/modes` 读取已连接 HDMI 的首选模式；
+2. 计算 `QT_SCALE_FACTOR = min(width/1920, height/1080)`，限制在 `[1, 3]`；
+3. 逻辑布局始终是 **1920x1080**，按面板物理像素渲染；
+4. `cursor.json` 不强制 mode，EGLFS 使用显示器原生模式。
+
+| 面板 | QT_SCALE_FACTOR |
+|---|---|
+| 1280x720 / 1366x768 | 1.000 |
+| 1920x1080 | 1.000 |
+| 2560x1440 | 1.333333 |
+| 3840x2160 | 2.000000 |
+
+启动日志可确认：
+
+```text
+run_console: panel 2560x1440, QT_SCALE_FACTOR=1.333333
+Qt screen QRect(0,0 1920x1080) ... dpr 1.33333
+```
+
+1280x720 是最小布局；部分表格需要滚动，属于预期行为。4K 下 LLVMpipe CPU 会明显上升。
+
+## 7. 部署到 SE9
+
+### 7.1 首次准备
+
+```bash
+ssh linaro@10.80.40.31
+cd /data/product_test/qt_console
+sudo ./setup_runtime.sh
+```
+
+`setup_runtime.sh` 会准备 `runtime-libs/`（指向 `/opt/sophon` 的 FFmpeg/libsophon）
+和 input 组权限；`runtime-libs` 不会覆盖系统 libdrm/EGL。
+
+### 7.2 更新二进制
+
+```bash
+# 本机
+scp qt_console/dist-bmcv/product-test-console \
+  linaro@10.80.40.31:/tmp/product-test-console.new
+
+# 板子
+ssh linaro@10.80.40.31 '
+  sudo cp /data/product_test/qt_console/build/product-test-console \
+    /data/product_test/qt_console/build/product-test-console.bak-$(date +%Y%m%d-%H%M)
+  sudo systemctl stop product-test-console.service
+  sudo cp /tmp/product-test-console.new /data/product_test/qt_console/build/product-test-console
+  sudo chmod 755 /data/product_test/qt_console/build/product-test-console
+  sudo systemctl start product-test-console.service
+'
+```
+
+### 7.3 服务检查
+
+```bash
+systemctl is-active product-test-console.service
+systemctl show product-test-console.service -p NRestarts --value
+tail -50 /data/product_test/log/product-test-console.log
+```
+
+正常应有：
+
+```text
+run_console: panel 2560x1440, QT_SCALE_FACTOR=1.333333
+Qt screen QRect(0,0 1920x1080) ... dpr 1.33333
+```
+
+### 7.4 回滚
+
+```bash
+sudo cp /data/product_test/qt_console/build/product-test-console.bak-* \
+        /data/product_test/qt_console/build/product-test-console
+sudo systemctl restart product-test-console.service
+```
+
+对齐前 MVP 版本保留为 `product-test-console.rollback-mvp`。
+
+## 8. 页面使用要点
+
+### 8.1 工单任务
+
+1. 输入 8 位产测码 → **获取工单**
+   - `POST /idh/work-order`
+   - 自动 `POST /idh/import` 把本机 SN/MAC 导入号池
+2. 选择测试类型（生产 / 接口 / 老化）和工位
+   - 生产：`POST /production/loop/tasks/batch`，按工位固定 IP 创建循环任务
+   - 接口/老化：`POST /tests/cluster` + `/start`
+3. 历史工单：`GET /idh/work-orders`，查看结果 `GET /idh/work-orders/{code}`
+4. **回填结果**：`POST /idh/fill`
+5. 工位 IP 在「配置管理 → 工位/平台」维护；没有工位时不能建任务
+
+### 8.2 生产测试
+
+- 工位准备可折叠；字段：产品线、u-boot/系统 IP、工位号、测试配置、SN/MAC、固件、TFTP Root、产品/模块/DTS
+- 循环任务表：工单/任务号、状态、轮次、SN/MAC、进度、当前步骤、PASS/FAIL、操作
+- TFTP 进度：
+  - 当前步骤下显示 `x / y 个文件`
+  - 下方按工单聚合显示文件数/MB/速度（2s 轮询 `/production/tftp/status`）
+- 失败任务显示 **FAIL**，可**恢复**；除已停止外都可**取消**
+- 工位准备折叠状态保存在 `QSettings("product-test","qt-console")`
+
+### 8.3 配置管理
+
+- 「工位/平台」：最多 10 个固定工位 IP；工单平台地址/启用/自动回填
+- 「软件升级」（OTA）：
+  - 当前版本、清单地址、定期检测/间隔
+  - 检查更新、发现新版本说明、立即更新
+  - 升级中 1.5s 轮询进度；有测试任务运行时会禁用升级
+  - 升级会重启产测服务，失败自动回滚
+
+### 8.4 调机预览
+
+- 前/后：优先 MJPEG，失败回退 JPEG 快照
+- 屏幕相机：快照 + 黑屏检查；可 DRM 全屏
+- 屏幕相机实时内嵌：`BmcvVideoSource::startFrames` + `scale_bm`，25fps（源在线时）
+- 相机断开时每 30s 自动重试实时流，期间回退快照
+
+### 8.5 外观检测
+
+按 SN/日期查询抓拍，正反面按 `(sn, captured_at)` 配对，缩略图点击查看大图；
+图片解码走 FFmpeg，避免 SE9 上 Qt JPEG 插件的 libjpeg ABI 冲突。
+
+## 9. 测试
+
+### 9.1 单元测试
+
+```bash
+cmake -S qt_console -B /tmp/qt-build -DPT_BUILD_TESTS=ON
+cmake --build /tmp/qt-build -j"$(nproc)"
+cd /tmp/qt-build && ctest --output-on-failure
+```
+
+当前：`test_theme`、`test_api_client`，2/2 通过。
+
+### 9.2 页面截图
+
+```bash
+QT_QPA_PLATFORM=offscreen ./product-test-console \
+  --screenshot /tmp/shots --size 1920x1080 --api http://127.0.0.1:8099/api/v1
+```
+
+建议同时在 `1280x720` 下检查滚动/分页是否正常。
+
+### 9.3 后端契约（只读示例）
+
+```bash
+B=http://10.80.40.31:8099/api/v1
+curl -s $B/../health
+curl -s $B/production/config | head
+curl -s $B/production/loop/tasks | head
+curl -s $B/production/tftp/status | head
+curl -s $B/production/stations
+curl -s $B/idh/work-orders | head
+curl -s $B/system/version
+curl -s $B/system/update/status | head
+```
+
+### 9.4 TFTP 自检（不启动真实流程）
+
+```bash
+# 在板子上
+sudo bash -c 'cd /data/product_test && PYTHONPATH=/data/product_test \
+  python3 - <<PY
+from backend.services.production.flow_manager import get_flow_manager
+fm = get_flow_manager()
+t = fm._tftp
+t.set_root("/data/product_test/data/Firmware/cv84x6/tftp")
+t.configure("0.0.0.0", 69)
+assert t.start()
+flow = {"flow_id": "selftest", "oem_file": "oem_10_80_40_150.bin", "logs": []}
+try:
+    fm._tftp_selftest(flow, {"port": 69}, "tftp", True)
+    print("SELFTEST_OK")
+finally:
+    print("\n".join(flow.get("logs") or []))
+    t.stop()
+PY'
+```
+
+## 10. 排障
+
+### 10.1 画面模糊 / 分辨率不对
+
+- 看启动日志 `run_console: panel ... QT_SCALE_FACTOR=...` 和 `Qt screen ...`
+- 面板模式强制错误时，用 `PT_SCREEN_MODE=1920x1080` 覆盖，或在 `cursor.json` 显式写 mode
+- 1440p 下 CPU 高是 LLVMpipe 合成成本；可退回 1080p 或降低相机帧率
+
+### 10.2 切页卡顿
+
+- 检查是否为相机 RTSP 连接超时：应已由 `AVIOInterruptCB` 修复，`stop()` 从约 2s 降到 0ms
+- 用 `PT_GUI_PROBE=1` 抓 `GUI stall` 日志
+- OEM 页卡顿已通过懒加载 tab、固定列宽、10s 时钟优化
+
+### 10.3 相机无画面
+
+```bash
+curl -s http://10.80.40.31:8099/api/v1/camera/status
+curl -s -o /tmp/front.jpg -w '%{http_code}\n' \
+  'http://10.80.40.31:8099/api/v1/camera/snapshot?cam=front&res=720p'
+```
+
+- `source_ok=false`/503：查相机网络（板子 eth1 `192.168.150.0/24`、ARP、RTSP 端口）
+- 屏幕相机 `192.168.150.10` 在线时可走内嵌实时流；断开会自动重试
+
+### 10.4 `Wrong JPEG library version`
+
+- 服务已设置 `LD_PRELOAD=/lib/aarch64-linux-gnu/libjpeg.so.8`
+- 控制台自身 JPEG 解码走 `ui/image_decode.*`（FFmpeg），不依赖 Qt qjpeg
+
+### 10.5 `准备失败: TFTP 自检失败`
+
+- 检查 TFTP root 下的文件名：
+  - auto_tftp：`oem_<设备IP>.bin`、`boot.scr`
+  - 非 auto：会话目录 `oem.bin` + `<包名>/boot.scr`
+- 当前 main v2.2.1 已修复自检使用实际 OEM 文件名；板上前端 `flow_manager.py` 应与 main 一致
+- 直接手工拉取：
+  ```bash
+  python3 - <<'PY'
+  import socket, struct
+  # 发送 RRQ 拉 oem_<ip>.bin / boot.scr，见第 9.4 节
+  PY
+  ```
+
+### 10.6 OTA 无法升级
+
+- `GET /system/update/status` 看 `can_update` / `active_tests`
+- 有测试任务运行时会禁止升级；先停止任务
+- 清单地址无法访问时 `check_error` 会显示原因
+- 升级失败会自动回滚；必要时用二进制备份手工回滚
+
+### 10.7 服务反复重启
+
+- `tail -100 /data/product_test/log/product-test-console.log`
+- 检查 `~/.config/product-test/qt-console.conf` 的 `last_route` 是否指向会触发崩溃的页面
+  （历史问题已修：相机页 JPEG 解码）
+- `systemctl show product-test-console.service -p NRestarts`
+
+## 11. Git 工作流
+
+### 11.1 拉取/更新 main
+
+参考仓库在 `product_test_main`，分支已配置本地 remote `main`：
+
+```bash
+git fetch main main
+git merge --no-ff main/main
+# 处理冲突（qt_console 一般无冲突）
+```
+
+冲突原则：共享文件（`backend/`、`frontend/`、脚本）以上游 main 为准；
+`qt_console/` 以本分支实现为准。
+
+### 11.2 推送
+
+```bash
+git push origin feature/qt-main-parity     # 仅推特性分支
+```
+
+不要推送 `main`，除非明确要求。
+
+### 11.3 备份分支
+
+- `backup/pre-main-merge`：第一次合并 main 前
+- `backup/pre-v220-sync`：同步 v2.2.1 前
+- `agent/qt-parity-a..f`：各 workstream 原始分支
+
+## 12. 已知限制 / 偏差
+
+1. Qt 没有 WebRTC 栈：调机预览用 MJPEG/JPEG 快照；屏幕相机支持硬件 RTSP 内嵌。
+2. 图表为 QPainter 自绘，不是 ECharts。
+3. 1280x720 是紧凑布局，部分表格横向滚动；4K 未实测，CPU 会更高。
+4. 全局 `UpdateNotifier` 弹窗未复刻，OTA 在「配置管理 → 软件升级」手动操作。
+5. 生产详情以页面内卡片呈现，不是 main 的宽幅模态框。
+6. 接口测试是扁平 tests 队列，没有 main 的接口集群卡片。
+7. 旧 IDH 号段预览/释放/outbox 入口按新 main 移除；后端接口仍保留。
+8. 硬件相关（相机源、产测设备、老化设备）的实机行为需要现场条件验证。
