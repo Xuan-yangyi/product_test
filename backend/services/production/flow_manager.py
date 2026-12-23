@@ -1344,6 +1344,15 @@ class FlowManager:
             if not sn or not batch.startswith("IDH-"):
                 return
             from .. import idh_service
+            # 设备身份（SN/MAC）回传：SE13/Device SN-only 工单在测试结束后补传
+            try:
+                idh_service.sync_device_identity(
+                    str(flow["params"].get("device_ip") or ""),
+                    str(flow["params"].get("wo_no") or ""),
+                    str(flow["params"].get("test_code") or ""),
+                    str(flow["params"].get("product") or flow["params"].get("line") or ""))
+            except Exception as _e:
+                self._log(flow, f"IDH 身份回传异常（忽略）: {_e}")
             fail_items = []
             if not passed:
                 for s in final.get("steps") or []:
