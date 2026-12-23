@@ -42,7 +42,7 @@ Deploy only the binary to SE9 (runtime libraries only, no `-dev` packages):
 
 ```bash
 scp qt_kiosk/dist/product-test-ui \
-  linaro@10.80.40.31:/data/product_test/qt_kiosk/build/product-test-ui
+  linaro@10.80.40.30:/data/product_test/qt_kiosk/build/product-test-ui
 ```
 
 The target needs the Qt WebEngine runtime and CJK fonts.  The helper script

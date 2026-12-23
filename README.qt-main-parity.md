@@ -40,7 +40,7 @@ OEM 数据、外观检测（原 SN 抓拍）、调机预览、配置管理、设
 相机预览走硬件 H.264/HEVC 解码 + BMCV `scale_bm`，源在线时 25fps。
 
 **桌面网络信息**：状态栏显示本机网口摘要
-`网络 eth0 10.80.40.31 ↑ · eth1 192.168.150.223 ↑`（↑/↓ 为链路状态），
+`网络 eth0 10.80.40.30 ↑`（当前验证板只有 eth0；↑/↓ 为链路状态），
 点击可打开「本机网络状态」对话框，查看主机名、后端在线状态、网口/IP/掩码/MAC/链路/收发流量。
 
 ## 前置条件
@@ -69,9 +69,9 @@ cd qt_console
 
 ```bash
 scp qt_console/dist-bmcv/product-test-console \
-  linaro@10.80.40.31:/tmp/product-test-console.new
+  linaro@10.80.40.30:/tmp/product-test-console.new
 
-ssh linaro@10.80.40.31 '
+ssh linaro@10.80.40.30 '
   sudo cp /data/product_test/qt_console/build/product-test-console \
     /data/product_test/qt_console/build/product-test-console.bak-$(date +%Y%m%d-%H%M)
   sudo systemctl stop product-test-console.service

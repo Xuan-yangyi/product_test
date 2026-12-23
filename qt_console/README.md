@@ -87,12 +87,12 @@ sudo ./setup_runtime.sh
 Backup the current binary and copy the new one:
 
 ```bash
-ssh linaro@10.80.40.31 \
+ssh linaro@10.80.40.30 \
   'sudo cp /data/product_test/qt_console/build/product-test-console \
      /data/product_test/qt_console/build/product-test-console.bak-$(date +%Y%m%d-%H%M)'
 scp dist-bmcv/product-test-console \
-  linaro@10.80.40.31:/tmp/product-test-console.new
-ssh linaro@10.80.40.31 \
+  linaro@10.80.40.30:/tmp/product-test-console.new
+ssh linaro@10.80.40.30 \
   'sudo systemctl stop product-test-console.service && \
    sudo cp /tmp/product-test-console.new \
      /data/product_test/qt_console/build/product-test-console && \
@@ -103,7 +103,7 @@ ssh linaro@10.80.40.31 \
 Check:
 
 ```bash
-ssh linaro@10.80.40.31 \
+ssh linaro@10.80.40.30 \
   'systemctl is-active product-test-console.service; \
    tail -50 /data/product_test/log/product-test-console.log'
 ```

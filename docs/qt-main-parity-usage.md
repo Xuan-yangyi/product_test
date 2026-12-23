@@ -22,10 +22,10 @@
 
 ## 2. 已验证环境
 
-- 板子：SE9 `10.80.40.31`，aarch64，Ubuntu 22.04 用户态
+- 板子：SE9 `10.80.40.30`（当前验证板，1920x1080；历史 `.31` 为 2560x1440 板），aarch64，Ubuntu 22.04 用户态
 - Qt：5.15.3（系统 Qt），EGLFS + KMS，软件光栅化（LLVMpipe）
 - libsophon：0.4.16；sophon-ffmpeg：2.2.0（硬件 H.264/HEVC/JPEG 编解码）
-- 显示器：DELL P2723D，原生 **2560x1440**
+- 显示器：当前 `.30` 为 **1920x1080**；历史 `.31` 为 DELL P2723D **2560x1440**
 - 后端：main v2.2.1，`http://127.0.0.1:8099/api/v1`
 - 服务：`product-test-console.service`（本控制台）、`product-test.service`（FastAPI）
 
@@ -178,7 +178,7 @@ Qt screen QRect(0,0 1920x1080) ... dpr 1.33333
 ### 7.1 首次准备
 
 ```bash
-ssh linaro@10.80.40.31
+ssh linaro@10.80.40.30
 cd /data/product_test/qt_console
 sudo ./setup_runtime.sh
 ```
@@ -191,10 +191,10 @@ sudo ./setup_runtime.sh
 ```bash
 # 本机
 scp qt_console/dist-bmcv/product-test-console \
-  linaro@10.80.40.31:/tmp/product-test-console.new
+  linaro@10.80.40.30:/tmp/product-test-console.new
 
 # 板子
-ssh linaro@10.80.40.31 '
+ssh linaro@10.80.40.30 '
   sudo cp /data/product_test/qt_console/build/product-test-console \
     /data/product_test/qt_console/build/product-test-console.bak-$(date +%Y%m%d-%H%M)
   sudo systemctl stop product-test-console.service
@@ -298,7 +298,7 @@ QT_QPA_PLATFORM=offscreen ./product-test-console \
 ### 9.3 后端契约（只读示例）
 
 ```bash
-B=http://10.80.40.31:8099/api/v1
+B=http://10.80.40.30:8099/api/v1
 curl -s $B/../health
 curl -s $B/production/config | head
 curl -s $B/production/loop/tasks | head
@@ -348,9 +348,9 @@ PY'
 ### 10.3 相机无画面
 
 ```bash
-curl -s http://10.80.40.31:8099/api/v1/camera/status
+curl -s http://10.80.40.30:8099/api/v1/camera/status
 curl -s -o /tmp/front.jpg -w '%{http_code}\n' \
-  'http://10.80.40.31:8099/api/v1/camera/snapshot?cam=front&res=720p'
+  'http://10.80.40.30:8099/api/v1/camera/snapshot?cam=front&res=720p'
 ```
 
 - `source_ok=false`/503：查相机网络（板子 eth1 `192.168.150.0/24`、ARP、RTSP 端口）

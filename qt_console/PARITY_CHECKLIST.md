@@ -4,7 +4,7 @@
 
 验收时间：2026-12-22
 验收环境：x86 Qt 5.15.3 容器（`QT_QPA_PLATFORM=offscreen`）渲染 1920×1080 截图；
-接口契约对 SE9 `10.80.40.31:8099`（后端 2.1.17）只读验证；
+接口契约对 SE9 `10.80.40.30:8099`（后端 2.2.1；历史契约在 `10.80.40.31`）只读验证；
 aarch64 + BMCV 构建产物用于部署。
 
 ## 功能 checklist
@@ -82,7 +82,7 @@ aarch64 + BMCV 构建产物用于部署。
 - [x] 导航：工单任务置顶并改名（与 main NavMenu 一致）
 - [x] 后端/前端/语音资源/安装脚本已从 main `182b2ab..b1c1fd4` 合并到
       **feature/qt-main-parity 分支**；`main` 分支和 `product_test_main` 未修改
-- [x] 契约测试（SE9 10.80.40.31）：`POST /idh/work-order` 返回 99 个 SN 与
+- [x] 契约测试（SE9；当前 10.80.40.30，历史 10.80.40.31）：`POST /idh/work-order` 返回 99 个 SN 与
       OEM 配置；`GET /idh/work-orders/5EHWKWSA` 返回 100 条
       production/interface/aging 结果；`GET /production/stations` 返回工位 1；
       `POST /production/loop/tasks/batch` dry-run 返回工位 1 与测试选项；
