@@ -24,6 +24,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -35,6 +36,7 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTabWidget>
+#include <QTimer>
 #include <QTableWidgetItem>
 #include <QTemporaryFile>
 #include <QUrl>
@@ -424,6 +426,7 @@ void ConfigPage::buildUi() {
   m_tabs->addTab(buildNetworkTab(), QStringLiteral("网络配置"));
   m_tabs->addTab(buildStorageTab(), QStringLiteral("存储配置"));
   m_tabs->addTab(buildStationTab(), QStringLiteral("工位/平台"));
+  m_tabs->addTab(buildOtaTab(), QStringLiteral("软件升级"));
   rightLayout->addWidget(m_tabs, 1);
   body->addWidget(m_rightCard, 1);
 
@@ -793,9 +796,12 @@ void ConfigPage::activate() {
   refresh();
   loadStations();
   loadIdhPlatform();
+  loadOta();
 }
 
-void ConfigPage::deactivate() {}
+void ConfigPage::deactivate() {
+  if (m_otaTimer) m_otaTimer->stop();
+}
 
 void ConfigPage::onProductLineChanged(ProductLine line) {
   m_line = line;
@@ -1038,6 +1044,285 @@ void ConfigPage::saveIdhPlatform() {
                 }
                 showStatus(QStringLiteral("工单平台配置已保存"), false);
               });
+}
+
+QWidget *ConfigPage::buildOtaTab() {
+  auto *page = new QWidget(this);
+  auto *layout = new QVBoxLayout(page);
+  layout->setContentsMargins(16, 16, 16, 16);
+  layout->setSpacing(12);
+
+  layout->addWidget(new SectionTitle(QStringLiteral("软件升级"), page));
+  m_otaCurrent = mutedLabel(QStringLiteral("当前版本 -"), page);
+  layout->addWidget(m_otaCurrent);
+
+  auto *form = new QFormLayout();
+  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  form->setHorizontalSpacing(12);
+  form->setVerticalSpacing(10);
+  m_otaManifest = new QLineEdit(page);
+  m_otaManifest->setPlaceholderText(QStringLiteral(
+      "http://10.80.40.31:8088/product_test_update.json"));
+  form->addRow(QStringLiteral("版本清单地址"), m_otaManifest);
+  m_otaAutoCheck = new QCheckBox(QStringLiteral("定期检测"), page);
+  form->addRow(QStringLiteral("定期检测"), m_otaAutoCheck);
+  m_otaInterval = new QDoubleSpinBox(page);
+  m_otaInterval->setRange(0.25, 168.0);
+  m_otaInterval->setSingleStep(0.5);
+  m_otaInterval->setDecimals(2);
+  m_otaInterval->setSuffix(QStringLiteral(" 小时"));
+  form->addRow(QStringLiteral("检测间隔"), m_otaInterval);
+  layout->addLayout(form);
+
+  auto *buttons = new QHBoxLayout();
+  m_otaSave = new QPushButton(QStringLiteral("保存"), page);
+  m_otaCheck = new QPushButton(QStringLiteral("检查更新"), page);
+  m_otaCheck->setObjectName(QStringLiteral("primary"));
+  buttons->addWidget(m_otaSave);
+  buttons->addWidget(m_otaCheck);
+  buttons->addStretch(1);
+  layout->addLayout(buttons);
+
+  m_otaNotes = mutedLabel(QString(), page);
+  m_otaNotes->setWordWrap(true);
+  m_otaNotes->hide();
+  layout->addWidget(m_otaNotes);
+
+  auto *startRow = new QHBoxLayout();
+  m_otaStart = new QPushButton(QStringLiteral("立即更新"), page);
+  m_otaStart->setObjectName(QStringLiteral("success"));
+  m_otaStart->hide();
+  startRow->addWidget(m_otaStart);
+  startRow->addStretch(1);
+  layout->addLayout(startRow);
+
+  m_otaState = mutedLabel(QStringLiteral("状态：空闲"), page);
+  layout->addWidget(m_otaState);
+  m_otaProgress = new QProgressBar(page);
+  m_otaProgress->setRange(0, 100);
+  m_otaProgress->setValue(0);
+  m_otaProgress->setTextVisible(true);
+  m_otaProgress->hide();
+  layout->addWidget(m_otaProgress);
+  m_otaMessage = mutedLabel(QString(), page);
+  m_otaMessage->setWordWrap(true);
+  layout->addWidget(m_otaMessage);
+
+  auto *tip = mutedLabel(
+      QStringLiteral("升级会重启产测服务；有测试任务运行时禁止升级。"
+                     "升级失败会自动回滚旧版本。"),
+      page);
+  tip->setWordWrap(true);
+  layout->addWidget(tip);
+  layout->addStretch(1);
+
+  m_otaTimer = new QTimer(this);
+  m_otaTimer->setInterval(1500);
+  connect(m_otaTimer, &QTimer::timeout, this, &ConfigPage::refreshOtaStatus);
+
+  connect(m_otaSave, &QPushButton::clicked, this, &ConfigPage::saveOtaConfig);
+  connect(m_otaCheck, &QPushButton::clicked, this, &ConfigPage::checkOta);
+  connect(m_otaStart, &QPushButton::clicked, this, &ConfigPage::startOta);
+  return page;
+}
+
+void ConfigPage::loadOta() {
+  api()->get(QStringLiteral("system/update/config"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (!ok) return;
+               const QJsonObject cfg = doc.object();
+               if (m_otaCurrent)
+                 m_otaCurrent->setText(
+                     QStringLiteral("当前版本 %1")
+                         .arg(cfg.value(QStringLiteral("current_version"))
+                                  .toString(QStringLiteral("-"))));
+               if (m_otaManifest)
+                 m_otaManifest->setText(
+                     cfg.value(QStringLiteral("manifest_url")).toString());
+               if (m_otaAutoCheck)
+                 m_otaAutoCheck->setChecked(
+                     cfg.value(QStringLiteral("auto_check")).toBool(true));
+               if (m_otaInterval)
+                 m_otaInterval->setValue(
+                     cfg.value(QStringLiteral("interval_hours")).toDouble(6.0));
+               refreshOtaStatus();
+             });
+}
+
+void ConfigPage::refreshOtaStatus() {
+  api()->get(QStringLiteral("system/update/status"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (!ok) return;  // 升级重启服务期间 API 会短暂不可达
+               updateOtaUi(doc.object());
+             });
+}
+
+void ConfigPage::updateOtaUi(const QJsonObject &status) {
+  static const QStringList busyStates = {
+      QStringLiteral("starting"),   QStringLiteral("downloading"),
+      QStringLiteral("verifying"),  QStringLiteral("extracting"),
+      QStringLiteral("backing_up"), QStringLiteral("installing"),
+      QStringLiteral("restarting"), QStringLiteral("rolling_back")};
+  static const QMap<QString, QString> labels = {
+      {QStringLiteral("idle"), QStringLiteral("空闲")},
+      {QStringLiteral("starting"), QStringLiteral("准备")},
+      {QStringLiteral("downloading"), QStringLiteral("下载中")},
+      {QStringLiteral("verifying"), QStringLiteral("校验中")},
+      {QStringLiteral("extracting"), QStringLiteral("解压中")},
+      {QStringLiteral("backing_up"), QStringLiteral("备份中")},
+      {QStringLiteral("installing"), QStringLiteral("安装中")},
+      {QStringLiteral("restarting"), QStringLiteral("重启服务")},
+      {QStringLiteral("rolling_back"), QStringLiteral("回滚中")},
+      {QStringLiteral("done"), QStringLiteral("完成")},
+      {QStringLiteral("failed"), QStringLiteral("失败")}};
+
+  const QString state =
+      status.value(QStringLiteral("state")).toString(QStringLiteral("idle"));
+  const QString stateText =
+      labels.value(state, state.isEmpty() ? QStringLiteral("空闲") : state);
+  const int percent = status.value(QStringLiteral("percent")).toInt();
+  const QString message =
+      status.value(QStringLiteral("message")).toString();
+  const QString error = status.value(QStringLiteral("error")).toString();
+  const QString currentVersion =
+      status.value(QStringLiteral("current_version")).toString();
+  if (m_otaCurrent && !currentVersion.isEmpty())
+    m_otaCurrent->setText(QStringLiteral("当前版本 %1").arg(currentVersion));
+
+  if (m_otaState) m_otaState->setText(
+      QStringLiteral("状态：%1%2")
+          .arg(stateText,
+               message.isEmpty() ? QString()
+                                 : QStringLiteral(" · ") + message));
+  if (m_otaProgress) {
+    m_otaProgress->setValue(qBound(0, percent, 100));
+    m_otaProgress->setVisible(state != QStringLiteral("idle"));
+  }
+  if (m_otaMessage) {
+    m_otaMessage->setText(error);
+    m_otaMessage->setVisible(!error.isEmpty());
+    m_otaMessage->setStyleSheet(
+        QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Danger)));
+  }
+
+  const QJsonObject update =
+      status.value(QStringLiteral("update")).toObject();
+  const bool available =
+      update.value(QStringLiteral("available")).toBool(false);
+  const QString active = status.value(QStringLiteral("active_tests"))
+                             .toArray()
+                             .isEmpty()
+                             ? QString()
+                             : QStringLiteral("有测试任务运行中，暂不能升级");
+  if (m_otaNotes) {
+    if (available) {
+      QString text = QStringLiteral("发现新版本 %1（当前 %2）")
+                         .arg(update.value(QStringLiteral("latest_version"))
+                                  .toString(),
+                              currentVersion);
+      const QString notes =
+          update.value(QStringLiteral("notes")).toString();
+      if (!notes.isEmpty()) text += QStringLiteral("\n") + notes;
+      if (!active.isEmpty()) text += QStringLiteral("\n") + active;
+      m_otaNotes->setText(text);
+      m_otaNotes->show();
+    } else {
+      const QString checkError =
+          status.value(QStringLiteral("check_error")).toString();
+      if (!checkError.isEmpty()) {
+        m_otaNotes->setText(QStringLiteral("检查更新失败：%1").arg(checkError));
+        m_otaNotes->show();
+      } else {
+        m_otaNotes->hide();
+      }
+    }
+  }
+  if (m_otaStart) {
+    m_otaStart->setVisible(available);
+    m_otaStart->setEnabled(
+        status.value(QStringLiteral("can_update")).toBool(true));
+    m_otaStart->setToolTip(active);
+  }
+
+  const bool busy = busyStates.contains(state);
+  if (m_otaTimer) {
+    if (busy) {
+      if (!m_otaTimer->isActive()) m_otaTimer->start();
+    } else {
+      m_otaTimer->stop();
+    }
+  }
+}
+
+void ConfigPage::saveOtaConfig() {
+  QJsonObject body;
+  if (m_otaManifest)
+    body.insert(QStringLiteral("manifest_url"),
+                m_otaManifest->text().trimmed());
+  if (m_otaAutoCheck)
+    body.insert(QStringLiteral("auto_check"), m_otaAutoCheck->isChecked());
+  if (m_otaInterval)
+    body.insert(QStringLiteral("interval_hours"), m_otaInterval->value());
+  api()->post(QStringLiteral("system/update/config"), body,
+              [this](const QJsonDocument &doc, bool ok, const QString &error) {
+                if (!ok) {
+                  showStatus(QStringLiteral("保存升级配置失败：%1").arg(error),
+                             true);
+                  return;
+                }
+                showStatus(QStringLiteral("升级配置已保存"), false);
+                const QString version =
+                    doc.object()
+                        .value(QStringLiteral("current_version"))
+                        .toString();
+                if (m_otaCurrent && !version.isEmpty())
+                  m_otaCurrent->setText(
+                      QStringLiteral("当前版本 %1").arg(version));
+                refreshOtaStatus();
+              });
+}
+
+void ConfigPage::checkOta() {
+  if (m_otaCheck) m_otaCheck->setEnabled(false);
+  api()->post(
+      QStringLiteral("system/update/check"), QJsonObject(),
+      [this](const QJsonDocument &doc, bool ok, const QString &error) {
+        if (m_otaCheck) m_otaCheck->setEnabled(true);
+        if (!ok) {
+          showStatus(QStringLiteral("检查更新失败：%1").arg(error), true);
+          refreshOtaStatus();
+          return;
+        }
+        const QJsonObject result = doc.object();
+        if (result.value(QStringLiteral("available")).toBool(false)) {
+          showStatus(QStringLiteral("发现新版本 %1")
+                         .arg(result.value(QStringLiteral("latest_version"))
+                                  .toString()),
+                     false);
+        } else {
+          showStatus(QStringLiteral("当前已是最新版本 %1")
+                         .arg(result.value(QStringLiteral("current_version"))
+                                  .toString()),
+                     false);
+        }
+        refreshOtaStatus();
+      });
+}
+
+void ConfigPage::startOta() {
+  if (m_otaStart) m_otaStart->setEnabled(false);
+  api()->post(
+      QStringLiteral("system/update/start"), QJsonObject(),
+      [this](const QJsonDocument &doc, bool ok, const QString &error) {
+        if (m_otaStart) m_otaStart->setEnabled(true);
+        if (!ok) {
+          showStatus(QStringLiteral("启动升级失败：%1").arg(error), true);
+          return;
+        }
+        showStatus(QStringLiteral("已开始升级，请勿断电"), false);
+        updateOtaUi(doc.object());
+        if (m_otaTimer && !m_otaTimer->isActive()) m_otaTimer->start();
+      });
 }
 
 void ConfigPage::switchTab(int index) { m_tabs->setCurrentIndex(index); }

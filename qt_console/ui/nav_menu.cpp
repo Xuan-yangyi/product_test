@@ -26,7 +26,7 @@ const NavEntry kEntries[] = {
     {Route::InterfaceTest, "接口测试", false},
     {Route::Results, "测试结果", false},
     {Route::Oem, "OEM 数据", false},
-    {Route::SnCapture, "SN 抓拍", false},
+    {Route::SnCapture, "外观检测", false},
     {Route::Camera, "调机预览", false},
     {Route::Config, "配置管理", false},
 };

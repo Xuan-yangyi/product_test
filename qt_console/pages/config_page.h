@@ -19,8 +19,10 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
+class QProgressBar;
 class QPushButton;
 class QSpinBox;
+class QTimer;
 class QStackedWidget;
 class QTabWidget;
 class QWidget;
@@ -48,6 +50,7 @@ class ConfigPage : public PageWidget {
   QWidget *buildNetworkTab();
   QWidget *buildStorageTab();
   QWidget *buildStationTab();
+  QWidget *buildOtaTab();
   void refresh();
   void loadStations();
   void saveStations();
@@ -55,6 +58,12 @@ class ConfigPage : public PageWidget {
   void removeStationRow();
   void loadIdhPlatform();
   void saveIdhPlatform();
+  void loadOta();
+  void refreshOtaStatus();
+  void updateOtaUi(const QJsonObject &status);
+  void saveOtaConfig();
+  void checkOta();
+  void startOta();
 
   // ---- profiles ----
   void loadProfiles(const QString &selectAfter = QString());
@@ -121,6 +130,18 @@ class ConfigPage : public PageWidget {
   QLineEdit *m_idhBaseUrl = nullptr;
   QCheckBox *m_idhEnabled = nullptr;
   QCheckBox *m_idhAutoFill = nullptr;
+  QLineEdit *m_otaManifest = nullptr;
+  QCheckBox *m_otaAutoCheck = nullptr;
+  QDoubleSpinBox *m_otaInterval = nullptr;
+  QLabel *m_otaCurrent = nullptr;
+  QLabel *m_otaNotes = nullptr;
+  QLabel *m_otaState = nullptr;
+  QLabel *m_otaMessage = nullptr;
+  QProgressBar *m_otaProgress = nullptr;
+  QPushButton *m_otaSave = nullptr;
+  QPushButton *m_otaCheck = nullptr;
+  QPushButton *m_otaStart = nullptr;
+  QTimer *m_otaTimer = nullptr;
 
   // Detail tab
   QStackedWidget *m_detailStack = nullptr;

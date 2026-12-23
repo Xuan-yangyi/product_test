@@ -18,7 +18,7 @@ aarch64 + BMCV 构建产物用于部署。
       1920x1080，按面板物理像素渲染；`cursor.json` 不再强制模式
 - [x] 1280x720 最小布局检查：`--size 1280x720` 截图逐页检查，测试结果页
       改为可滚动 + 自适应列宽（分页条不再压住表格），其余页面可滚动/正常
-- [x] 导航项与 main 一致（SM13 时 9 项：生产/老化/接口/结果/OEM/SN 抓拍/调机预览/IDH/配置）
+- [x] 导航项与 main 一致（SM13 时 9 项：生产/老化/接口/结果/OEM/外观检测/调机预览/工单任务/配置）
 - [x] 产品线切换（Athena2 / SE13 / SM13），QSettings 持久化；非 SM13 隐藏生产测试并回退接口测试
 - [x] 生产测试：工位准备、循环任务表、6 步流程状态、接口测试进度、实时日志、新建/暂停/恢复/取消、人工交互、完成弹窗
 - [x] 接口测试：IP 段扫描、设备表、用例勾选（19/23）、DTS 配置、自动测试队列、启动/停止、进度/日志
@@ -39,7 +39,7 @@ aarch64 + BMCV 构建产物用于部署。
 - [x] OEM 打开不再卡屏：由“同时拉取 SN/MAC/绑定并一次性插入”改为只加载当前
       tab，其余 tab 首次切换时加载；填充时关闭 view 更新。SE9 实测
       `filled pool "sn" 100 rows in 3 ms`，打开时只请求 `oem/pool/sn`。
-- [x] SN 抓拍：SN/日期查询、正反面配对、缩略图缓存、大图缩放
+- [x] 外观检测（原 SN 抓拍）：SN/日期查询、正反面配对、缩略图缓存、大图缩放
 - [x] IDH 工单：配置保存、拉单/号段/导入/释放/回填、待回传 outbox
 - [x] 配置管理：Profile 列表/新建/删除、DTS、OEM 替换、测试选项、AI 配置、网络、存储
 - [x] 设备管理：串口/网络/资源池/设备详情、新建产品型号入口
@@ -101,6 +101,21 @@ aarch64 + BMCV 构建产物用于部署。
       随后手动取消；任务 `stopped`，号池 SN 221 / MAC 121 已释放为 `unused`
 - 部署：`/data/product_test/backend/services/production/flow_manager.py`
   （备份 `.bak-20261223-1026`），`product-test.service` 已重启，health 2.2.1
+
+## main v2.2.1 同步（ef70564）
+
+- [x] 导航「SN 抓拍」改名「外观检测」，页面标题、调机预览按钮/帮助同步
+- [x] 配置管理新增「软件升级」tab：`GET/POST /system/update/config`、
+      `GET /system/update/status`、`POST /system/update/check`、
+      `POST /system/update/start`；显示当前版本、新版本说明、进度/状态/错误，
+      升级中 1.5s 轮询，有测试运行时禁用“立即更新”
+- [x] 上游 TFTP 自检修复（f32f780/9cdaabd）合并时以 main 版本为准
+      （错误信息带文件名、UTF-8 解码），本地等价修复被覆盖
+- [x] 其余同步：eth1 netplan、SN 监控/OCR、失败 SN 原工位重测、
+      IDH 失败项去重、OTA/kiosk 离线包、VERSION 2.2.1（后端/脚本/资源）
+- [x] 板上验证：`/system/version` = 2.2.1；`/system/update/config/status`
+      正常；Qt 配置页实际请求 config/status 均 200；当前无新版本
+- [ ] 未执行真实 OTA 升级（会重启产测服务），仅验证配置/状态/检查接口
 
 ## 后端契约（只读）
 

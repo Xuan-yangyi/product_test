@@ -152,7 +152,7 @@ SnCapturePage::SnCapturePage(ApiClient *api, QWidget *parent)
   auto *layout = new QVBoxLayout(this);
   layout->setContentsMargins(20, 20, 20, 20);
   layout->setSpacing(12);
-  layout->addWidget(new PageHeader(QStringLiteral("SN 抓拍"), this));
+  layout->addWidget(new PageHeader(QStringLiteral("外观检测"), this));
 
   auto *toolbar = new QHBoxLayout();
   m_sn = new QLineEdit(this);

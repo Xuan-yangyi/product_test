@@ -21,10 +21,10 @@ dark design system.
 | `result-detail` | 测试详情（概览 / 步骤 / 老化日志 / syslog / AI） | `ResultDetailView.vue` |
 | `ai-report` | AI 分析报告（Markdown） | `AiReportView.vue` |
 | `oem` | OEM 数据（SN/MAC 号池、导入、绑定导出） | `OemPoolView.vue` |
-| `sn-capture` | SN 抓拍（正/反面配对、缩略图、大图） | `SnCaptureView.vue` |
+| `sn-capture` | 外观检测（正/反面配对、缩略图、大图） | `SnCaptureView.vue` |
 | `camera` | 调机预览（屏幕相机硬件 H.264 实时内嵌 25fps、前/后 MJPEG/快照、黑屏检查、DRM 全屏） | `CameraPreviewView.vue` |
 | `idh` | IDH 工单（配置 / 拉单 / 号段 / 回填 / 待回传） | `IdhWorkOrderView.vue` |
-| `config` | 配置管理（Profile / DTS / OEM / 测试选项 / AI / 网络 / 存储） | `ConfigManageView.vue` |
+| `config` | 配置管理（Profile / DTS / OEM / 测试选项 / AI / 网络 / 存储 / 工位平台 / 软件升级） | `ConfigManageView.vue` |
 | `devices` | 设备管理（串口 / 网络 / 资源池 / 设备详情） | `DeviceManageView.vue` |
 | `product-model` | 新建产品型号 | `ProductModelCreateView.vue` |
 

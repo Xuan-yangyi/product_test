@@ -1921,7 +1921,7 @@ void CameraPage::Impl::showHelp() {
   buttonLayout->setContentsMargins(0, 0, 0, 0);
   buttonLayout->addStretch(1);
   auto *back = new QPushButton(QStringLiteral("返回继续调机"), buttons);
-  auto *goSn = new QPushButton(QStringLiteral("去「SN 抓拍」"), buttons);
+  auto *goSn = new QPushButton(QStringLiteral("去「外观检测」"), buttons);
   goSn->setObjectName(QStringLiteral("primary"));
   buttonLayout->addWidget(back);
   buttonLayout->addWidget(goSn);
