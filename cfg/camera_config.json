@@ -14,7 +14,25 @@
     "poll_seconds": 2,
     "ocr": {
       "enabled": true,
-      "keywords": ["KERNEL", "IPV4", "IPV6", "LAN", "SOPHON", "CV84", "AVERAGE", "USAGE", "网关", "地址", "子网掩码"],
+      "keywords": [
+        "KERNEL",
+        "IPV4",
+        "IPV6",
+        "LAN",
+        "SOPHON",
+        "CV84",
+        "AVERAGE",
+        "USAGE",
+        "网关",
+        "地址",
+        "子网掩码",
+        "设备信息",
+        "网络信息",
+        "MAC",
+        "CHIP",
+        "网络",
+        "设备"
+      ],
       "min_score": 0.5,
       "min_hits": 1,
       "fallback_brightness": false
