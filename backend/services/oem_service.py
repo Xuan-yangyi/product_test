@@ -704,6 +704,7 @@ class OemService:
                        ("MAC0", mac["mac0"]), ("MAC1", mac["mac1"])]
 
         results, success, message = [], False, ""
+        identity_result = None
         ssh = SSHClient()
         try:
             if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
@@ -741,6 +742,24 @@ class OemService:
             success = all(r["ok"] for r in results) and len(results) == len(fields)
             if success:
                 message = "全部字段烧录并回读校验通过"
+
+            # SE13：烧录完成后读取板上实际 SN/Device SN/MAC，按 Device SN 上传 IDH
+            if success and is_se13:
+                try:
+                    from . import idh_service
+                    actual = self._read_oem_fields(ssh)
+                    ds = (actual.get("DEVICE_SN") or sn["sn1"] or "").strip()
+                    item = {"device_sn": ds}
+                    for key, target in (("SN", "sn"), ("MAC0", "mac0"), ("MAC1", "mac1")):
+                        v = (actual.get(key) or "").strip()
+                        if v:
+                            item[target] = v
+                    identity_result = idh_service.upload_identity(
+                        [item], req.get("wo_no", ""), req.get("test_code", ""))
+                except Exception as e:
+                    identity_result = {"error": str(e)}
+            else:
+                identity_result = None
         except Exception as e:
             message = str(e)
             logger.error(f"OEM 烧录异常: {e}")
@@ -813,6 +832,7 @@ class OemService:
             con.close()
 
         return {"success": success, "message": message, "line": line, "device_ip": device_ip,
+                "identity": identity_result,
                 "sn0": sn["sn0"], "sn1": sn["sn1"], "mac0": mac["mac0"], "mac1": mac["mac1"],
                 "product_type": ptype, "module_type": module_type, "dts_type": dts_type,
                 "fields": results}
