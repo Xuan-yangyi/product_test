@@ -10,6 +10,7 @@
 > - 快速开始 / 部署：[`README.qt-main-parity.md`](README.qt-main-parity.md)
 > - 完整使用说明：[`docs/qt-main-parity-usage.md`](docs/qt-main-parity-usage.md)
 > - 验收清单：[`qt_console/PARITY_CHECKLIST.md`](qt_console/PARITY_CHECKLIST.md)
+> - 三种桌面形态（web / Qt+Vue kiosk / 纯 Qt）：[`docs/desktop-modes.md`](docs/desktop-modes.md)
 
 
 [![Release](https://img.shields.io/badge/release-v2.1.17-blue)](https://github.com/Xuan-yangyi/product_test/releases)

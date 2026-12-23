@@ -10,6 +10,26 @@ Web 产测界面保持不变；原生控制台通过同一套 FastAPI 接口工�
 - 验收清单：[`qt_console/PARITY_CHECKLIST.md`](qt_console/PARITY_CHECKLIST.md)
 - 视频路径：[`qt_console/VIDEO_BMCV.md`](qt_console/VIDEO_BMCV.md)
 
+## 三种桌面形态
+
+同一后端支持三种显示形态，切换只影响显示层，不丢测试数据：
+
+| 形态 | 显示端 | 服务 | 入口 |
+|---|---|---|---|
+| `web` | 任意浏览器/PC | `product-test.service` | `http://<盒子IP>:8099/` |
+| `kiosk` | SE9 HDMI | `product-test-ui.service` | Qt WebEngine + main Vue |
+| `native` | SE9 HDMI | `product-test-console.service` | 纯 Qt 控制台（本分支） |
+
+```bash
+sudo scripts/desktop_mode.sh status   # 查看当前 HDMI 归属
+sudo scripts/desktop_mode.sh web      # 浏览器访问（不占 HDMI）
+sudo scripts/desktop_mode.sh kiosk    # HDMI 切到 Qt 壳 + Vue
+sudo scripts/desktop_mode.sh native   # HDMI 切到纯 Qt
+```
+
+kiosk 与 native 互斥，两者都会停用 `SophonHDMI.service`。
+完整定义与对比见 [`docs/desktop-modes.md`](docs/desktop-modes.md)。
+
 ## 能做什么
 
 13 个页面全部可用：工单任务、生产测试、老化测试、接口测试、测试结果/详情/AI 报告、

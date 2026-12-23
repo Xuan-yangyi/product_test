@@ -12,6 +12,9 @@ aarch64 + BMCV 构建产物用于部署。
 - [x] 左侧导航 200px、状态栏 36px、内容 padding 20px、卡片圆角 4px
 - [x] 桌面本机网络信息：状态栏显示 eth0/eth1 IP 与链路（↑/↓），点击打开
       网口详情（主机名、后端在线、IP/掩码/MAC/链路/收发流量）
+- [x] 三种桌面形态已定义并文档化：web（浏览器）、kiosk（Qt WebEngine +
+      main Vue）、native（纯 Qt）；`scripts/desktop_mode.sh` 可查看/切换，
+      kiosk 与 native 互斥，`docs/desktop-modes.md` 记录对比与部署方式
 - [x] 生产/接口页布局对齐 main：生产 16px padding + 18px 标题 + 420px 准备列
       + 14px 表单行距；接口 24px 标题 + 1400px 居中 + 4 列用例网格；卡片
       body padding 20px、控件高度 ~32px；未扫描/未选设备时隐藏对应卡片
