@@ -652,7 +652,8 @@ class FlowManager:
                 pkt, addr = s.recvfrom(4096)
                 op = _struct.unpack(">H", pkt[:2])[0]
                 if op == 5:
-                    raise RuntimeError(pkt[4:].decode("latin1", "replace").strip("\x00"))
+                    msg = pkt[4:].decode("utf-8", "replace").strip("\x00")
+                    raise RuntimeError(f"{name}: TFTP 错误 {msg}")
                 if op != 6:                       # OACK
                     raise RuntimeError(f"预期 OACK，收到 opcode {op}")
                 s.sendto(_struct.pack(">HH", 4, 0), addr)   # ACK OACK
@@ -671,7 +672,10 @@ class FlowManager:
 
         try:
             oem_name = str(flow.get("oem_file") or "oem.bin")
-            n = fetch(oem_name)
+            try:
+                n = fetch(oem_name)
+            except Exception as e:
+                raise RuntimeError(f"拉取 {oem_name} 失败: {e}")
             if n != 512:
                 raise RuntimeError(f"{oem_name} 大小异常: {n}")
             if is_package:
