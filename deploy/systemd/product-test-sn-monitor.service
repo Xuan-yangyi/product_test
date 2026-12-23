@@ -1,0 +1,28 @@
+[Unit]
+Description=SN monitor (merged in product_test)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONUNBUFFERED=1
+# OCR 运行时随产测仓库提供；/data/soph_SN 存在时也可回退
+Environment=PP_OCR_DIR=@ROOT@/deploy/ocr_runtime/python
+# 结果目录默认：有 /data/soph_SN 沿用，否则 @ROOT@/sn_monitor/data
+#Environment=SN_DATA_ROOT=@ROOT@/sn_monitor/data
+WorkingDirectory=@ROOT@/sn_monitor
+# 相机地址按现场修改
+ExecStart=/usr/bin/python3 @ROOT@/sn_monitor/sn_monitor.py \
+  --rtsp rtsp://192.168.150.9:8554/live0 --idle 0 --mi 5 --profile big \
+  --rtsp2 rtsp://192.168.150.8:8554/live0 \
+  --preview-port 8091 --preview-res 1080p --preview-fps 8.0
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

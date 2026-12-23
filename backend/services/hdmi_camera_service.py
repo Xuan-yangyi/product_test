@@ -363,7 +363,15 @@ def snapshot_jpeg(rtsp: str, timeout: float = 10.0) -> bytes:
 
 # ---------------------------------------------------------------- OCR 判定
 # 复用 SN 识别的 PP-OCR（BM1688 TPU 模型）；与 sn_monitor 同时加载实测可行
-_PP_OCR_DIR = os.environ.get("HDMI_PPOCR_DIR", "/data/soph_SN/sophon-demo/sample/PP-OCR/python")
+def _resolve_ppocr_dir() -> str:
+    for p in (os.environ.get("HDMI_PPOCR_DIR"),
+              "/data/product_test/deploy/ocr_runtime/python",
+              "/data/soph_SN/sophon-demo/sample/PP-OCR/python"):
+        if p and os.path.isdir(p):
+            return p
+    return "/data/product_test/deploy/ocr_runtime/python"
+
+_PP_OCR_DIR = _resolve_ppocr_dir()
 _PP_DET = os.environ.get("HDMI_PPOCR_DET", "../models/BM1688/ch_PP-OCRv4_det_int8_2core.bmodel")
 _PP_REC = os.environ.get("HDMI_PPOCR_REC", "../models/BM1688/ch_PP-OCRv4_rec_int8_2core.bmodel")
 _PP_DICT = os.environ.get("HDMI_PPOCR_DICT", "../datasets/ppocr_keys_v1.txt")

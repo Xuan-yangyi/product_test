@@ -7,6 +7,7 @@
 #   sudo ./install.sh --offline
 #   sudo ./install.sh --check
 #   sudo ./install.sh --with-kiosk
+#   sudo ./install.sh --with-sn-monitor
 #   sudo ./install.sh --force
 #
 # 默认行为：
@@ -33,6 +34,7 @@ PREFIX="${PT_PREFIX:-/data/product_test}"
 USE_VENV=1
 WITH_MEDIAMTX=1
 WITH_KIOSK=0
+WITH_SN_MONITOR=0
 SKIP_APT=0
 SKIP_PIP=0
 OFFLINE=0
@@ -50,6 +52,7 @@ while [ $# -gt 0 ]; do
         --system-python) USE_VENV=0; shift ;;
         --no-mediamtx) WITH_MEDIAMTX=0; shift ;;
         --with-kiosk) WITH_KIOSK=1; shift ;;
+        --with-sn-monitor) WITH_SN_MONITOR=1; shift ;;
         --skip-apt) SKIP_APT=1; shift ;;
         --skip-pip) SKIP_PIP=1; shift ;;
         --offline) OFFLINE=1; SKIP_APT=1; shift ;;
@@ -376,6 +379,27 @@ if [ "$WITH_MEDIAMTX" -eq 1 ] && [ -x /opt/mediamtx/mediamtx ]; then
     systemctl enable product-test-mediamtx
     systemctl restart product-test-mediamtx
     info "product-test-mediamtx 已启动"
+fi
+
+if [ "$WITH_SN_MONITOR" -eq 1 ]; then
+    info "安装 SN 识别监控（已并入本仓库）"
+    if ! /usr/bin/python3 -c "import cv2, numpy" 2>/dev/null; then
+        warn "系统 python 缺少 opencv/numpy，尝试安装 opencv-python-headless"
+        /usr/bin/python3 -m pip install opencv-python-headless || warn "opencv 安装失败，SN 监控可能无法启动"
+    fi
+    if ! /usr/bin/python3 -c "import flask" 2>/dev/null; then
+        /usr/bin/python3 -m pip install flask || warn "flask 安装失败，调机预览将不可用（识别不受影响）"
+    fi
+    mkdir -p "$ROOT/sn_monitor/data/sn_results" "$ROOT/sn_monitor/data/debug"
+    for u in sn-monitor sn-monitor-big sn-uploader sn-preview-ffmpeg; do
+        systemctl disable --now "$u.service" 2>/dev/null || true
+    done
+    install_unit deploy/systemd/product-test-sn-monitor.service product-test-sn-monitor.service
+    install_unit deploy/systemd/product-test-sn-uploader.service product-test-sn-uploader.service
+    install_unit deploy/systemd/product-test-sn-preview.service product-test-sn-preview.service
+    systemctl daemon-reload
+    systemctl enable --now product-test-sn-monitor.service product-test-sn-uploader.service product-test-sn-preview.service
+    info "SN 监控已启动：journalctl -u product-test-sn-monitor -f"
 fi
 
 if [ "$WITH_KIOSK" -eq 1 ]; then
