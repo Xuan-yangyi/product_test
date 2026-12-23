@@ -219,6 +219,29 @@ run_console: panel 2560x1440, QT_SCALE_FACTOR=1.333333
 Qt screen QRect(0,0 1920x1080) ... dpr 1.33333
 ```
 
+### 7.3.1 部署后一致性校验（必做）
+
+**后端与 Qt 控制台必须来自同一个分支/提交**，不要只更新其中一边。部署完在开发机上执行：
+
+```bash
+scripts/verify_deploy.sh 10.80.40.30 linaro
+```
+
+检查项：
+
+- `product-test.service`、`product-test-console.service` 均为 active
+- `GET /api/health` 正常
+- `GET /api/v1/camera/status` 返回 **HTTP 200**（不是 503）且包含 `cameras`
+- 控制台当前会话日志没有旧的 `board marked offline`
+- 打印控制台二进制 md5 和后端版本，便于记录/比对
+
+任何一项失败脚本都会以非 0 退出，不要继续上线。
+
+背景：旧后端在板内预览服务 `127.0.0.1:8091` 不可达时让 `/camera/status` 返回 503，
+旧控制台连续 3 次失败会把整页判离线，连直连的屏幕相机 RTSP 也停掉。现在后端返回
+200 降级状态（回归测试 `backend/tests/test_camera_api.py`），控制台也只标记前/后两路、
+不再停屏幕相机 RTSP，形成双层兜底。
+
 ### 7.4 回滚
 
 ```bash
@@ -355,6 +378,9 @@ curl -s -o /tmp/front.jpg -w '%{http_code}\n' \
 
 - `source_ok=false`/503：查相机网络（板子 eth1 `192.168.150.0/24`、ARP、RTSP 端口）
 - 屏幕相机 `192.168.150.10` 在线时可走内嵌实时流；断开会自动重试
+- `/camera/status` 返回 200 但 `preview_online=false`：板内 8091 预览服务没装/没起，
+  只影响前/后两路；屏幕相机 RTSP 不受影响（控制台不会再整页判离线）
+- 只有返回 503 才说明后端还是旧版本，先按 7.3.1 部署并校验
 
 ### 10.4 `Wrong JPEG library version`
 

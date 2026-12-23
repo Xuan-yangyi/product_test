@@ -345,7 +345,7 @@ struct CameraPage::Impl {
   void beginSession();
   void startActivityTimers();
   void stopActivityTimers();
-  void goOffline();
+  void handleStatusUnavailable(const QString &error);
   void reconnect();
 
   VideoWidget *viewFor(int index) const;
@@ -404,6 +404,9 @@ struct CameraPage::Impl {
   int session = 0;
   bool active = false;
   bool offline = false;
+  // True when /camera/status keeps failing.  Only the two board cameras are
+  // affected: the screen camera is a direct RTSP stream and must keep running.
+  bool statusUnavailable = false;
   int pollFails = 0;
   // 屏幕相机是否在出图（快照或 RTSP 实时流），用于右上角三路状态汇总。
   bool screenOk = false;
@@ -857,6 +860,7 @@ void CameraPage::Impl::deactivate() {
 
 void CameraPage::Impl::beginSession() {
   offline = false;
+  statusUnavailable = false;
   pollFails = 0;
   statusInFlight = false;
   captureInFlight = false;
@@ -921,12 +925,16 @@ void CameraPage::Impl::stopActivityTimers() {
   uiTimer->stop();
 }
 
-void CameraPage::Impl::goOffline() {
-  if (offline) return;
-  offline = true;
-  stopActivityTimers();
-  updateBoardTag();
+void CameraPage::Impl::handleStatusUnavailable(const QString &error) {
+  if (offline || statusUnavailable) return;
+  statusUnavailable = true;
 
+  // /camera/status only describes the two board cameras.  The screen camera
+  // is a direct RTSP stream that does not depend on the preview service, so a
+  // status outage must never stop it: keep the RTSP source, its watch/retry
+  // timers and the stats timer running.  Older backends return 503 here when
+  // the local preview service (8091) is missing; this keeps the operator's
+  // main preview alive until the API recovers.
   for (int index = Front; index <= Back; ++index) {
     CamRuntime &cam = cams[index];
     stopStream(index);
@@ -936,37 +944,18 @@ void CameraPage::Impl::goOffline() {
     cam.streamOk = false;
     cam.sourceOk = false;
     cam.tag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
-    cam.mode->setText(QStringLiteral("离线"));
+    cam.mode->setText(QStringLiteral("预览服务不可达"));
     cam.view->clearSource();
     cam.view->setPlaceholder(
-        QStringLiteral("接口离线\n请点击上方「重连相机」"));
+        QStringLiteral("预览服务不可达\n屏幕相机仍可预览"), true);
     lastFrames[index] = QImage();
   }
 
   abortReply(captureImageReply);
-  abortReply(screenSnapshotReply);
-  statusInFlight = false;
   captureInFlight = false;
-  screenCheckInFlight = false;
-
-  screenTag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
-  screenMeta->setText(QStringLiteral("预览接口离线"));
-  screenView->clearSource();
-  screenView->setPlaceholder(QStringLiteral("接口离线"));
-  lastFrames[Screen] = QImage();
-
-  captureThumb->setPixmap(QPixmap());
-  captureThumb->setText(QStringLiteral("离线"));
-  captureSn->setText(QStringLiteral("接口离线"));
-  captureMeta->clear();
-  captureNote->setText(QStringLiteral("点击「重连相机」后恢复"));
-  statsLabel->setText(QStringLiteral("预览已停止（接口离线）"));
-
-  closeFullscreens();
-  stopDrmPreview();
-  stopScreenLive();
-  if (screenLiveRetry) screenLiveRetry->stop();
-  qWarning() << "CameraPage: board marked offline, polling stopped";
+  updateBoardTag();
+  qWarning() << "CameraPage: status API unavailable, keeping screen RTSP live:"
+             << error;
 }
 
 void CameraPage::Impl::reconnect() {
@@ -1036,6 +1025,10 @@ void CameraPage::Impl::updateCamTag(int index) {
     cam.tag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
     return;
   }
+  if (statusUnavailable) {
+    cam.tag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
+    return;
+  }
   if (cam.sourceOk) {
     cam.tag->setTextAndKind(index == Front ? QStringLiteral("识别中")
                                            : QStringLiteral("预览中"),
@@ -1078,6 +1071,8 @@ void CameraPage::Impl::updateCamMode(int index) {
   QString text;
   if (offline) {
     text = QStringLiteral("离线");
+  } else if (statusUnavailable) {
+    text = QStringLiteral("预览服务不可达");
   } else if (cam.useSnapshot) {
     text = QStringLiteral("%1 · 快照回退").arg(resolutionText(resolution));
   } else if (cam.streamOk) {
@@ -1391,12 +1386,15 @@ void CameraPage::Impl::pollStatus() {
 
 void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
                                 const QString &error) {
-  Q_UNUSED(error);
   if (!ok) {
-    if (++pollFails >= 3) goOffline();
+    if (++pollFails >= 3) handleStatusUnavailable(error);
     return;
   }
   pollFails = 0;
+  if (statusUnavailable) {
+    statusUnavailable = false;
+    qInfo() << "CameraPage: status API recovered; resuming board cameras";
+  }
 
   const QJsonObject root = doc.object();
   fpsCap = qRound(root.value(QStringLiteral("fps_cap")).toDouble(0.0));

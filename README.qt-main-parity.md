@@ -97,6 +97,42 @@ run_console: panel 2560x1440, QT_SCALE_FACTOR=1.333333
 Qt screen QRect(0,0 1920x1080) ... dpr 1.33333
 ```
 
+更完整的部署后校验（推荐每次部署都跑）：
+
+```bash
+scripts/verify_deploy.sh 10.80.40.30 linaro
+```
+
+它会检查 `product-test.service` / `product-test-console.service`、`/api/health`、
+`/api/v1/camera/status` 是否返回 200 且带相机列表，以及控制台日志里是否还出现旧的
+`board marked offline` 行为。任何一项不满足都会以非 0 退出。
+
+## 部署一致性（重要）
+
+曾经出现过「Qt 控制台是新分支、后端还是旧版本」的混部：旧后端在板内预览服务
+（`127.0.0.1:8091`）不可达时让 `/camera/status` 返回 503，控制台连续失败 3 次就把整页
+判离线，连**不依赖 8091 的屏幕相机 RTSP** 也停掉，表现为预览几秒一卡、频繁掉线。
+
+现在的保证分三层：
+
+1. **后端契约**：`/api/v1/camera/status` 在 8091 不可达时返回 **200 降级状态**
+   （`preview_online=false`，前/后两路标离线），不再 503；
+   回归测试：`backend/tests/test_camera_api.py`。
+2. **控制台兜底**：即使后端仍是旧版（503），`CameraPage` 也只把前/后两路标离线，
+   **不会停止屏幕相机 RTSP**，状态接口恢复后自动续流。
+3. **部署校验**：后端与 Qt 控制台必须来自**同一个分支/提交**；部署后运行
+   `scripts/verify_deploy.sh`，失败就不要继续上线。
+
+部署时建议同时记录指纹，便于排查混部：
+
+```bash
+git -C /path/to/product_test rev-parse --short HEAD
+md5sum qt_console/dist-bmcv/product-test-console
+ssh linaro@10.80.40.30 'md5sum /data/product_test/qt_console/build/product-test-console; \
+  curl -s http://127.0.0.1:8099/api/v1/version'
+```
+
+
 ### 4. 调试运行（不装服务）
 
 ```bash
