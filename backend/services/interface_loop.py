@@ -349,10 +349,48 @@ class InterfaceLoopTask:
                 fails.append(f"{label}: {msg}" if msg else str(label))
         return status == "completed", fails, final.get("error_message") or ""
 
+    # ---------------------------------------------------------------- 换板
+    def _ssh_up(self) -> bool:
+        """工位设备 SSH 是否仍可连接（用于判断是否已换板/断电）。"""
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        if not ip:
+            return False
+        try:
+            from .production.flow_manager import get_flow_manager
+            out = get_flow_manager()._ssh_cmd(ip, "echo loop-ssh")
+            return bool(out) and not out.startswith("[ssh 失败]")
+        except Exception:
+            return False
+
+    def _wait_for_ssh_down(self) -> bool:
+        """成功后等设备断开 SSH（换板/断电）再允许下一轮。"""
+        while not self._stop.is_set():
+            if self._pause.is_set() and not self._wait_if_paused():
+                return False
+            if not self._ssh_up():
+                self._log("SSH 已断开，允许进入下一轮")
+                return True
+            self._update(current_step="waiting_unplug",
+                         message="测试通过，等待设备断开/换板（SSH 保持连接时不开始下一轮）")
+            time.sleep(3)
+        return False
+
+    def _wait_for_ssh_up(self) -> bool:
+        """换板后等新设备 SSH 就绪，再读取 Device SN（可随时停止）。"""
+        while not self._stop.is_set():
+            if self._pause.is_set() and not self._wait_if_paused():
+                return False
+            if self._ssh_up():
+                self._log("新设备 SSH 已就绪，开始下一轮")
+                return True
+            self._update(current_step="waiting_plug",
+                         message="等待新设备上电/SSH 连接…")
+            time.sleep(3)
+        return False
+
     # ---------------------------------------------------------------- 主循环
     def _run(self) -> None:
         max_cycles = int(self.cfg.get("max_cycles") or 0)
-        max_fail = max(1, int(self.cfg.get("max_consecutive_failures") or 3))
         try:
             while not self._stop.is_set():
                 if not self._wait_if_paused():
@@ -389,30 +427,37 @@ class InterfaceLoopTask:
                     con.commit()
                 finally:
                     con.close()
-                self._current_test_id = ""
+                # 完成后保留 current_test_id，详情中间栏继续显示这一轮的 case 结果，
+                # 直到下一轮新测试覆盖它。
                 if passed:
                     self._update(last_passed_sn=ds, consecutive_failures=0,
                                  total_pass=int(self.cfg.get("total_pass") or 0) + 1,
-                                 last_result="pass", last_error="", current_test_id="",
-                                 current_step="idle", message=f"Device SN {ds} 测试通过")
+                                 last_result="pass", last_error="",
+                                 current_test_id=test_id, current_step="idle",
+                                 message=f"Device SN {ds} 测试通过")
+                    if max_cycles and cycle >= max_cycles:
+                        self._update(status="stopped", current_step="done",
+                                     message=f"达到计划轮次 {max_cycles}",
+                                     finished_at=_now())
+                        return
+                    # 同一块板 SSH 不断开时绝不自动开下一轮
+                    if not self._wait_for_ssh_down():
+                        return
+                    if not self._wait_for_ssh_up():
+                        return
                 else:
                     cons = int(self.cfg.get("consecutive_failures") or 0) + 1
+                    # 接口循环只跑一轮：本轮失败立即停止，不再重试/下一轮
                     self._update(consecutive_failures=cons,
                                  total_fail=int(self.cfg.get("total_fail") or 0) + 1,
                                  last_result="fail", last_error=err,
-                                 current_test_id="", current_step="idle",
-                                 message=(f"Device SN {ds} 测试失败"
+                                 current_test_id=test_id, current_step="failed",
+                                 status="stopped", finished_at=_now(),
+                                 message=(f"Device SN {ds} 测试失败，任务停止"
                                           + (f"：{fails[0]}" if fails else "")))
-                    if cons >= max_fail:
-                        self._update(status="paused", current_step="paused",
-                                     message=f"连续失败 {cons} 次，已暂停")
-                        self._log(f"连续失败 {cons} 次，任务暂停")
-                        return
-                if max_cycles and cycle >= max_cycles:
-                    self._update(status="stopped", current_step="done",
-                                 message=f"达到计划轮次 {max_cycles}", finished_at=_now())
+                    self._log(f"Device SN {ds} 测试失败，任务停止")
                     return
-                self._update(current_step="waiting_next", message="等待下一轮")
+                self._update(current_step="waiting_next", message="等待下一块板")
         except Exception as e:
             logger.exception("接口循环任务异常")
             self._update(status="paused", current_step="error",

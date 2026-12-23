@@ -153,3 +153,56 @@ def test_filter_manual_options_for_unattended_loop():
     assert all(out[name] is False for name in MANUAL_CASES)
     assert all(filter_manual_options("not-a-dict")[n] is False
                for n in MANUAL_CASES)
+
+
+def _bare_task():
+    import threading
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"station_ip": "10.0.0.5", "line": "SE13", "max_cycles": 0}
+    task._stop = threading.Event()
+    task._pause = threading.Event()
+    task._resume = threading.Event()
+    task._resume.set()
+    task._current_test_id = ""
+    task._log = lambda msg: None
+    task._wait_if_paused = lambda: True
+    task._read_device_sn = lambda: "DEV1"
+    task._wait_for_new_sn = lambda ds: ("continue", ds)
+    return task
+
+
+def test_loop_stops_after_failed_round(mocker):
+    task = _bare_task()
+    updates = {}
+    task._update = lambda **kw: updates.update(kw)
+    task._start_test = lambda ds: "T1"
+    task._wait_test = lambda tid: (False, ["USB检查: fail"], "err")
+    con = mocker.MagicMock()
+    mocker.patch("backend.services.interface_loop._db", return_value=con)
+
+    task._run()
+
+    assert updates["status"] == "stopped"
+    assert updates["last_result"] == "fail"
+    assert updates["current_test_id"] == "T1"   # 详情中间栏保留失败结果
+    assert updates["current_step"] == "failed"
+
+
+def test_loop_waits_for_ssh_down_after_pass(mocker):
+    task = _bare_task()
+    updates = {}
+    task._update = lambda **kw: updates.update(kw)
+    started = []
+    task._start_test = lambda ds: started.append(ds) or "T1"
+    task._wait_test = lambda tid: (True, [], "")
+    task._wait_for_ssh_down = lambda: False      # SSH 一直连着
+    con = mocker.MagicMock()
+    mocker.patch("backend.services.interface_loop._db", return_value=con)
+
+    task._run()
+
+    assert started == ["DEV1"]                   # 只跑一轮
+    assert updates["current_test_id"] == "T1"    # 结果留在详情
+    assert updates["last_result"] == "pass"
+    assert "status" not in updates or updates["status"] != "stopped"

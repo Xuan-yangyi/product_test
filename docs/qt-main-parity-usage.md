@@ -581,6 +581,14 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 没有 `last_passed_sn`（首轮）时直接测试。连续失败达到
 `max_consecutive_failures` 也会 `paused`；`max_cycles>0` 达到轮次后 `stopped`。
 
+**接口循环的单轮/换板规则**：
+
+- 一块板只跑一轮；本轮测试失败 → 任务立即 `stopped`，不再重试/开下一轮
+- 本轮通过但工位设备 SSH 仍连接 → 停在 `waiting_unplug`，不自动开下一轮；
+  等设备断电/换板（SSH 断开）后，再等新设备 SSH 就绪才进入下一轮
+- 完成的测试 `current_test_id` 会保留，详情中间栏持续显示本轮 case 结果，
+  直到下一轮开始或手动停止，不再只闪一下然后只剩轮次记录
+
 **人工检查项**：循环任务无人值守，会把
 `led_check / hdmi_check / power_key_check / reset_key_check / rtc_cell_check`
 显式写成 `false`（仅删除 key 不够，profile 里的默认启用会把它重新打开），
