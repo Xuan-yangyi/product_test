@@ -119,7 +119,9 @@ ping_with_retry() {
 CONFIG_FILE=""
 ROUTE_IP=""
 ETH1_IP=""
-ETH1_IP_APPLIED=0
+NETPLAN_BACKUP=""
+NETPLAN_CHANGED=0
+ETH0_IP_APPLIED=0
 
 find_sd_config() {
     for p in /mnt/sd/config.txt /media/sd/config.txt /media/*/config.txt /run/media/*/*/config.txt; do
@@ -155,28 +157,83 @@ load_sd_config() {
     log_info "SD config: $CONFIG_FILE  routeip=${ROUTE_IP:-未设置}  eth1ip=${ETH1_IP:-未设置}"
 }
 
-apply_eth1_ip() {
-    [ -n "$ETH1_IP" ] || return 0
-    ip link show eth1 >/dev/null 2>&1 || return 0
-    if command -v ifconfig >/dev/null 2>&1; then
-        ifconfig eth1 "$ETH1_IP" netmask 255.255.255.0 up
+netplan_reload_eth1() {
+    # 只重载 eth1，避免 netplan apply 重新触发 eth0 DHCP 导致 SSH/产测 IP 变化
+    netplan generate >/dev/null 2>&1 || return 1
+    if command -v networkctl >/dev/null 2>&1 && \
+       systemctl is-active --quiet systemd-networkd 2>/dev/null; then
+        networkctl reload >/dev/null 2>&1 || true
+        networkctl reconfigure eth1 >/dev/null 2>&1 || true
     else
-        ip addr flush dev eth1 scope global 2>/dev/null
-        ip addr add "${ETH1_IP}/24" dev eth1
-        ip link set eth1 up
+        netplan apply >/dev/null 2>&1 || return 1
     fi
-    ETH1_IP_APPLIED=1
-    log_info "eth1: 已设置 IP ${ETH1_IP}/24"
 }
 
-cleanup_eth1_ip() {
-    [ "$ETH1_IP_APPLIED" -eq 1 ] || return 0
-    if command -v ifconfig >/dev/null 2>&1; then
-        ifconfig eth1 0.0.0.0 2>/dev/null
-    else
-        ip addr flush dev eth1 scope global 2>/dev/null
+backup_netplan() {
+    NETPLAN_BACKUP="$(mktemp -d /tmp/pt_netplan.XXXXXX)"
+    cp -a /etc/netplan/. "$NETPLAN_BACKUP"/ 2>/dev/null || true
+}
+
+restore_netplan() {
+    [ "$NETPLAN_CHANGED" -eq 1 ] || return 0
+    [ -n "$NETPLAN_BACKUP" ] && [ -d "$NETPLAN_BACKUP" ] || return 0
+    # 删除本次可能新增的 netplan 文件，再覆盖回原文件
+    for f in /etc/netplan/*; do
+        [ -e "$f" ] || continue
+        [ -e "$NETPLAN_BACKUP/$(basename "$f")" ] || rm -f "$f"
+    done
+    cp -a "$NETPLAN_BACKUP"/. /etc/netplan/ 2>/dev/null || true
+    netplan_reload_eth1
+    NETPLAN_CHANGED=0
+    log_info "已恢复原始 netplan 配置"
+}
+
+apply_eth1_netplan() {
+    [ -n "$ETH1_IP" ] || {
+        log_fail "config.txt 缺少 eth1ip，无法设置 eth1"
+        add_result "以太网连通性" "FAIL" "config.txt 缺少 eth1ip"
+        print_summary
+    }
+    command -v netplan >/dev/null 2>&1 || {
+        log_fail "系统缺少 netplan 命令"
+        add_result "以太网连通性" "FAIL" "缺少 netplan"
+        print_summary
+    }
+    ip link show eth1 >/dev/null 2>&1 || {
+        log_fail "eth1 不存在"
+        add_result "以太网连通性" "FAIL" "eth1 不存在"
+        print_summary
+    }
+
+    backup_netplan
+    NETPLAN_CHANGED=1
+    log_info "eth1: 修改 netplan 设置 ${ETH1_IP}/24"
+    if ! netplan set "ethernets.eth1.dhcp4=false"; then
+        log_fail "netplan 设置 eth1 dhcp4=false 失败"
+        add_result "以太网连通性" "FAIL" "netplan 设置失败"
+        print_summary
     fi
-    command -v networkctl >/dev/null 2>&1 && networkctl reconfigure eth1 >/dev/null 2>&1
+    if ! netplan set "ethernets.eth1.addresses=[${ETH1_IP}/24]"; then
+        log_fail "netplan 设置 eth1 地址失败"
+        add_result "以太网连通性" "FAIL" "netplan 地址设置失败"
+        print_summary
+    fi
+    netplan_reload_eth1 || true
+
+    local i ok=0
+    for i in $(seq 1 30); do
+        if ip -4 addr show eth1 2>/dev/null | grep -q "inet ${ETH1_IP}/"; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$ok" -ne 1 ]; then
+        log_fail "eth1 等待 30s 仍未设置到 ${ETH1_IP}"
+        add_result "以太网连通性" "FAIL" "eth1 IP ${ETH1_IP} 设置超时(30s)"
+        print_summary
+    fi
+    log_pass "eth1: IP ${ETH1_IP}/24 设置成功"
 }
 
 test_eth_basic() {
@@ -217,8 +274,8 @@ test_eth_basic() {
         # Ping 目标优先级：--peer > SD config.txt routeip > 默认值
         local ping_target="$gateway"
         if [ "$eth" = "eth1" ]; then
-            # config.txt 指定了 eth1ip 时，用 ifconfig 设置测试 IP
-            apply_eth1_ip
+            # 通过 netplan 设置 eth1ip，确认 IP 生效后再做连通性检查
+            apply_eth1_netplan
             ping_target="${PING_PEER:-${ROUTE_IP:-192.168.150.223}}"
             log_info "eth1: ping 目标 $ping_target"
         elif [ -n "$ETH0_STATIC_IP" ]; then
@@ -231,6 +288,7 @@ test_eth_basic() {
                 run_sudo ip addr flush dev "$eth" scope global 2>/dev/null
                 run_sudo ip addr add "${ETH0_STATIC_IP}/24" dev "$eth" 2>/dev/null
                 run_sudo ip link set "$eth" up
+                ETH0_IP_APPLIED=1
                 sleep 1
                 log_info "$eth: 已配置静态 IP ${ETH0_STATIC_IP}/24（不依赖 DHCP/网关）"
                 ping_target="${PING_PEER:-${ROUTE_IP:-192.168.150.223}}"
@@ -310,8 +368,8 @@ test_eth_exception() {
 
 main() {
     parse_args "$@"
-    # 测试用的 IP 只是运行期临时地址，测完移除，避免把产测地址留在出货设备上
-    trap 'cleanup_eth1_ip; [ -n "$ETH0_STATIC_IP" ] && run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; [ -n "$ETH0_STATIC_IP" ] && run_sudo networkctl reconfigure eth0 >/dev/null 2>&1' EXIT
+    # 不管测试成功失败，退出时恢复原始 netplan；只有真正改过 eth0 IP 才回滚 eth0
+    trap 'restore_netplan; if [ "$ETH0_IP_APPLIED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; run_sudo networkctl reconfigure eth0 >/dev/null 2>&1; fi' EXIT
     log_info "SE13 网络接口测试开始"
     load_sd_config
 
