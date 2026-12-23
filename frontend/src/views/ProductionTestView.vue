@@ -318,6 +318,13 @@
 
     <el-dialog v-model="taskCreateVisible" title="新建工位循环任务" width="560px">
       <el-form :model="taskForm" label-width="120px" size="small">
+        <el-form-item label="产品线">
+          <el-select v-model="taskForm.line" style="width: 160px"
+                     @change="onTaskLineChange">
+            <el-option label="SM13" value="SM13" />
+            <el-option label="SE13" value="SE13" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="工位名称">
           <el-input v-model="taskForm.name" placeholder="例如 SM13-工位-01" />
         </el-form-item>
@@ -561,6 +568,7 @@ let taskTimer: number | undefined
 const currentInteraction = ref<any>(null)
 let interactionTimer: number | undefined
 const taskForm = reactive<any>({
+  line: 'SM13',
   name: '', device_ip: '', firmware: '', tftp_root: '', station_no: '', profile: '',
   dts_type: '', restore_dts: '', product_type: '', module_type: '',
   product: 'SM13', chip: 'CV84X6', hw_version: 'V1', test_type: '',
@@ -781,26 +789,41 @@ function caseLabel(row: any) {
 }
 
 function openTaskCreate() {
+  const line = form.line || 'SM13'
+  const defs = LINE_DEFAULTS[line] || LINE_DEFAULTS.SM13
   Object.assign(taskForm, {
+    line,
     name: form.device_ip ? `工位 ${form.device_ip}` : '',
     device_ip: form.device_ip,
     firmware: form.firmware,
     tftp_root: form.tftp_root,
     station_no: form.station_no || (form.device_ip ? form.device_ip.split('.').pop() : ''),
     profile: form.profile,
-    dts_type: form.dts_type || 'cv84x6_sm13v1_32G',
-    restore_dts: form.restore_dts || 'cv84x6_sm13v1_32G',
-    product_type: form.product_type,
-    module_type: form.module_type,
-    product: form.product || 'SM13',
-    chip: form.chip || 'CV84X6',
+    dts_type: form.dts_type || defs.dts_type,
+    restore_dts: form.restore_dts || defs.restore_dts,
+    product_type: form.product_type || defs.product_type,
+    module_type: form.module_type || defs.module_type,
+    product: form.product || defs.product,
+    chip: form.chip || defs.chip,
     hw_version: form.hw_version || 'V1',
-    test_type: form.test_type,
+    test_type: form.test_type || defs.test_type,
     max_cycles: 0,
     max_consecutive_failures: 3,
     wait_down_timeout: 600,
   })
   taskCreateVisible.value = true
+}
+
+function onTaskLineChange(line: string) {
+  const defs = LINE_DEFAULTS[line] || {}
+  // 只覆盖产品相关字段，保留已填的工位 IP/固件/TFTP 等
+  taskForm.test_type = defs.test_type || ''
+  taskForm.product_type = defs.product_type || ''
+  taskForm.module_type = defs.module_type || ''
+  taskForm.dts_type = defs.dts_type || ''
+  taskForm.restore_dts = defs.restore_dts || ''
+  taskForm.product = defs.product || ''
+  taskForm.chip = defs.chip || 'CV84X6'
 }
 
 async function createTask() {

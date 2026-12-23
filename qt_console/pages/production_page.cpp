@@ -1167,7 +1167,7 @@ void ProductionPage::applyLineDefaults(ProductLine line, bool clearSelection) {
   m_line = line;
   const LineDefaults defaults = lineDefaults(line);
 
-  m_lineLabel->setText(productLineKey(line));
+  m_lineLabel->setText(oemLineKey(line));
   m_testTypeEdit->setText(interfaceTestType(line));
   m_productTypeEdit->setText(defaults.productType);
   m_moduleTypeEdit->setText(defaults.moduleType);
@@ -1195,7 +1195,7 @@ void ProductionPage::applyLineDefaults(ProductLine line, bool clearSelection) {
 }
 
 void ProductionPage::applyRulesProductDefaults(ProductLine line, bool force) {
-  const QString key = productLineKey(line);
+  const QString key = oemLineKey(line);
   const QJsonArray productTypes =
       m_rules.value(QStringLiteral("product_types")).toArray();
   for (const QJsonValue &value : productTypes) {
@@ -1368,7 +1368,7 @@ QJsonObject ProductionPage::findPoolItem(const QJsonArray &items,
   return QJsonObject();
 }
 
-QString ProductionPage::lineKey() const { return productLineKey(m_line); }
+QString ProductionPage::lineKey() const { return oemLineKey(m_line); }
 
 QString ProductionPage::currentProfile() const {
   return m_profileCombo->currentText().trimmed();
@@ -1929,7 +1929,9 @@ void ProductionPage::openTaskCreate() {
                      ? lineDefaults(m_line).dtsType
                      : m_dtsTypeEdit->text().trimmed());
   prefill.insert(QStringLiteral("restore_dts"),
-                 m_restoreDtsCombo->currentText().trimmed());
+                 m_line == ProductLine::X2
+                     ? QString()
+                     : m_restoreDtsCombo->currentText().trimmed());
   prefill.insert(QStringLiteral("station_no"),
                  m_stationNoEdit->text().trimmed());
   prefill.insert(QStringLiteral("tftp_root"),

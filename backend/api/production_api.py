@@ -126,9 +126,9 @@ def download_firmware_file(filename: str):
 @router.post("/flow")
 def start_flow(req: FlowRequest):
     params = req.model_dump()
-    # 生产测试流是 SM13 专属（前端菜单/路由也只对 SM13 开放），后端再兜一层
-    if (params.get("line") or "SM13") != "SM13":
-        raise HTTPException(status_code=400, detail="生产测试流程仅支持 SM13")
+    # 生产测试流支持 SM13 / SE13；其它产品线仍拒绝
+    if (params.get("line") or "SM13") not in ("SM13", "SE13"):
+        raise HTTPException(status_code=400, detail="生产测试流程仅支持 SM13 / SE13")
     if not params.get("uboot_ip"):
         params["uboot_ip"] = params.get("device_ip", "")
     if not params.get("server_ip"):
@@ -178,8 +178,8 @@ def abort_flow(flow_id: str):
 # --------------------------------------------------------------------------
 def _loop_params(req: LoopRequest) -> dict:
     params = req.model_dump()
-    if (params.get("line") or "SM13") != "SM13":
-        raise HTTPException(status_code=400, detail="生产测试流程仅支持 SM13")
+    if (params.get("line") or "SM13") not in ("SM13", "SE13"):
+        raise HTTPException(status_code=400, detail="生产测试流程仅支持 SM13 / SE13")
     if not params.get("server_ip"):
         try:
             from ..services.network_service import get_ip_for_peer

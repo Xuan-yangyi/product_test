@@ -433,13 +433,18 @@ class FlowManager:
                 raise ValueError(f"平台自身 IP 不可用（{server_ip}）：u-boot 无法从该地址拉取文件")
 
             # 1) 取号池里的 SN/MAC（校验收属产品线且未使用）
+            # SE13 只用 Device SN，MAC 由设备自带，不要求也不占用 MAC 号
             line = params.get("line") or "SM13"
+            is_se13 = str(line).upper() == "SE13"
             pre_reserved = bool(params.get("pre_reserved"))
             sn = self._pool_row("sn", params.get("sn_id"))
-            mac = self._pool_row("mac", params.get("mac_id"))
-            if not sn or not mac:
-                raise ValueError("请先选择 SN 与 MAC")
-            for row, kind in ((sn, "SN"), (mac, "MAC")):
+            mac = None if is_se13 else self._pool_row("mac", params.get("mac_id"))
+            if not sn or (not is_se13 and not mac):
+                raise ValueError("请先选择 Device SN" if is_se13 else "请先选择 SN 与 MAC")
+            rows = [(sn, "SN")]
+            if mac:
+                rows.append((mac, "MAC"))
+            for row, kind in rows:
                 if row["line"] != line:
                     raise ValueError(f"{kind} 属于 {row['line']} 号池，与当前产品线 {line} 不一致")
                 if pre_reserved:
@@ -449,7 +454,8 @@ class FlowManager:
                     raise ValueError(f"{kind} {row['sn0'] if kind == 'SN' else row['mac0']} "
                                      f"当前状态为 {row['status']}，不能用于生产")
             flow["params"].update({"sn0": sn["sn0"], "sn1": sn["sn1"],
-                                   "mac0": mac["mac0"], "mac1": mac["mac1"]})
+                                   "mac0": (mac["mac0"] if mac else ""),
+                                   "mac1": (mac["mac1"] if mac else "")})
 
             # 2) 占用号池（原子认领，失败立刻退出，避免两条流程抢同一号）
             from ..oem_service import get_oem_service
@@ -457,20 +463,23 @@ class FlowManager:
             if pre_reserved:
                 # 本工位上一轮未完成的号：继续沿用，不再重复认领
                 flow["claimed"]["sn"] = [sn["id"]]
-                flow["claimed"]["mac"] = [mac["id"]]
+                flow["claimed"]["mac"] = [mac["id"]] if mac else []
                 self._touch_claims(flow)
-                self._log(flow, f"沿用本工位未完成号 SN id={sn['id']} / MAC id={mac['id']}")
+                self._log(flow, f"沿用本工位未完成号 SN id={sn['id']}"
+                                + (f" / MAC id={mac['id']}" if mac else ""))
             else:
                 svc.reserve("sn", [sn["id"]])
                 flow["claimed"]["sn"] = [sn["id"]]
-                try:
-                    svc.reserve("mac", [mac["id"]])
-                    flow["claimed"]["mac"] = [mac["id"]]
-                except Exception:
-                    svc.release("sn", [sn["id"]])
-                    flow["claimed"]["sn"] = []
-                    raise
-                self._log(flow, f"已占用号池 SN id={sn['id']} / MAC id={mac['id']}")
+                if mac:
+                    try:
+                        svc.reserve("mac", [mac["id"]])
+                        flow["claimed"]["mac"] = [mac["id"]]
+                    except Exception:
+                        svc.release("sn", [sn["id"]])
+                        flow["claimed"]["sn"] = []
+                        raise
+                self._log(flow, f"已占用号池 SN id={sn['id']}"
+                                + (f" / MAC id={mac['id']}" if mac else ""))
                 self._touch_claims(flow)
 
             # 3) 固件校验（文件名必须是纯文件名，防止路径穿越）
@@ -502,8 +511,9 @@ class FlowManager:
             session = SESSION_ROOT / flow["flow_id"]
             session.mkdir(parents=True, exist_ok=True)
             flow["session"] = str(session)
-            fields = oem_text.default_fields(
-                sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"],
+            fields = oem_text.line_fields(
+                line, sn["sn0"], sn["sn1"],
+                (mac["mac0"] if mac else ""), (mac["mac1"] if mac else ""),
                 {
                     "product_type": params.get("product_type", ""),
                     "module_type": params.get("module_type", ""),
@@ -744,6 +754,8 @@ class FlowManager:
                 try:
                     now = _now()
                     for table, ids in (("oem_sn_pool", sn_ids), ("oem_mac_pool", mac_ids)):
+                        if not ids:
+                            continue
                         marks = ",".join("?" for _ in ids)
                         con.execute(
                             f"UPDATE {table} SET status='used', used_at=?, reserve_token=NULL, "
@@ -760,6 +772,8 @@ class FlowManager:
                 try:
                     now = _now()
                     for table, ids in (("oem_sn_pool", sn_ids), ("oem_mac_pool", mac_ids)):
+                        if not ids:
+                            continue
                         marks = ",".join("?" for _ in ids)
                         con.execute(
                             f"UPDATE {table} SET status='retry', reserve_token=NULL, "
@@ -1012,12 +1026,17 @@ class FlowManager:
         第 4 次仍不一致直接报「OEM 检查失败」。
         """
         p = flow["params"]
-        expected = [
-            ("SN", (p.get("sn0") or "").strip()),
-            ("DEVICE_SN", (p.get("sn1") or p.get("sn0") or "").strip()),
-            ("MAC0", self._norm_mac(p.get("mac0"))),
-            ("MAC1", self._norm_mac(p.get("mac1"))),
-        ]
+        device_sn = (p.get("sn1") or p.get("sn0") or "").strip()
+        if str(p.get("line") or "").upper() == "SE13":
+            # SE13 的 SN/MAC 是设备出厂值，平台只写 DEVICE_SN，只校验它
+            expected = [("DEVICE_SN", device_sn)] if device_sn else []
+        else:
+            expected = [
+                ("SN", (p.get("sn0") or "").strip()),
+                ("DEVICE_SN", device_sn),
+                ("MAC0", self._norm_mac(p.get("mac0"))),
+                ("MAC1", self._norm_mac(p.get("mac1"))),
+            ]
         expected = [(k, v) for k, v in expected if v]
         if not expected:
             return
@@ -1307,21 +1326,24 @@ class FlowManager:
             return
         claimed = flow.get("claimed") or {}
         sn_ids, mac_ids = claimed.get("sn") or [], claimed.get("mac") or []
-        if not sn_ids or not mac_ids:
+        # SE13 没有 MAC 号，只按 SN 记录绑定
+        if not sn_ids:
             return
         params = flow["params"]
         con = _db()
         try:
             sn = con.execute("SELECT * FROM oem_sn_pool WHERE id=?", (sn_ids[0],)).fetchone()
-            mac = con.execute("SELECT * FROM oem_mac_pool WHERE id=?", (mac_ids[0],)).fetchone()
-            if not sn or not mac:
+            mac = (con.execute("SELECT * FROM oem_mac_pool WHERE id=?",
+                               (mac_ids[0],)).fetchone() if mac_ids else None)
+            if not sn:
                 return
             batch = sn["batch"] or ""
             con.execute(
                 "INSERT INTO oem_bindings(line,sn0,sn1,mac0,mac1,product_type,module_type,dts_type,"
                 "hw_version,product,chip,vender,test_id,device_ip,operator,burned_at,result,message,batch) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (params.get("line") or "SM13", sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"],
+                (params.get("line") or "SM13", sn["sn0"], sn["sn1"],
+                 (mac["mac0"] if mac else ""), (mac["mac1"] if mac else ""),
                  params.get("product_type", ""), params.get("module_type", ""),
                  params.get("dts_type", ""), params.get("hw_version", "V1.0"),
                  params.get("product", ""), params.get("chip", ""), "SOPHGO",
@@ -1330,7 +1352,9 @@ class FlowManager:
             con.commit()
             flow["binding_recorded"] = True
             flow["batch"] = batch
-            self._log(flow, f"已记录 OEM 绑定 SN={sn['sn0']} MAC={mac['mac0']} batch={batch or '-'}")
+            self._log(flow, f"已记录 OEM 绑定 SN={sn['sn0']}"
+                            + (f" MAC={mac['mac0']}" if mac else "")
+                            + f" batch={batch or '-'}")
         except Exception as e:
             self._log(flow, f"记录 OEM 绑定失败（不影响烧录）: {e}")
         finally:

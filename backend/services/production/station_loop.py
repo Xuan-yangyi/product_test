@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import sqlite3
 import threading
@@ -23,7 +24,10 @@ from pathlib import Path
 
 from ...config import Config
 from .. import storage_service
-from .flow_manager import get_flow_manager, load_config
+from . import firmware_service, oem_bin, oem_text
+from .flow_manager import (
+    OEM_TFTP_DIR, get_flow_manager, load_config, station_oem_name,
+)
 from .tftp_server import get_tftp_server
 
 logger = logging.getLogger(__name__)
@@ -407,7 +411,7 @@ class StationTask:
             "device_ip": self.cfg.get("station_ip", ""),
             "server_ip": self.cfg.get("server_ip", ""),
             "sn_id": sn["id"],
-            "mac_id": mac["id"],
+            "mac_id": mac["id"] if mac else None,
             "pre_reserved": str(sn.get("status")) in ("reserved", "burning", "retry"),
             "station_id": self.cfg.get("station_ip", ""),
             "loop_cycle": True,
@@ -420,26 +424,32 @@ class StationTask:
         return f"IDH-{key}" if key else ""
 
     def _pick_retry(self):
-        """上一轮失败时保留在本工位的 SN/MAC，恢复后优先重测同一颗。"""
+        """上一轮失败时保留在本工位的 SN/MAC，恢复后优先重测同一颗。
+
+        SE13 不占 MAC 号，current_mac_id 为空是正常的。
+        """
         sid = self.cfg.get("current_sn_id")
         mid = self.cfg.get("current_mac_id")
-        if not sid or not mid:
+        line = str(self.cfg.get("line") or "SM13")
+        is_se13 = line.upper() == "SE13"
+        if not sid or (not mid and not is_se13):
             return None, None
         con = _db()
         try:
             sn = con.execute(
                 "SELECT * FROM oem_sn_pool WHERE id=? AND status IN ('reserved','burning','retry')",
                 (sid,)).fetchone()
-            mac = con.execute(
-                "SELECT * FROM oem_mac_pool WHERE id=? AND status IN ('reserved','burning','retry')",
-                (mid,)).fetchone()
-            if not sn or not mac:
+            mac = None
+            if mid:
+                mac = con.execute(
+                    "SELECT * FROM oem_mac_pool WHERE id=? AND status IN ('reserved','burning','retry')",
+                    (mid,)).fetchone()
+            if not sn or (not is_se13 and not mac):
                 return None, None
-            line = str(self.cfg.get("line") or "SM13")
             batch = self._batch()
             if sn["line"] != line or (batch and sn["batch"] != batch):
                 return None, None
-            return dict(sn), dict(mac)
+            return dict(sn), (dict(mac) if mac else None)
         finally:
             con.close()
 
@@ -467,6 +477,9 @@ class StationTask:
                     sn = None
             if not sn:
                 return None, None
+            if str(line or "").upper() == "SE13":
+                # SE13 只用 Device SN，MAC 由设备自带，不占 MAC 号池
+                return dict(sn), None
             # 优先用 IDH 下发的 SN↔MAC 配对；没有配对再取本线/本工单第一个未使用 MAC
             mac = None
             try:
@@ -500,19 +513,104 @@ class StationTask:
         finally:
             con.close()
 
+    def pregenerate_oem(self) -> None:
+        """创建任务时先按“本工单下一个未使用 SN”生成 oem_<IP>.bin。
+
+        只读号池，不占用/不改状态；等 worker 第一轮 prepare 时会用正式认领的
+        SN 重新生成覆盖。没有可用号时只记录，不阻断任务创建。
+        """
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        line = str(self.cfg.get("line") or "SM13")
+        is_se13 = line.upper() == "SE13"
+        if not ip:
+            return
+        try:
+            sn, mac = self._pick_next(line, self._batch())
+        except Exception as e:
+            msg = f"预生成 OEM 跳过（查号失败）: {e}"
+            self._log(msg)
+            self._update(message=msg)
+            return
+        if not sn or (not mac and not is_se13):
+            msg = ("预生成 OEM 跳过：号池暂时没有可用 Device SN"
+                   if is_se13 else "预生成 OEM 跳过：号池暂时没有可用 SN/MAC")
+            self._log(msg)
+            self._update(message=msg)
+            return
+
+        fields = oem_text.line_fields(
+            line, sn["sn0"], sn["sn1"],
+            (mac["mac0"] if mac else ""), (mac["mac1"] if mac else ""),
+            {
+                "product_type": self.cfg.get("product_type", ""),
+                "module_type": self.cfg.get("module_type", ""),
+                "dts_type": self.cfg.get("dts_type", ""),
+                "product": self.cfg.get("product", ""),
+                "chip": self.cfg.get("chip", "CV84X6"),
+                "hw_version": self.cfg.get("hw_version", "V1"),
+                "vender": "SOPHGO",
+            })
+        try:
+            blob = oem_bin.build_oem_bin(fields)
+        except Exception as e:
+            msg = f"预生成 OEM 失败: {e}"
+            self._log(msg)
+            self._update(message=msg)
+            return
+
+        name = station_oem_name(ip)
+        targets = [OEM_TFTP_DIR]
+        raw_tftp = str(self.cfg.get("tftp_root") or "").strip()
+        if raw_tftp:
+            p = Path(raw_tftp)
+            if not p.is_absolute():
+                p = Config.ATHENA2_ROOT / p
+            targets.append(p)
+        try:
+            pkg = firmware_service.package_dir(load_config())
+            if pkg and pkg.is_dir():
+                targets.append(pkg)
+        except Exception:
+            pass
+
+        written, errors = [], []
+        seen = set()
+        for d in targets:
+            try:
+                d = Path(d).resolve()
+                if d in seen:
+                    continue
+                seen.add(d)
+                d.mkdir(parents=True, exist_ok=True)
+                tmp = d / f".{name}.tmp"
+                tmp.write_bytes(blob)
+                os.replace(tmp, d / name)
+                written.append(str(d / name))
+            except Exception as e:
+                errors.append(f"{d}: {e}")
+        if written:
+            msg = (f"已预生成 {name}（SN={sn['sn0']} DEVICE_SN={sn['sn1'] or sn['sn0']}）"
+                   f" -> {', '.join(written)}")
+            self._log(msg)
+            self._update(message=msg)
+        if errors:
+            self._log("预生成 OEM 部分目录失败: " + "；".join(errors))
+
     def _wait_for_next_ids(self, line: str):
-        """号池耗尽时暂停任务，等待人工补号后恢复。"""
+        """号池耗尽时暂停任务，等待人工补号后恢复。SE13 只等 SN。"""
+        is_se13 = str(line or "").upper() == "SE13"
         while not self._stop.is_set():
             sn, mac = self._pick_next(line, self._batch())
-            if sn and mac:
+            if sn and (mac or is_se13):
                 return sn, mac
             # 进入暂停状态，不再把任务判失败
             self._pause.set()
             self._resume.clear()
+            need = "SN" if is_se13 else "SN和MAC"
             self._update(status="paused", pause_requested=1,
                          current_step="paused",
-                         message="SN和MAC资源用完，任务暂停，请检查")
-            self._log("SN和MAC资源用完，任务暂停，请检查")
+                         message=f"{need}资源用完，任务暂停，请检查")
+            self._log(f"{need}资源用完，任务暂停，请检查")
             self._resume.wait()
             if self._stop.is_set():
                 return None, None
@@ -612,23 +710,26 @@ class StationTask:
                     break
 
                 # 2) 自动取号（优先沿用本工位上一轮失败的号）
+                is_se13 = str(line or "").upper() == "SE13"
                 sn, mac = self._pick_retry()
-                if not sn or not mac:
+                if not sn or (not mac and not is_se13):
                     sn, mac = self._pick_next(line, self._batch())
-                if not sn or not mac:
+                if not sn or (not mac and not is_se13):
                     sn, mac = self._wait_for_next_ids(line)
-                if not sn or not mac:
+                if not sn or (not mac and not is_se13):
                     break
                 self._cycle += 1
                 self._update(current_cycle=self._cycle, current_sn=sn["sn0"],
-                             current_mac=mac["mac0"], current_sn_id=sn["id"],
-                             current_mac_id=mac["id"], current_flow_id="",
+                             current_mac=(mac["mac0"] if mac else ""),
+                             current_sn_id=sn["id"],
+                             current_mac_id=(mac["id"] if mac else None),
+                             current_flow_id="",
                              current_test_id="", current_step="preparing", last_error="",
                              last_result="", test_step="", test_passed=0,
                              test_failed=0, tftp_done=0, tftp_total=0,
                              message="正在准备本轮 OEM")
-                self._log(f"第 {self._cycle} 轮取号 SN id={sn['id']} {sn['sn0']} / "
-                          f"MAC id={mac['id']} {mac['mac0']}")
+                mac_desc = f" / MAC id={mac['id']} {mac['mac0']}" if mac else ""
+                self._log(f"第 {self._cycle} 轮取号 SN id={sn['id']} {sn['sn0']}{mac_desc}")
 
                 # 3) 启动 flow；等 prepare 完成后再提示上电
                 flow = fm.start(self._flow_params(sn, mac))
@@ -892,8 +993,8 @@ class StationTaskManager:
         ip = str(cfg.get("station_ip") or "").strip()
         if not ip:
             raise ValueError("station_ip 不能为空")
-        if (cfg.get("line") or "SM13") != "SM13":
-            raise ValueError("生产测试任务仅支持 SM13")
+        if (cfg.get("line") or "SM13") not in ("SM13", "SE13"):
+            raise ValueError("生产测试任务仅支持 SM13 / SE13")
         if not cfg.get("firmware"):
             raise ValueError("固件不能为空")
         if cfg.get("server_ip") in ("", "127.0.0.1", "localhost"):
@@ -964,13 +1065,16 @@ class StationTaskManager:
                 task_id = exists["id"]
                 # 上次测试失败的号标记为 retry，换新任务时继续沿用，避免跳到下一颗 SN
                 rid_sn, rid_mac = exists["current_sn_id"], exists["current_mac_id"]
-                if rid_sn and rid_mac:
+                _is_se13 = str(fields.get("line") or "SM13").upper() == "SE13"
+                if rid_sn and (rid_mac or _is_se13):
                     try:
                         r = con.execute(
                             "SELECT status FROM oem_sn_pool WHERE id=?", (rid_sn,)).fetchone()
-                        m = con.execute(
+                        m = (con.execute(
                             "SELECT status FROM oem_mac_pool WHERE id=?", (rid_mac,)).fetchone()
-                        if r and m and r["status"] == "retry" and m["status"] == "retry":
+                             if rid_mac else None)
+                        if (r and r["status"] == "retry"
+                                and (_is_se13 or (m and m["status"] == "retry"))):
                             fields["current_sn_id"] = rid_sn
                             fields["current_mac_id"] = rid_mac
                     except Exception:
@@ -1003,6 +1107,10 @@ class StationTaskManager:
         task = StationTask(self, task_id, row)
         with self._lock:
             self._tasks[task_id] = task
+        # SE13：创建时就落一份 oem_<IP>.bin，U-Boot 上电前即可 TFTP 拉取；
+        # 第一轮 prepare 会用正式认领的 SN 覆盖同名文件。SM13 保持原流程不变。
+        if str(fields.get("line") or "SM13").upper() == "SE13":
+            task.pregenerate_oem()
         task.start()
         return self.get(task_id)
 

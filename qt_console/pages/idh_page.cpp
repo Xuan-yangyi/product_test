@@ -802,10 +802,32 @@ void IdhPage::createTasks() {
                 showOrder();
                 const QJsonObject oem =
                     m_order.value(QStringLiteral("oem_config")).toObject();
-                const QString line = jstr(oem, "product", poolLine());
+                QString line = jstr(oem, "product", poolLine()).toUpper();
+                if (line.contains(QStringLiteral("SE13"))) line = QStringLiteral("SE13");
+                const bool se13 = line == QStringLiteral("SE13");
+                auto pick = [&oem](const char *key, const QString &fallback) {
+                  const QString v = jstr(oem, key);
+                  return v.isEmpty() ? fallback : v;
+                };
+                const QString productType =
+                    se13 ? pick("product_type", QStringLiteral("0x01"))
+                         : jstr(oem, "product_type");
+                const QString moduleType =
+                    se13 ? pick("module_type", QStringLiteral("S64-A0-A3-10"))
+                         : jstr(oem, "module_type");
+                const QString dtsType =
+                    se13 ? pick("dts_type", QStringLiteral("cv84x6_se13v1_32G"))
+                         : jstr(oem, "dts_type");
+                const QString productName =
+                    se13 ? pick("product", QStringLiteral("SE13"))
+                         : jstr(oem, "product");
+                const QString chip =
+                    se13 ? pick("chip", QStringLiteral("CV84X6"))
+                         : jstr(oem, "chip");
                 const QString testType =
-                    jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
-                         "test_type", testTypeFor(kind));
+                    se13 ? QStringLiteral("se13_interface_test")
+                         : jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
+                                "test_type", testTypeFor(kind));
 
                 if (kind == QStringLiteral("production")) {
                   QJsonArray stationNos;
@@ -823,22 +845,20 @@ void IdhPage::createTasks() {
                       {QStringLiteral("test_options"),
                        snap.value(QStringLiteral("test_options"))},
                       {QStringLiteral("line"), line},
-                      {QStringLiteral("product_type"),
-                       jstr(oem, "product_type")},
-                      {QStringLiteral("module_type"), jstr(oem, "module_type")},
-                      {QStringLiteral("dts_type"), jstr(oem, "dts_type")},
-                      {QStringLiteral("restore_dts"), jstr(oem, "dts_type")},
-                      {QStringLiteral("product"), jstr(oem, "product")},
-                      {QStringLiteral("chip"), jstr(oem, "chip")},
-                      {QStringLiteral("hw_version"), jstr(oem, "hw_version")},
+                      {QStringLiteral("product_type"), productType},
+                      {QStringLiteral("module_type"), moduleType},
+                      {QStringLiteral("dts_type"), dtsType},
+                      {QStringLiteral("restore_dts"),
+                       se13 ? QString() : jstr(oem, "dts_type")},
+                      {QStringLiteral("product"), productName},
+                      {QStringLiteral("chip"), chip},
+                      {QStringLiteral("hw_version"),
+                       pick("hw_version", QStringLiteral("V1"))},
                       {QStringLiteral("firmware"),
                        jstr(m_prodConfig.value(QStringLiteral("firmware"))
                                 .toObject(),
                             "file")},
-                      {QStringLiteral("profile"),
-                       jstr(m_prodConfig.value(QStringLiteral("test"))
-                                .toObject(),
-                            "profile")},
+                      {QStringLiteral("profile"), profileForOrder()},
                       {QStringLiteral("test_type"), testType}};
                   api()->post(
                       QStringLiteral("production/loop/tasks/batch"), body,

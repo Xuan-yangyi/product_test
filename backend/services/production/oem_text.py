@@ -50,3 +50,22 @@ def default_fields(sn: str, sn1: str, mac0: str, mac1: str, product: dict) -> di
         "PRODUCT": product.get("product", ""),
         "CHIP": product.get("chip", ""),
     }
+
+
+def line_fields(line: str, sn: str, sn1: str, mac0: str, mac1: str,
+                product: dict) -> dict:
+    """按产品线生成 OEM 字段。
+
+    SE13 的 SN/MAC 是设备出厂已有的，平台写 oem.bin 时必须是全 0；
+    U-Boot 会自行把设备内置 OEM 的 SN/MAC 合并进来。这里只填 DEVICE_SN
+    和产品信息，避免把设备原有的 SN/MAC 覆盖掉。
+    """
+    fields = default_fields("", sn1, "", "", product)
+    if str(line or "").upper() == "SE13":
+        # DEVICE_SN 优先取号池 sn1；只有 Device SN 的工单 sn0 就是设备识别号
+        fields["SN"] = ""
+        fields["DEVICE_SN"] = (sn1 or sn or "")
+        fields["MAC0"] = ""
+        fields["MAC1"] = ""
+        return fields
+    return default_fields(sn, sn1, mac0, mac1, product)

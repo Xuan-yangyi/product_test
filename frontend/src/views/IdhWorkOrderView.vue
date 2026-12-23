@@ -345,6 +345,20 @@ async function loadProfiles() {
   } catch { profiles.value = [] }
 }
 
+// 工位循环任务按产品线取默认值（接口测试类型/DTS/型号）
+const BATCH_LINE_DEFAULTS: Record<string, any> = {
+  SM13: { test_type: 'sm13_interface_test', product_type: '0x16',
+          module_type: 'S64-N3-83-10', dts_type: 'cv84x6_sm13v1_32G',
+          restore_dts: 'cv84x6_sm13v1_32G', product: 'SM13', chip: 'CV84X6' },
+  SE13: { test_type: 'se13_interface_test', product_type: '0x01',
+          module_type: 'S64-A0-A3-10', dts_type: 'cv84x6_se13v1_32G',
+          restore_dts: '', product: 'SE13', chip: 'CV84X6' },
+}
+function batchLine(): 'SM13' | 'SE13' {
+  const raw = String(oem.value.product || poolLine() || 'SM13').toUpperCase()
+  return raw.includes('SE13') ? 'SE13' : 'SM13'
+}
+
 // 接口测试的 profile 必须跟工单产品型号匹配（SE13 工单不能用 SM13 的模板）
 function profileForOrder(): string {
   const model = String(oem.value.product || order.value?.product_model || '').toUpperCase()
@@ -528,6 +542,8 @@ async function createTasks() {
 
     if (testKind.value === 'production') {
       const snap = await ensureIdhTask()
+      const line = batchLine()
+      const defs = BATCH_LINE_DEFAULTS[line]
       const body: any = {
         station_nos: rows.map((s: any) => s.no),
         wo_no: snap.wo_no || order.value.wo_no || '',
@@ -536,17 +552,18 @@ async function createTasks() {
         idh_task_no: snap.task_no || '',
         idh_task_id: snap.task_id || '',
         test_options: snap.test_options || order.value.test_options || {},
-        line: oem.value.product || poolLine(),
-        product_type: oem.value.product_type || '',
-        module_type: oem.value.module_type || '',
-        dts_type: oem.value.dts_type || '',
-        restore_dts: oem.value.dts_type || '',
-        product: oem.value.product || '',
-        chip: oem.value.chip || '',
-        hw_version: oem.value.hw_version || '',
+        line,
+        product_type: oem.value.product_type || defs.product_type,
+        module_type: oem.value.module_type || defs.module_type,
+        dts_type: oem.value.dts_type || defs.dts_type,
+        restore_dts: line === 'SE13' ? '' : (oem.value.dts_type || defs.restore_dts),
+        product: oem.value.product || defs.product,
+        chip: oem.value.chip || defs.chip,
+        hw_version: oem.value.hw_version || 'V1',
         firmware: prodCfg.value?.firmware?.file || '',
-        profile: prodCfg.value?.test?.profile || '',
-        test_type: prodCfg.value?.test?.test_type || testTypeFor('interface'),
+        profile: profileForOrder() || prodCfg.value?.test?.profile || '',
+        test_type: line === 'SE13' ? 'se13_interface_test'
+          : (prodCfg.value?.test?.test_type || defs.test_type),
       }
       const r: any = await http.post('/production/loop/tasks/batch', body, { timeout: 60000 } as any)
       const d = r?.data || {}
