@@ -34,12 +34,20 @@
               </el-option-group>
             </el-select>
           </el-form-item>
+          <el-form-item v-if="line === 'SE13'" label="产测码">
+            <el-input v-model="form.test_code" maxlength="8"
+                      @input="form.test_code = (form.test_code || '').toUpperCase()"
+                      placeholder="身份回传用，可留空" style="width: 190px" />
+          </el-form-item>
           <el-form-item>
             <el-button @click="switchDts" :loading="dtsLoading" :disabled="!deviceIp || !form.dts_type">
               仅切换 DTS
             </el-button>
           </el-form-item>
         </el-form>
+        <el-alert v-if="line === 'SE13'" type="info" :closable="false" show-icon
+                  title="SE13 只写 Device SN 和产品信息，不写 SN/MAC0/MAC1；MAC 可不选"
+                  style="margin-bottom: 8px" />
         <div class="fixed-line">
           固定值：VENDER <b>{{ rules.fixed?.vender || 'SOPHGO' }}</b> ·
           HW_VERSION <b>{{ currentProduct?.hw_version || 'V1.0' }}</b> ·
@@ -213,7 +221,7 @@ const currentProduct = computed<any>(() =>
   productTypes.value.find(p => p.code === form.product_type) || {})
 const line = computed(() => currentProduct.value.line || 'SE13')
 
-const form = reactive({ product_type: '0x01', module_type: '', dts_type: '' })
+const form = reactive({ product_type: '0x01', module_type: '', dts_type: '', test_code: '' })
 
 const snItems = ref<any[]>([])
 const macItems = ref<any[]>([])
@@ -289,7 +297,8 @@ async function skipBurn() {
 
 const canBurn = computed(() =>
   !!props.deviceIp && !!selectedSn.value && !!selectedMac.value &&
-  !!form.module_type && !!form.dts_type && !burning.value &&
+  !!selectedSn.value && !!form.module_type && !!form.dts_type && !burning.value &&
+  (line.value === 'SE13' || !!selectedMac.value) &&
   (!hasExistingSn.value || allowReburn.value))
 
 function statusType(s: string) {
@@ -397,16 +406,20 @@ async function burn() {
   try {
     const r1: any = await http.post('/oem/reserve', { kind: 'sn', ids: [selectedSn.value.id] })
     snToken = r1.token
-    const r2: any = await http.post('/oem/reserve', { kind: 'mac', ids: [selectedMac.value.id] })
-    macToken = r2.token
+    let macToken = ''
+    if (selectedMac.value) {
+      const r2: any = await http.post('/oem/reserve', { kind: 'mac', ids: [selectedMac.value.id] })
+      macToken = r2.token
+    }
 
     const res: any = await http.post('/oem/burn', {
       device_ip: props.deviceIp,
       sn_ids: [selectedSn.value.id],
-      mac_ids: [selectedMac.value.id],
+      mac_ids: selectedMac.value ? [selectedMac.value.id] : [],
       product_type: form.product_type,
       module_type: form.module_type,
       dts_type: form.dts_type,
+      test_code: form.test_code || '',
       force: allowReburn.value,
     }, { timeout: 300000 } as any)
     result.value = res

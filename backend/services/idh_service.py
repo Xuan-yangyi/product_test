@@ -701,6 +701,82 @@ def upload_identity_from_device(device_ip: str, wo_no: str = "",
     return upload_identity([item], wo_no, test_code)
 
 
+def _identity_required(wo_no: str, test_code: str, line: str = "") -> bool:
+    """判断工单是否需要设备身份回传（SE13 或 sn_required/mac_required=false）。"""
+    if str(line or "").upper() == "SE13":
+        return True
+    code = normalize_test_code(test_code or "") if test_code else ""
+    if not code:
+        return False
+    try:
+        con = _results_db()
+        try:
+            row = con.execute(
+                "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+                (code,)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return False
+        data = json.loads(row["payload_json"] or "{}")
+        if data.get("sn_required") is False or data.get("mac_required") is False:
+            return True
+        # 兜底：items 里没有独立 SN/MAC，也视为需要设备身份回传
+        for item in data.get("items") or []:
+            sn = str(item.get("sn") or "").strip()
+            ds = str(item.get("device_sn") or "").strip()
+            if ds and (not sn or sn == ds) and not (item.get("mac0") or item.get("mac1")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
+                         line: str = "") -> Optional[dict]:
+    """测试结束后读取设备实际身份并上传 IDH；失败进入待回传队列。"""
+    cfg = _load()
+    if not (cfg.get("enabled") and cfg.get("base_url")):
+        return None
+    code = str(test_code or cfg.get("test_code") or "").strip()
+    wo = str(wo_no or cfg.get("wo_no") or "").strip()
+    if not code or not str(device_ip or "").strip():
+        return None
+    if not _identity_required(wo, code, line):
+        return None
+    try:
+        from .oem_service import get_oem_service
+        oem = get_oem_service().read_device_oem(str(device_ip))
+        device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+        if not device_sn:
+            raise ValueError("设备 OEM 区没有 DEVICE_SN")
+        item = {"device_sn": device_sn}
+        for k in ("sn0", "mac0", "mac1"):
+            v = str(oem.get(k) or "").strip()
+            if v:
+                item["sn" if k == "sn0" else k] = v
+        res = upload_identity([item], wo, code)
+        logger.info(f"IDH 身份回传完成: {device_sn} {res.get('updated')}")
+        return res
+    except Exception as e:
+        logger.warning(f"IDH 身份回传失败，转入待回传队列: {e}")
+        try:
+            # 读不到设备时无法知道 device_sn，只能记日志；能读到但上传失败则入队
+            from .oem_service import get_oem_service
+            oem = get_oem_service().read_device_oem(str(device_ip))
+            device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+            if device_sn:
+                item = {"device_sn": device_sn}
+                for k in ("sn0", "mac0", "mac1"):
+                    v = str(oem.get(k) or "").strip()
+                    if v:
+                        item["sn" if k == "sn0" else k] = v
+                _enqueue_identity([item], wo, code, str(e))
+        except Exception as e2:
+            logger.warning(f"身份回传入队失败: {e2}")
+        return None
+
+
 def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
                  test_type: str = "") -> dict:
     """回填 SN 测试结果（批量）。
@@ -1191,12 +1267,21 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
     """
     try:
         cfg = _load()
-        if not (cfg.get("enabled") and cfg.get("auto_fill")):
-            return None
         _p = task.get("params") or {}
         wo = str(task.get("wo_no") or _p.get("wo_no") or cfg.get("wo_no") or "").strip()
         code = str(task.get("test_code") or _p.get("test_code")
                    or cfg.get("test_code") or "").strip()
+        if cfg.get("enabled") and cfg.get("base_url") and code:
+            # 设备身份回传与结果回填开关独立：即使 auto_fill 关闭也应补身份
+            try:
+                sync_device_identity(
+                    str(task.get("device_ip") or _p.get("device_ip") or ""),
+                    wo, code,
+                    str(task.get("product_model") or _p.get("line") or _p.get("product") or ""))
+            except Exception as _e:
+                logger.warning(f"IDH 身份回传异常（忽略）: {_e}")
+        if not (cfg.get("enabled") and cfg.get("auto_fill")):
+            return None
         if not (cfg.get("base_url") and code):
             return None
         status = task.get("status")
@@ -1311,18 +1396,23 @@ def _ensure_outbox(con) -> None:
 def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
              wo_no: str, test_code: str, error: str = "",
              fail_items: Optional[List[str]] = None,
-             test_type: str = "") -> int:
+             test_type: str = "",
+             identity_items: Optional[List[dict]] = None) -> int:
     """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。
 
     主库正忙（database is locked）时重试几次，仍失败则把报文体落盘，
-    绝不能因为入队失败把这条结果彻底丢掉。
+    绝不能因为入队失败把这条结果彻底丢掉。identity_items 非空表示身份回传。
     """
-    item = {"sn": sn, "passed": bool(passed), "result": detail or {},
-            "wo_no": wo_no, "test_code": test_code}
-    if fail_items:
-        item["fail_items"] = list(fail_items)
-    if test_type:
-        item["test_type"] = test_type
+    if identity_items is not None:
+        item = {"kind": "identity", "items": list(identity_items),
+                "wo_no": wo_no, "test_code": test_code}
+    else:
+        item = {"sn": sn, "passed": bool(passed), "result": detail or {},
+                "wo_no": wo_no, "test_code": test_code}
+        if fail_items:
+            item["fail_items"] = list(fail_items)
+        if test_type:
+            item["test_type"] = test_type
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     last_exc = None
     for attempt in range(3):
@@ -1400,6 +1490,14 @@ def list_outbox(limit: int = 50) -> dict:
         con.close()
 
 
+
+
+def _enqueue_identity(items: List[dict], wo_no: str, test_code: str, error: str = "") -> int:
+    ds = str((items[0] if items else {}).get("device_sn") or "unknown")
+    return _enqueue(test_id=f"identity:{test_code}:{ds}", sn=ds, passed=True,
+                    detail={}, wo_no=wo_no, test_code=test_code, error=error,
+                    identity_items=items)
+
 def flush_outbox(force: bool = False) -> dict:
     """补传待回传记录。
 
@@ -1458,14 +1556,18 @@ def flush_outbox(force: bool = False) -> dict:
 
             if item is not None:
                 try:
-                    fill_results(
-                        [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
-                          "result": item.get("result") or {},
-                          "fail_items": item.get("fail_items") or [],
-                          "test_type": item.get("test_type") or ""}],
-                        wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
-                        test_type=item.get("test_type") or "",
-                    )
+                    if item.get("kind") == "identity":
+                        upload_identity(item.get("items") or [],
+                                        item.get("wo_no", ""), item.get("test_code", ""))
+                    else:
+                        fill_results(
+                            [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
+                              "result": item.get("result") or {},
+                              "fail_items": item.get("fail_items") or [],
+                              "test_type": item.get("test_type") or ""}],
+                            wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
+                            test_type=item.get("test_type") or "",
+                        )
                     last_error = ""
                 except Exception as e:
                     last_error = str(e)

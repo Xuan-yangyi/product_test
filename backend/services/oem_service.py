@@ -606,6 +606,7 @@ class OemService:
         if not pdef:
             raise ValueError(f"未知产品类型: {ptype}")
         line = pdef.get("line") or "SE13"
+        is_se13 = line.upper() == "SE13"
 
         module_type = (req.get("module_type") or pdef.get("module_type") or "").strip()
         if not module_type:
@@ -620,10 +621,14 @@ class OemService:
 
         sn_ids = [int(i) for i in (req.get("sn_ids") or [])]
         mac_ids = [int(i) for i in (req.get("mac_ids") or [])]
-        if not sn_ids or not mac_ids:
-            raise ValueError("SN/MAC 不能为空，请先在号池中选择")
-        if len(sn_ids) != 1 or len(mac_ids) != 1:
-            raise ValueError("每次烧录仅支持 1 个 SN 和 1 个 MAC")
+        if not sn_ids:
+            raise ValueError("SN 不能为空，请先在号池中选择 Device SN")
+        if not mac_ids and not is_se13:
+            raise ValueError("MAC 不能为空，请先在号池中选择")
+        if len(sn_ids) != 1 or len(mac_ids) > 1:
+            raise ValueError("每次烧录仅支持 1 个 SN 和最多 1 个 MAC")
+        if not is_se13 and len(mac_ids) != 1:
+            raise ValueError("每次烧录仅支持 1 个 MAC")
         test_id = req.get("test_id") or ""
         operator = req.get("operator") or ""
         token = req.get("reserve_token") or ""
@@ -638,9 +643,13 @@ class OemService:
             marks = ",".join("?" for _ in sn_ids)
             sn_rows = con.execute(
                 f"SELECT * FROM oem_sn_pool WHERE id IN ({marks}) AND line=?", sn_ids + [line]).fetchall()
-            marks = ",".join("?" for _ in mac_ids)
-            mac_rows = con.execute(
-                f"SELECT * FROM oem_mac_pool WHERE id IN ({marks}) AND line=?", mac_ids + [line]).fetchall()
+            if mac_ids:
+                marks = ",".join("?" for _ in mac_ids)
+                mac_rows = con.execute(
+                    f"SELECT * FROM oem_mac_pool WHERE id IN ({marks}) AND line=?",
+                    mac_ids + [line]).fetchall()
+            else:
+                mac_rows = []
             if len(sn_rows) != len(sn_ids) or len(mac_rows) != len(mac_ids):
                 raise ValueError(f"所选 SN/MAC 不属于产品线 {line} 或不存在")
             for r in list(sn_rows) + list(mac_rows):
@@ -666,8 +675,10 @@ class OemService:
 
             # 认领：本线所选行 + 其它线同号的未使用行都标记 burning（烧录中不受占用 TTL 回收）
             claimed_at = _now()
-            for table, col, ids, rows in (("oem_sn_pool", "sn0", sn_ids, sn_rows),
-                                          ("oem_mac_pool", "mac0", mac_ids, mac_rows)):
+            claim_sets = [("oem_sn_pool", "sn0", sn_ids, sn_rows)]
+            if mac_ids:
+                claim_sets.append(("oem_mac_pool", "mac0", mac_ids, mac_rows))
+            for table, col, ids, rows in claim_sets:
                 marks = ",".join("?" for _ in ids)
                 con.execute(
                     f"UPDATE {table} SET status='burning', reserve_token=?, reserved_at=? "
@@ -684,8 +695,8 @@ class OemService:
         finally:
             con.close()
 
-        sn, mac = sn_rows[0], mac_rows[0]
-        is_se13 = line.upper() == "SE13"
+        sn = sn_rows[0]
+        mac = mac_rows[0] if mac_rows else None
         fields = [
             ("PRODUCT", pdef.get("product", "SE13")),
             ("VENDER", rules.get("fixed", {}).get("vender", "SOPHGO")),
@@ -757,7 +768,12 @@ class OemService:
                     identity_result = idh_service.upload_identity(
                         [item], req.get("wo_no", ""), req.get("test_code", ""))
                 except Exception as e:
-                    identity_result = {"error": str(e)}
+                    try:
+                        idh_service._enqueue_identity(
+                            [item], req.get("wo_no", ""), req.get("test_code", ""), str(e))
+                        identity_result = {"queued": True, "error": str(e)}
+                    except Exception as e2:
+                        identity_result = {"error": f"{e}; {e2}"}
             else:
                 identity_result = None
         except Exception as e:
@@ -833,7 +849,8 @@ class OemService:
 
         return {"success": success, "message": message, "line": line, "device_ip": device_ip,
                 "identity": identity_result,
-                "sn0": sn["sn0"], "sn1": sn["sn1"], "mac0": mac["mac0"], "mac1": mac["mac1"],
+                "sn0": sn["sn0"], "sn1": sn["sn1"],
+                "mac0": mac["mac0"] if mac else "", "mac1": mac["mac1"] if mac else "",
                 "product_type": ptype, "module_type": module_type, "dts_type": dts_type,
                 "fields": results}
 
