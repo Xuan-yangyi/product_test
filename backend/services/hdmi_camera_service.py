@@ -30,7 +30,7 @@ CONFIG_PATH = Config.CFG_DIR / "camera_config.json"
 
 DEFAULTS: Dict = {
     "screen": {
-        "rtsp": "rtsp://192.168.1.9:8554/live1",
+        "rtsp": "rtsp://192.168.150.10:554/stream1",
         "snapshot": "",                    # HTTP 快照地址（优先于 RTSP），如 http://ip/cgi-bin/snapshot
         "roi": [0.30, 0.25, 0.70, 0.75],   # 左, 上, 右, 下（归一化）
         "max_value_min": 200,              # ROI 内最大灰度需达到该值

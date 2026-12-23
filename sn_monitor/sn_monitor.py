@@ -890,7 +890,7 @@ def main():
                    help="关闭二维码识别（默认开启；OCR 仍作兜底）")
     # v2.1 第二路摄像头(背面): 只拉流不识别, 命中瞬间抓一帧背面图。空=双路关闭, 行为完全等同单路(V2.0.2)
     p.add_argument("--rtsp2", type=str, default="",
-                   help="第二路(背面)RTSP; 空=不开第二路(单路)。IP调通后填 rtsp://<cam2>:8554/live0")
+                   help="第二路(背面)RTSP; 空=不开第二路(单路)。IP调通后填 rtsp://<cam2>:554/stream1")
     p.add_argument("--rtsp2-grab-wait", type=float, default=0.5, dest="rtsp2_grab_wait",
                    help="命中时从第二路取最新帧的最大阻塞秒(小值防拖慢主识别)")
     p.add_argument("--n", type=int, default=3)
