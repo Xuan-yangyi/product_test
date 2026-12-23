@@ -1324,7 +1324,7 @@ class FlowManager:
                         continue
                     label = s.get("step_label") or s.get("step_name") or ""
                     msg = s.get("message") or ""
-                    text = f"{label}: {msg}" if label and msg else (label or msg)
+                    text = idh_service.format_fail_item(label, msg)
                     if text:
                         fail_items.append(text)
             task = {
