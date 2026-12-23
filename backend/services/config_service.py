@@ -97,8 +97,14 @@ class ConfigService:
             # 目录外的兼容键也不在接口测试页展示（执行仍按 ini/profile）。
             from .case_catalog import is_se13_interface, se13_cases
             if is_se13_interface(test_type):
+                # ★ 只返回 SE13 段真实存在的用例：分组目录是跨产品线共用的，
+                # 里面包含 SM13 专属项（pcie/sdcard/fan/i2c 回环等），直接照搬会把
+                # SM13 脚本混进 SE13 的接口测试和配置管理。
+                available = set(test_cfg[matched_section].keys())
                 for item in se13_cases():
-                    value = test_cfg[matched_section].get(item["name"], "0")
+                    if item["name"] not in available:
+                        continue
+                    value = test_cfg[matched_section][item["name"]]
                     cases.append({
                         "name": item["name"],
                         "label": item["label"],
