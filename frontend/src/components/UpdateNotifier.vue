@@ -83,9 +83,6 @@ async function startUpdate() {
 
 async function maybePrompt() {
   await fetchStatus()
-  if (!busy.value && ['done', 'failed'].includes(status.value.state)) {
-    progressVisible.value = true
-  }
   if (busy.value) {
     progressVisible.value = true
     startPolling()
