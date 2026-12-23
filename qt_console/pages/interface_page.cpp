@@ -6,6 +6,7 @@
 #include "ui/widgets.h"
 
 #include <QCheckBox>
+#include <QAbstractItemView>
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
@@ -198,6 +199,8 @@ void InterfacePage::buildUi() {
   scroll->setWidget(content);
   root->addWidget(scroll, 1);
 
+  buildLoopCard(layout);
+
   // ---- IP 段扫描 ----
   auto *scanCard = new Card(QStringLiteral("IP 段扫描"), content);
   QHBoxLayout *scanRow = nullptr;
@@ -374,6 +377,191 @@ void InterfacePage::buildUi() {
   m_testTypeCombo->addItem(m_testType, m_testType);
 }
 
+void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
+  m_loopCard = new Card(QStringLiteral("接口循环任务（按工位）"), this);
+  auto *headHost = new QWidget(m_loopCard);
+  auto *head = new QHBoxLayout(headHost);
+  head->setContentsMargins(0, 0, 0, 0);
+  head->setSpacing(8);
+  m_loopHint = mutedLabel(
+      QStringLiteral("输入产测码后按工位创建；同一 Device SN 不会重复测试。"),
+      headHost);
+  head->addWidget(m_loopHint, 1);
+  m_loopRefresh = new QPushButton(QStringLiteral("刷新"), headHost);
+  m_loopPause = new QPushButton(QStringLiteral("暂停"), headHost);
+  m_loopResume = new QPushButton(QStringLiteral("恢复"), headHost);
+  m_loopStop = new QPushButton(QStringLiteral("停止"), headHost);
+  for (QPushButton *button : {m_loopRefresh, m_loopPause, m_loopResume,
+                              m_loopStop}) {
+    button->setObjectName(QStringLiteral("linkButton"));
+    head->addWidget(button);
+  }
+  m_loopCard->addWidget(headHost);
+
+  m_loopTable = new DataTable(m_loopCard);
+  m_loopTable->setHeaders({QStringLiteral("工位"),
+                           QStringLiteral("状态"),
+                           QStringLiteral("当前 Device SN"),
+                           QStringLiteral("上次通过"),
+                           QStringLiteral("轮次"),
+                           QStringLiteral("最近结果"),
+                           QStringLiteral("任务")});
+  m_loopTable->setMinimumHeight(150);
+  m_loopTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+  m_loopTable->setSelectionMode(QAbstractItemView::SingleSelection);
+  m_loopTable->horizontalHeader()->setSectionResizeMode(
+      2, QHeaderView::Stretch);
+  m_loopTable->horizontalHeader()->setSectionResizeMode(
+      5, QHeaderView::Stretch);
+  m_loopCard->addWidget(m_loopTable);
+
+  connect(m_loopRefresh, &QPushButton::clicked, this,
+          [this]() { loadLoopTasks(); });
+  connect(m_loopPause, &QPushButton::clicked, this, [this]() {
+    loopAction(QStringLiteral("pause"));
+  });
+  connect(m_loopResume, &QPushButton::clicked, this, [this]() {
+    loopAction(QStringLiteral("resume"));
+  });
+  connect(m_loopStop, &QPushButton::clicked, this, [this]() {
+    loopAction(QStringLiteral("stop"));
+  });
+
+  m_loopTimer = new QTimer(this);
+  m_loopTimer->setInterval(3000);
+  connect(m_loopTimer, &QTimer::timeout, this,
+          [this]() { loadLoopTasks(); });
+  layout->addWidget(m_loopCard);
+}
+
+QString InterfacePage::selectedLoopId() const {
+  if (!m_loopTable) return QString();
+  const int row = m_loopTable->currentRow();
+  if (row < 0) return QString();
+  QTableWidgetItem *cell = m_loopTable->item(row, 6);
+  return cell ? cell->text() : QString();
+}
+
+void InterfacePage::loadLoopTasks() {
+  if (!m_active || !m_loopTable) return;
+  api()->get(
+      QStringLiteral("interface/loop/tasks"),
+      [this](const QJsonDocument &doc, bool ok, const QString &error) {
+        if (!m_active || !m_loopTable) return;
+        if (!ok) {
+          m_loopHint->setText(
+              QStringLiteral("循环任务读取失败：%1").arg(error.left(160)));
+          return;
+        }
+        const QJsonArray items =
+            doc.object().value(QStringLiteral("items")).toArray();
+        m_loopTasks.clear();
+        for (const QJsonValue &value : items)
+          m_loopTasks.append(value.toObject());
+        const int selected = m_loopTable->currentRow();
+        auto mk = [](const QString &text) {
+          auto *it = new QTableWidgetItem(text);
+          it->setFlags(it->flags() & ~Qt::ItemIsEditable);
+          return it;
+        };
+        m_loopTable->setUpdatesEnabled(false);
+        m_loopTable->setRowCountSafe(items.size());
+        for (int row = 0; row < items.size(); ++row) {
+          const QJsonObject task = items.at(row).toObject();
+          const QString status =
+              task.value(QStringLiteral("status")).toString();
+          QString statusText = status;
+          if (status == QStringLiteral("running"))
+            statusText = QStringLiteral("运行中");
+          else if (status == QStringLiteral("pausing"))
+            statusText = QStringLiteral("暂停中");
+          else if (status == QStringLiteral("paused"))
+            statusText = QStringLiteral("已暂停");
+          else if (status == QStringLiteral("stopped"))
+            statusText = QStringLiteral("已停止");
+          else if (status == QStringLiteral("error"))
+            statusText = QStringLiteral("错误");
+          else if (status == QStringLiteral("completed"))
+            statusText = QStringLiteral("完成");
+          const QString message =
+              task.value(QStringLiteral("message")).toString();
+          const QString lastError =
+              task.value(QStringLiteral("last_error")).toString();
+          const QString lastResult =
+              task.value(QStringLiteral("last_result")).toString();
+          // 暂停/错误时优先显示中文原因（如 Device SN 未更换），而不是上一轮 pass/fail
+          const QString result =
+              (status == QStringLiteral("paused") ||
+               status == QStringLiteral("error"))
+                  ? (message.isEmpty() ? lastError : message)
+                  : (!lastResult.isEmpty()
+                         ? lastResult
+                         : (!lastError.isEmpty() ? lastError : message));
+          m_loopTable->setItem(
+              row, 0,
+              mk(task.value(QStringLiteral("name")).toString().isEmpty()
+                     ? QStringLiteral("工位%1")
+                           .arg(task.value(QStringLiteral("station_no"))
+                                    .toVariant()
+                                    .toString())
+                     : task.value(QStringLiteral("name")).toString()));
+          m_loopTable->setItem(row, 1, mk(statusText));
+          m_loopTable->setItem(
+              row, 2,
+              mk(task.value(QStringLiteral("current_device_sn")).toString()));
+          m_loopTable->setItem(
+              row, 3,
+              mk(task.value(QStringLiteral("last_passed_sn")).toString()));
+          m_loopTable->setItem(
+              row, 4,
+              mk(QString::number(
+                  task.value(QStringLiteral("current_cycle")).toInt())));
+          m_loopTable->setItem(row, 5, mk(result.left(200)));
+          m_loopTable->setItem(
+              row, 6,
+              mk(task.value(QStringLiteral("id")).toString()));
+        }
+        m_loopTable->setUpdatesEnabled(true);
+        if (selected >= 0 && selected < items.size())
+          m_loopTable->selectRow(selected);
+        m_loopHint->setText(
+            items.isEmpty()
+                ? QStringLiteral("还没有接口循环任务。在「工单任务」里选择"
+                                 "「接口循环测试」创建。")
+                : QStringLiteral("%1 个循环任务 · 每 3 秒刷新")
+                      .arg(items.size()));
+      });
+}
+
+void InterfacePage::loopAction(const QString &action) {
+  const QString id = selectedLoopId();
+  if (id.isEmpty()) {
+    Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
+    return;
+  }
+  api()->post(
+      QStringLiteral("interface/loop/tasks/") + id + QLatin1Char('/') + action,
+      QJsonObject(),
+      [this, action](const QJsonDocument &doc, bool ok,
+                     const QString &error) {
+        if (!ok) {
+          Toast::show(this,
+                      QStringLiteral("%1失败：%2")
+                          .arg(action, error.left(160)),
+                      true);
+          return;
+        }
+        Toast::show(this, QStringLiteral("循环任务已%1")
+                              .arg(action == QStringLiteral("pause")
+                                       ? QStringLiteral("暂停")
+                                       : action == QStringLiteral("resume")
+                                             ? QStringLiteral("恢复")
+                                             : QStringLiteral("停止")),
+                    false);
+        loadLoopTasks();
+      });
+}
+
 void InterfacePage::attachActions() {
   connect(m_dtsButton, &QPushButton::clicked, this,
           &InterfacePage::openDtsDialog);
@@ -436,6 +624,8 @@ void InterfacePage::activate() {
     loadProfiles();
   }
   if (!m_currentTestId.isEmpty()) m_pollTimer->start(2000);
+  if (m_loopTimer) m_loopTimer->start();
+  loadLoopTasks();
   updateButtons();
 }
 
@@ -446,6 +636,7 @@ void InterfacePage::deactivate() {
   m_autoBusy = false;
   m_pollTimer->stop();
   m_autoTimer->stop();
+  if (m_loopTimer) m_loopTimer->stop();
   if (m_autoMode) {
     m_autoMode = false;
     m_autoState->setText(QStringLiteral("页面已离开，自动测试已停止"));

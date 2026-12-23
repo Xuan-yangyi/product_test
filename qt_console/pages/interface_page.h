@@ -45,6 +45,10 @@ class InterfacePage : public PageWidget {
 
   void buildUi();
   void attachActions();
+  void buildLoopCard(QVBoxLayout *layout);
+  void loadLoopTasks();
+  void loopAction(const QString &action);
+  QString selectedLoopId() const;
 
   bool isCv84x6() const;
   ProductLine currentLineFromDisk() const;
@@ -109,6 +113,16 @@ class InterfacePage : public PageWidget {
   QPushButton *m_autoStopButton = nullptr;
   QLabel *m_autoState = nullptr;
   QLabel *m_autoRange = nullptr;
+
+  Card *m_loopCard = nullptr;
+  DataTable *m_loopTable = nullptr;
+  QLabel *m_loopHint = nullptr;
+  QPushButton *m_loopRefresh = nullptr;
+  QPushButton *m_loopPause = nullptr;
+  QPushButton *m_loopResume = nullptr;
+  QPushButton *m_loopStop = nullptr;
+  QTimer *m_loopTimer = nullptr;
+  QVector<QJsonObject> m_loopTasks;
 
   Card *m_deviceCard = nullptr;
   DataTable *m_deviceTable = nullptr;

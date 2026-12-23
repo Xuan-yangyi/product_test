@@ -568,6 +568,8 @@ QString IdhPage::testTypeFor(const QString &kind) const {
 QString IdhPage::kindLabel(const QString &kind) const {
   if (kind == QStringLiteral("production")) return QStringLiteral("生产测试");
   if (kind == QStringLiteral("aging")) return QStringLiteral("老化测试");
+  if (kind == QStringLiteral("interface_loop"))
+    return QStringLiteral("接口循环测试");
   return QStringLiteral("接口测试");
 }
 
@@ -594,6 +596,8 @@ void IdhPage::openTypeDialog() {
       {"production", "生产测试",
        "烧录 OEM、切换 DTS、执行整机生产流程，按工位创建循环任务"},
       {"interface", "接口测试", "按工位执行接口测试用例，结果自动回填 IDH"},
+      {"interface_loop", "接口循环测试",
+       "按工位循环执行接口测试；同一个 Device SN 不会重复测，换板后继续"},
       {"aging", "老化测试", "按工位启动老化任务，老化结果单独回填 IDH"},
   };
   QString chosen;
@@ -831,6 +835,65 @@ void IdhPage::createTasks() {
                                          .arg(errors.size());
                         emit statusMessage(message, !errors.isEmpty());
                         if (!items.isEmpty()) emit navigate(Route::Production, {});
+                      });
+                  return;
+                }
+
+                if (kind == QStringLiteral("interface_loop")) {
+                  QJsonArray stationNos;
+                  for (const QJsonObject &station : rows)
+                    stationNos.append(jint(station, "no"));
+                  const QJsonObject loopOptions =
+                      snap.value(QStringLiteral("test_options")).toObject();
+                  QJsonObject body{
+                      {QStringLiteral("station_nos"), stationNos},
+                      {QStringLiteral("test_code"), code},
+                      {QStringLiteral("wo_no"),
+                       jstr(snap, "wo_no", jstr(m_order, "wo_no"))},
+                      {QStringLiteral("profile"),
+                       jstr(m_prodConfig.value(QStringLiteral("test"))
+                                .toObject(),
+                            "profile")},
+                      {QStringLiteral("test_type"), testTypeFor(kind)},
+                      {QStringLiteral("product_model"),
+                       jstr(oem, "product",
+                            jstr(m_order, "product_model"))},
+                      {QStringLiteral("test_options"), loopOptions},
+                      {QStringLiteral("max_cycles"), 0},
+                      {QStringLiteral("max_consecutive_failures"), 3},
+                      {QStringLiteral("sn_same_wait_seconds"), 30},
+                      {QStringLiteral("sn_same_retries"), 3}};
+                  api()->post(
+                      QStringLiteral("interface/loop/tasks/batch"), body,
+                      [this](const QJsonDocument &doc, bool ok,
+                             const QString &error) {
+                        setBusy(false);
+                        if (!ok) {
+                          showError(
+                              QStringLiteral("创建接口循环任务失败：%1")
+                                  .arg(apiError(doc, error)));
+                          return;
+                        }
+                        const QJsonObject root = doc.object();
+                        const QJsonObject data =
+                            root.value(QStringLiteral("data")).toObject();
+                        const QJsonArray items =
+                            data.contains(QStringLiteral("items"))
+                                ? data.value(QStringLiteral("items")).toArray()
+                                : root.value(QStringLiteral("items")).toArray();
+                        const QJsonArray errors =
+                            data.contains(QStringLiteral("errors"))
+                                ? data.value(QStringLiteral("errors")).toArray()
+                                : root.value(QStringLiteral("errors")).toArray();
+                        QString message =
+                            QStringLiteral("已创建 %1 个接口循环任务")
+                                .arg(items.size());
+                        if (!errors.isEmpty())
+                          message += QStringLiteral("，失败 %1 个")
+                                         .arg(errors.size());
+                        emit statusMessage(message, !errors.isEmpty());
+                        if (!items.isEmpty())
+                          emit navigate(Route::InterfaceTest, {});
                       });
                   return;
                 }
