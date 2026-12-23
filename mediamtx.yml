@@ -21,5 +21,5 @@ paths:
   cam_screen:
     source: publisher
     sourceOnDemand: no
-    runOnInit: /opt/sophon/sophon-ffmpeg_2.2.0/bin/ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -i rtsp://127.0.0.1:8554/cam_screen_raw -pix_fmt nv12 -c:v h264_bm -b:v 2000k -g 25 -an -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/cam_screen
+    runOnInit: /bin/sh -c "/opt/sophon/sophon-ffmpeg_2.2.0/bin/ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -timeout 5000000 -i rtsp://127.0.0.1:8554/cam_screen_raw -pix_fmt nv12 -c:v h264_bm -b:v 2000k -g 25 -an -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/cam_screen; sleep 3"
     runOnInitRestart: yes
