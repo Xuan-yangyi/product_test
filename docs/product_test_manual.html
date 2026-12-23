@@ -821,6 +821,10 @@ POST {base_url}/public/test/{test_code}/aging
           <li>SE13 OEM 烧录成功后会自动读取板上 SN/Device SN/MAC 并上传；
               使用 <code>cfg/idh_config.json</code> 中配置的产测码，或在烧录请求中带
               <code>test_code</code>。</li>
+          <li>身份上传失败不会影响产测/烧录结果，会进入 <code>idh_outbox</code>，
+              断网恢复后自动补传。</li>
+          <li>SE13 OEM 烧录只写 <code>DEVICE_SN</code> 和产品信息，不写 SN/MAC0/MAC1；
+              MAC 可以不在号池中选择。</li>
         </ul>
 
         <h3>9.4 OEM 字段格式（写入 eMMC boot1）</h3>
