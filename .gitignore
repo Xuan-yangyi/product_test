@@ -83,3 +83,4 @@ deploy/OFFLINE_README.txt
 product_test_offline_*.tar.gz
 
 dist_ota/
+product_test_offline_*.sha256

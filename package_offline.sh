@@ -81,7 +81,7 @@ tar -czf "$TMP_OUT" -C "$ROOT" \
     --exclude='data/Firmware' --exclude='backups' \
     --exclude='cfg/ai_config.json' --exclude='cfg/webserver.env' --exclude='cfg/idh_config.json' \
     --exclude='cfg/mariadb.cfg' --exclude='cfg/mes.cfg' --exclude='oem_cfg_data/**/*.csv' \
-    --exclude='dist_offline' --exclude='product_test_offline_*.tar.gz' \
+    --exclude='dist_offline' --exclude='dist_ota' --exclude='product_test_offline_*.tar.gz' \
     .
 mv -f "$TMP_OUT" "$OUT"
 
