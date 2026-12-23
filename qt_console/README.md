@@ -2,6 +2,9 @@
 
 Branch: `feature/qt-main-parity` (derived from `feature/qt-native-console-v2`)
 
+> 完整的分支使用说明（构建 / 运行 / 部署 / 排障 / 已知限制）：
+> [`docs/qt-main-parity-usage.md`](../docs/qt-main-parity-usage.md)
+
 Native Qt Widgets replacement for the HDMI operator console.  It talks only
 to the existing FastAPI backend (`http://127.0.0.1:8099/api/v1`); the backend,
 database, TFTP and SSH logic are unchanged.

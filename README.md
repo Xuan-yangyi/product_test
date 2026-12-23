@@ -3,6 +3,15 @@
 > 嵌入式设备产测平台 —— 从 Qt 桌面程序迁移到 Web，支持 **SE9 / SE13 / SM13 / EVB** 等 CVITEK 平台。
 > 一台 SE9 盒子即可同时跑 Web 产测 + SN 抓拍 + 调机预览，浏览器访问 `http://<盒子IP>:8099`。
 
+> **当前分支：`feature/qt-main-parity`（原生 Qt 控制台）**
+>
+> 本分支 = main v2.2.1 功能 + `qt_console/` 原生 Qt HDMI 控制台；Web 产测的安装与使用方式不变。
+>
+> - 快速开始 / 部署：[`README.qt-main-parity.md`](README.qt-main-parity.md)
+> - 完整使用说明：[`docs/qt-main-parity-usage.md`](docs/qt-main-parity-usage.md)
+> - 验收清单：[`qt_console/PARITY_CHECKLIST.md`](qt_console/PARITY_CHECKLIST.md)
+
+
 [![Release](https://img.shields.io/badge/release-v2.1.17-blue)](https://github.com/Xuan-yangyi/product_test/releases)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
