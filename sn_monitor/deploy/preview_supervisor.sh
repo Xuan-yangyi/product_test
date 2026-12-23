@@ -28,8 +28,8 @@ declare -A URL=(
   [back]="${BACK_RTSP:-rtsp://192.168.1.8:8554/live1}"
 )
 declare -A RTMP=(
-  [front]="rtmp://10.80.40.57:1935/cam_front"
-  [back]="rtmp://10.80.40.57:1935/cam_back"
+  [front]="${FRONT_RTMP:-rtmp://127.0.0.1:1935/cam_front}"
+  [back]="${BACK_RTMP:-rtmp://127.0.0.1:1935/cam_back}"
 )
 
 NAMES="front back"
