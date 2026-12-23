@@ -226,7 +226,14 @@ def _item_key(item: dict) -> str:
 
 
 def _test_key(item: dict) -> str:
-    """测试/回填/号段用的键：优先 SN，Device SN-only 行才回退 Device SN。"""
+    """测试/回填/号段用的键：优先显式 test_key，其次 SN，最后 Device SN。
+
+    工单快照回读设备 SN 后 items[].sn 可能从空变成真实 SN；test_key 在
+    规范化时就固定下来，保证测试结果仍按原来的键匹配。
+    """
+    stored = str(item.get("test_key") or "").strip()
+    if stored:
+        return stored
     return str(item.get("sn") or item.get("device_sn") or "").strip()
 
 
@@ -269,6 +276,8 @@ def _canonical_items(data: dict) -> List[dict]:
             item["sn"] = ""
         item["device_sn"] = device_sn
         item["sn_from_device"] = not bool(item["sn"])
+        # 固定测试键：后续回读设备 SN 写入 items[].sn 时不影响结果匹配
+        item["test_key"] = _test_key(item)
         key = _item_key(item)
         if not key or key in seen:
             continue
@@ -337,6 +346,44 @@ def record_device_identity(device_sn: str, sn: str = "", mac0: str = "",
             (ds, str(sn or "").strip(), str(mac0 or "").strip(),
              str(mac1 or "").strip(), source, now))
         con.commit()
+        # 同步写回工单快照的 items，让"工单测试结果"页面直接看到真实 SN/MAC。
+        # test_key 保持规范化时的值，不能被回读 SN 改掉。
+        try:
+            sn_v = str(sn or "").strip()
+            mac0_v = str(mac0 or "").strip()
+            mac1_v = str(mac1 or "").strip()
+            rows = con.execute(
+                "SELECT test_code, payload_json FROM idh_work_orders").fetchall()
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except Exception:
+                    continue
+                changed = False
+                for item in payload.get("items") or []:
+                    if _item_key(item) != ds:
+                        continue
+                    if not item.get("test_key"):
+                        item["test_key"] = _test_key(item)
+                    if sn_v:
+                        item["sn"] = sn_v
+                        item["sn_readback"] = True
+                    if mac0_v:
+                        item["mac0"] = mac0_v
+                    if mac1_v:
+                        item["mac1"] = mac1_v
+                    item["identity_source"] = source
+                    item["identity_updated_at"] = now
+                    changed = True
+                if changed:
+                    con.execute(
+                        "UPDATE idh_work_orders SET payload_json=?, updated_at=? "
+                        "WHERE test_code=?",
+                        (json.dumps(payload, ensure_ascii=False), now,
+                         row["test_code"]))
+            con.commit()
+        except Exception:
+            pass
     finally:
         con.close()
 
@@ -361,8 +408,9 @@ def _display_order(data: dict) -> dict:
     for item in (data or {}).get("items") or []:
         row = dict(item)
         device_sn = str(row.get("device_sn") or row.get("sn") or "").strip()
-        if (device_sn and str(row.get("sn") or "").strip() == device_sn and
-                (row.get("sn_from_device") or se13)):
+        if (device_sn and str(row.get("sn") or "").strip() == device_sn
+                and not row.get("sn_readback")
+                and (row.get("sn_from_device") or se13)):
             row["sn"] = ""
         if device_sn:
             row["device_sn"] = device_sn
@@ -602,8 +650,8 @@ def get_work_order_detail(test_code: str) -> dict:
             # SE13 只下发 Device SN；SN/MAC 以设备回读值为准，未回读时留空。
             # 旧快照里可能已把 SN 回填成 Device SN，同样按“未回读”处理。
             raw_sn = str(item.get("sn") or "").strip()
-            if (raw_sn and raw_sn == device_sn and
-                    (item.get("sn_from_device") or _order_is_se13(data))):
+            if (raw_sn and raw_sn == device_sn and not item.get("sn_readback")
+                    and (item.get("sn_from_device") or _order_is_se13(data))):
                 raw_sn = ""
             sn = raw_sn or str(identity.get("sn") or "").strip()
             mac0 = str(item.get("mac0") or identity.get("mac0") or "").strip()

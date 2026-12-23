@@ -296,8 +296,9 @@ sudo systemctl restart product-test-console.service
   SM13 保持原来的 4 次 / 5 秒校验。
 - **设备身份回传**：OEM 校验通过后立即读取设备实际 `SN / MAC0 / MAC1`，
   按 `POST /public/test/{test_code}/identity`（或带工单号的旧路径）回传工单
-  平台；`device_sn` 用 OEM 的 DEVICE_SN。回传失败不影响本轮测试，进入
-  `idh_outbox` 等网络恢复后补传。
+  平台；`device_sn` 用 OEM 的 DEVICE_SN。同时把真实 SN/MAC 写回本地工单
+  快照的 `items`（`test_key` 保持不变），工单测试结果/历史详情直接显示回读值。
+  回传失败不影响本轮测试，进入 `idh_outbox` 等网络恢复后补传。
 
 ### 8.3 配置管理
 

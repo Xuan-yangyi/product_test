@@ -57,6 +57,7 @@ def test_canonical_device_sn_only_item():
         "mac0": "",
         "mac1": "",
         "sn_from_device": True,
+        "test_key": "HQDZTE0BFABBC0000",
     }]
 
 
@@ -124,12 +125,20 @@ def test_detail_shows_device_readback(tmp_path, mocker):
     idh_service.record_device_identity(
         "DEV1", "SN_REAL", "E0A509030001", "E0A509030002", source="test")
 
-    row = idh_service.get_work_order_detail("ABCD1234")["items"][0]
+    detail = idh_service.get_work_order_detail("ABCD1234")
+    row = detail["items"][0]
     assert row["sn"] == "SN_REAL"
     assert row["mac0"] == "E0A509030001"
     assert row["mac1"] == "E0A509030002"
     assert row["sn_readback"] is True
     assert row["identity_source"] == "test"
+    assert row["test_key"] == "DEV1"          # 测试键不能被回读 SN 改掉
+    # 回读值也写进工单快照本身，历史/详情页都同步
+    order_item = detail["order"]["items"][0]
+    assert order_item["sn"] == "SN_REAL"
+    assert order_item["mac0"] == "E0A509030001"
+    assert order_item["mac1"] == "E0A509030002"
+    assert order_item["test_key"] == "DEV1"
 
 
 def test_detail_hides_legacy_backfilled_sn(tmp_path, mocker):
