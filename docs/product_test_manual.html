@@ -751,6 +751,8 @@ journalctl -u product-test -f</code></pre>
 }</code></pre>
         <ul>
           <li><code>items</code>：SN / Device SN / MAC0 / MAC1；平台按此导入号池并记录 SN↔MAC 配对；</li>
+          <li>只烧 Device SN 的工单：<code>items[].sn</code> 可能为空，平台会回填为 <code>device_sn</code>；
+              本机也会做同样兜底，后续导入/回填统一使用 <code>items[].sn</code> 作为行标识；</li>
           <li><code>oem_config</code>：直接用于任务的产品类型、模块、DTS、CHIP 等字段；</li>
           <li><code>test_items[].code</code>：转化为任务级 <code>test_options</code>，优先级高于 profile；</li>
           <li>只有 <code>sn_list</code> 时，SN0=SN1=SN，MAC 从本机 MAC 号池分配；</li>
