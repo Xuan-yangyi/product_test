@@ -582,7 +582,7 @@ async function createTasks() {
       const errors = d.errors || []
       createdInfo.value = {
         ok: errors.length === 0,
-        message: `已创建 ${items.length} 个接口循环任务${errors.length ? `，失败 ${errors.length} 个` : ''}`,
+        message: `已创建 ${items.length} 个接口循环任务${errors.length ? `，失败 ${errors.length} 个` : ''}；可在接口测试页点「详情」查看 case 进展`,
         detail: errors.map((e: any) => `工位${e.station_no}：${e.error}`).join('；'),
       }
       if (errors.length) ElMessage.warning(createdInfo.value.message)

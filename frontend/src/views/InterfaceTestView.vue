@@ -16,7 +16,8 @@
           <el-button size="small" @click="loadLoopTasks">刷新</el-button>
         </div>
       </template>
-      <el-table :data="loopTasks" size="small" empty-text="暂无循环任务">
+      <el-table :data="loopTasks" size="small" empty-text="暂无循环任务"
+                @row-dblclick="openLoopDetail">
         <el-table-column label="工位" width="110">
           <template #default="{ row }">{{ row.name || row.station_no }}</template>
         </el-table-column>
@@ -53,8 +54,10 @@
           </template>
         </el-table-column>
         <el-table-column prop="message" label="说明" min-width="220" show-overflow-tooltip />
-        <el-table-column label="操作" width="270" fixed="right">
+        <el-table-column label="操作" width="320" fixed="right">
           <template #default="{ row }">
+            <el-button link type="primary"
+                       @click="openLoopDetail(row)">详情</el-button>
             <el-button v-if="row.current_test_id" link type="primary"
                        @click="openLoopTest(row)">查看测试</el-button>
             <el-button v-if="row.status === 'running' || row.status === 'pausing'"
@@ -67,6 +70,88 @@
         </el-table-column>
       </el-table>
     </el-card>
+
+    <!-- 循环任务详情：任务、当前测试 case 进度、历史轮次 -->
+    <el-dialog v-model="loopDetailVisible" title="接口循环任务详情" width="1000px"
+               destroy-on-close @closed="stopLoopDetail">
+      <div v-if="loopDetail">
+        <el-descriptions :column="3" border size="small">
+          <el-descriptions-item label="工位">
+            {{ loopDetail.name || loopDetail.station_no }}（{{ loopDetail.station_ip }}）
+          </el-descriptions-item>
+          <el-descriptions-item label="状态">
+            <el-tag size="small" :type="loopTagType(loopDetail.status)">
+              {{ loopStatusText(loopDetail.status) }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="轮次">{{ loopDetail.current_cycle || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="当前 Device SN">
+            {{ loopDetail.current_device_sn || '-' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="上次通过">
+            {{ loopDetail.last_passed_sn || '-' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="通过/失败">
+            {{ loopDetail.total_pass || 0 }} / {{ loopDetail.total_fail || 0 }}
+          </el-descriptions-item>
+          <el-descriptions-item label="当前步骤" :span="2">
+            {{ loopDetail.current_step || '-' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="产测码">{{ loopDetail.test_code || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="说明" :span="3">{{ loopDetail.message || '-' }}</el-descriptions-item>
+        </el-descriptions>
+
+        <div class="sn-head" style="margin-top: 14px">
+          <span>当前接口测试 case 进度</span>
+          <el-button v-if="loopDetail.current_test_id" size="small" text
+                     @click="openLoopTest(loopDetail)">打开测试详情/日志</el-button>
+        </div>
+        <template v-if="loopTest">
+          <div class="hint" style="margin-bottom: 6px">
+            测试 {{ loopTest.test_id }} · {{ loopTest.status }} ·
+            当前步骤 {{ loopTest.current_step_name || loopTest.current_step || '-' }}
+          </div>
+          <el-table :data="loopTest.steps || []" size="small" height="260"
+                    empty-text="尚未产生步骤">
+            <el-table-column label="步骤" min-width="180">
+              <template #default="{ row }">
+                {{ row.step_name || row.name || '-' }}
+              </template>
+            </el-table-column>
+            <el-table-column label="结果" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="stepTagType(row.result)">{{ row.result || '-' }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="message" label="消息" min-width="360"
+                             show-overflow-tooltip />
+          </el-table>
+        </template>
+        <el-empty v-else description="当前没有进行中的接口测试" :image-size="60" />
+
+        <div class="sn-head" style="margin-top: 14px">
+          <span>最近轮次（{{ loopRuns.length }}）</span>
+        </div>
+        <el-table :data="loopRuns" size="small" height="240" empty-text="还没有完成轮次">
+          <el-table-column prop="cycle" label="轮次" width="70" />
+          <el-table-column prop="device_sn" label="Device SN" min-width="170" />
+          <el-table-column label="结果" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.passed ? 'success' : 'danger'">
+                {{ row.passed ? 'PASS' : 'FAIL' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="失败项" min-width="300">
+            <template #default="{ row }">
+              <span class="hint">{{ parseFailItems(row.fail_items).join('；') || '-' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="started_at" label="开始" width="160" />
+          <el-table-column prop="finished_at" label="结束" width="160" />
+        </el-table>
+      </div>
+    </el-dialog>
 
     <!-- IP 段扫描 -->
     <el-card shadow="never" class="section-card">
@@ -511,6 +596,75 @@ let interactionTimer: any = null
 let loopTimer: any = null
 const loopTasks = ref<any[]>([])
 const router = useRouter()
+
+// 循环任务详情：任务字段 + 当前测试 case 进度 + 最近轮次
+const loopDetailVisible = ref(false)
+const loopDetail = ref<any>(null)
+const loopRuns = ref<any[]>([])
+const loopTest = ref<any>(null)
+let loopDetailTimer: any = null
+
+function parseFailItems(value: any): string[] {
+  if (Array.isArray(value)) return value.map((x) => String(x))
+  if (!value) return []
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      return Array.isArray(parsed) ? parsed.map((x: any) => String(x)) : [value]
+    } catch {
+      return [value]
+    }
+  }
+  return []
+}
+
+function stepTagType(result: string) {
+  if (result === 'pass') return 'success'
+  if (result === 'fail') return 'danger'
+  if (result === 'running') return 'warning'
+  return 'info'
+}
+
+async function refreshLoopDetail() {
+  const id = loopDetail.value?.id
+  if (!id) return
+  try {
+    const r: any = await http.get(`/interface/loop/tasks/${id}`,
+      { silent: true } as any)
+    loopDetail.value = r
+    loopRuns.value = r?.runs || []
+    const testId = r?.current_test_id
+    if (testId) {
+      try {
+        loopTest.value = await http.get(`/tests/${testId}`,
+          { silent: true } as any)
+      } catch {
+        loopTest.value = null
+      }
+    } else {
+      loopTest.value = null
+    }
+  } catch {
+    // 保留上一帧
+  }
+}
+
+async function openLoopDetail(row: any) {
+  loopDetail.value = row
+  loopRuns.value = []
+  loopTest.value = null
+  loopDetailVisible.value = true
+  await refreshLoopDetail()
+  if (loopDetailTimer) clearInterval(loopDetailTimer)
+  loopDetailTimer = setInterval(refreshLoopDetail, 2000)
+}
+
+function stopLoopDetail() {
+  if (loopDetailTimer) {
+    clearInterval(loopDetailTimer)
+    loopDetailTimer = null
+  }
+}
 
 function openLoopTest(row: any) {
   if (!row?.current_test_id) {
@@ -1100,6 +1254,7 @@ onUnmounted(() => {
   if (detailRefreshTimer) clearInterval(detailRefreshTimer)
   if (interactionTimer) clearInterval(interactionTimer)
   if (loopTimer) clearInterval(loopTimer)
+  stopLoopDetail()
   stopAutoMode('页面已关闭')
 })
 

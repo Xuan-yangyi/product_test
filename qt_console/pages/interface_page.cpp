@@ -384,11 +384,11 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   head->setContentsMargins(0, 0, 0, 0);
   head->setSpacing(8);
   m_loopHint = mutedLabel(
-      QStringLiteral("输入产测码后按工位创建；同一 Device SN 不会重复测试。"),
+      QStringLiteral("输入产测码后按工位创建；选中一行点「任务详情」查看 case 进展。"),
       headHost);
   head->addWidget(m_loopHint, 1);
   m_loopRefresh = new QPushButton(QStringLiteral("刷新"), headHost);
-  m_loopTest = new QPushButton(QStringLiteral("查看测试"), headHost);
+  m_loopTest = new QPushButton(QStringLiteral("任务详情"), headHost);
   m_loopPause = new QPushButton(QStringLiteral("暂停"), headHost);
   m_loopResume = new QPushButton(QStringLiteral("恢复"), headHost);
   m_loopStop = new QPushButton(QStringLiteral("停止"), headHost);
@@ -416,6 +416,8 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
       5, QHeaderView::Stretch);
   m_loopCard->addWidget(m_loopTable);
 
+  connect(m_loopTable, &QTableWidget::cellDoubleClicked, this,
+          [this](int, int) { showLoopTest(); });
   connect(m_loopRefresh, &QPushButton::clicked, this,
           [this]() { loadLoopTasks(); });
   connect(m_loopTest, &QPushButton::clicked, this,
@@ -571,23 +573,9 @@ void InterfacePage::showLoopTest() {
     Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
     return;
   }
-  QJsonObject task;
-  for (const QJsonObject &row : m_loopTasks) {
-    if (row.value(QStringLiteral("id")).toString() == id) {
-      task = row;
-      break;
-    }
-  }
-  const QString testId =
-      task.value(QStringLiteral("current_test_id")).toString();
-  if (testId.isEmpty()) {
-    Toast::show(this, QStringLiteral("当前没有进行中的接口测试"), true);
-    return;
-  }
-
   auto *dialog = new QDialog(this);
   dialog->setAttribute(Qt::WA_DeleteOnClose);
-  dialog->setWindowTitle(QStringLiteral("接口测试详情 %1").arg(testId));
+  dialog->setWindowTitle(QStringLiteral("接口循环任务详情 %1").arg(id));
   dialog->resize(760, 520);
   auto *layout = new QVBoxLayout(dialog);
   layout->setContentsMargins(16, 14, 16, 14);
@@ -609,37 +597,77 @@ void InterfacePage::showLoopTest() {
   QPointer<QLabel> summaryGuard(summary);
   QPointer<QPlainTextEdit> textGuard(text);
   api()->get(
-      QStringLiteral("tests/") + testId,
-      [dialogGuard, summaryGuard, textGuard](const QJsonDocument &doc, bool ok,
+      QStringLiteral("interface/loop/tasks/") + id,
+      [this, dialogGuard, summaryGuard, textGuard](const QJsonDocument &doc, bool ok,
                                              const QString &error) {
         if (!dialogGuard || !summaryGuard || !textGuard) return;
         if (!ok) {
           summaryGuard->setText(
-              QStringLiteral("加载测试详情失败：%1").arg(error.left(200)));
+              QStringLiteral("加载循环任务失败：%1").arg(error.left(200)));
           return;
         }
         const QJsonObject data = doc.object();
         summaryGuard->setText(
-            QStringLiteral("测试 %1 · 状态 %2 · 当前步骤 %3 · IP %4 · SN %5")
-                .arg(data.value(QStringLiteral("test_id")).toString(),
+            QStringLiteral("工位 %1 · 状态 %2 · 当前 Device SN %3 · "
+                           "上次通过 %4 · 轮次 %5 · 通过/失败 %6/%7")
+                .arg(data.value(QStringLiteral("name")).toString(),
                      data.value(QStringLiteral("status")).toString(),
-                     data.value(QStringLiteral("current_step_name")).toString(),
-                     data.value(QStringLiteral("device_ip")).toString(),
-                     data.value(QStringLiteral("serial_number")).toString()));
+                     data.value(QStringLiteral("current_device_sn")).toString(),
+                     data.value(QStringLiteral("last_passed_sn")).toString(),
+                     QString::number(data.value(QStringLiteral("current_cycle")).toInt()),
+                     QString::number(data.value(QStringLiteral("total_pass")).toInt()),
+                     QString::number(data.value(QStringLiteral("total_fail")).toInt())));
         QStringList lines;
-        for (const QJsonValue &value :
-             data.value(QStringLiteral("steps")).toArray()) {
-          const QJsonObject step = value.toObject();
-          const QString name =
-              step.value(QStringLiteral("step_name")).toString().isEmpty()
-                  ? step.value(QStringLiteral("name")).toString()
-                  : step.value(QStringLiteral("step_name")).toString();
-          lines << QStringLiteral("[%1] %2  %3")
-                       .arg(step.value(QStringLiteral("result")).toString(),
-                            name,
-                            step.value(QStringLiteral("message")).toString());
+        lines << QStringLiteral("说明: %1")
+                     .arg(data.value(QStringLiteral("message")).toString());
+        const QJsonArray runs = data.value(QStringLiteral("runs")).toArray();
+        lines << QStringLiteral("\n== 最近轮次 (%1) ==").arg(runs.size());
+        for (const QJsonValue &value : runs) {
+          const QJsonObject run = value.toObject();
+          lines << QStringLiteral("#%1 %2 %3  %4")
+                       .arg(QString::number(run.value(QStringLiteral("cycle")).toInt()),
+                            run.value(QStringLiteral("device_sn")).toString(),
+                            run.value(QStringLiteral("passed")).toInt() != 0
+                                ? QStringLiteral("PASS")
+                                : QStringLiteral("FAIL"),
+                            run.value(QStringLiteral("fail_items")).toString());
         }
         textGuard->setPlainText(lines.join(QLatin1Char('\n')));
+        const QString testId =
+            data.value(QStringLiteral("current_test_id")).toString();
+        if (testId.isEmpty()) return;
+        api()->get(
+            QStringLiteral("tests/") + testId,
+            [dialogGuard, textGuard](const QJsonDocument &tdoc, bool tok,
+                                     const QString &terr) {
+              if (!dialogGuard || !textGuard) return;
+              QStringList lines;
+              if (!tok) {
+                lines << QStringLiteral("\n== 当前测试 ==\n加载失败: %1")
+                             .arg(terr.left(200));
+              } else {
+                const QJsonObject test = tdoc.object();
+                lines << QStringLiteral("\n== 当前测试 case 进度 ==");
+                lines << QStringLiteral("测试 %1 · 状态 %2 · 当前步骤 %3 · IP %4")
+                             .arg(test.value(QStringLiteral("test_id")).toString(),
+                                  test.value(QStringLiteral("status")).toString(),
+                                  test.value(QStringLiteral("current_step_name")).toString(),
+                                  test.value(QStringLiteral("device_ip")).toString());
+                for (const QJsonValue &value :
+                     test.value(QStringLiteral("steps")).toArray()) {
+                  const QJsonObject step = value.toObject();
+                  const QString name =
+                      step.value(QStringLiteral("step_name")).toString().isEmpty()
+                          ? step.value(QStringLiteral("name")).toString()
+                          : step.value(QStringLiteral("step_name")).toString();
+                  lines << QStringLiteral("[%1] %2  %3")
+                               .arg(step.value(QStringLiteral("result")).toString(),
+                                    name,
+                                    step.value(QStringLiteral("message")).toString());
+                }
+              }
+              textGuard->appendPlainText(lines.join(QLatin1Char('\n')));
+            });
       });
   dialog->show();
 }
