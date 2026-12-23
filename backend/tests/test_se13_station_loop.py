@@ -75,13 +75,16 @@ def test_pregenerate_writes_zero_sn_mac_bin(tmp_path, mocker):
     task = object.__new__(station_loop.StationTask)
     task.cfg = {
         "line": "SE13", "station_ip": "10.0.0.5", "station_no": "5",
+        "current_sn_id": 1,
         "tftp_root": str(tmp_path / "task_tftp"),
         "product_type": "0x01", "module_type": "S64-A0-A3-10",
         "dts_type": "cv84x6_se13v1_32G", "product": "SE13",
         "chip": "CV84X6", "hw_version": "V1.0",
     }
-    task._pick_next = lambda line, batch: (
-        {"id": 1, "sn0": "SN0", "sn1": "HQDZTE0BFABBC0000"}, None)
+    task._reserved_sn = lambda: {
+        "id": 1, "sn0": "SN0", "sn1": "HQDZTE0BFABBC0000",
+        "status": "reserved",
+    }
     task._batch = lambda: "IDH-WO1"
     task._log = lambda msg: None
     task._update = lambda **kw: None
@@ -121,3 +124,106 @@ def test_se13_oem_check_only_verifies_device_sn(mocker):
     mocker.patch("backend.services.oem_service.get_oem_service", return_value=svc)
 
     fm._ensure_oem_sn(flow, {}, "10.0.0.5", 1)  # 不抛异常即通过
+
+
+def test_claim_first_sn_reserves_distinct_rows(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.oem_service import get_oem_service
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    mocker.patch.object(station_loop, "OEM_TFTP_DIR", tmp_path / "tftp")
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    try:
+        con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                    "VALUES('SE13','SN0','DEV0','unused','IDH-W1')")
+        con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                    "VALUES('SE13','SN1','DEV1','unused','IDH-W1')")
+        con.commit()
+    finally:
+        con.close()
+
+    a = station_loop.StationTask._claim_first_sn("SE13", "IDH-W1")
+    b = station_loop.StationTask._claim_first_sn("SE13", "IDH-W1")
+    assert a and b
+    assert a["id"] != b["id"]
+    assert a["sn1"] != b["sn1"]
+
+    con = svc._db()
+    try:
+        rows = con.execute(
+            "SELECT status FROM oem_sn_pool WHERE id IN (?,?)",
+            (a["id"], b["id"])).fetchall()
+    finally:
+        con.close()
+    assert [r["status"] for r in rows] == ["reserved", "reserved"]
+
+
+def test_create_se13_task_reserves_sn_before_pregenerate(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.oem_service import get_oem_service
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    mocker.patch.object(station_loop, "OEM_TFTP_DIR", tmp_path / "tftp")
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    try:
+        con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                    "VALUES('SE13','SN9','DEV9','unused','IDH-W9')")
+        con.commit()
+    finally:
+        con.close()
+
+    mocker.patch.object(station_loop.StationTask, "pregenerate_oem", lambda self: None)
+    mocker.patch.object(station_loop.StationTask, "start", lambda self: None)
+    mgr = station_loop.StationTaskManager()
+    task = mgr.create({
+        "line": "SE13", "station_ip": "10.0.0.9",
+        "server_ip": "10.0.0.1", "firmware": "tftp",
+        "wo_no": "W9",
+    })
+    assert task["current_sn_id"]
+    assert task["current_sn"] == "SN9"
+    con = svc._db()
+    try:
+        row = con.execute("SELECT status FROM oem_sn_pool WHERE id=?",
+                          (task["current_sn_id"],)).fetchone()
+    finally:
+        con.close()
+    assert row["status"] == "reserved"
+
+
+def test_task_tftp_root_is_per_product(tmp_path, mocker):
+    base = tmp_path / "tftp"
+    mocker.patch.object(station_loop, "OEM_TFTP_DIR", base)
+
+    product = station_loop.task_tftp_root("SE13", "")
+    assert product == base / "SE13"
+    assert product.is_dir()
+
+    # 页面传全局共享目录时也落到产品目录
+    assert station_loop.task_tftp_root("SE13", str(base)) == base / "SE13"
+    assert station_loop.task_tftp_root("SM13", str(base)) == base / "SM13"
+
+    custom = station_loop.task_tftp_root("SE13", str(tmp_path / "custom"))
+    assert custom == (tmp_path / "custom").resolve()
+    assert custom.is_dir()
+
+
+def test_tftp_resolve_falls_back_to_firmware_package(tmp_path):
+    from backend.services.production.tftp_server import TFTPServer
+
+    prod = tmp_path / "SE13"
+    pkg = tmp_path / "pkg"
+    prod.mkdir()
+    pkg.mkdir()
+    (prod / "oem_10_0_0_5.bin").write_bytes(b"\0" * 512)
+    (pkg / "boot.scr").write_bytes(b"boot")
+
+    server = TFTPServer()
+    server.set_root(prod)
+    server.set_extra_root(pkg)
+
+    assert server._resolve("oem_10_0_0_5.bin") == prod / "oem_10_0_0_5.bin"
+    assert server._resolve("boot.scr") == pkg / "boot.scr"
+    assert server._resolve("missing.bin") is None

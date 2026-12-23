@@ -26,7 +26,8 @@ from ...config import Config
 from .. import storage_service
 from . import firmware_service, oem_bin, oem_text
 from .flow_manager import (
-    OEM_TFTP_DIR, get_flow_manager, load_config, station_oem_name,
+    OEM_TFTP_DIR, get_flow_manager, load_config, product_tftp_dir,
+    station_oem_name,
 )
 from .tftp_server import get_tftp_server
 
@@ -41,6 +42,33 @@ def _db():
     con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=20)
     con.row_factory = sqlite3.Row
     return con
+
+
+def local_product_tftp_dir(line: str) -> Path:
+    name = str(line or "SM13").strip().upper() or "SM13"
+    d = Path(OEM_TFTP_DIR) / name
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def task_tftp_root(line: str, raw: str = "") -> Path:
+    """任务级 TFTP root：按产品线落到 /data/tftp/<LINE>。
+
+    页面传空或传全局共享目录时，自动换成产品专属目录并创建；产品目录只存
+    本产品的 oem_<IP>.bin，固件包文件由 TFTP 服务从固件包 extra_root 提供。
+    显式传其它自定义目录时保留并创建。
+    """
+    text = str(raw or "").strip()
+    if text:
+        p = Path(text)
+        if not p.is_absolute():
+            p = Config.ATHENA2_ROOT / p
+        p = p.resolve()
+        if p == Path(OEM_TFTP_DIR).resolve():
+            return local_product_tftp_dir(line)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    return local_product_tftp_dir(line)
 
 
 def _log_dir() -> Path:
@@ -513,31 +541,70 @@ class StationTask:
         finally:
             con.close()
 
-    def pregenerate_oem(self) -> None:
-        """创建任务时先按“本工单下一个未使用 SN”生成 oem_<IP>.bin。
+    @staticmethod
+    def _claim_first_sn(line: str, batch: str = ""):
+        """原子预占本工单下一个 unused SN，供创建时预生成 OEM 使用。
 
-        只读号池，不占用/不改状态；等 worker 第一轮 prepare 时会用正式认领的
-        SN 重新生成覆盖。没有可用号时只记录，不阻断任务创建。
+        直接调用 oem_service.reserve()：多个工位同时 create 时只有一个能占到
+        同一个 id，另一个会重新挑。占到的行第一轮 worker 通过 _pick_retry()
+        （status=reserved）直接沿用，不再重新取号。
+        """
+        from ..oem_service import get_oem_service
+        svc = get_oem_service()
+        for _ in range(5):
+            sn, _mac = StationTask._pick_next(line, batch)
+            if not sn:
+                return None
+            try:
+                svc.reserve("sn", [sn["id"]])
+            except ValueError as e:
+                # 跨线冲突的号再挑也没用；并发被抢则下一轮会选到新号
+                if "已在" in str(e) or "不能用于生产" in str(e):
+                    return None
+                continue
+            sn = dict(sn)
+            sn["status"] = "reserved"
+            return sn
+        return None
+
+    def _reserved_sn(self):
+        """取本任务创建时预占的 SN（仅 SE13 创建时预生成使用）。"""
+        sid = self.cfg.get("current_sn_id")
+        if not sid:
+            return None
+        line = str(self.cfg.get("line") or "SM13")
+        con = _db()
+        try:
+            row = con.execute(
+                "SELECT * FROM oem_sn_pool WHERE id=? AND line=? "
+                "AND status IN ('reserved','burning','retry')",
+                (sid, line)).fetchone()
+            if not row:
+                return None
+            batch = self._batch()
+            if batch and row["batch"] != batch:
+                return None
+            return dict(row)
+        finally:
+            con.close()
+
+    def pregenerate_oem(self) -> None:
+        """用创建时原子预占的 Device SN 生成 oem_<IP>.bin。
+
+        SE13 不再“只读挑一个”后直接生成：多个工位同时创建会拿到同一个
+        Device SN。create() 先 reserve 并写入 current_sn_id，这里只读该行。
         """
         ip = str(self.cfg.get("station_ip") or "").strip()
         line = str(self.cfg.get("line") or "SM13")
-        is_se13 = line.upper() == "SE13"
         if not ip:
             return
-        try:
-            sn, mac = self._pick_next(line, self._batch())
-        except Exception as e:
-            msg = f"预生成 OEM 跳过（查号失败）: {e}"
+        sn = self._reserved_sn()
+        if not sn:
+            msg = "预生成 OEM 跳过：本任务没有预占 Device SN"
             self._log(msg)
             self._update(message=msg)
             return
-        if not sn or (not mac and not is_se13):
-            msg = ("预生成 OEM 跳过：号池暂时没有可用 Device SN"
-                   if is_se13 else "预生成 OEM 跳过：号池暂时没有可用 SN/MAC")
-            self._log(msg)
-            self._update(message=msg)
-            return
-
+        mac = None
         fields = oem_text.line_fields(
             line, sn["sn0"], sn["sn1"],
             (mac["mac0"] if mac else ""), (mac["mac1"] if mac else ""),
@@ -759,7 +826,13 @@ class StationTask:
                     if tid and tid != self.cfg.get("current_test_id"):
                         self._update(current_test_id=tid)
                     prog = cur.get("progress") or {}
-                    tftp_stage = self._tftp_stage(cur) if step in ("uboot", "preparing") else None
+                    tftp_stage = (self._tftp_stage(cur)
+                                  if step in ("uboot", "preparing", "booting") else None)
+                    # auto TFTP 在 booting 阶段进行；文件全部传完后不再用
+                    # 100% 的升级文案覆盖后续启动/测试状态
+                    if (tftp_stage and step == "booting" and tftp_stage[3]
+                            and tftp_stage[2] >= tftp_stage[3]):
+                        tftp_stage = None
                     if tftp_stage:
                         kw = {"current_step": tftp_stage[0], "message": tftp_stage[1]}
                         if tftp_stage[3]:
@@ -993,8 +1066,11 @@ class StationTaskManager:
         ip = str(cfg.get("station_ip") or "").strip()
         if not ip:
             raise ValueError("station_ip 不能为空")
-        if (cfg.get("line") or "SM13") not in ("SM13", "SE13"):
+        line = str(cfg.get("line") or "SM13").upper()
+        if line not in ("SM13", "SE13"):
             raise ValueError("生产测试任务仅支持 SM13 / SE13")
+        # 按工单产品创建/切换到对应 TFTP root（/data/tftp/<LINE>）
+        tftp_root = task_tftp_root(line, cfg.get("tftp_root", ""))
         if not cfg.get("firmware"):
             raise ValueError("固件不能为空")
         if cfg.get("server_ip") in ("", "127.0.0.1", "localhost"):
@@ -1007,10 +1083,10 @@ class StationTaskManager:
             fields = {
                 "name": cfg.get("name") or ip,
                 "station_ip": ip,
-                "line": cfg.get("line") or "SM13",
+                "line": line,
                 "server_ip": cfg.get("server_ip", ""),
                 "firmware": cfg.get("firmware", ""),
-                "tftp_root": cfg.get("tftp_root", ""),
+                "tftp_root": str(tftp_root),
                 "station_no": cfg.get("station_no", ""),
                 "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
                 "wo_no": cfg.get("wo_no", ""),
@@ -1104,6 +1180,25 @@ class StationTaskManager:
                                    (task_id,)).fetchone())
         finally:
             con.close()
+        # SE13：先原子预占一个 Device SN，保证多工位同时创建时不会生成
+        # 相同 DEVICE_SN 的 oem_<IP>.bin；worker 第一轮直接沿用该 reserved 行。
+        if (str(row.get("line") or "SM13").upper() == "SE13"
+                and not row.get("current_sn_id")):
+            key = str(row.get("wo_no") or row.get("test_code") or "").strip()
+            batch = f"IDH-{key}" if key else ""
+            claimed = StationTask._claim_first_sn("SE13", batch)
+            if claimed:
+                con = _db()
+                try:
+                    con.execute(
+                        "UPDATE station_tasks SET current_sn_id=?, current_sn=?, updated_at=? "
+                        "WHERE id=?",
+                        (claimed["id"], claimed["sn0"], _now(), task_id))
+                    con.commit()
+                finally:
+                    con.close()
+                row["current_sn_id"] = claimed["id"]
+                row["current_sn"] = claimed["sn0"]
         task = StationTask(self, task_id, row)
         with self._lock:
             self._tasks[task_id] = task

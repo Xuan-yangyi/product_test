@@ -36,6 +36,20 @@ CONFIG_PATH = Config.CFG_DIR / "production_config.json"
 SESSION_ROOT = Config.DATA_DIR / "production"
 # 产线共享 TFTP 目录：oem.bin 生成后额外原子落一份到这里（可用环境变量覆盖）
 OEM_TFTP_DIR = Path(os.environ.get("PT_OEM_TFTP_DIR", "/data/tftp"))
+
+
+def product_tftp_dir(line: str) -> Path:
+    """产品专属 TFTP 根目录：/data/tftp/<LINE>（不存在则创建）。
+
+    SE13/SM13 的 oem_<IP>.bin 分产品存放；固件包文件仍由 TFTP 服务的
+    extra_root（固件包目录）提供，不需要把 1GB 固件复制多份。
+    """
+    name = str(line or "SM13").strip().upper() or "SM13"
+    d = Path(OEM_TFTP_DIR) / name
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def _log_root():
     return storage_service.logs_dir() / "production"
 
@@ -95,6 +109,57 @@ def expected_tftp_files(root: str | Path) -> list[str]:
                     continue
                 if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
                     names.add(name)
+    return sorted(names)
+
+
+def flow_tftp_peer_ip(params: dict) -> str:
+    """U-Boot 实际使用的 ipaddr：有 uboot_ip 时 OEM 文件名必须跟它走。"""
+    return str((params or {}).get("uboot_ip")
+               or (params or {}).get("device_ip") or "").strip()
+
+
+def adapt_oem_write_sequence(sequence: list[str], line: str) -> list[str]:
+    """SE13 手动流程必须用 cvi_oem_merge，不能直接 cvi_oem_write。
+
+    平台 SE13 bin 的 SN/MAC 全 0，cvi_oem_write 会原样写 boot1，把设备出厂
+    SN/MAC 清零；cvi_oem_merge 只在源字段全 0 时继承设备内置值。
+    """
+    seq = [str(x) for x in (sequence or [])]
+    if str(line or "").upper() != "SE13":
+        return seq
+    out = []
+    pat = re.compile(r"\bcvi_oem_write\s+(\S+)\s+(\S+)(?:\s+\S+)?")
+    for cmd in seq:
+        if "cvi_oem_write" in cmd:
+            cmd = pat.sub(r"cvi_oem_merge \1 \2 0", cmd)
+        out.append(cmd)
+    return out
+
+
+def expected_flow_tftp_files(root: str | Path, oem_file: str,
+                             auto_tftp: bool, fw_name: str = "") -> list[str]:
+    """本流程完整文件清单。
+
+    auto TFTP 由 U-Boot 自己按 oem -> boot_fip.scr -> boot_emmc.scr 拉取，
+    不拉厂商 boot.scr；手动 U-Boot 指令序列会额外拉 /<fw>/boot.scr，
+    如果只按 .cmd 统计会少 1 个文件，进度永远到不了 100%。
+    """
+    root_p = Path(root)
+    names = set(expected_tftp_files(root_p))
+    if oem_file:
+        names.add(Path(oem_file).name)
+    if not auto_tftp:
+        candidates = []
+        if fw_name:
+            candidates.append(f"{fw_name}/boot.scr")
+        candidates.append("boot.scr")
+        for name in candidates:
+            try:
+                if (root_p / name).is_file():
+                    names.add("boot.scr")
+                    break
+            except Exception:
+                continue
     return sorted(names)
 
 
@@ -164,7 +229,9 @@ def ensure_runs_table() -> None:
 class FlowManager:
     def __init__(self):
         self._flows: dict[str, dict] = {}
-        self._lock = threading.Lock()
+        # 可重入：cleanup 在持锁状态下判断“是否最后一个流程”并 stop TFTP，
+        # 与 start() 添加新 flow 互斥，避免刚停服务又来了新工位。
+        self._lock = threading.RLock()
         self._tftp = get_tftp_server()
         # 多工位：同一工位只能有一条 flow，不同工位可并发
         self._active_by_station: dict[str, str] = {}
@@ -365,18 +432,33 @@ class FlowManager:
         finally:
             self._cleanup(flow)
 
+    def _other_running_flows(self, flow: dict) -> list[dict]:
+        """除当前流程外仍在运行的流程（用于共享 TFTP 判断）。"""
+        fid = flow.get("flow_id")
+        with self._lock:
+            return [f for f in self._flows.values()
+                    if f.get("flow_id") != fid and f.get("status") == "running"]
+
     def _cleanup(self, flow: dict) -> None:
         """流程收尾：停 TFTP（不再对外提供 OEM/固件）、删会话目录（含 SN/MAC）、号释放。"""
         session = flow.get("session") or ""
         try:
-            # 只有当前 TFTP 仍在服务本流程的会话目录时才停，
-            # 否则旧流程的 finally 会把新流程刚起的 TFTP 杀掉（现场故障根因之一）
+            # 只有当前 TFTP 仍在服务本流程时才停；共享 root 的最后一条流程
+            # 退出时停服务，还有别的工位在跑则继续复用。
             cur_root = str(self._tftp.status().get("root") or "")
             owns = bool(session) and cur_root and Path(cur_root) == Path(session).resolve()
-            if owns:
-                self._tftp.stop()
-                self._tftp.set_extra_root(None)
-                self._tftp.set_event_handler(None)
+            shared = bool(flow.get("_tftp_root")) and cur_root and \
+                Path(cur_root) == Path(flow["_tftp_root"]).resolve()
+            with self._lock:
+                # 与 start() 互斥：若此刻还没有别的运行流程，才停共享 TFTP
+                stop_shared = shared and not any(
+                    f.get("flow_id") != flow.get("flow_id")
+                    and f.get("status") == "running"
+                    for f in self._flows.values())
+                if owns or stop_shared:
+                    self._tftp.stop()
+                    self._tftp.set_extra_root(None)
+                    self._tftp.set_event_handler(None)
             pinned = flow.get("_pinned_arp") or {}
             if pinned.get("ip"):
                 import subprocess as _sp
@@ -421,6 +503,10 @@ class FlowManager:
             # 0) 工位地址校验：拒绝本机地址（历史上把平台自己当设备烧过）
             device_ip = str(params.get("device_ip") or "").strip()
             server_ip = str(params.get("server_ip") or "").strip()
+            # U-Boot 用 ipaddr 生成 oem_<ip>.bin；有独立 TFTP 网时必须以
+            # uboot_ip 为准，否则平台写的文件名和板子要拉的对不上。
+            tftp_ip = flow_tftp_peer_ip(params) or device_ip
+            oem_name = station_oem_name(tftp_ip)
             try:
                 from ..oem_service import get_oem_service
                 if get_oem_service()._is_local_ip(device_ip):
@@ -525,19 +611,17 @@ class FlowManager:
                 })
             blob = oem_bin.build_oem_bin(fields)
             (session / "oem.bin").write_bytes(blob)
+            # 手动 U-Boot 指令序列使用 oem_<ipaddr>.bin；会话目录也放一份，
+            # 这样 root=session 的旧模式同样能拉到工位专属文件。
+            (session / oem_name).write_bytes(blob)
             (session / "OEM.txt").write_text(oem_text.build_oem_text(fields), encoding="utf-8")
             oem_md5 = firmware_service.md5_of(session / "oem.bin", use_cache=False)
             flow["md5"]["oem"] = oem_md5
             self._log(flow, f"已生成 oem.bin ({len(blob)}B, md5={oem_md5}) -> {session / 'oem.bin'}")
 
-            # 4.5) 先清掉上一轮可能残留的 TFTP（含救援/异常退出留下的实例），
-            # 再建软链、放行固件包；顺序反了会把本流程刚设的 extra_root 清空
-            try:
-                if self._tftp.running or self._tftp.status().get("root"):
-                    self._tftp.stop()
-                self._tftp.set_extra_root(None)
-            except Exception:
-                pass
+            # 4.5) 清理上一轮残留 TFTP 延后到确定本次 root 之后再做：
+            # 多工位共用 /data/tftp（或同一个固件包）时必须复用正在服务的
+            # 实例，否则新工位一 prepare 就会打断别的工位正在传的固件。
 
             # 4.55) 任务级 TFTP root：优先于全局 tftp.root（external=false 时生效）
             task_tftp_root = self._resolve_task_tftp_root(params.get("tftp_root"))
@@ -548,7 +632,6 @@ class FlowManager:
             # 4.6) 额外落一份到产线 TFTP 共享目录 /data/tftp；
             # 同时再落一份到配置的固件包目录（.../Firmware/cv84x6/tftp）
             # 多工位：文件名按工位 IP 区分，避免并发互相覆盖。
-            oem_name = station_oem_name(device_ip)
             flow["oem_file"] = oem_name
             _oem_targets = [("TFTP共享目录", OEM_TFTP_DIR)]
             try:
@@ -584,7 +667,6 @@ class FlowManager:
                 else:
                     link.unlink()
             link.symlink_to(fw_path)
-            self._tftp.set_extra_root(fw_path if fw_path.is_dir() else fw_path.parent)
 
             # 6) 启动 TFTP（bind/port 取配置，改配置能生效）
             self._tftp.set_event_handler(lambda e: self._log(flow, f"[tftp] {e}"))
@@ -612,35 +694,49 @@ class FlowManager:
                         _root_path = Config.ATHENA2_ROOT / _root_path
                     if not _root_path.is_dir():
                         raise RuntimeError(f"TFTP root 不存在: {_root_path}")
-                    self._tftp.set_root(_root_path)
-                    self._log(flow, f"TFTP root 使用固件目录: {_root_path}")
-                    _oem_name = flow.get("oem_file") or "oem.bin"
-                    if not (_root_path / _oem_name).is_file():
-                        raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
                     _root_display = str(_root_path)
                 else:
                     # 未显式配置 root 时：auto_tftp 用固件包目录（boot*.scr + 分片都在里面），
                     # 非 auto_tftp 用会话目录（oem.bin + 固件软链）。
                     if cfg.get("uboot", {}).get("auto_tftp") and fw_path.is_dir():
                         _root_path = fw_path
-                        _oem_name = flow.get("oem_file") or "oem.bin"
-                        if not (_root_path / _oem_name).is_file():
-                            raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
-                        self._tftp.set_root(_root_path)
-                        _root_display = str(_root_path)
                     else:
-                        self._tftp.set_root(session)
-                        _root_display = str(session)
+                        _root_path = session
+                    _root_display = str(_root_path)
+
+                _oem_name = flow.get("oem_file") or "oem.bin"
+                if not (_root_path / _oem_name).is_file():
+                    raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
+
+                desired_root = _root_path.resolve()
+                # 多工位共用一个 TFTP root 时复用正在服务的实例；只有确认
+                # 没有别的运行中流程时才允许 stop/切 root，避免打断别人的
+                # 大文件传输。不同 root 的并发流程直接拒绝。
+                if self._tftp.running:
+                    cur_root = Path(str(self._tftp.status().get("root") or "")).resolve()
+                    if cur_root != desired_root:
+                        others = self._other_running_flows(flow)
+                        if others:
+                            raise RuntimeError(
+                                f"TFTP 正被其他工位流程使用（root={cur_root}），"
+                                f"不能切换 root 到 {desired_root}")
+                        self._tftp.stop()
+                        self._tftp.set_extra_root(None)
+                self._tftp.set_root(_root_path)
+                self._tftp.set_extra_root(fw_path if fw_path.is_dir() else fw_path.parent)
+                self._tftp.reset_peer(tftp_ip)
                 if not self._tftp.start():
                     raise RuntimeError(self._tftp.status().get("error") or "TFTP 启动失败")
+                flow["_tftp_root"] = str(desired_root)
                 self._log(flow, f"TFTP 就绪 {self._tftp.status()['bind']}:{self._tftp.status()['port']} -> {_root_display}")
-                if not _tftp_root:
-                    self._tftp_selftest(flow, tftp_cfg, fw_name, fw_path.is_dir())
+                # 任务级 root 也要自检：不能因为配置了 tftp_root 就跳过
+                # oem/boot.scr 可拉取性检查，否则板子要等到上电才发现。
+                self._tftp_selftest(flow, tftp_cfg, fw_name, fw_path.is_dir())
                 try:
                     _root = Path(self._tftp.status().get("root") or "")
-                    _exp = set(expected_tftp_files(_root))
-                    _exp.add(flow.get("oem_file") or "oem.bin")
-                    flow["tftp_expected"] = sorted(_exp)
+                    flow["tftp_expected"] = expected_flow_tftp_files(
+                        _root, flow.get("oem_file") or "oem.bin",
+                        bool(cfg.get("uboot", {}).get("auto_tftp")), fw_name)
                     self._log(flow, f"TFTP 预计文件数: {len(flow['tftp_expected'])}")
                 except Exception as e:
                     flow["tftp_expected"] = []
@@ -661,7 +757,8 @@ class FlowManager:
         import socket as _socket
         import struct as _struct
 
-        host = "127.0.0.1"
+        bind = str(tftp_cfg.get("bind") or "0.0.0.0")
+        host = "127.0.0.1" if bind in ("", "0.0.0.0", "::") else bind
         port = int(tftp_cfg.get("port", 69))
 
         def fetch(name: str) -> int:
@@ -957,7 +1054,7 @@ class FlowManager:
                 "firmware_file": flow["firmware"]["name"],
                 # tftp 包目录名：u-boot 侧用 /$ota_path/boot.scr 拉升级脚本
                 "ota_path": flow["firmware"]["name"] if flow["firmware"].get("kind") == "package" else "",
-                "oem_file": "oem.bin",
+                "oem_file": flow.get("oem_file") or "oem.bin",
                 "oem_size": "0x200",
                 "tftp_blocksize": str(cfg.get("tftp", {}).get("blocksize", 1468)),
                 "ethact": params.get("ethact") or cfg.get("uboot", {}).get("ethact") or "ethernet@290e0000",
@@ -970,6 +1067,9 @@ class FlowManager:
             seq = ub.get("command_sequence") or []
             if not seq:
                 raise UbootError("尚未配置 u-boot 指令序列（等硬件同事提供后填入配置）")
+            seq = adapt_oem_write_sequence(seq, params.get("line") or "SM13")
+            if any("cvi_oem_merge" in x for x in seq):
+                self._log(flow, "SE13 手动 U-Boot 序列使用 cvi_oem_merge（保留设备内置 SN/MAC）")
             res = drv.run_sequence(seq, variables, ub.get("prompt_regex", "=>"),
                                    float(ub.get("cmd_timeout", 600)),
                                    md5_regex=cfg.get("verify", {}).get("uboot_md5_regex", ""),

@@ -325,19 +325,37 @@ def tftp_status():
     except Exception:
         pass
 
-    # 本轮 TFTP 预期文件清单（从 u-boot .cmd 解析），按文件完成数计算进度
-    expected = []
+    # 本轮 TFTP 预期文件清单（从 u-boot .cmd 解析），按文件完成数计算进度。
+    # 多工单可能使用不同固件包，必须按工位/流程各自的清单计算，不能拿
+    # 第一条流程的清单套到所有工位。
+    expected_by_ip: dict[str, set[str]] = {}
+    total_by_ip: dict[str, int] = {}
+    fallback_expected: list[str] = []
     for f in flows:
-        if f.get("tftp_expected"):
-            expected = [str(x) for x in f["tftp_expected"]]
-            break
-    if not expected:
+        if f.get("status") != "running":
+            continue
+        ex = [str(x) for x in (f.get("tftp_expected") or [])]
+        if not ex:
+            continue
+        base = {Path(x).name for x in ex if not Path(x).name.startswith("oem_")}
+        total = len(base) + 1
+        p = f.get("params") or {}
+        for ip in (str(p.get("uboot_ip") or "").strip(),
+                   str(p.get("device_ip") or "").strip(),
+                   str(f.get("station_id") or "").strip()):
+            if ip:
+                expected_by_ip[ip] = base
+                total_by_ip[ip] = total
+        if not fallback_expected:
+            fallback_expected = ex
+    if not fallback_expected:
         try:
-            expected = expected_tftp_files(st.get("root") or "")
+            fallback_expected = expected_tftp_files(st.get("root") or "")
         except Exception:
-            expected = []
-    base_expected = {Path(x).name for x in expected if not Path(x).name.startswith("oem_")}
-    total_files = len(base_expected) + 1 if expected else 0
+            fallback_expected = []
+    base_default = {Path(x).name for x in fallback_expected
+                    if not Path(x).name.startswith("oem_")}
+    total_default = len(base_default) + 1 if fallback_expected else 0
     completed_map = st.get("completed") or {}
 
     transfers = []
@@ -374,17 +392,20 @@ def tftp_status():
         if ip in peer_files:
             continue
         comp = set((completed_map or {}).get(ip) or [])
-        done = sum(1 for n in comp if n in base_expected)
+        base = expected_by_ip.get(ip, base_default)
+        total = total_by_ip.get(ip, total_default)
+        done = sum(1 for n in comp if n in base)
         if any(str(n).startswith("oem_") for n in comp):
             done += 1
-        if total_files and done > total_files:
-            done = total_files
-        peer_files[ip] = (done, total_files)
+        if total and done > total:
+            done = total
+        peer_files[ip] = (done, total)
 
     groups: dict[str, dict] = {}
     for t in transfers:
         key = t["peer_ip"]
-        done, total = peer_files.get(key, (0, total_files))
+        done, total = peer_files.get(
+            key, (0, total_by_ip.get(key, total_default)))
         g = groups.setdefault(key, {
             "peer_ip": key,
             "station_no": t.get("station_no"),
@@ -417,7 +438,8 @@ def tftp_status():
         ip = str(t.get("station_ip") or t.get("device_ip") or "").strip()
         if not ip or ip in groups:
             continue
-        done, total = peer_files.get(ip, (0, total_files))
+        done, total = peer_files.get(
+            ip, (0, total_by_ip.get(ip, total_default)))
         done = max(done, t_done)
         total = t_total or total
         groups[ip] = {

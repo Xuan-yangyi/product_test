@@ -94,7 +94,9 @@ class TFTPServer:
                     return False
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                # 不要 SO_REUSEADDR：UDP 没有 TIME_WAIT，去掉后第二个实例
+                # （包括手工 nohup 的 TFTP）会在 bind 时直接 EADDRINUSE，
+                # 避免两个进程同时收 :69 的包、各自按不同 root 回文件。
                 sock.bind((self._bind, self._port))
                 sock.settimeout(1.0)
             except Exception as e:
@@ -116,6 +118,11 @@ class TFTPServer:
         """停止服务；返回是否确认线程已退出（False 表示还在收尾）。"""
         with self._life_lock:
             self._stop.set()
+            # 已启动的传输线程不 join，但必须打取消标记：start() 会清 _stop，
+            # 否则紧接着重启后旧线程会继续往旧请求发数据。
+            with self._lock:
+                for x in self._transfers.values():
+                    x["cancelled"] = True
             sock = self._sock
             self._sock = None
             if sock:
@@ -139,6 +146,11 @@ class TFTPServer:
 
     def set_root(self, root: str | Path) -> None:
         self._root = Path(root).resolve()
+
+    def reset_peer(self, peer_ip: str) -> None:
+        """清空某个工位上一轮的完成记录（新流程 prepare 时调用）。"""
+        with self._lock:
+            self._completed.pop(str(peer_ip or "").strip(), None)
 
     def configure(self, bind: str, port: int) -> None:
         """未启动时更新监听地址（配置改了能生效）。"""
@@ -314,7 +326,7 @@ class TFTPServer:
         sent_total = 0
         finished = False
         while not finished:
-            if self._stop.is_set():
+            if self._stop.is_set() or (xfer or {}).get("cancelled"):
                 raise RuntimeError("服务已停止")
             # 按窗口读一批块；遇到短块（含 0 字节 EOF 块）表示文件结束
             window = []
@@ -335,7 +347,10 @@ class TFTPServer:
         with self._lock:
             xfer.update({"active": False, "done": True, "sent": sent_total,
                          "finished": time.time()})
-            self._completed.setdefault(addr[0], set()).add(Path(filename).name)
+            # 只有字节数与文件大小一致才算这个文件完成；文件在传输中被替换
+            # 或读短时不能把进度往前推。
+            if sent_total == size:
+                self._completed.setdefault(addr[0], set()).add(Path(filename).name)
         self._emit({"type": "transfer_done", "file": filename, "size": size,
                     "sent": sent_total, "ok": sent_total == size,
                     "seconds": round(time.time() - xfer.get("started", time.time()), 1)})
@@ -402,15 +417,21 @@ class TFTPServer:
         name = filename.replace("\\", "/").lstrip("/")
         if not name or ".." in name.split("/"):
             return None
-        path = self._root / name
-        try:
-            parent = path.parent.resolve()
-        except Exception:
-            return None
         allowed = [self._root] + self._extra_roots
-        if not any(_is_under(parent, base) for base in allowed):
-            return None
-        return path if path.is_file() else None
+        # 先按主根目录找（产品目录里的 oem_<IP>.bin）；主根没有再到
+        # extra_root 找（固件包里的 boot.scr/分片），这样产品目录可以只放
+        # 本产品 OEM，不用复制整包固件。
+        for base in allowed:
+            path = base / name
+            try:
+                parent = path.parent.resolve()
+            except Exception:
+                continue
+            if not any(_is_under(parent, ok) for ok in allowed):
+                continue
+            if path.is_file():
+                return path
+        return None
 
     def _send_error(self, addr, code: int, msg: str) -> None:
         pkt = struct.pack(">HH", OP_ERROR, code) + msg.encode() + b"\x00"

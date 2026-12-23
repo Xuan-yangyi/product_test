@@ -1,0 +1,132 @@
+"""TFTP 升级逻辑对齐测试：文件清单、OEM 文件名、双实例、多工单进度。"""
+import time
+
+from backend.services.production.flow_manager import (
+    expected_flow_tftp_files, flow_tftp_peer_ip,
+)
+from backend.services.production.tftp_server import TFTPServer
+
+
+def test_expected_flow_files_manual_adds_boot_scr(tmp_path):
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "boot_fip.cmd").write_text(
+        "tftp ${ramdisk_addr_r} fip.bin\n", encoding="utf-8")
+    (root / "boot.scr").write_bytes(b"script")
+    files = expected_flow_tftp_files(root, "oem_10_0_0_5.bin", False, "pkg")
+    assert "oem_10_0_0_5.bin" in files
+    assert "fip.bin" in files
+    assert "boot.scr" in files
+
+
+def test_expected_flow_files_auto_does_not_count_boot_scr(tmp_path):
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "boot_fip.cmd").write_text(
+        "tftp ${ramdisk_addr_r} fip.bin\n", encoding="utf-8")
+    (root / "boot.scr").write_bytes(b"script")
+    files = expected_flow_tftp_files(root, "oem_10_0_0_5.bin", True, "pkg")
+    assert "boot.scr" not in files
+    assert files == ["fip.bin", "oem_10_0_0_5.bin"]
+
+
+def test_flow_tftp_peer_ip_prefers_uboot_ip():
+    assert flow_tftp_peer_ip({"uboot_ip": "192.168.150.4",
+                              "device_ip": "10.80.40.150"}) == "192.168.150.4"
+    assert flow_tftp_peer_ip({"device_ip": "10.80.40.150"}) == "10.80.40.150"
+
+
+def test_tftp_second_instance_cannot_bind(tmp_path):
+    first = TFTPServer(root=tmp_path, bind="127.0.0.1", port=0)
+    try:
+        assert first.start()
+        port = first._sock.getsockname()[1]
+        second = TFTPServer(root=tmp_path, bind="127.0.0.1", port=port)
+        assert not second.start()
+        assert "失败" in second.status()["error"]
+        second.stop()
+    finally:
+        first.stop()
+
+
+def test_tftp_status_uses_each_flow_expected_files(mocker):
+    from backend.api import production_api
+
+    class FakeTftp:
+        def status(self):
+            return {
+                "running": True, "bind": "0.0.0.0", "port": 69, "root": "/data/tftp",
+                "error": "", "max_concurrent": 32,
+                "transfers": [
+                    {"peer": "10.0.0.1:1000", "file": "fip.bin",
+                     "size": 10, "sent": 10, "started": time.time()},
+                    {"peer": "10.0.0.2:1000", "file": "fip.bin",
+                     "size": 10, "sent": 1, "started": time.time()},
+                ],
+                "completed": {"10.0.0.1": ["oem_10_0_0_1.bin", "fip.bin"],
+                              "10.0.0.2": []},
+            }
+
+    class FakeFlows:
+        def list(self, limit=50):
+            return [
+                {"status": "running", "station_id": "10.0.0.1",
+                 "params": {"device_ip": "10.0.0.1"},
+                 "tftp_expected": ["oem_10_0_0_1.bin", "fip.bin"]},
+                {"status": "running", "station_id": "10.0.0.2",
+                 "params": {"device_ip": "10.0.0.2"},
+                 "tftp_expected": ["oem_10_0_0_2.bin", "a.bin", "b.bin"]},
+            ]
+
+    class FakeTasks:
+        def list(self):
+            return []
+
+    mocker.patch("backend.services.production.tftp_server.get_tftp_server",
+                 return_value=FakeTftp())
+    mocker.patch.object(production_api, "get_flow_manager", return_value=FakeFlows())
+    mocker.patch.object(production_api, "get_station_task_manager",
+                        return_value=FakeTasks())
+    mocker.patch.object(production_api.station_config, "load",
+                        return_value={"stations": []})
+
+    out = production_api.tftp_status()
+    by_ip = {s["peer_ip"]: s for s in out["stations"]}
+    assert by_ip["10.0.0.1"]["files_total"] == 2
+    assert by_ip["10.0.0.1"]["files_done"] == 2
+    assert by_ip["10.0.0.2"]["files_total"] == 3
+    assert by_ip["10.0.0.2"]["files_done"] == 0
+
+
+def test_tftp_selftest_with_specific_bind(tmp_path):
+    from backend.services.production.flow_manager import FlowManager
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "oem_10_0_0_5.bin").write_bytes(b"\x00" * 512)
+    (root / "boot.scr").write_bytes(b"script")
+    srv = TFTPServer(root=root, bind="127.0.0.1", port=0)
+    try:
+        assert srv.start()
+        port = srv._sock.getsockname()[1]
+        fm = object.__new__(FlowManager)
+        fm._log = lambda *a, **k: None
+        flow = {"oem_file": "oem_10_0_0_5.bin"}
+        # bind 不是 0.0.0.0 时也必须能自检，而不是硬连 127.0.0.1:69
+        fm._tftp_selftest(flow, {"bind": "127.0.0.1", "port": port},
+                          "pkg", True)
+    finally:
+        srv.stop()
+
+
+def test_manual_sequence_uses_oem_merge_for_se13():
+    from backend.services.production.flow_manager import adapt_oem_write_sequence
+    seq = [
+        "tftp ${ramdisk_addr_r} ${oem_file}",
+        "cvi_oem_write ${ramdisk_addr_r} 0x200",
+        "cvi_oem_write 0x10000000 0x200 0x0",
+    ]
+    out = adapt_oem_write_sequence(seq, "SE13")
+    assert out[1] == "cvi_oem_merge ${ramdisk_addr_r} 0x200 0"
+    assert out[2] == "cvi_oem_merge 0x10000000 0x200 0"
+    assert adapt_oem_write_sequence(seq, "SM13") == seq
