@@ -85,6 +85,23 @@ aarch64 + BMCV 构建产物用于部署。
 - [ ] 真实创建 IDH 任务/生产批量任务未在本次测试中执行（会写入外部 IDH 平台
       或在工位 1 启动实际产测），仅做了 dry-run 与参数校验；需要现场确认后再点
 
+## 后端修复：多工位 TFTP 自检误报
+
+- [x] 现象：新建任务后 `准备失败: TFTP 自检失败（板子会拉不到文件）: 文件不存在`
+- [x] 原因：多工位改造后 OEM 文件名是 `oem_<设备IP>.bin`，auto_tftp 的
+      TFTP root 是固件包目录；自检仍在拉旧的 `oem.bin` 和
+      `<包名>/boot.scr`，服务端因此返回“文件不存在”
+- [x] 修复（`backend/services/production/flow_manager.py`）：
+      - 自检拉取 `flow["oem_file"]`（`oem_<ip>.bin`）
+      - boot 脚本兼容 `boot.scr` 与 `<包名>/boot.scr` 两种 root 布局
+      - TFTP 错误信息按 UTF-8 解码（不再乱码）
+      - 非 auto_tftp 的 u-boot 变量也使用每工位 OEM 文件名
+- [x] 板上验证：直接自检 `TFTP 自检通过（oem_10_80_40_150.bin/boot.scr）`；
+      恢复真实任务后 `阶段 prepare 完成`、进入 `uboot(auto TFTP)`/`booting`，
+      随后手动取消；任务 `stopped`，号池 SN 221 / MAC 121 已释放为 `unused`
+- 部署：`/data/product_test/backend/services/production/flow_manager.py`
+  （备份 `.bak-20261223-1026`），`product-test.service` 已重启，health 2.2.1
+
 ## 后端契约（只读）
 
 | 接口 | 状态 |
