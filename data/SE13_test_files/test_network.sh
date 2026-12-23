@@ -106,10 +106,21 @@ usage() {
 
 # 刚开机时交换机端口可能还没开始转发，单包 ping 会偶发误判；重试 3 次（间隔 2s）
 ping_with_retry() {
-    local eth="$1" target="$2" i
+    local eth="$1" target="$2" i src=""
     [ -z "$target" ] && return 1
+    # 显式绑定网口：优先用该网口 IP 作为源地址，确保 ping 一定从指定网口发出
+    if [ "$eth" = "eth1" ] && [ -n "$ETH1_IP" ]; then
+        src="$ETH1_IP"
+    else
+        src=$(ip -4 -o addr show dev "$eth" scope global 2>/dev/null | \
+              awk '{print $4}' | cut -d/ -f1 | head -1)
+    fi
     for i in 1 2 3; do
-        ping -c 1 -W 2 -I "$eth" "$target" >/dev/null 2>&1 && return 0
+        if [ -n "$src" ]; then
+            ping -c 1 -W 2 -I "$src" "$target" >/dev/null 2>&1 && return 0
+        else
+            ping -c 1 -W 2 -I "$eth" "$target" >/dev/null 2>&1 && return 0
+        fi
         [ "$i" -lt 3 ] && sleep 2
     done
     return 1
