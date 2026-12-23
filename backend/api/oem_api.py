@@ -51,6 +51,8 @@ class BurnReq(BaseModel):
     operator: str = ""
     reserve_token: str = ""
     force: bool = False
+    test_code: str = ""
+    wo_no: str = ""
 
 
 class DtsReq(BaseModel):

@@ -685,6 +685,7 @@ class OemService:
             con.close()
 
         sn, mac = sn_rows[0], mac_rows[0]
+        is_se13 = line.upper() == "SE13"
         fields = [
             ("PRODUCT", pdef.get("product", "SE13")),
             ("VENDER", rules.get("fixed", {}).get("vender", "SOPHGO")),
@@ -693,23 +694,31 @@ class OemService:
             ("PRODUCT_TYPE", ptype),
             ("MODULE_TYPE", module_type),
             ("DTS_TYPE", dts_type),
-            ("SN0", sn["sn0"]), ("SN1", sn["sn1"]),
-            ("MAC0", mac["mac0"]), ("MAC1", mac["mac1"]),
         ]
+        if is_se13:
+            # SE13：板上已有 SN/MAC0/MAC1，不重写这些字段；
+            # 只更新 DEVICE_SN（OEM 区 offset 32，脚本字段名 SN1）及其它产品信息。
+            fields.append(("SN1", sn["sn1"]))
+        else:
+            fields += [("SN0", sn["sn0"]), ("SN1", sn["sn1"]),
+                       ("MAC0", mac["mac0"]), ("MAC1", mac["mac1"])]
 
         results, success, message = [], False, ""
+        identity_result = None
         ssh = SSHClient()
         try:
             if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
                 raise RuntimeError(f"SSH 连接 {device_ip} 失败")
             script = self._ensure_burn_script(ssh, line)
 
-            # 防重复烧录：板上已有 SN 时默认拦截，需前端显式 force
+            # 防重复烧录：板上已有 SN 时默认拦截，需前端显式 force。
+            # SE13 不写 SN/MAC0/MAC1，已有 SN 不算冲突，只检查 DEVICE_SN。
             if not req.get("force"):
                 existing = self._read_oem_fields(ssh)
                 existing_sn = (existing.get("SN") or "").strip()
                 existing_sn1 = (existing.get("DEVICE_SN") or "").strip()
-                if existing_sn or existing_sn1:
+                conflict = existing_sn1 if is_se13 else (existing_sn or existing_sn1)
+                if conflict:
                     # 已占号要原样释放（含跨产品线认领的行），否则该号会被 burning 卡住
                     self._release_claim(sn_rows, mac_rows, burn_token, keep_status="unused")
                     return {
@@ -717,8 +726,11 @@ class OemService:
                         "code": "already_burned",
                         "existing_sn": existing_sn,
                         "existing_sn1": existing_sn1,
-                        "message": f"该设备已烧录过 SN（{existing_sn or '-'} / {existing_sn1 or '-'}），"
-                                   f"请确认是否换板；如确需重烧，请勾选「允许重新烧录」",
+                        "message": (f"该设备已烧录过 DEVICE_SN（{existing_sn1 or '-'}），"
+                                    f"请确认是否换板；如确需重烧，请勾选「允许重新烧录」"
+                                    if is_se13 else
+                                    f"该设备已烧录过 SN（{existing_sn or '-'} / {existing_sn1 or '-'}），"
+                                    f"请确认是否换板；如确需重烧，请勾选「允许重新烧录」"),
                     }
 
             for name, value in fields:
@@ -730,6 +742,24 @@ class OemService:
             success = all(r["ok"] for r in results) and len(results) == len(fields)
             if success:
                 message = "全部字段烧录并回读校验通过"
+
+            # SE13：烧录完成后读取板上实际 SN/Device SN/MAC，按 Device SN 上传 IDH
+            if success and is_se13:
+                try:
+                    from . import idh_service
+                    actual = self._read_oem_fields(ssh)
+                    ds = (actual.get("DEVICE_SN") or sn["sn1"] or "").strip()
+                    item = {"device_sn": ds}
+                    for key, target in (("SN", "sn"), ("MAC0", "mac0"), ("MAC1", "mac1")):
+                        v = (actual.get(key) or "").strip()
+                        if v:
+                            item[target] = v
+                    identity_result = idh_service.upload_identity(
+                        [item], req.get("wo_no", ""), req.get("test_code", ""))
+                except Exception as e:
+                    identity_result = {"error": str(e)}
+            else:
+                identity_result = None
         except Exception as e:
             message = str(e)
             logger.error(f"OEM 烧录异常: {e}")
@@ -751,10 +781,18 @@ class OemService:
                                 "WHERE sn0=? AND status<>'used'",
                                 (now, test_id, device_ip, r["sn0"]))
                 for r in mac_rows:
-                    con.execute("UPDATE oem_mac_pool SET status='used', used_at=?, reserve_token=NULL, "
-                                "reserved_at=NULL, test_id=?, device_ip=? "
-                                "WHERE mac0=? AND status<>'used'",
-                                (now, test_id, device_ip, r["mac0"]))
+                    if is_se13:
+                        # SE13 不烧 MAC，选择 MAC 只为占位；成功后释放，避免浪费号池
+                        con.execute("UPDATE oem_mac_pool SET status='unused', used_at=NULL, "
+                                    "reserve_token=NULL, reserved_at=NULL WHERE id=?", (r["id"],))
+                        con.execute("UPDATE oem_mac_pool SET status='unused', used_at=NULL, "
+                                    "reserve_token=NULL, reserved_at=NULL "
+                                    "WHERE mac0=? AND reserve_token=?", (r["mac0"], burn_token))
+                    else:
+                        con.execute("UPDATE oem_mac_pool SET status='used', used_at=?, reserve_token=NULL, "
+                                    "reserved_at=NULL, test_id=?, device_ip=? "
+                                    "WHERE mac0=? AND status<>'used'",
+                                    (now, test_id, device_ip, r["mac0"]))
             else:
                 # 烧录失败：本线行标记 failed 交人工重试，其它线只是被本次认领占住，恢复 unused
                 for r in sn_rows:
@@ -764,18 +802,27 @@ class OemService:
                                 "reserved_at=NULL WHERE sn0=? AND reserve_token=?",
                                 (r["sn0"], burn_token))
                 for r in mac_rows:
-                    con.execute("UPDATE oem_mac_pool SET status='failed', reserve_token=NULL, "
-                                "reserved_at=NULL WHERE id=?", (r["id"],))
-                    con.execute("UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
-                                "reserved_at=NULL WHERE mac0=? AND reserve_token=?",
-                                (r["mac0"], burn_token))
+                    if is_se13:
+                        con.execute("UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                                    "reserved_at=NULL WHERE id=?", (r["id"],))
+                        con.execute("UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                                    "reserved_at=NULL WHERE mac0=? AND reserve_token=?",
+                                    (r["mac0"], burn_token))
+                    else:
+                        con.execute("UPDATE oem_mac_pool SET status='failed', reserve_token=NULL, "
+                                    "reserved_at=NULL WHERE id=?", (r["id"],))
+                        con.execute("UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                                    "reserved_at=NULL WHERE mac0=? AND reserve_token=?",
+                                    (r["mac0"], burn_token))
 
             if results:
                 con.execute(
                     "INSERT INTO oem_bindings(line,sn0,sn1,mac0,mac1,product_type,module_type,dts_type,"
                     "hw_version,product,chip,vender,test_id,device_ip,operator,burned_at,result,message,batch) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (line, sn["sn0"], sn["sn1"], mac["mac0"], mac["mac1"], ptype, module_type, dts_type,
+                    (line, sn["sn0"], sn["sn1"],
+                     "" if is_se13 else mac["mac0"], "" if is_se13 else mac["mac1"],
+                     ptype, module_type, dts_type,
                      pdef.get("hw_version", "V1.0"), pdef.get("product", "SE13"),
                      pdef.get("chip", "CV84X6"), rules.get("fixed", {}).get("vender", "SOPHGO"),
                      test_id, device_ip, operator, _now(), "pass" if success else "fail", message,
@@ -785,6 +832,7 @@ class OemService:
             con.close()
 
         return {"success": success, "message": message, "line": line, "device_ip": device_ip,
+                "identity": identity_result,
                 "sn0": sn["sn0"], "sn1": sn["sn1"], "mac0": mac["mac0"], "mac1": mac["mac1"],
                 "product_type": ptype, "module_type": module_type, "dts_type": dts_type,
                 "fields": results}

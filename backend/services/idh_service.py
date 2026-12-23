@@ -639,6 +639,68 @@ def _save_fill_history(con, code: str, wo: str, items: List[dict],
     con.commit()
 
 
+def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> dict:
+    """3.0.3：按 Device SN 上传设备实际读取到的 SN/MAC。
+
+    用于不预生成 SN/MAC、只下发 Device SN 的型号（如 SE13）。
+    device_sn 必填；sn/mac0/mac1 可选，传了才更新。
+    """
+    cfg = _load()
+    code = normalize_test_code(test_code or cfg.get("test_code") or "")
+    if not code:
+        raise ValueError("请先配置产测码")
+    wo = (wo_no or cfg.get("wo_no") or "").strip()
+
+    normalized = []
+    for raw in items or []:
+        ds = str(raw.get("device_sn") or raw.get("sn1") or "").strip()
+        if not ds:
+            continue
+        item = {"device_sn": ds}
+        for k in ("sn", "mac0", "mac1"):
+            v = str(raw.get(k) or "").strip()
+            if v:
+                item[k] = v
+        normalized.append(item)
+    if not normalized:
+        raise ValueError("没有有效的 Device SN")
+
+    payload = {"items": normalized}
+    path = (f"/public/test/{_quote(wo)}/{_quote(code)}/identity" if wo
+            else f"/public/test/{_quote(code)}/identity")
+    res = _request(cfg, "POST", path, payload)
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "上传设备身份失败")
+    d = res.get("data") or {}
+    return {
+        "updated": int(d.get("updated") or 0),
+        "skipped": int(d.get("skipped") or 0),
+        "items": d.get("items") or [],
+        "message": res.get("message") or "上传成功",
+        "wo_no": wo,
+        "test_code": code,
+    }
+
+
+def upload_identity_from_device(device_ip: str, wo_no: str = "",
+                                test_code: str = "") -> dict:
+    """读取设备 OEM 区实际 SN/Device SN/MAC0/MAC1，再上传到 IDH。"""
+    from .oem_service import get_oem_service
+
+    if not str(device_ip or "").strip():
+        raise ValueError("device_ip 不能为空")
+    oem = get_oem_service().read_device_oem(device_ip)
+    device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+    if not device_sn:
+        raise ValueError("设备 OEM 区没有 DEVICE_SN")
+    item = {"device_sn": device_sn}
+    for k in ("sn0", "mac0", "mac1"):
+        v = str(oem.get(k) or "").strip()
+        if v:
+            item["sn" if k == "sn0" else k] = v
+    return upload_identity([item], wo_no, test_code)
+
+
 def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
                  test_type: str = "") -> dict:
     """回填 SN 测试结果（批量）。

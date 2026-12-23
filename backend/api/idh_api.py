@@ -44,6 +44,25 @@ class FillReq(BaseModel):
     test_type: str = ""          # ""/interface = /sn，aging = /aging
 
 
+class IdentityItem(BaseModel):
+    device_sn: str
+    sn: str = ""
+    mac0: str = ""
+    mac1: str = ""
+
+
+class IdentityReq(BaseModel):
+    items: List[IdentityItem] = []
+    wo_no: str = ""
+    test_code: str = ""
+
+
+class IdentityFromDeviceReq(BaseModel):
+    device_ip: str
+    wo_no: str = ""
+    test_code: str = ""
+
+
 class ReleaseReq(BaseModel):
     wo_no: str = ""
     dry_run: bool = True
@@ -162,6 +181,32 @@ def fill(req: FillReq):
         if released:
             data["release"] = released
         return {"code": 0, "message": data.get("message", "回填成功"), "data": data}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.post("/identity")
+def upload_identity(req: IdentityReq):
+    """按 Device SN 上传设备实际读取到的 SN/MAC（不预生成 SN/MAC 的型号）。"""
+    try:
+        data = idh_service.upload_identity(
+            [i.model_dump() for i in req.items], req.wo_no, req.test_code)
+        return {"code": 0, "message": data.get("message", "上传成功"), "data": data}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.post("/identity/from-device")
+def upload_identity_from_device(req: IdentityFromDeviceReq):
+    """读取设备 OEM 区实际 SN/MAC 后上传 IDH。"""
+    try:
+        data = idh_service.upload_identity_from_device(
+            req.device_ip, req.wo_no, req.test_code)
+        return {"code": 0, "message": data.get("message", "上传成功"), "data": data}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
