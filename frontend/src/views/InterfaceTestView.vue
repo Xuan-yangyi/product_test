@@ -790,6 +790,7 @@ async function loadDtsRules() {
     const byLine = r?.default_dts_by_line || {}
     dtsDefault.value = byLine[lineKey] || r?.default_dts || ''
     if (!fixedDtsType.value) fixedDtsType.value = dtsDefault.value
+    if (fixedDtsType.value) dtsEverConfirmed.value = true
   } catch (e) {}
 }
 
@@ -883,9 +884,9 @@ function startAutoIfReady() {
     autoState.value = '请先选择配置模板'
     return
   }
-  if (!dtsEverConfirmed.value) {
-    autoState.value = '请先固定 DTS'
-    dtsConfigVisible.value = true
+  // DTS 默认按产品线/profile 自动取，不再要求工人先弹窗确认
+  if (!effectiveDts.value) {
+    autoState.value = '未配置 DTS'
     return
   }
   // 已有运行中的测试时先不恢复，避免同 IP 集群冲突
@@ -1199,8 +1200,7 @@ onMounted(async () => {
   await loadLoopTasks()
   loopTimer = setInterval(loadLoopTasks, 3000)
   await loadDtsRules()
-  // SE13 进入接口测试页时先弹窗固定 DTS
-  if (isCv84x6Line.value && !autoMode.value) dtsConfigVisible.value = true
+  // 产测码/配置文件已经带 DTS，进页面不再自动弹窗要求工人固定
   startAutoIfReady()
   interactionTimer = setInterval(pollInteractions, 2000)
 })
@@ -1210,10 +1210,7 @@ onActivated(async () => {
   await loadExistingClusters()
   await loadLoopTasks()
   if (!loopTimer) loopTimer = setInterval(loadLoopTasks, 3000)
-  if (isCv84x6Line.value && !autoMode.value) {
-    await loadDtsRules()
-    dtsConfigVisible.value = true
-  }
+  if (isCv84x6Line.value) await loadDtsRules()
   startAutoIfReady()
 })
 
@@ -1238,10 +1235,8 @@ watch(currentLine, (line) => {
     testCases.value = []
     fetchTestCases()
   }
-  // 切到 SE13 / SM13 时先弹窗配置 DTS；默认值按当前线重取
-  if (isCv84x6Line.value) {
-    loadDtsRules().then(() => { dtsConfigVisible.value = true })
-  }
+  // 切到 SE13 / SM13 时按当前线取默认 DTS，不自动弹窗
+  if (isCv84x6Line.value) loadDtsRules()
 })
 
 onDeactivated(() => {
@@ -1527,9 +1522,9 @@ async function startCluster() {
     ElMessage.warning('自动模式运行中，请先关闭「自动模式」再手动开始测试')
     return
   }
-  // SE13：开始测试前必须固定 DTS
-  if (isCv84x6Line.value && !dtsEverConfirmed.value) {
-    ElMessage.warning('请先配置并固定 DTS')
+  // SE13：只有完全取不到 DTS 时才需要人工配置；profile/默认值可直接使用
+  if (isCv84x6Line.value && !effectiveDts.value) {
+    ElMessage.warning('未配置 DTS')
     dtsConfigVisible.value = true
     return
   }
