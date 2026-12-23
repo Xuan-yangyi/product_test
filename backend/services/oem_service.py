@@ -768,12 +768,16 @@ class OemService:
                     identity_result = idh_service.upload_identity(
                         [item], req.get("wo_no", ""), req.get("test_code", ""))
                 except Exception as e:
-                    try:
-                        idh_service._enqueue_identity(
-                            [item], req.get("wo_no", ""), req.get("test_code", ""), str(e))
-                        identity_result = {"queued": True, "error": str(e)}
-                    except Exception as e2:
-                        identity_result = {"error": f"{e}; {e2}"}
+                    # 未配置产测码时不入队，避免产生永远补传不了的记录
+                    if "产测码" in str(e):
+                        identity_result = {"error": str(e)}
+                    else:
+                        try:
+                            idh_service._enqueue_identity(
+                                [item], req.get("wo_no", ""), req.get("test_code", ""), str(e))
+                            identity_result = {"queued": True, "error": str(e)}
+                        except Exception as e2:
+                            identity_result = {"error": f"{e}; {e2}"}
             else:
                 identity_result = None
         except Exception as e:
