@@ -23,6 +23,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sncore.sn_extract import vote, SNConfig
 from sncore.result_gate import ResultGate
+from sncore.qr_decode import decode_qr
 
 # V3.0 调机预览(可选): 与识别同进程, 共享同一路解码 -> 相机源仍只占用一次。
 # 纯加法, 挂不上就返回 None, 识别行为完全不变(等同 V2)。
@@ -885,6 +886,8 @@ def start_loop_watchdog(beat, threshold=60.0, interval=10.0, on_alert=None):
 def main():
     p = argparse.ArgumentParser(description="SN v10")
     p.add_argument("--rtsp", required=True)
+    p.add_argument("--no-qr", action="store_true", dest="no_qr",
+                   help="关闭二维码识别（默认开启；OCR 仍作兜底）")
     # v2.1 第二路摄像头(背面): 只拉流不识别, 命中瞬间抓一帧背面图。空=双路关闭, 行为完全等同单路(V2.0.2)
     p.add_argument("--rtsp2", type=str, default="",
                    help="第二路(背面)RTSP; 空=不开第二路(单路)。IP调通后填 rtsp://<cam2>:8554/live0")
@@ -1241,40 +1244,53 @@ def main():
                 if bf is not None and bage < args.wedge_age:
                     back_frame = bf
             try:
-                eng.load()   # 懒加载: 闲时已释放则此处重加载(常驻时秒回空操作)
-                t0 = time.time()
-                frame_texts = [eng.ocr(frame, regions, rots=(0,), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy)]
-                for _ in range(args.frames - 1):   # big档:多帧快投票修单帧掉字(同快参数,不转向)
-                    time.sleep(0.12)
-                    f2, _, _ = reader.latest(wait=2.0)
-                    if f2 is None: continue
-                    frames.append(f2)
-                    frame_texts.append(eng.ocr(f2, regions, rots=(0,), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy))
-                _lab = ("抽%d帧快投票" % len(frames)) if len(frames)>1 else "单帧直立"
-                _nc = sum(len(ft) for ft in frame_texts)
-                print(f"  [L1 {_lab}] {time.time()-t0:.1f}s 候选{_nc}个")
-                for tt,ss in sorted(frame_texts[0], key=lambda x:-float(x[1]))[:5]:
-                    print(f"    [{float(ss):.3f}] {tt}")
-                voted = vote(frame_texts, sn_cfg)
-                strong = bool(voted) and voted.get("score",0) >= args.confirm_score and voted["frames_hit"]==voted["total_frames"]
-                if args.progressive and not strong:      # L2 直立未达强确认 -> 同帧补旋转(big档关)
+                qr_sn = ""
+                if not args.no_qr:
+                    try:
+                        qr_sn, _qr_how = decode_qr(frame)
+                        if qr_sn:
+                            print(f"  [QR] 解出 {qr_sn} ({_qr_how})")
+                    except Exception as _qe:
+                        print(f"  [QR] 解码异常(忽略): {_qe}")
+                if qr_sn:
+                    voted = {"sn": qr_sn, "score": 1.0, "frames_hit": 1,
+                             "total_frames": 1, "merged": 0}
+                    frame_texts = [[(qr_sn, 1.0)]]
+                else:
+                    eng.load()   # 懒加载: 闲时已释放则此处重加载(常驻时秒回空操作)
                     t0 = time.time()
-                    frame_texts[0] = frame_texts[0] + eng.ocr(frame, regions, rots=(180,90,270), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy)
-                    print(f"  [L2 单帧多角] +{time.time()-t0:.1f}s 累计候选{len(frame_texts[0])}个")
-                    voted = vote(frame_texts, sn_cfg)
-                    strong = bool(voted) and voted.get("score",0) >= args.confirm_score and voted["frames_hit"]==voted["total_frames"]
-                if args.progressive and not strong and args.n > 1:     # L3 仍未达标 -> 抽帧跨帧投票(big档关)
-                    print(f"  [L3 补帧跨帧投票] 再抽{args.n-1}帧...")
-                    for i in range(args.n-1):
-                        time.sleep(args.fi)
+                    frame_texts = [eng.ocr(frame, regions, rots=(0,), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy)]
+                    for _ in range(args.frames - 1):   # big档:多帧快投票修单帧掉字(同快参数,不转向)
+                        time.sleep(0.12)
                         f2, _, _ = reader.latest(wait=2.0)
                         if f2 is None: continue
                         frames.append(f2)
-                        t0 = time.time()
-                        tx = eng.ocr(f2, (find_regions(f2) if args.roi_path else None), rots=(0,180,90,270), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy)
-                        frame_texts.append(tx)
-                        print(f"  [帧{len(frames)}] {time.time()-t0:.1f}s 候选{len(tx)}个")
+                        frame_texts.append(eng.ocr(f2, regions, rots=(0,), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy))
+                    _lab = ("抽%d帧快投票" % len(frames)) if len(frames)>1 else "单帧直立"
+                    _nc = sum(len(ft) for ft in frame_texts)
+                    print(f"  [L1 {_lab}] {time.time()-t0:.1f}s 候选{_nc}个")
+                    for tt,ss in sorted(frame_texts[0], key=lambda x:-float(x[1]))[:5]:
+                        print(f"    [{float(ss):.3f}] {tt}")
                     voted = vote(frame_texts, sn_cfg)
+                    strong = bool(voted) and voted.get("score",0) >= args.confirm_score and voted["frames_hit"]==voted["total_frames"]
+                    if args.progressive and not strong:      # L2 直立未达强确认 -> 同帧补旋转(big档关)
+                        t0 = time.time()
+                        frame_texts[0] = frame_texts[0] + eng.ocr(frame, regions, rots=(180,90,270), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy)
+                        print(f"  [L2 单帧多角] +{time.time()-t0:.1f}s 累计候选{len(frame_texts[0])}个")
+                        voted = vote(frame_texts, sn_cfg)
+                        strong = bool(voted) and voted.get("score",0) >= args.confirm_score and voted["frames_hit"]==voted["total_frames"]
+                    if args.progressive and not strong and args.n > 1:     # L3 仍未达标 -> 抽帧跨帧投票(big档关)
+                        print(f"  [L3 补帧跨帧投票] 再抽{args.n-1}帧...")
+                        for i in range(args.n-1):
+                            time.sleep(args.fi)
+                            f2, _, _ = reader.latest(wait=2.0)
+                            if f2 is None: continue
+                            frames.append(f2)
+                            t0 = time.time()
+                            tx = eng.ocr(f2, (find_regions(f2) if args.roi_path else None), rots=(0,180,90,270), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy)
+                            frame_texts.append(tx)
+                            print(f"  [帧{len(frames)}] {time.time()-t0:.1f}s 候选{len(tx)}个")
+                        voted = vote(frame_texts, sn_cfg)
 
                 if voted and voted.get('score',0) < args.min_report:
                     print(f"  ⚠ SN={voted['sn']} 分{voted['score']:.3f}<下限{args.min_report}, 不上报(防误报)")
