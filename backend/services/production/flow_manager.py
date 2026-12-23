@@ -1192,6 +1192,34 @@ class FlowManager:
         detail = "；".join(last_diff) or "SN/MAC 不一致"
         raise RuntimeError(f"OEM 检查失败：{detail}")
 
+    def _report_identity(self, flow: dict, device_ip: str) -> None:
+        """SSH 就绪后读取设备 OEM，把 SN/MAC0/MAC1 回传工单平台。
+
+        复用 idh_service.sync_device_identity：内部调用设备
+        /usr/sbin/read_oem.sh 读取 /factory/OEMconfig.ini，再按
+        POST /public/test/{test_code}/identity 上传。失败进 outbox，
+        不影响本轮产测。
+        """
+        p = flow["params"]
+        try:
+            from .. import idh_service
+            res = idh_service.sync_device_identity(
+                device_ip,
+                str(p.get("wo_no") or ""),
+                str(p.get("test_code") or ""),
+                str(p.get("line") or ""),
+            )
+            if res:
+                self._log(flow, "设备身份回传完成："
+                                f"updated={res.get('updated')} "
+                                f"skipped={res.get('skipped')} "
+                                f"wo_no={res.get('wo_no') or '-'}")
+                flow["identity"] = res
+            else:
+                self._log(flow, "设备身份回传跳过（IDH 未启用/无产测码/工单不需要）")
+        except Exception as e:
+            self._log(flow, f"设备身份回传异常（不影响测试，失败会进 outbox）: {e}")
+
     def _booting(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "booting")
         ser_cfg = cfg.get("serial", {})
@@ -1244,6 +1272,11 @@ class FlowManager:
                 # 设备 SSH 就绪后校验 OEM 写入是否与号池 SN/MAC 一致
                 self._ensure_oem_sn(flow, cfg, device_ip,
                                     float(boot.get("timeout", 900)))
+                flow["progress"] = {"step": "回传 OEM SN/MAC 到工单平台",
+                                    "current": 0, "total": 0,
+                                    "passed": 0, "failed": 0}
+                # 链接成功后立即读取 OEM 的 SN/MAC0/MAC1 回传工单平台
+                self._report_identity(flow, device_ip)
                 flow["progress"] = {"step": "OEM 校验通过，准备接口测试",
                                     "current": 0, "total": 0,
                                     "passed": 0, "failed": 0}

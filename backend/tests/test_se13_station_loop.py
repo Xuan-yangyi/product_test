@@ -277,3 +277,34 @@ def test_se13_oem_check_passes_after_reconnect(mocker):
 
     assert svc.read_device_oem.call_count == 2
     assert [c.args[0] for c in sleep.call_args_list] == [20]
+
+
+def test_flow_reports_identity_after_ssh_ready(mocker):
+    from backend.services.production.flow_manager import FlowManager
+
+    fm = object.__new__(FlowManager)
+    fm._log = lambda *a, **k: None
+    flow = {"params": {"line": "SE13", "wo_no": "WO1", "test_code": "ABCD1234"}}
+    sync = mocker.patch(
+        "backend.services.idh_service.sync_device_identity",
+        return_value={"updated": 1, "skipped": 0, "wo_no": "WO1"})
+
+    fm._report_identity(flow, "10.0.0.5")
+
+    sync.assert_called_once_with("10.0.0.5", "WO1", "ABCD1234", "SE13")
+    assert flow["identity"]["updated"] == 1
+
+
+def test_flow_identity_failure_does_not_break_test(mocker):
+    from backend.services.production.flow_manager import FlowManager
+
+    fm = object.__new__(FlowManager)
+    logs = []
+    fm._log = lambda flow, msg: logs.append(msg)
+    flow = {"params": {"line": "SE13", "wo_no": "WO1", "test_code": "ABCD1234"}}
+    mocker.patch("backend.services.idh_service.sync_device_identity",
+                 side_effect=RuntimeError("IDH down"))
+
+    fm._report_identity(flow, "10.0.0.5")  # 不抛异常
+
+    assert any("身份回传异常" in x for x in logs)
