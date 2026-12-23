@@ -635,25 +635,9 @@ class TestManager:
             context = task.get("_context", {})
             ssh_client = context.get("ssh_client")
             if ssh_client:
-                # 不管接口测试成功/失败/停止，都恢复设备原始 netplan 配置
-                try:
-                    restore_cmd = (
-                        "cp -f /etc/netplan/01-netcfg.yaml.bak "
-                        "/etc/netplan/01-netcfg.yaml"
-                    )
-                    import asyncio as _asyncio
-                    out, err, code = await _asyncio.to_thread(
-                        ssh_client.exec_cmd, restore_cmd, 20, True, "linaro")
-                    if code == 0:
-                        logger.info(f"[{test_id}] netplan 已恢复 01-netcfg.yaml")
-                        await self._on_log(test_id, "INFO", "netplan",
-                                           "已恢复 /etc/netplan/01-netcfg.yaml")
-                    else:
-                        logger.warning(f"[{test_id}] netplan 恢复失败: {out} {err}")
-                        await self._on_log(test_id, "WARNING", "netplan",
-                                           f"netplan 恢复失败: {err or out}")
-                except Exception as _e:
-                    logger.warning(f"[{test_id}] netplan 恢复异常: {_e}")
+                # 不再用厂商 .bak 覆盖 netplan：SD 卡 sd-net-config 服务会在启动时
+                # 根据 config.txt 生成 eth0 静态 IP，测试脚本只临时改 eth1 并自行恢复。
+                # 用 .bak（DHCP 原厂配置）覆盖会导致 eth0 重新 DHCP，IP 变成 .55 等。
                 ssh_client.close()
             if task.get("serial_port"):
                 self.resource_pool.release_serial(task["serial_port"])
