@@ -200,6 +200,11 @@ def status() -> dict:
         cached = dict(_cache.get("manifest") or {})
         err = _cache.get("error") or ""
         checked_at = _cache.get("checked_at") or 0
+    if cached:
+        # 缓存可能来自升级前进程/旧版本；始终按当前 VERSION 重新判断
+        cached["current_version"] = current_version()
+        cached["available"] = (_version_tuple(cached.get("latest_version"))
+                               > _version_tuple(current_version()))
     busy = st.get("state") in _BUSY_STATES
     active = [] if busy else _active_tests()
     return {
