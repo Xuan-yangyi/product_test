@@ -677,8 +677,9 @@ def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> 
         "skipped": int(d.get("skipped") or 0),
         "items": d.get("items") or [],
         "message": res.get("message") or "上传成功",
-        "wo_no": wo,
-        "test_code": code,
+        "wo_id": str(d.get("wo_id") or ""),
+        "wo_no": str(d.get("wo_no") or wo),
+        "test_code": str(d.get("test_code") or code),
     }
 
 
