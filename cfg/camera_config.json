@@ -11,6 +11,27 @@
     "max_value_min": 200,
     "bright_ratio_min": 0.005,
     "timeout_seconds": 60,
-    "poll_seconds": 2
+    "poll_seconds": 2,
+    "ocr": {
+      "enabled": true,
+      "keywords": [
+        "HIPC",
+        "KERNEL",
+        "IPV4",
+        "IPV6",
+        "LAN",
+        "SOPHON",
+        "CV84",
+        "AVERAGE",
+        "USAGE",
+        "网关",
+        "地址",
+        "子网掩码",
+        "2000-01-01"
+      ],
+      "min_score": 0.6,
+      "min_hits": 1,
+      "fallback_brightness": false
+    }
   }
 }

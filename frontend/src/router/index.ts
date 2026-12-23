@@ -30,7 +30,7 @@ const router = createRouter({
       path: '/sn-captures',
       name: 'sn-captures',
       component: () => import('@/views/SnCaptureView.vue'),
-      meta: { title: 'SN 抓拍' },
+      meta: { title: '外观检测' },
     },
     {
       path: '/camera-preview',

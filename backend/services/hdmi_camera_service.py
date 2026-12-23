@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +37,14 @@ DEFAULTS: Dict = {
         "bright_ratio_min": 0.005,         # 亮像素(>200) 占比下限
         "timeout_seconds": 60,
         "poll_seconds": 2,
+        # OCR 判定：识别到关键字才算通过（避免黑屏+人影被亮度误判成 PASS）
+        "ocr": {
+            "enabled": False,
+            "keywords": [],
+            "min_score": 0.6,
+            "min_hits": 1,
+            "fallback_brightness": False,
+        },
     }
 }
 
@@ -77,6 +86,31 @@ def _validate_screen(patch: Dict) -> Dict:
         if snap and not snap.lower().startswith(("http://", "https://")):
             raise ValueError("快照地址必须以 http:// 或 https:// 开头")
         out["snapshot"] = snap
+    if "ocr" in patch:
+        o = patch.get("ocr")
+        if not isinstance(o, dict):
+            raise ValueError("ocr 需为对象")
+        out_ocr = {}
+        if "enabled" in o:
+            out_ocr["enabled"] = bool(o["enabled"])
+        if "keywords" in o:
+            kws = o.get("keywords") or []
+            if not isinstance(kws, (list, tuple)):
+                raise ValueError("ocr.keywords 需为数组")
+            out_ocr["keywords"] = [str(k).strip() for k in kws if str(k).strip()]
+        if "min_score" in o:
+            v = float(o["min_score"])
+            if not 0 <= v <= 1:
+                raise ValueError("ocr.min_score 需在 0~1")
+            out_ocr["min_score"] = v
+        if "min_hits" in o:
+            v = int(o["min_hits"])
+            if v < 1:
+                raise ValueError("ocr.min_hits 需 >= 1")
+            out_ocr["min_hits"] = v
+        if "fallback_brightness" in o:
+            out_ocr["fallback_brightness"] = bool(o["fallback_brightness"])
+        out["ocr"] = out_ocr
     if "roi" in patch:
         roi = patch.get("roi")
         if (not isinstance(roi, (list, tuple)) or len(roi) != 4
@@ -327,12 +361,129 @@ def snapshot_jpeg(rtsp: str, timeout: float = 10.0) -> bytes:
     return proc.stdout
 
 
+# ---------------------------------------------------------------- OCR 判定
+# 复用 SN 识别的 PP-OCR（BM1688 TPU 模型）；与 sn_monitor 同时加载实测可行
+_PP_OCR_DIR = os.environ.get("HDMI_PPOCR_DIR", "/data/soph_SN/sophon-demo/sample/PP-OCR/python")
+_PP_DET = os.environ.get("HDMI_PPOCR_DET", "../models/BM1688/ch_PP-OCRv4_det_int8_2core.bmodel")
+_PP_REC = os.environ.get("HDMI_PPOCR_REC", "../models/BM1688/ch_PP-OCRv4_rec_int8_2core.bmodel")
+_PP_DICT = os.environ.get("HDMI_PPOCR_DICT", "../datasets/ppocr_keys_v1.txt")
+_ocr_lock = threading.RLock()
+_ocr_engine = None
+
+
+class _OcrEngine:
+    def __init__(self):
+        self.d = self.r = self.crop = None
+
+    def load(self):
+        if self.d:
+            return
+        import sys as _sys
+        _sys.path.insert(0, _PP_OCR_DIR)
+        # 模型路径按 PP-OCR 目录解析成绝对路径，避免依赖当前工作目录
+        _det = _PP_DET if os.path.isabs(_PP_DET) else os.path.normpath(os.path.join(_PP_OCR_DIR, _PP_DET))
+        _rec = _PP_REC if os.path.isabs(_PP_REC) else os.path.normpath(os.path.join(_PP_OCR_DIR, _PP_REC))
+        _dic = _PP_DICT if os.path.isabs(_PP_DICT) else os.path.normpath(os.path.join(_PP_OCR_DIR, _PP_DICT))
+        import ppocr_det_opencv as _pd
+        import ppocr_rec_opencv as _pr
+        from ppocr_system_opencv import get_rotate_crop_image as _crop
+
+        class _Opt:
+            dev_id = 0
+            bmodel_det = _det
+            bmodel_rec = _rec
+            img_size = [[640, 48], [320, 48]]
+            char_dict_path = _dic
+            use_space_char = True
+            use_beam_search = False
+            beam_size = 5
+            rec_thresh = 0.3
+            use_angle_cls = False
+            det_limit_side_len = [4000]
+            det_thresh = 0.2
+            det_box_thresh = 0.2
+
+        self.crop = _crop
+        self.d = _pd.PPOCRv2Det(_Opt())
+        self.r = _pr.PPOCRv2Rec(_Opt())
+
+    def recognize(self, bgr):
+        boxes_all = self.d([bgr])
+        crops = []
+        for boxes in boxes_all:
+            for b in range(len(boxes)):
+                crops.append(self.crop(bgr, boxes[b].copy()))
+        out = []
+        if crops:
+            res = self.r(crops)
+            for i in range(len(res.get("ids") or [])):
+                out.append((str(res["res"][i][0]), float(res["res"][i][1])))
+        return out
+
+
+def _get_ocr_engine() -> "_OcrEngine":
+    global _ocr_engine
+    with _ocr_lock:
+        if _ocr_engine is None:
+            eng = _OcrEngine()
+            eng.load()
+            _ocr_engine = eng
+        return _ocr_engine
+
+
+def ocr_judge(gray: bytes, w: int, h: int, screen_cfg: Dict) -> Dict:
+    """OCR 判定：识别到任一关键字即通过。"""
+    import numpy as _np
+    import cv2 as _cv2
+
+    o = screen_cfg.get("ocr") or {}
+    keywords = [str(k).strip() for k in (o.get("keywords") or []) if str(k).strip()]
+    if not keywords:
+        raise RuntimeError("启用了 OCR 但未配置 keywords")
+    min_score = float(o.get("min_score", 0.6))
+    min_hits = int(o.get("min_hits", 1))
+
+    arr = _np.frombuffer(gray, _np.uint8).reshape(h, w)
+    bgr = _cv2.cvtColor(arr, _cv2.COLOR_GRAY2BGR)
+    with _ocr_lock:
+        eng = _get_ocr_engine()
+        items = eng.recognize(bgr)
+
+    texts = [(t, s) for t, s in items if t and s >= min_score]
+    norm = lambda x: x.upper().replace(" ", "")
+    hits = []
+    for k in keywords:
+        if any(norm(k) in norm(t) for t, _ in texts):
+            hits.append(k)
+    return {
+        "ocr_texts": [t for t, _ in texts][:12],
+        "ocr_hits": hits,
+        "pass": len(hits) >= min_hits,
+    }
+
+
 def check_once(screen_cfg: Optional[Dict] = None) -> Dict:
     """立即检测一次，返回统计与判定结果。"""
     cfg = (screen_cfg or load_config())["screen"]
     gray, w, h, src = grab_frame(cfg)
     stats = analyze(gray, w, h, cfg["roi"])
-    stats["pass"] = judge(stats, cfg)
+    ocr_cfg = cfg.get("ocr") or {}
+    if ocr_cfg.get("enabled"):
+        try:
+            o = ocr_judge(gray, w, h, cfg)
+            stats.update(o)
+            stats["judge"] = "ocr"
+        except Exception as e:
+            logger.warning(f"OCR 判定失败: {e}")
+            if ocr_cfg.get("fallback_brightness"):
+                stats["pass"] = judge(stats, cfg)
+                stats["judge"] = "brightness"
+                stats["ocr_error"] = str(e)
+            else:
+                raise
+    else:
+        stats["pass"] = judge(stats, cfg)
+        stats["judge"] = "brightness"
     stats["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
     stats["rtsp"] = cfg.get("rtsp", "")
     stats["source"] = src
@@ -365,6 +516,8 @@ def wait_for_screen(timeout_s: Optional[float] = None, poll_s: Optional[float] =
             msg = (f"HDMI检测[{attempt}]: max={last['max']} "
                    f"ratio={last['bright_ratio'] * 100:.2f}% "
                    f"mean={last['mean']} -> {'PASS' if last['pass'] else '继续等待'}")
+            if last.get("judge") == "ocr":
+                msg += f" | OCR命中={','.join(last.get('ocr_hits') or []) or '无'}"
         except Exception as e:
             last = {"pass": False, "error": str(e)}
             msg = f"HDMI检测[{attempt}]: 取帧失败 {e}"
