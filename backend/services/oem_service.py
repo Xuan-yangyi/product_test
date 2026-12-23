@@ -776,6 +776,9 @@ class OemService:
                         v = (actual.get(key) or "").strip()
                         if v:
                             item[target] = v
+                    idh_service.record_device_identity(
+                        ds, item.get("sn", ""), item.get("mac0", ""),
+                        item.get("mac1", ""), source="oem_burn")
                     identity_result = idh_service.upload_identity(
                         [item], req.get("wo_no", ""), req.get("test_code", ""))
                 except Exception as e:

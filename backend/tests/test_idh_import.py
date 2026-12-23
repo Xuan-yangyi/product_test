@@ -16,10 +16,13 @@ def test_import_uses_device_sn_for_sn1(tmp_path, mocker):
         "test_code": "ABCD1234",
         "items": [
             # 同时下发 SN 和 Device SN：两者不同，OEM 必须写 Device SN
-            {"sn": "SN0001", "device_sn": "DEV0001", "mac0": "", "mac1": ""},
-            # 只有 Device SN 的 SE13 行：sn 已回填为 device_sn
-            {"sn": "DEV0002", "device_sn": "DEV0002", "mac0": "", "mac1": ""},
+            {"sn": "SN0001", "device_sn": "DEV0001", "mac0": "", "mac1": "",
+             "sn_from_device": False},
+            # 只有 Device SN 的 SE13 行：SN 留空，等设备回读
+            {"sn": "", "device_sn": "DEV0002", "mac0": "", "mac1": "",
+             "sn_from_device": True},
         ],
+        # 测试/回填用 SN 优先；只有 Device SN 的行才用 Device SN
         "sn_list": ["SN0001", "DEV0002"],
         "production_qty": 0,
     }
@@ -49,8 +52,118 @@ def test_canonical_device_sn_only_item():
         "items": [{"device_sn": "HQDZTE0BFABBC0000"}],
     })
     assert items == [{
-        "sn": "HQDZTE0BFABBC0000",
+        "sn": "",
         "device_sn": "HQDZTE0BFABBC0000",
         "mac0": "",
         "mac1": "",
+        "sn_from_device": True,
     }]
+
+
+def test_canonical_drops_sn_that_is_only_a_device_sn_copy():
+    # 平台把 SN 回填成 Device SN：SE13 界面不应再显示一遍 SN
+    items = idh_service._canonical_items({
+        "product_model": "SE13(S64-A0-A3-10)",
+        "items": [{"sn": "HQDZTE0BFABBC0000",
+                   "device_sn": "HQDZTE0BFABBC0000"}],
+    })
+    assert items[0]["sn"] == ""
+    assert items[0]["device_sn"] == "HQDZTE0BFABBC0000"
+    assert items[0]["sn_from_device"] is True
+
+
+def test_canonical_keeps_sm13_sn_when_equal_to_device_sn():
+    # SM13 这类工单 SN 与 Device SN 恰好相同，但不能当成 Device-SN-only 清空
+    items = idh_service._canonical_items({
+        "product_model": "SM13",
+        "items": [{"sn": "HQDZTM0BFABBB0000",
+                   "device_sn": "HQDZTM0BFABBB0000"}],
+    })
+    assert items[0]["sn"] == "HQDZTM0BFABBB0000"
+    assert items[0]["sn_from_device"] is False
+
+
+def test_canonical_keeps_independent_sn():
+    items = idh_service._canonical_items({
+        "items": [{"sn": "SN0001", "device_sn": "DEV0001",
+                   "mac0": "", "mac1": ""}],
+    })
+    assert items[0]["sn"] == "SN0001"
+    assert items[0]["device_sn"] == "DEV0001"
+    assert items[0]["sn_from_device"] is False
+
+
+def test_canonical_legacy_sn_only_row_keeps_sn():
+    items = idh_service._canonical_items({"items": [{"sn": "SNLEGACY"}]})
+    assert items[0]["sn"] == "SNLEGACY"
+    assert items[0]["device_sn"] == "SNLEGACY"
+    assert items[0]["sn_from_device"] is False
+
+
+def test_detail_shows_device_readback(tmp_path, mocker):
+    from backend.config import Config
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    from backend.services import idh_service
+
+    data = idh_service._normalize_order_data({
+        "wo_no": "WO1",
+        "test_code": "ABCD1234",
+        "items": [{"device_sn": "DEV1"}],
+        "sn_required": False,
+        "mac_required": False,
+    }, "ABCD1234")
+    idh_service.save_work_order(data)
+
+    row = idh_service.get_work_order_detail("ABCD1234")["items"][0]
+    assert row["sn"] == ""
+    assert row["device_sn"] == "DEV1"
+    assert row["sn_from_device"] is True
+    assert row["sn_readback"] is False
+
+    idh_service.record_device_identity(
+        "DEV1", "SN_REAL", "E0A509030001", "E0A509030002", source="test")
+
+    row = idh_service.get_work_order_detail("ABCD1234")["items"][0]
+    assert row["sn"] == "SN_REAL"
+    assert row["mac0"] == "E0A509030001"
+    assert row["mac1"] == "E0A509030002"
+    assert row["sn_readback"] is True
+    assert row["identity_source"] == "test"
+
+
+def test_detail_hides_legacy_backfilled_sn(tmp_path, mocker):
+    from backend.config import Config
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    from backend.services import idh_service
+
+    # 旧快照：没有 sn_from_device，sn 被回填成 Device SN
+    data = {
+        "wo_no": "WO2",
+        "test_code": "EFGH5678",
+        "product_model": "SE13(S64-A0-A3-10)",
+        "items": [{"sn": "DEV9", "device_sn": "DEV9"}],
+        "sn_list": ["DEV9"],
+        "sn_count": 1,
+    }
+    idh_service.save_work_order(data)
+
+    row = idh_service.get_work_order_detail("EFGH5678")["items"][0]
+    assert row["sn"] == ""
+    assert row["device_sn"] == "DEV9"
+    assert row["sn_from_device"] is True
+
+
+def test_display_order_keeps_legacy_sm13_sn(tmp_path, mocker):
+    from backend.config import Config
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    from backend.services import idh_service
+
+    out = idh_service._display_order({
+        "product_model": "SM13",
+        "items": [{"sn": "SNLEGACY", "device_sn": "SNLEGACY"}],
+    })
+    assert out["items"][0]["sn"] == "SNLEGACY"
+    assert out["items"][0]["sn_from_device"] is False

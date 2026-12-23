@@ -90,14 +90,23 @@
 
       <div class="sn-head">
         <span>SN / MAC（{{ snRows.length }}）</span>
+        <el-tag v-if="snRowsFromDevice" size="small" type="info">
+          SE13：SN/MAC 由设备回读
+        </el-tag>
         <el-button size="small" text @click="copySns">复制 SN</el-button>
       </div>
       <el-table :data="snRows" size="small" height="320" empty-text="工单暂无待测 SN">
         <el-table-column type="index" label="#" width="60" />
-        <el-table-column prop="sn" label="SN" min-width="200" />
+        <el-table-column label="SN" min-width="200">
+          <template #default="{ row }">{{ snText(row) }}</template>
+        </el-table-column>
         <el-table-column prop="device_sn" label="Device SN" min-width="180" />
-        <el-table-column prop="mac0" label="MAC0" min-width="160" />
-        <el-table-column prop="mac1" label="MAC1" min-width="160" />
+        <el-table-column label="MAC0" min-width="160">
+          <template #default="{ row }">{{ macText(row, 'mac0') }}</template>
+        </el-table-column>
+        <el-table-column label="MAC1" min-width="160">
+          <template #default="{ row }">{{ macText(row, 'mac1') }}</template>
+        </el-table-column>
       </el-table>
     </el-card>
 
@@ -118,10 +127,16 @@
           </el-tag>
         </div>
         <el-table :data="detailData.items" size="small" height="420" style="margin-top: 12px">
-          <el-table-column prop="sn" label="SN" min-width="180" fixed />
+          <el-table-column label="SN" min-width="180" fixed>
+            <template #default="{ row }">{{ snText(row) }}</template>
+          </el-table-column>
           <el-table-column prop="device_sn" label="Device SN" min-width="180" />
-          <el-table-column prop="mac0" label="MAC0" min-width="150" />
-          <el-table-column prop="mac1" label="MAC1" min-width="150" />
+          <el-table-column label="MAC0" min-width="150">
+            <template #default="{ row }">{{ macText(row, 'mac0') }}</template>
+          </el-table-column>
+          <el-table-column label="MAC1" min-width="150">
+            <template #default="{ row }">{{ macText(row, 'mac1') }}</template>
+          </el-table-column>
           <el-table-column label="生产测试" min-width="140">
             <template #default="{ row }">
               <template v-if="row.production">
@@ -282,6 +297,15 @@ const snRows = computed(() => {
   if (Array.isArray(items) && items.length) return items
   return (order.value?.sn_list || []).map((sn: string) => ({ sn }))
 })
+// SE13 工单只下发 Device SN，SN/MAC 由设备回读；未回读前不拿 Device SN 冒充 SN
+const snRowsFromDevice = computed(() =>
+  snRows.value.some((row: any) => row?.sn_from_device))
+function snText(row: any) {
+  return row?.sn || (row?.sn_from_device ? '设备回读' : '-')
+}
+function macText(row: any, key: 'mac0' | 'mac1') {
+  return row?.[key] || (row?.sn_from_device ? '设备回读' : '-')
+}
 const kindLabel = computed(() => ({ production: '生产测试', interface: '接口测试', aging: '老化测试' }[testKind.value]))
 const stationDialogTitle = computed(() => `选择${kindLabel.value}工位`)
 const isCv84Aging = computed(() => {
@@ -571,7 +595,10 @@ async function fillResults() {
 }
 
 function copySns() {
-  const text = (order.value?.sn_list || []).join('\n')
+  const text = snRows.value
+    .map((row: any) => row?.sn || row?.device_sn || '')
+    .filter(Boolean)
+    .join('\n')
   if (!text) return
   navigator.clipboard?.writeText(text).then(
     () => ElMessage.success('SN 列表已复制'),

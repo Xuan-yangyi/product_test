@@ -220,28 +220,59 @@ def update_config(payload: dict) -> dict:
     return public_config()
 
 
+def _item_key(item: dict) -> str:
+    """工单行的稳定键：优先 Device SN（3.x 行标识），旧数据回退 SN。"""
+    return str(item.get("device_sn") or item.get("sn") or "").strip()
+
+
+def _test_key(item: dict) -> str:
+    """测试/回填/号段用的键：优先 SN，Device SN-only 行才回退 Device SN。"""
+    return str(item.get("sn") or item.get("device_sn") or "").strip()
+
+
+def _order_is_se13(data: dict) -> bool:
+    return "SE13" in str((data or {}).get("product_model") or "").upper()
+
+
 def _canonical_items(data: dict) -> List[dict]:
-    """把平台返回的 sn_list / devices / items 统一成 [{sn,device_sn,mac0,mac1}]。"""
+    """把平台返回的 sn_list / devices / items 统一成工单行。
+
+    3.x 工单可能只有 Device SN：此时 SN 不再用 Device SN 顶替（否则界面会把
+    两者显示成同一个值），而是留空并由设备回读；行的内部键仍用
+    `_item_key()`（Device SN）保证测试任务/结果回填有稳定标识。
+    """
     raw = data.get("devices") or data.get("items") or data.get("sn_list") or []
+    device_only_order = (_order_is_se13(data)
+                         or data.get("sn_required") is False
+                         or data.get("mac_required") is False)
     out: List[dict] = []
     seen: set[str] = set()
     for x in raw:
         if isinstance(x, str):
-            item = {"sn": x.strip(), "device_sn": "", "mac0": "", "mac1": ""}
+            sn_raw, device_sn = x.strip(), ""
+            item = {"sn": sn_raw, "device_sn": "", "mac0": "", "mac1": ""}
         elif isinstance(x, dict):
+            sn_raw = str(x.get("sn") or "").strip()
+            device_sn = str(x.get("device_sn") or "").strip()
             item = {k: str(x.get(k) or "").strip()
                     for k in ("sn", "device_sn", "mac0", "mac1")}
         else:
             continue
-        # 3.x：工单可能只有 Device SN。平台会把 sn 回填为 device_sn；
-        # 本地再做一次兜底，保证 sn 始终非空，作为行标识和回填键。
-        if not item["sn"]:
-            item["sn"] = item["device_sn"]
-        if not item["device_sn"]:
-            item["device_sn"] = item["sn"]
-        if not item["sn"] or item["sn"] in seen:
+        # 老数据只有 SN 时，用 SN 当 Device SN 兜底（identity 接口要求 device_sn）
+        had_device_sn = bool(device_sn)
+        if not device_sn:
+            device_sn = sn_raw
+        # 平台把 SN 回填成 Device SN（或本来就没有独立 SN）：不把它当 SN 展示。
+        # 仅对 SE13 / 明确 sn_required=false 的 Device-SN-only 工单生效，避免
+        # SM13 这类 SN 与 Device SN 恰好相同的工单被误清空。
+        if had_device_sn and sn_raw == device_sn and device_only_order:
+            item["sn"] = ""
+        item["device_sn"] = device_sn
+        item["sn_from_device"] = not bool(item["sn"])
+        key = _item_key(item)
+        if not key or key in seen:
             continue
-        seen.add(item["sn"])
+        seen.add(key)
         out.append(item)
     return out
 
@@ -267,6 +298,114 @@ def _results_db():
     con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=10)
     con.row_factory = sqlite3.Row
     return con
+
+
+def _ensure_device_identity(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS idh_device_identity(
+            device_sn TEXT PRIMARY KEY,
+            sn TEXT,
+            mac0 TEXT,
+            mac1 TEXT,
+            source TEXT,
+            updated_at TEXT
+        )
+    """)
+
+
+def record_device_identity(device_sn: str, sn: str = "", mac0: str = "",
+                           mac1: str = "", source: str = "") -> None:
+    """保存从设备 OEM 区回读到的真实身份，供工单详情展示。
+
+    空值不覆盖已有值：一次只回读到部分字段时，保留上次的非空结果。
+    """
+    ds = str(device_sn or "").strip()
+    if not ds:
+        return
+    now = datetime.now().isoformat(timespec="seconds")
+    con = _results_db()
+    try:
+        _ensure_device_identity(con)
+        con.execute(
+            "INSERT INTO idh_device_identity(device_sn,sn,mac0,mac1,source,updated_at) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(device_sn) DO UPDATE SET "
+            "sn=COALESCE(NULLIF(excluded.sn,''),sn), "
+            "mac0=COALESCE(NULLIF(excluded.mac0,''),mac0), "
+            "mac1=COALESCE(NULLIF(excluded.mac1,''),mac1), "
+            "source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE source END, "
+            "updated_at=excluded.updated_at",
+            (ds, str(sn or "").strip(), str(mac0 or "").strip(),
+             str(mac1 or "").strip(), source, now))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _device_identities(con) -> dict:
+    """{device_sn: {sn,mac0,mac1,source,updated_at}}"""
+    out = {}
+    try:
+        _ensure_device_identity(con)
+        for r in con.execute("SELECT * FROM idh_device_identity"):
+            out[r["device_sn"]] = dict(r)
+    except Exception:
+        pass
+    return out
+
+
+def _display_order(data: dict) -> dict:
+    """工单快照的展示副本：隐藏回填成 Device SN 的假 SN，并叠加设备回读值。"""
+    out = dict(data or {})
+    se13 = _order_is_se13(data)
+    items = []
+    for item in (data or {}).get("items") or []:
+        row = dict(item)
+        device_sn = str(row.get("device_sn") or row.get("sn") or "").strip()
+        if (device_sn and str(row.get("sn") or "").strip() == device_sn and
+                (row.get("sn_from_device") or se13)):
+            row["sn"] = ""
+        if device_sn:
+            row["device_sn"] = device_sn
+        row["sn_from_device"] = not bool(row.get("sn"))
+        items.append(row)
+    out["items"] = items
+    out["sn_list"] = [_test_key(i) for i in items]
+    out["sn_count"] = len(items)
+    return _apply_identity_overlay(out)
+
+
+def _apply_identity_overlay(data: dict) -> dict:
+    """把设备回读到的 SN/MAC 叠加到工单行上（只改返回给界面的数据，不写回快照）。"""
+    if not data.get("items"):
+        return data
+    try:
+        con = _results_db()
+        try:
+            identities = _device_identities(con)
+        finally:
+            con.close()
+    except Exception:
+        return data
+    if not identities:
+        return data
+    items = []
+    for item in data["items"]:
+        row = dict(item)
+        ident = identities.get(str(row.get("device_sn") or "").strip())
+        if ident:
+            if not row.get("sn") and ident.get("sn"):
+                row["sn"] = ident["sn"]
+                row["sn_readback"] = True
+            if not row.get("mac0") and ident.get("mac0"):
+                row["mac0"] = ident["mac0"]
+            if not row.get("mac1") and ident.get("mac1"):
+                row["mac1"] = ident["mac1"]
+            row["identity_source"] = ident.get("source") or ""
+            row["identity_updated_at"] = ident.get("updated_at") or ""
+        items.append(row)
+    out = dict(data)
+    out["items"] = items
+    return out
 
 
 def _ensure_batch_table(con) -> None:
@@ -356,21 +495,21 @@ def save_work_order(data: dict) -> None:
                 prev = json.loads(old["payload_json"] or "{}")
             except Exception:
                 prev = {}
-            new_items = [i for i in (data.get("items") or []) if i.get("sn")]
-            new_by_sn = {i["sn"]: i for i in new_items}
+            new_items = [i for i in (data.get("items") or []) if _item_key(i)]
+            new_by_key = {_item_key(i): i for i in new_items}
             items, seen = [], set()
             for item in (prev.get("items") or []):
-                sn = str(item.get("sn") or "")
-                if not sn or sn in seen:
+                key = _item_key(item)
+                if not key or key in seen:
                     continue
-                items.append(new_by_sn.pop(sn, item))
-                seen.add(sn)
-            for sn, item in new_by_sn.items():
-                if sn not in seen:
+                items.append(new_by_key.pop(key, item))
+                seen.add(key)
+            for key, item in new_by_key.items():
+                if key not in seen:
                     items.append(item)
-                    seen.add(sn)
+                    seen.add(key)
             merged["items"] = items
-            merged["sn_list"] = [i["sn"] for i in items]
+            merged["sn_list"] = [_test_key(i) for i in items]
             merged["sn_count"] = len(items)
             for key in ("oem_config", "test_items", "test_options", "wo_no", "wo_id",
                         "product_model", "production_qty", "idh_id", "customer_id",
@@ -448,20 +587,34 @@ def get_work_order_detail(test_code: str) -> dict:
             data = {}
         items = data.get("items") or []
         if not items:
-            items = [{"sn": sn} for sn in (data.get("sn_list") or [])]
+            items = [{"sn": sn, "device_sn": sn, "sn_from_device": False}
+                     for sn in (data.get("sn_list") or [])]
+        identities = _device_identities(con)
 
         results = []
         for item in items:
-            sn = str(item.get("sn") or "")
-            if not sn:
+            row_key = _item_key(item)
+            device_sn = str(item.get("device_sn") or row_key).strip()
+            test_key = _test_key(item)
+            if not test_key:
                 continue
+            identity = identities.get(device_sn) or {}
+            # SE13 只下发 Device SN；SN/MAC 以设备回读值为准，未回读时留空。
+            # 旧快照里可能已把 SN 回填成 Device SN，同样按“未回读”处理。
+            raw_sn = str(item.get("sn") or "").strip()
+            if (raw_sn and raw_sn == device_sn and
+                    (item.get("sn_from_device") or _order_is_se13(data))):
+                raw_sn = ""
+            sn = raw_sn or str(identity.get("sn") or "").strip()
+            mac0 = str(item.get("mac0") or identity.get("mac0") or "").strip()
+            mac1 = str(item.get("mac1") or identity.get("mac1") or "").strip()
             prod = _latest_record(con,
                 "SELECT sn0,result,error,finished_at,test_id,device_ip "
-                "FROM station_task_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (sn,))
+                "FROM station_task_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (test_key,))
             if not prod:
                 prod = _latest_record(con,
                     "SELECT sn0,status,error,finished_at,test_id "
-                    "FROM production_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (sn,))
+                    "FROM production_runs WHERE sn0=? ORDER BY id DESC LIMIT 1", (test_key,))
             if prod:
                 prod = {"state": _result_state(prod.get("status", ""), prod.get("result", "")),
                         "status": prod.get("status") or prod.get("result") or "",
@@ -473,7 +626,7 @@ def get_work_order_detail(test_code: str) -> dict:
                 "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
                 "created_at,finished_at FROM web_test_records "
                 "WHERE serial_number=? AND test_type NOT LIKE '%aging%' "
-                "ORDER BY id DESC LIMIT 1", (sn,))
+                "ORDER BY id DESC LIMIT 1", (test_key,))
             if iface:
                 iface = {**iface,
                          "state": _result_state(iface.get("status", "")),
@@ -482,7 +635,7 @@ def get_work_order_detail(test_code: str) -> dict:
                 fill_if = _latest_record(con,
                     "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
                     "WHERE test_code=? AND sn=? AND test_type!='aging' "
-                    "ORDER BY id DESC LIMIT 1", (code, sn))
+                    "ORDER BY id DESC LIMIT 1", (code, test_key))
                 if fill_if:
                     try:
                         fi = json.loads(fill_if["fail_items"] or "[]")
@@ -501,7 +654,7 @@ def get_work_order_detail(test_code: str) -> dict:
                 "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
                 "created_at,finished_at FROM web_test_records "
                 "WHERE serial_number=? AND test_type LIKE '%aging%' "
-                "ORDER BY id DESC LIMIT 1", (sn,))
+                "ORDER BY id DESC LIMIT 1", (test_key,))
             if aging:
                 aging = {**aging,
                          "state": _result_state(aging.get("status", "")),
@@ -510,7 +663,7 @@ def get_work_order_detail(test_code: str) -> dict:
                 fill_age = _latest_record(con,
                     "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
                     "WHERE test_code=? AND sn=? AND test_type='aging' "
-                    "ORDER BY id DESC LIMIT 1", (code, sn))
+                    "ORDER BY id DESC LIMIT 1", (code, test_key))
                 if fill_age:
                     try:
                         fa = json.loads(fill_age["fail_items"] or "[]")
@@ -527,9 +680,15 @@ def get_work_order_detail(test_code: str) -> dict:
 
             results.append({
                 "sn": sn,
-                "device_sn": item.get("device_sn") or "",
-                "mac0": item.get("mac0") or "",
-                "mac1": item.get("mac1") or "",
+                "device_sn": device_sn,
+                "mac0": mac0,
+                "mac1": mac1,
+                "key": row_key,
+                "test_key": test_key,
+                "sn_from_device": bool(item.get("sn_from_device") or not raw_sn),
+                "sn_readback": bool(identity.get("sn")),
+                "identity_source": identity.get("source") or "",
+                "identity_updated_at": identity.get("updated_at") or "",
                 "production": prod,
                 "interface": iface,
                 "aging": aging,
@@ -542,7 +701,7 @@ def get_work_order_detail(test_code: str) -> dict:
             "product_model": row["product_model"] or "",
             "sn_count": row["sn_count"] or len(results),
             "updated_at": row["updated_at"] or "",
-            "order": data,
+            "order": _display_order(data),
             "items": results,
         }
     finally:
@@ -552,7 +711,8 @@ def get_work_order_detail(test_code: str) -> dict:
 def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
     """把 3.0/3.1 接口返回统一成 items/sn_list/test_options，并保存工单测试选项。"""
     data["items"] = _canonical_items(data)
-    data["sn_list"] = [i["sn"] for i in data["items"]]
+    # 内部任务/号段/回填按测试键（SN 优先）工作；界面展示仍用 items[].sn
+    data["sn_list"] = [_test_key(i) for i in data["items"]]
     data["sn_count"] = len(data["items"])
     data["test_code"] = str(data.get("test_code") or code)
     data["wo_id"] = str(data.get("wo_id") or "")
@@ -588,7 +748,9 @@ def fetch_work_order(wo_no: str = "", test_code: str = "") -> dict:
     res = _request(cfg, "GET", path)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "拉取工单失败")
-    return _normalize_order_data(res.get("data") or {}, code, wo)
+    data = _normalize_order_data(res.get("data") or {}, code, wo)
+    # 已经回读过设备身份的工单，界面直接显示真实 SN/MAC
+    return _apply_identity_overlay(data)
 
 
 def create_test_task(test_code: str = "") -> dict:
@@ -602,7 +764,7 @@ def create_test_task(test_code: str = "") -> dict:
         raise RuntimeError(res.get("message") or "创建测试任务失败")
     data = _normalize_order_data(res.get("data") or {}, code, "")
     data["task_message"] = res.get("message") or ""
-    return data
+    return _apply_identity_overlay(data)
 
 
 def _ensure_fill_history(con) -> None:
@@ -671,6 +833,11 @@ def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> 
     res = _request(cfg, "POST", path, payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "上传设备身份失败")
+    # 平台回传成功后本地也留一份，工单详情直接展示设备回读值
+    for item in normalized:
+        record_device_identity(item["device_sn"], item.get("sn", ""),
+                               item.get("mac0", ""), item.get("mac1", ""),
+                               source="identity")
     d = res.get("data") or {}
     return {
         "updated": int(d.get("updated") or 0),
@@ -756,6 +923,8 @@ def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
             v = str(oem.get(k) or "").strip()
             if v:
                 item["sn" if k == "sn0" else k] = v
+        record_device_identity(device_sn, item.get("sn", ""), item.get("mac0", ""),
+                               item.get("mac1", ""), source="test")
         res = upload_identity([item], wo, code)
         logger.info(f"IDH 身份回传完成: {device_sn} {res.get('updated')}")
         return res
@@ -772,6 +941,9 @@ def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
                     v = str(oem.get(k) or "").strip()
                     if v:
                         item["sn" if k == "sn0" else k] = v
+                record_device_identity(device_sn, item.get("sn", ""),
+                                       item.get("mac0", ""), item.get("mac1", ""),
+                                       source="test")
                 _enqueue_identity([item], wo, code, str(e))
         except Exception as e2:
             logger.warning(f"身份回传入队失败: {e2}")
@@ -881,7 +1053,7 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
     inserted, skipped, errors = 0, 0, []
     mac_inserted, mac_skipped = 0, 0
     items = data.get("items") or [{"sn": s} for s in sn_list]
-    item_by_sn = {i["sn"]: i for i in items}
+    item_by_test_key = {_test_key(i): i for i in items}
     try:
         con.execute("""
             CREATE TABLE IF NOT EXISTS idh_pairs(
@@ -890,23 +1062,24 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
                 UNIQUE(line, sn0)
             )
         """)
-        for sn in picked:
+        for key in picked:
             # SE13 等 Device SN-only 工单：SN1（OEM 的 DEVICE_SN）必须取平台下发的
             # device_sn，而不是拿 SN0 顶上；工单同时给 SN 和 Device SN 时两者不同。
-            item = item_by_sn.get(sn) or {}
-            device_sn = str(item.get("device_sn") or "").strip() or sn
+            item = item_by_test_key.get(key) or {}
+            device_sn = str(item.get("device_sn") or "").strip() or key
+            sn0 = str(item.get("sn") or "").strip() or device_sn
             # 与 CSV 导入同一套跨产品线判定：他线已用/占用中的号不能再进本线，
             # 否则同一 SN 会被两台设备各烧一次
-            action, detail = svc._pool_conflict(con, "oem_sn_pool", "sn0", line, sn)
+            action, detail = svc._pool_conflict(con, "oem_sn_pool", "sn0", line, sn0)
             if action != "ok":
                 skipped += 1
                 if len(errors) < 50:
-                    errors.append({"sn": sn, "reason": f"SN {detail}"})
+                    errors.append({"sn": sn0, "reason": f"SN {detail}"})
                 continue
             try:
                 con.execute(
                     "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) VALUES(?,?,?,'unused',?)",
-                    (line, sn, device_sn, batch))
+                    (line, sn0, device_sn, batch))
                 inserted += 1
             except sqlite3.IntegrityError:
                 # 唯一约束冲突 = 该 SN 已在本线号池
@@ -923,12 +1096,12 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
             except Exception as e:
                 mac_skipped += 1
                 if len(errors) < 50:
-                    errors.append({"sn": sn, "reason": f"MAC 非法: {e}"})
+                    errors.append({"sn": sn0, "reason": f"MAC 非法: {e}"})
                 continue
             if not re.fullmatch(r"[0-9A-F]{12}", m0) or not re.fullmatch(r"[0-9A-F]{12}", m1):
                 mac_skipped += 1
                 if len(errors) < 50:
-                    errors.append({"sn": sn, "reason": f"MAC 需 12 位十六进制: {m0}/{m1}"})
+                    errors.append({"sn": sn0, "reason": f"MAC 需 12 位十六进制: {m0}/{m1}"})
                 continue
             existing = con.execute(
                 "SELECT status FROM oem_mac_pool WHERE line=? AND mac0=?",
@@ -937,14 +1110,14 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
                 if existing["status"] != "unused":
                     mac_skipped += 1
                     if len(errors) < 50:
-                        errors.append({"sn": sn, "reason": f"MAC {m0} 已被使用"})
+                        errors.append({"sn": sn0, "reason": f"MAC {m0} 已被使用"})
                     continue
             else:
                 ma, md = svc._pool_conflict(con, "oem_mac_pool", "mac0", line, m0)
                 if ma != "ok":
                     mac_skipped += 1
                     if len(errors) < 50:
-                        errors.append({"sn": sn, "reason": f"MAC {md}"})
+                        errors.append({"sn": sn0, "reason": f"MAC {md}"})
                     continue
                 try:
                     con.execute(
@@ -956,7 +1129,7 @@ def import_work_order_sns(wo_no: str = "", test_code: str = "",
                     continue
             con.execute(
                 "INSERT OR REPLACE INTO idh_pairs(line,sn0,mac0,mac1,batch) VALUES(?,?,?,?,?)",
-                (line, sn, m0, m1, batch))
+                (line, sn0, m0, m1, batch))
         con.execute(
             "INSERT INTO oem_imports(line,kind,filename,md5,inserted,skipped,batch,created_at) "
             "VALUES(?,?,?,?,?,?,?,?)",

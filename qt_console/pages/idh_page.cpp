@@ -39,6 +39,31 @@ int jint(const QJsonObject &object, const char *key, int fallback = 0) {
   return object.value(QString::fromLatin1(key)).toInt(fallback);
 }
 
+// SE13 工单只下发 Device SN；SN/MAC 由设备回读，未回读前不要拿 Device SN 冒充 SN
+QString snDisplay(const QJsonObject &entry) {
+  const QString sn = jstr(entry, "sn");
+  if (!sn.isEmpty()) return sn;
+  return entry.value(QStringLiteral("sn_from_device")).toBool()
+             ? QStringLiteral("设备回读")
+             : QStringLiteral("-");
+}
+
+QString macDisplay(const QJsonObject &entry, const char *key) {
+  const QString mac = jstr(entry, key);
+  if (!mac.isEmpty()) return mac;
+  return entry.value(QStringLiteral("sn_from_device")).toBool()
+             ? QStringLiteral("设备回读")
+             : QStringLiteral("-");
+}
+
+bool anySnFromDevice(const QJsonArray &rows) {
+  for (const QJsonValue &value : rows) {
+    if (value.toObject().value(QStringLiteral("sn_from_device")).toBool())
+      return true;
+  }
+  return false;
+}
+
 QString apiError(const QJsonDocument &doc, const QString &fallback) {
   const QJsonValue detail = doc.object().value(QStringLiteral("detail"));
   if (detail.isString() && !detail.toString().isEmpty())
@@ -469,16 +494,21 @@ void IdhPage::showOrder() {
       rows.append(QJsonObject{{QStringLiteral("sn"), value.toString()}});
     }
   }
-  m_snHead->setText(QStringLiteral("SN / MAC（%1）").arg(rows.size()));
+  m_snHead->setText(
+      QStringLiteral("SN / MAC（%1）%2")
+          .arg(rows.size())
+          .arg(anySnFromDevice(rows)
+                   ? QStringLiteral(" · SE13：SN/MAC 由设备回读")
+                   : QString()));
   m_snTable->setUpdatesEnabled(false);
   m_snTable->setRowCountSafe(rows.size());
   for (int row = 0; row < rows.size(); ++row) {
     const QJsonObject entry = rows.at(row).toObject();
     m_snTable->setItem(row, 0, item(QString::number(row + 1), true));
-    m_snTable->setItem(row, 1, item(jstr(entry, "sn")));
+    m_snTable->setItem(row, 1, item(snDisplay(entry)));
     m_snTable->setItem(row, 2, item(jstr(entry, "device_sn")));
-    m_snTable->setItem(row, 3, item(jstr(entry, "mac0")));
-    m_snTable->setItem(row, 4, item(jstr(entry, "mac1")));
+    m_snTable->setItem(row, 3, item(macDisplay(entry, "mac0")));
+    m_snTable->setItem(row, 4, item(macDisplay(entry, "mac1")));
   }
   m_snTable->setUpdatesEnabled(true);
 }
@@ -950,10 +980,10 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
           tableGuard->setRowCountSafe(items.size());
           for (int row = 0; row < items.size(); ++row) {
             const QJsonObject entry = items.at(row).toObject();
-            tableGuard->setItem(row, 0, item(jstr(entry, "sn")));
+            tableGuard->setItem(row, 0, item(snDisplay(entry)));
             tableGuard->setItem(row, 1, item(jstr(entry, "device_sn")));
-            tableGuard->setItem(row, 2, item(jstr(entry, "mac0")));
-            tableGuard->setItem(row, 3, item(jstr(entry, "mac1")));
+            tableGuard->setItem(row, 2, item(macDisplay(entry, "mac0")));
+            tableGuard->setItem(row, 3, item(macDisplay(entry, "mac1")));
             const char *kinds[] = {"production", "interface", "aging"};
             for (int column = 0; column < 3; ++column) {
               auto *cell = new QTableWidgetItem();
@@ -1028,7 +1058,9 @@ void IdhPage::copySns() {
   QStringList sns;
   if (!rows.isEmpty()) {
     for (const QJsonValue &value : rows) {
-      const QString sn = jstr(value.toObject(), "sn");
+      const QJsonObject entry = value.toObject();
+      QString sn = jstr(entry, "sn");
+      if (sn.isEmpty()) sn = jstr(entry, "device_sn");  // SE13：SN 未回读时复制 Device SN
       if (!sn.isEmpty()) sns << sn;
     }
   } else {

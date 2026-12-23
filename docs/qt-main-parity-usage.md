@@ -265,6 +265,9 @@ sudo systemctl restart product-test-console.service
 3. 历史工单：`GET /idh/work-orders`，查看结果 `GET /idh/work-orders/{code}`
 4. **回填结果**：`POST /idh/fill`
 5. 工位 IP 在「配置管理 → 工位/平台」维护；没有工位时不能建任务
+6. **SE13 / 只有 Device SN 的工单**：平台只下发 Device SN，SN/MAC 列显示
+   「设备回读」，不会把 Device SN 复制成 SN；烧录或测试结束读取设备
+   `/factory/OEMconfig.ini` 后，工单详情自动显示真实 SN/MAC，并回传 IDH identity
 
 ### 8.2 生产测试
 
