@@ -142,10 +142,14 @@ def test_collect_device_info_uses_sn_when_batch_has_both(tmp_path, mocker):
 
 
 def test_filter_manual_options_for_unattended_loop():
-    from backend.services.interface_loop import filter_manual_options
+    from backend.services.interface_loop import MANUAL_CASES, filter_manual_options
     opts = {"eth_check": True, "led_check": True, "hdmi_check": True,
             "power_key_check": True, "reset_key_check": True,
             "rtc_cell_check": True, "usb_check": False}
-    assert filter_manual_options(opts) == {
-        "eth_check": True, "usb_check": False}
-    assert filter_manual_options("not-a-dict") == {}
+    out = filter_manual_options(opts)
+    assert out["eth_check"] is True
+    assert out["usb_check"] is False
+    # 必须显式写 False，才能覆盖 profile 里的默认启用
+    assert all(out[name] is False for name in MANUAL_CASES)
+    assert all(filter_manual_options("not-a-dict")[n] is False
+               for n in MANUAL_CASES)

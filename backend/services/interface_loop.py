@@ -35,10 +35,17 @@ MANUAL_CASES = {"led_check", "hdmi_check", "power_key_check",
 
 
 def filter_manual_options(opts) -> dict:
-    """去掉需要人工确认的用例，循环任务必须能无人值守跑完。"""
+    """循环任务必须无人值守：把人工确认项显式关闭。
+
+    只删除 key 不够：profile 里可能默认启用 led_check/hdmi_check，任务
+    test_options 没有该 key 时会被 profile 重新打开。必须写 false 覆盖。
+    """
     if not isinstance(opts, dict):
-        return {}
-    return {k: v for k, v in opts.items() if k not in MANUAL_CASES}
+        opts = {}
+    out = dict(opts)
+    for name in MANUAL_CASES:
+        out[name] = False
+    return out
 
 
 def _now() -> str:

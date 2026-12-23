@@ -278,6 +278,15 @@ class ConfigService:
             logger.info(f"按任务 test_options 覆盖: "
                         f"{sum(1 for c in test_cases if c['enabled'])} 项启用")
 
+        # 接口循环无人值守：即使 profile 或工单选项打开了人工检查项，也强制关闭，
+        # 避免测试卡在 interaction 上 900 秒。
+        if str(_params.get("source") or "") == "interface_loop":
+            _auto_manual = {"led_check", "hdmi_check", "power_key_check",
+                            "reset_key_check", "rtc_cell_check"}
+            for c in test_cases:
+                if c["name"] in _auto_manual:
+                    c["enabled"] = False
+
         enabled_cases = [c for c in test_cases if c["enabled"]]
 
         # 如果启用了任何需要脚本的测试项，自动注入 upload_test_files 作为前置步骤

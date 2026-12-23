@@ -31,6 +31,27 @@ class InterfaceLoopBatchReq(BaseModel):
     dry_run: bool = False
 
 
+def _profile_for_product(product_model: str, requested: str) -> str:
+    """接口 profile 必须匹配工单产品型号，避免 SE13 工单沿用 SM13 模板。
+
+    前端正常会传正确的 profile；这里兜底处理旧前端/缓存，按型号前缀在
+    cfg/profiles 下找同名 profile（如 SE13 → "SE13 S64-A0-A3-10"）。
+    """
+    key = str(product_model or "").upper().split("(")[0].strip()
+    if not key:
+        return requested
+    try:
+        from ..config import Config
+        names = [p.name for p in (Config.CFG_DIR / "profiles").iterdir()
+                 if p.is_dir()]
+    except Exception:
+        return requested
+    hit = next((n for n in names if key in n.upper()), None)
+    if hit and key not in str(requested or "").upper():
+        return hit
+    return requested
+
+
 def _stations_by_no() -> dict[int, dict]:
     out = {}
     for s in station_config.load().get("stations") or []:
@@ -71,6 +92,7 @@ def create_batch(req: InterfaceLoopBatchReq):
         except Exception:
             opts = {}
 
+    profile = _profile_for_product(req.product_model, req.profile)
     plan = []
     errors = []
     for no in nos:
@@ -87,7 +109,7 @@ def create_batch(req: InterfaceLoopBatchReq):
             "name": s.get("name") or f"工位{s.get('no')}",
             "test_code": req.test_code,
             "wo_no": req.wo_no,
-            "profile": req.profile,
+            "profile": profile,
             "test_type": req.test_type,
             "product_model": req.product_model,
             "test_options": opts if isinstance(opts, dict) else {},

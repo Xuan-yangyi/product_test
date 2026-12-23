@@ -560,9 +560,14 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 没有 `last_passed_sn`（首轮）时直接测试。连续失败达到
 `max_consecutive_failures` 也会 `paused`；`max_cycles>0` 达到轮次后 `stopped`。
 
-**人工检查项**：循环任务无人值守，会自动从 `test_options` 中移除
-`led_check / hdmi_check / power_key_check / reset_key_check / rtc_cell_check`，
-避免卡在 900s 的人工确认交互上。需要人工确认的项目请使用单次接口测试。
+**人工检查项**：循环任务无人值守，会把
+`led_check / hdmi_check / power_key_check / reset_key_check / rtc_cell_check`
+显式写成 `false`（仅删除 key 不够，profile 里的默认启用会把它重新打开），
+`config_service` 对 `source=interface_loop` 再做一次强制关闭，避免卡在 900s
+的人工确认交互上。需要人工确认的项目请使用单次接口测试。
+
+**Profile**：批量创建时后端会按产品型号校验 profile；传错（如 SE13 工单传了
+SM13 profile）会自动换成同名型号的 profile。
 
 **上传校验**：设备端脚本自己生成的额外文件（如
 `audio_test/ref/test_v218.wav`）只告警不判失败；文件缺失或 MD5 不一致仍然失败。
