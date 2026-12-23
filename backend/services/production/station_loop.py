@@ -448,7 +448,8 @@ class StationTask:
             "server_ip": self.cfg.get("server_ip", ""),
             "sn_id": sn["id"],
             "mac_id": mac["id"] if mac else None,
-            "pre_reserved": str(sn.get("status")) in ("reserved", "burning", "retry"),
+            "pre_reserved": str(sn.get("status")) in
+                            ("reserved", "burning", "retry", "used"),
             "station_id": self.cfg.get("station_ip", ""),
             "loop_cycle": True,
         }
@@ -473,7 +474,8 @@ class StationTask:
         con = _db()
         try:
             sn = con.execute(
-                "SELECT * FROM oem_sn_pool WHERE id=? AND status IN ('reserved','burning','retry')",
+                "SELECT * FROM oem_sn_pool WHERE id=? "
+                "AND status IN ('reserved','burning','retry','used')",
                 (sid,)).fetchone()
             mac = None
             if mid:
@@ -570,8 +572,19 @@ class StationTask:
                 if "已在" in str(e) or "不能用于生产" in str(e):
                     return None
                 continue
+            # 需求：创建工位任务时就取走 Device SN 并标记 used，
+            # 另一个工位再创建时 _pick_next 只找 unused，不会拿到同一个号。
+            con = _db()
+            try:
+                con.execute(
+                    "UPDATE oem_sn_pool SET status='used', used_at=?, "
+                    "reserve_token=NULL, reserved_at=NULL WHERE id=?",
+                    (_now(), sn["id"]))
+                con.commit()
+            finally:
+                con.close()
             sn = dict(sn)
-            sn["status"] = "reserved"
+            sn["status"] = "used"
             return sn
         return None
 
@@ -585,7 +598,7 @@ class StationTask:
         try:
             row = con.execute(
                 "SELECT * FROM oem_sn_pool WHERE id=? AND line=? "
-                "AND status IN ('reserved','burning','retry')",
+                "AND status IN ('reserved','burning','retry','used')",
                 (sid, line)).fetchone()
             if not row:
                 return None

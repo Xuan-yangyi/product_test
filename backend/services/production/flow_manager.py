@@ -539,7 +539,7 @@ class FlowManager:
                 if row["line"] != line:
                     raise ValueError(f"{kind} 属于 {row['line']} 号池，与当前产品线 {line} 不一致")
                 if pre_reserved:
-                    if row["status"] not in ("reserved", "burning", "retry"):
+                    if row["status"] not in ("reserved", "burning", "retry", "used"):
                         raise ValueError(f"{kind} 预占状态异常：{row['status']}")
                 elif row["status"] != "unused":
                     raise ValueError(f"{kind} {row['sn0'] if kind == 'SN' else row['mac0']} "

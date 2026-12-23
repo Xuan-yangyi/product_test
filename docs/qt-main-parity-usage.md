@@ -279,8 +279,10 @@ sudo systemctl restart product-test-console.service
 - 失败任务显示 **FAIL**，可**恢复**；除已停止外都可**取消**
 - 工位准备折叠状态保存在 `QSettings("product-test","qt-console")`
 - **SE13 工位循环**：产品线可选 SE13；只用 Device SN，不需要 MAC 号池。
-  创建任务时立即按「本工单下一个未使用 Device SN」生成 `oem_<工位IP>.bin`
-  并原子写入 `/data/tftp`、任务 TFTP root、固件包目录（有号才生成，不影响创建）。
+  创建任务时先原子取「本工单下一个未使用 Device SN」并**立即标记 used**
+  （不是 reserved），另一个工位再创建时只会取下一个 unused，不会拿到同一个号；
+  worker 第一轮沿用该号。随后生成 `oem_<工位IP>.bin` 并原子写入
+  `data/Firmware/<LINE>`、全局共享目录、固件包目录（有号才生成，不影响创建）。
   SE13 的 OEM 块里 SN0/MAC0/MAC1 全为 0，DEVICE_SN 和产品字段按任务配置填写；
   U-Boot 会把设备内置 SN/MAC 合并后再写 boot1，平台不会覆盖设备原有 SN/MAC。
   SM13 行为保持不变。

@@ -157,7 +157,7 @@ def test_claim_first_sn_reserves_distinct_rows(tmp_path, mocker):
             (a["id"], b["id"])).fetchall()
     finally:
         con.close()
-    assert [r["status"] for r in rows] == ["reserved", "reserved"]
+    assert [r["status"] for r in rows] == ["used", "used"]
 
 
 def test_create_se13_task_reserves_sn_before_pregenerate(tmp_path, mocker):
@@ -165,6 +165,7 @@ def test_create_se13_task_reserves_sn_before_pregenerate(tmp_path, mocker):
     from backend.services.oem_service import get_oem_service
     mocker.patch.object(Config, "DATA_DIR", tmp_path)
     mocker.patch.object(station_loop, "OEM_TFTP_DIR", tmp_path / "tftp")
+    mocker.patch.object(station_loop, "product_tftp_base", lambda: tmp_path / "Firmware")
     svc = get_oem_service()
     svc.ensure_tables()
     con = svc._db()
@@ -191,7 +192,7 @@ def test_create_se13_task_reserves_sn_before_pregenerate(tmp_path, mocker):
                           (task["current_sn_id"],)).fetchone()
     finally:
         con.close()
-    assert row["status"] == "reserved"
+    assert row["status"] == "used"
 
 
 def test_task_tftp_root_is_per_product(tmp_path, mocker):
