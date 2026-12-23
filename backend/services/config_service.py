@@ -92,6 +92,20 @@ class ConfigService:
                 break
 
         if matched_section:
+            # SE13 接口测试以「配置管理」的分组目录为唯一展示来源：
+            # ini 里残留的废弃键（hdmi_resolution_check 等）不再返回，
+            # 目录外的兼容键也不在接口测试页展示（执行仍按 ini/profile）。
+            from .case_catalog import is_se13_interface, se13_cases
+            if is_se13_interface(test_type):
+                for item in se13_cases():
+                    value = test_cfg[matched_section].get(item["name"], "0")
+                    cases.append({
+                        "name": item["name"],
+                        "label": item["label"],
+                        "group": item["group"],
+                        "enabled": str(value).strip() == "1",
+                    })
+                return cases
             for name, value in test_cfg[matched_section].items():
                 cases.append({
                     "name": name,

@@ -815,7 +815,9 @@ void InterfacePage::scanIpRange() {
                 QStringLiteral("扫描完成，发现 %1 台设备").arg(devices.size()));
     updateButtons();
   };
-  beginScan(first, last, last == first, std::move(m_scanDone));
+  // 手动扫描始终做全量探测：扫单个 IP（如 SE13 的 192.168.150.1）也要
+  // 拿到设备类型/芯片/DDR/SDK；light 模式只留给自动轮询，避免每轮多花 10~15s。
+  beginScan(first, last, false, std::move(m_scanDone));
 }
 
 void InterfacePage::beginScan(quint32 first, quint32 last, bool light,
