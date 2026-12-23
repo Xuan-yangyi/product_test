@@ -855,8 +855,10 @@ tftpblocksize=1468
 tftpwindowsize=16</code></pre>
         <ul>
           <li><code>ethact</code> 需与实际网口一致：SM13 实测 eth0 对应 <code>ethernet@290d0000</code>；</li>
-          <li><code>ipaddr</code> 是 <b>u-boot 的 TFTP 地址</b>，不会配置 Linux eth0；
-              Linux eth0 的 IP 由系统 netplan/DHCP 决定，二者必须指向同一地址；</li>
+          <li><code>ipaddr</code> 同时用于两处：u-boot TFTP 地址，以及设备启动时
+              <code>sd-net-config.service</code> 读取它生成 netplan，配置 Linux eth0 静态 IP；</li>
+          <li>若设备上没有 <code>sd-net-config.service</code>，Linux eth0 的 IP 仍由系统
+              netplan/DHCP 决定，需要单独保证与 <code>ipaddr</code> 一致；</li>
           <li><code>serverip</code> 为平台生产网 IP；<code>routeip</code> 为 eth 测试 ping 目标；</li>
           <li><code>eth1ip</code> 由测试脚本写入 netplan 临时配置，IP 生效后才开始 ping，
               脚本结束（成功或失败）自动恢复原 netplan；</li>
