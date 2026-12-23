@@ -29,6 +29,8 @@ class TestManager:
         self._tasks: Dict[str, asyncio.Task] = {}
         self._loop = None  # 主事件循环引用，由 start_test 延迟设置
         self._pending_interactions: Dict[str, dict] = {}  # test_id -> 待人工确认请求
+        # test_id -> 最近日志（供 Qt/前端 HTTP 增量拉取；WebSocket 只在连接时可见）
+        self._log_buffers: Dict[str, list] = {}
 
     async def create_test(self, test_type: str, product_model: str,
                           serial_port: str = None, device_ip: str = None,
@@ -655,13 +657,41 @@ class TestManager:
                 logger.warning(f"IDH 自动回填调度失败: {_e}")
 
     async def _on_log(self, test_id, level, source, message):
+        # 先落内存环形缓冲：WebSocket 只推给当时已连接的客户端，Qt 控制台
+        # 是轮询模式，需要能按 seq 增量补拉历史日志。
+        buf = self._log_buffers.setdefault(test_id, [])
+        seq = (buf[-1]["seq"] + 1) if buf else 1
+        entry = {
+            "seq": seq,
+            "level": level,
+            "source": source,
+            "message": message,
+            "timestamp": datetime.now().isoformat(),
+        }
+        buf.append(entry)
+        if len(buf) > self.LOG_BUFFER_MAX:
+            del buf[:len(buf) - self.LOG_BUFFER_MAX]
+
         from ..api.ws import broadcast_to_test
         await broadcast_to_test(test_id, "log", {
             "level": level,
             "source": source,
             "message": message,
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": entry["timestamp"],
         })
+
+    # 每任务保留的日志条数上限，够覆盖一次接口测试全过程
+    LOG_BUFFER_MAX = 2000
+
+    def get_logs(self, test_id: str, after_seq: int = 0, limit: int = 500):
+        """按序号增量取日志，返回 (entries, 最新 seq)。"""
+        buf = self._log_buffers.get(test_id) or []
+        latest = buf[-1]["seq"] if buf else 0
+        if after_seq <= 0:
+            entries = buf[-limit:]
+        else:
+            entries = [e for e in buf if e["seq"] > after_seq][:limit]
+        return entries, latest
 
     def _on_log_sync_helper(self, test_id, level, source, message):
         """同步版本的日志回调（供线程池中的阻塞步骤使用）

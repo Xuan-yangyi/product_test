@@ -1154,6 +1154,8 @@ void InterfacePage::beginTest(const QString &ip) {
   m_currentTestId.clear();
   m_lastLoggedStatus.clear();
   m_loggedSteps = 0;
+  m_logSeq = 0;
+  m_runningStep.clear();
   setProgress(0, QStringLiteral("%1：创建测试任务…").arg(ip));
   appendLog(QStringLiteral("=== %1 开始测试 ===").arg(ip));
   updateButtons();
@@ -1258,6 +1260,7 @@ void InterfacePage::beginTest(const QString &ip) {
 
 void InterfacePage::pollCurrentTest() {
   if (m_currentTestId.isEmpty()) return;
+  pollTestLogs();
   const QString id = m_currentTestId;
   api()->get(QStringLiteral("tests/%1").arg(id),
              [this, id](const QJsonDocument &doc, bool ok,
@@ -1276,11 +1279,25 @@ void InterfacePage::pollCurrentTest() {
                    total > 0 ? qRound(current * 100.0 / total) : 0;
                const QString status =
                    task.value(QStringLiteral("status")).toString();
-               setProgress(percent,
-                           QStringLiteral("%1 · %2（步骤 %3/%4）")
-                               .arg(m_currentIp, id)
+               // 后端已带当前脚本名（current_step_name），显示出来才知道
+               // 现在卡在哪一步；只在变化时打日志，避免每 2s 刷屏。
+               const QString stepName =
+                   task.value(QStringLiteral("current_step_name")).toString();
+               QString progressText = QStringLiteral("%1 · %2（步骤 %3/%4）")
+                                          .arg(m_currentIp, id)
+                                          .arg(current)
+                                          .arg(total);
+               if (!stepName.isEmpty())
+                 progressText += QStringLiteral(" · %1").arg(stepName);
+               setProgress(percent, progressText);
+               if (!stepName.isEmpty() && stepName != m_runningStep &&
+                   status == QStringLiteral("running")) {
+                 m_runningStep = stepName;
+                 appendLog(QStringLiteral("▶ 正在执行：%1（步骤 %2/%3）")
+                               .arg(stepName)
                                .arg(current)
                                .arg(total));
+               }
 
                const QJsonArray steps =
                    task.value(QStringLiteral("steps")).toArray();
@@ -1315,6 +1332,40 @@ void InterfacePage::pollCurrentTest() {
                  m_pollTimer->stop();
                  finishCurrentTest(status);
                }
+             });
+}
+
+// 实时日志增量拉取：后端把每条 on_log 同时写进内存环形缓冲，这里按 seq 续传。
+// WebSocket 只推给当时在线的客户端，轮询端必须靠 after_seq 才能不漏不重。
+void InterfacePage::pollTestLogs() {
+  if (m_currentTestId.isEmpty()) return;
+  const QString id = m_currentTestId;
+  api()->get(QStringLiteral("tests/%1/logs?after_seq=%2").arg(id).arg(m_logSeq),
+             [this, id](const QJsonDocument &doc, bool ok,
+                        const QString &error) {
+               Q_UNUSED(error);
+               if (id != m_currentTestId) return;
+               if (!ok) return;  // 轮询失败静默，避免错误行刷屏
+               const QJsonObject root = doc.object();
+               const QJsonArray logs =
+                   root.value(QStringLiteral("logs")).toArray();
+               for (const QJsonValue &value : logs) {
+                 const QJsonObject entry = value.toObject();
+                 const QString level =
+                     entry.value(QStringLiteral("level")).toString();
+                 const QString source =
+                     entry.value(QStringLiteral("source")).toString();
+                 const QString message =
+                     entry.value(QStringLiteral("message")).toString();
+                 if (message.isEmpty()) continue;
+                 appendLog(QStringLiteral("[%1] %2: %3")
+                               .arg(level.isEmpty() ? QStringLiteral("INFO")
+                                                    : level,
+                                    source, message));
+               }
+               const qint64 seq = static_cast<qint64>(
+                   root.value(QStringLiteral("seq")).toDouble(m_logSeq));
+               if (seq > m_logSeq) m_logSeq = seq;
              });
 }
 

@@ -79,6 +79,7 @@ class InterfacePage : public PageWidget {
   void startNextTest();
   void beginTest(const QString &ip);
   void pollCurrentTest();
+  void pollTestLogs();
   void finishCurrentTest(const QString &status);
   void scheduleAutoTick(int milliseconds);
   void autoTick();
@@ -142,6 +143,10 @@ class InterfacePage : public PageWidget {
   QString m_currentDts;
   QString m_lastLoggedStatus;
   QString m_deviceMessage = QStringLiteral("尚未扫描设备");
+  // 实时日志增量拉取的游标：after_seq 之后的行才会追加，避免重复/漏行
+  qint64 m_logSeq = 0;
+  // 当前正在执行的脚本名（后端 current_step_name），只在变化时打一行日志
+  QString m_runningStep;
 
   int m_loggedSteps = 0;
   int m_scanSession = 0;

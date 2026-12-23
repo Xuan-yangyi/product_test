@@ -90,6 +90,17 @@ async def list_tests(tm: TestManager = Depends(get_test_manager)):
     return {"tests": tm.get_all_tests()}
 
 
+@router.get("/tests/{test_id}/logs")
+async def get_test_logs(test_id: str, after_seq: int = 0, limit: int = 500,
+                        tm: TestManager = Depends(get_test_manager)):
+    """增量拉取测试实时日志（Qt 控制台/网页轮询用）
+
+    WebSocket 只推给已连接的客户端；轮询端用 after_seq 续传，不会重复。
+    """
+    entries, latest = tm.get_logs(test_id, after_seq=after_seq, limit=limit)
+    return {"seq": latest, "logs": entries}
+
+
 @router.get("/tests/{test_id}/loop-timing")
 async def get_loop_timing(test_id: str):
     """获取老化测试每轮耗时数据"""
