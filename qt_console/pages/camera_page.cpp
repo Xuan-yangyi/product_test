@@ -354,6 +354,8 @@ struct CameraPage::Impl {
   void deliverJpeg(int index, const QByteArray &jpeg);
   void updateCamTag(int index);
   void updateCamMode(int index);
+  // 右上角状态：汇总正面/背面/屏幕三路相机的在线情况（不再是"板子在线"）。
+  void updateBoardTag();
 
   void startStream(int index);
   void stopStream(int index);
@@ -403,6 +405,8 @@ struct CameraPage::Impl {
   bool active = false;
   bool offline = false;
   int pollFails = 0;
+  // 屏幕相机是否在出图（快照或 RTSP 实时流），用于右上角三路状态汇总。
+  bool screenOk = false;
 
   QString resolution = QStringLiteral("720p");
   QString screenRtsp;
@@ -484,8 +488,8 @@ void CameraPage::Impl::buildUi() {
   root->setSpacing(16);
 
   auto *header = new PageHeader(QStringLiteral("调机预览"), owner);
-  boardTag = new StatusTag(StatusTag::Info, QStringLiteral("检测中"), header);
-  reconnectButton = new QPushButton(QStringLiteral("重连板子"), header);
+  boardTag = new StatusTag(StatusTag::Info, QStringLiteral("相机连接中…"), header);
+  reconnectButton = new QPushButton(QStringLiteral("重连相机"), header);
   reconnectButton->setObjectName(QStringLiteral("warning"));
   helpButton = new QPushButton(QStringLiteral("调节帮助"), header);
   helpButton->setObjectName(QStringLiteral("success"));
@@ -857,8 +861,8 @@ void CameraPage::Impl::beginSession() {
   statusInFlight = false;
   captureInFlight = false;
   screenCheckInFlight = false;
-  boardTag->setTextAndKind(QStringLiteral("检测中"), StatusTag::Info);
-  statsLabel->setText(QStringLiteral("正在连接板子…"));
+  boardTag->setTextAndKind(QStringLiteral("相机连接中…"), StatusTag::Info);
+  statsLabel->setText(QStringLiteral("正在连接相机…"));
 
   for (int index = Front; index <= Back; ++index) {
     CamRuntime &cam = cams[index];
@@ -921,7 +925,7 @@ void CameraPage::Impl::goOffline() {
   if (offline) return;
   offline = true;
   stopActivityTimers();
-  boardTag->setTextAndKind(QStringLiteral("板子离线"), StatusTag::Danger);
+  updateBoardTag();
 
   for (int index = Front; index <= Back; ++index) {
     CamRuntime &cam = cams[index];
@@ -935,7 +939,7 @@ void CameraPage::Impl::goOffline() {
     cam.mode->setText(QStringLiteral("离线"));
     cam.view->clearSource();
     cam.view->setPlaceholder(
-        QStringLiteral("板子未连接\n请点击上方「重连板子」"));
+        QStringLiteral("接口离线\n请点击上方「重连相机」"));
     lastFrames[index] = QImage();
   }
 
@@ -946,17 +950,17 @@ void CameraPage::Impl::goOffline() {
   screenCheckInFlight = false;
 
   screenTag->setTextAndKind(QStringLiteral("离线"), StatusTag::Danger);
-  screenMeta->setText(QStringLiteral("板子未连接"));
+  screenMeta->setText(QStringLiteral("预览接口离线"));
   screenView->clearSource();
-  screenView->setPlaceholder(QStringLiteral("板子未连接"));
+  screenView->setPlaceholder(QStringLiteral("接口离线"));
   lastFrames[Screen] = QImage();
 
   captureThumb->setPixmap(QPixmap());
   captureThumb->setText(QStringLiteral("离线"));
-  captureSn->setText(QStringLiteral("板子未连接"));
+  captureSn->setText(QStringLiteral("接口离线"));
   captureMeta->clear();
-  captureNote->setText(QStringLiteral("点击「重连板子」后恢复"));
-  statsLabel->setText(QStringLiteral("预览已停止（板子离线）"));
+  captureNote->setText(QStringLiteral("点击「重连相机」后恢复"));
+  statsLabel->setText(QStringLiteral("预览已停止（接口离线）"));
 
   closeFullscreens();
   stopDrmPreview();
@@ -1043,6 +1047,30 @@ void CameraPage::Impl::updateCamTag(int index) {
   } else {
     cam.tag->setTextAndKind(QStringLiteral("未就绪"), StatusTag::Info);
   }
+}
+
+// 右上角状态标签：汇总三路相机的在线情况。原来显示"板子在线"，但合并部署后
+// 后端与相机预览同机，单个预览服务短暂重启不代表整机离线，按相机粒度更准确。
+void CameraPage::Impl::updateBoardTag() {
+  QString text;
+  StatusTag::Kind kind = StatusTag::Info;
+  if (offline) {
+    text = QStringLiteral("接口离线：正面 ? · 背面 ? · 屏幕 ?");
+    kind = StatusTag::Danger;
+  } else {
+    const bool front = cams[Front].sourceOk;
+    const bool back = cams[Back].sourceOk;
+    const bool screen = screenOk;
+    const int online = int(front) + int(back) + int(screen);
+    text = QStringLiteral("正面%1 · 背面%2 · 屏幕%3")
+               .arg(front ? QStringLiteral("在线") : QStringLiteral("离线"),
+                    back ? QStringLiteral("在线") : QStringLiteral("离线"),
+                    screen ? QStringLiteral("在线") : QStringLiteral("离线"));
+    kind = online == 3 ? StatusTag::Success
+                       : (online == 0 ? StatusTag::Danger : StatusTag::Info);
+  }
+  if (boardTag->text() == text) return;   // 避免每次轮询都触发重绘
+  boardTag->setTextAndKind(text, kind);
 }
 
 void CameraPage::Impl::updateCamMode(int index) {
@@ -1369,7 +1397,6 @@ void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
     return;
   }
   pollFails = 0;
-  boardTag->setTextAndKind(QStringLiteral("板子在线"), StatusTag::Success);
 
   const QJsonObject root = doc.object();
   fpsCap = qRound(root.value(QStringLiteral("fps_cap")).toDouble(0.0));
@@ -1410,6 +1437,7 @@ void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
     updateCamTag(index);
     updateCamMode(index);
   }
+  updateBoardTag();
 }
 
 void CameraPage::Impl::pollCapture() {
@@ -1581,6 +1609,10 @@ void CameraPage::Impl::startScreenLive() {
                 [this, image]() {
                   if (!active) return;
                   setFrame(Screen, image);
+                  if (!screenOk) {
+                    screenOk = true;
+                    updateBoardTag();
+                  }
                   screenTag->setTextAndKind(QStringLiteral("实时 H264"),
                                             StatusTag::Success);
                 },
@@ -1588,6 +1620,10 @@ void CameraPage::Impl::startScreenLive() {
           },
           &error)) {
     qWarning() << "CameraPage: screen RTSP live start failed:" << error;
+    if (screenOk) {
+      screenOk = false;
+      updateBoardTag();
+    }
     screenMeta->setText(QStringLiteral("实时流不可用，使用快照：%1")
                             .arg(error.left(160)));
     screenSnapshotTimer->start();
@@ -1612,6 +1648,10 @@ void CameraPage::Impl::stopScreenLive() {
   if (screenLive) {
     screenLive->stop();
     screenLive.reset();
+  }
+  if (screenOk) {
+    screenOk = false;
+    updateBoardTag();
   }
 }
 
@@ -1656,11 +1696,19 @@ void CameraPage::Impl::onScreenSnapshot(QNetworkReply *reply) {
                            ? decodeImagePayload(body)
                            : QImage();
   if (image.isNull()) {
+    if (screenOk) {
+      screenOk = false;
+      updateBoardTag();
+    }
     if (lastFrames[Screen].isNull()) {
       screenView->setPlaceholder(
           QStringLiteral("屏幕画面不可用\n%1").arg(errorText.left(160)), true);
     }
     return;
+  }
+  if (!screenOk) {
+    screenOk = true;
+    updateBoardTag();
   }
   setFrame(Screen, image);
 }
@@ -1889,20 +1937,26 @@ void CameraPage::Impl::showHelp() {
 
   auto *body = new QLabel(
       QStringLiteral(
-          "<p>V3.0 的预览与识别在板子的同一个进程里，共享同一路相机解码，"
+          "<p>Web 产测、Qt 控制台和 SN 检测已合并部署在同一台设备上："
+          "预览与识别在同一个 SN 检测进程里，共享同一路相机解码，"
           "调镜头时识别照常在跑。本页只是通过 REST/MJPEG 读取画面，"
           "不会占用第二条相机连接。</p>"
           "<p><b>① 亮度 / 对比度</b><br>只影响本机页面显示，"
           "不修改相机或后端参数；重进页面会恢复默认值。</p>"
-          "<p><b>② 分辨率档位</b><br>切换会调用板子的 "
+          "<p><b>② 分辨率档位</b><br>切换会调用盒子的 "
           "<code>/camera/resolution</code> 并重连前/后两路画面。"
           "4K 细节最好但延迟和 CPU 最高，调位置建议 720p。</p>"
           "<p><b>③ 点击画面</b><br>任意前/后/屏幕画面都能点开全屏，"
           "再点一次或按 Esc 退出。</p>"
           "<p><b>④ 屏幕（HDMI）</b><br>每 4s 抓一帧判黑屏；"
           "tag 显示「有画面 / 黑屏」，下方给出 max、亮像素占比、均值。</p>"
-          "<p><b>⑤ 板子离线</b><br>连续 3 次状态请求失败即停止所有取流，"
-          "点右上角「重连板子」恢复。</p>"),
+          "<p><b>⑤ 相机离线</b><br>右上角按「正面 / 背面 / 屏幕」三路显示"
+          "在线状态：某一路画面挂了只标该路离线，不影响另外两路；"
+          "板内预览服务（SN 检测进程）短暂重启也会自动恢复。"
+          "点右上角「重连相机」可立即重开三路取流。</p>"
+          "<p><b>⑥ 接口离线</b><br>仅在 Web 后端本身不可用时出现"
+          "（连续 3 次状态请求失败），此时三路一起停；"
+          "后端恢复后点「重连相机」重新连接。</p>"),
       &dialog);
   body->setTextFormat(Qt::RichText);
   body->setWordWrap(true);
