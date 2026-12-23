@@ -131,6 +131,7 @@ def test_claim_first_sn_reserves_distinct_rows(tmp_path, mocker):
     from backend.services.oem_service import get_oem_service
     mocker.patch.object(Config, "DATA_DIR", tmp_path)
     mocker.patch.object(station_loop, "OEM_TFTP_DIR", tmp_path / "tftp")
+    mocker.patch.object(station_loop, "product_tftp_base", lambda: tmp_path / "Firmware")
     svc = get_oem_service()
     svc.ensure_tables()
     con = svc._db()
@@ -194,16 +195,19 @@ def test_create_se13_task_reserves_sn_before_pregenerate(tmp_path, mocker):
 
 
 def test_task_tftp_root_is_per_product(tmp_path, mocker):
-    base = tmp_path / "tftp"
-    mocker.patch.object(station_loop, "OEM_TFTP_DIR", base)
+    fw = tmp_path / "data" / "Firmware"
+    global_tftp = tmp_path / "tftp"
+    fw.mkdir(parents=True)
+    mocker.patch.object(station_loop, "OEM_TFTP_DIR", global_tftp)
+    mocker.patch.object(station_loop, "product_tftp_base", lambda: fw)
 
     product = station_loop.task_tftp_root("SE13", "")
-    assert product == base / "SE13"
+    assert product == fw / "SE13"          # data/Firmware/SE13，不是 /data/tftp/SE13
     assert product.is_dir()
 
     # 页面传全局共享目录时也落到产品目录
-    assert station_loop.task_tftp_root("SE13", str(base)) == base / "SE13"
-    assert station_loop.task_tftp_root("SM13", str(base)) == base / "SM13"
+    assert station_loop.task_tftp_root("SE13", str(global_tftp)) == fw / "SE13"
+    assert station_loop.task_tftp_root("SM13", str(global_tftp)) == fw / "SM13"
 
     custom = station_loop.task_tftp_root("SE13", str(tmp_path / "custom"))
     assert custom == (tmp_path / "custom").resolve()

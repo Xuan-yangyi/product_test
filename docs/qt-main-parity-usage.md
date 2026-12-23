@@ -285,9 +285,10 @@ sudo systemctl restart product-test-console.service
   U-Boot 会把设备内置 SN/MAC 合并后再写 boot1，平台不会覆盖设备原有 SN/MAC。
   SM13 行为保持不变。
 - **产品专属 TFTP root**：创建工位任务时按产品线自动创建并使用
-  `/data/tftp/<LINE>`（SE13 / SM13）；页面传空或传全局 `/data/tftp` 都会落到
-  产品目录。产品目录只放本产品的 `oem_<IP>.bin`，`boot.scr`/固件分片由 TFTP
-  服务的固件包 extra root 提供，不需要复制整包固件。
+  `data/Firmware/<LINE>`（SE13 / SM13，如 `/data/product_test/data/Firmware/SE13`）；
+  页面传空或传全局 `/data/tftp` 都会落到产品目录。产品目录只放本产品的
+  `oem_<IP>.bin`，`boot.scr`/固件分片由 TFTP 服务的固件包 extra root 提供，
+  不需要复制整包固件。
 
 ### 8.3 配置管理
 

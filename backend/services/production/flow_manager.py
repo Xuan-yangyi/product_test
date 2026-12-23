@@ -39,13 +39,18 @@ OEM_TFTP_DIR = Path(os.environ.get("PT_OEM_TFTP_DIR", "/data/tftp"))
 
 
 def product_tftp_dir(line: str) -> Path:
-    """产品专属 TFTP 根目录：/data/tftp/<LINE>（不存在则创建）。
+    """产品专属 TFTP 根目录：data/Firmware/<LINE>（不存在则创建）。
 
-    SE13/SM13 的 oem_<IP>.bin 分产品存放；固件包文件仍由 TFTP 服务的
-    extra_root（固件包目录）提供，不需要把 1GB 固件复制多份。
+    不是 /data/tftp：产品目录放在固件目录（data/Firmware）下，SE13/SM13
+    的 oem_<IP>.bin 分产品存放；固件包文件仍由 TFTP 服务的 extra_root
+    （固件包目录）提供，不需要把 1GB 固件复制多份。
     """
     name = str(line or "SM13").strip().upper() or "SM13"
-    d = Path(OEM_TFTP_DIR) / name
+    try:
+        base = firmware_service.firmware_dir(load_config()).parent
+    except Exception:
+        base = Config.ATHENA2_ROOT / "data" / "Firmware"
+    d = Path(base) / name
     d.mkdir(parents=True, exist_ok=True)
     return d
 

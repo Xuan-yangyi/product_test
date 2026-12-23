@@ -44,9 +44,17 @@ def _db():
     return con
 
 
+def product_tftp_base() -> Path:
+    """产品 TFTP 目录的父目录：data/Firmware（不是 /data/tftp）。"""
+    try:
+        return Path(firmware_service.firmware_dir(load_config())).parent
+    except Exception:
+        return Config.ATHENA2_ROOT / "data" / "Firmware"
+
+
 def local_product_tftp_dir(line: str) -> Path:
     name = str(line or "SM13").strip().upper() or "SM13"
-    d = Path(OEM_TFTP_DIR) / name
+    d = product_tftp_base() / name
     d.mkdir(parents=True, exist_ok=True)
     return d
 
