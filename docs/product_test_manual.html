@@ -924,13 +924,25 @@ tftpwindowsize=16</code></pre>
       <section id="hdmi">
         <h2>12. HDMI 显示</h2>
         <p>
-          可选启用 Qt WebEngine kiosk，把产测页面全屏显示在 HDMI 上：
-          <code>product-test-ui.service</code>。需要预构建的
-          <code>qt_kiosk/build/product-test-ui</code>，并在页面上禁用厂商
-          <code>SophonHDMI.service</code>（两者不能同时占用 HDMI）。
+          Qt WebEngine kiosk 把产测页面全屏显示在 HDMI 上：
+          <code>product-test-ui.service</code>，加载
+          <code>http://127.0.0.1:8099/#/production</code>。
+          离线包已包含预编译 <code>qt_kiosk/prebuilt/product-test-ui</code>，
+          不需要目标机安装编译工具。
         </p>
-        <pre><code>sudo systemctl disable --now SophonHDMI.service
-sudo systemctl enable --now product-test-ui.service</code></pre>
+        <p>全新安装时启用：</p>
+        <pre><code>sudo ./install.sh --offline --with-kiosk</code></pre>
+        <p>已经装好产品、只想补 HDMI：</p>
+        <pre><code>cd /data/product_test
+sudo ./qt_kiosk/install_kiosk.sh
+# 离线且运行库已具备时：
+sudo ./qt_kiosk/install_kiosk.sh --offline</code></pre>
+        <p>
+          安装脚本会先用 <code>ldd</code> 检查 Qt WebEngine 运行库；只有运行库齐全时才停止
+          <code>SophonHDMI.service</code> 并启动 kiosk，避免 HDMI 黑屏。若缺库，在线模式会尝试
+          <code>apt install libqt5webenginewidgets5 libgl1-mesa-dri fonts-noto-cjk</code>；
+          离线模式保持厂商 HDMI 服务不变并给出提示。
+        </p>
         <p>
           默认 1920x1080，使用 EGLFS + LLVMpipe 软件渲染；若操作卡顿，可在
           <code>qt_kiosk/cursor.json</code> 改为 720p 后重启服务。

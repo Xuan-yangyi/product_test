@@ -178,7 +178,7 @@ if [ "$OFFLINE" -eq 0 ] && [ "$SKIP_APT" -eq 0 ]; then
     apt-get update -qq || warn "apt-get update 失败，继续尝试安装"
     PKGS="python3 python3-pip python3-venv curl ca-certificates alsa-utils tar gzip"
     if [ "$WITH_KIOSK" -eq 1 ]; then
-        PKGS="$PKGS libqt5webenginewidgets5 fonts-noto-cjk"
+        PKGS="$PKGS libqt5webenginewidgets5 libgl1-mesa-dri fonts-noto-cjk"
     fi
     # shellcheck disable=SC2086
     apt-get install -y --no-install-recommends $PKGS || \
@@ -379,16 +379,43 @@ if [ "$WITH_MEDIAMTX" -eq 1 ] && [ -x /opt/mediamtx/mediamtx ]; then
 fi
 
 if [ "$WITH_KIOSK" -eq 1 ]; then
-    if [ -x qt_kiosk/build/product-test-ui ]; then
-        sed -e "s|/data/product_test|$ROOT|g" qt_kiosk/product-test-ui.service \
-            > /etc/systemd/system/product-test-ui.service
-        systemctl daemon-reload
-        systemctl disable --now SophonHDMI 2>/dev/null || true
-        systemctl enable product-test-ui
-        systemctl restart product-test-ui
-        info "product-test-ui（HDMI kiosk）已启动"
+    KIOSK_BIN=""
+    if [ -x qt_kiosk/prebuilt/product-test-ui ]; then
+        KIOSK_BIN=qt_kiosk/prebuilt/product-test-ui
+        mkdir -p qt_kiosk/build
+        install -m 0755 "$KIOSK_BIN" qt_kiosk/build/product-test-ui
+    elif [ -x qt_kiosk/build/product-test-ui ]; then
+        KIOSK_BIN=qt_kiosk/build/product-test-ui
+    fi
+    if [ -z "$KIOSK_BIN" ]; then
+        warn "未找到 qt_kiosk 预编译二进制，跳过 kiosk"
     else
-        warn "未找到 qt_kiosk/build/product-test-ui，跳过 kiosk"
+        MISSING="$(ldd qt_kiosk/build/product-test-ui 2>/dev/null | grep 'not found' || true)"
+        if [ -n "$MISSING" ]; then
+            warn "kiosk 依赖库缺失，暂不启用（保留 SophonHDMI）:"
+            echo "$MISSING" | sed 's/^/    /'
+            if [ "$OFFLINE" -eq 0 ] && [ "$SKIP_APT" -eq 0 ]; then
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                    libqt5webenginewidgets5 libgl1-mesa-dri fonts-noto-cjk || true
+                MISSING="$(ldd qt_kiosk/build/product-test-ui 2>/dev/null | grep 'not found' || true)"
+            fi
+        fi
+        if [ -n "$MISSING" ]; then
+            warn "仍缺少 Qt WebEngine 运行库，跳过 kiosk；可先安装 libqt5webenginewidgets5"
+        else
+            sed -e "s|/data/product_test|$ROOT|g" qt_kiosk/product-test-ui.service \
+                > /etc/systemd/system/product-test-ui.service
+            if [ -f qt_kiosk/99-cjk-fonts.conf ]; then
+                install -m 0644 qt_kiosk/99-cjk-fonts.conf /etc/fonts/conf.d/99-cjk-fonts.conf
+                fc-cache -f >/dev/null 2>&1 || true
+            fi
+            id linaro >/dev/null 2>&1 && usermod -aG input linaro || true
+            systemctl daemon-reload
+            systemctl disable --now SophonHDMI 2>/dev/null || true
+            systemctl enable product-test-ui
+            systemctl restart product-test-ui
+            info "product-test-ui（HDMI kiosk）已启动"
+        fi
     fi
 fi
 
