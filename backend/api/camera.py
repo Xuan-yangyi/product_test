@@ -62,7 +62,8 @@ def _board_get(path: str, params: dict, timeout):
         raise HTTPException(
             status_code=503,
             detail=f"板子预览服务未启动或不可达（{BOARD_BASE}）。"
-                   f"V3.0 预览内嵌在识别服务里，请在板子上执行：sudo systemctl start sn-monitor-big",
+                   f"V3.0 预览内嵌在识别服务里，请在板子上执行："
+                   f"sudo systemctl status product-test-sn-monitor",
         ) from e
     except httpx.TimeoutException as e:
         raise HTTPException(status_code=504,
@@ -212,11 +213,37 @@ def camera_snapshot(
 
 @router.get("/status")
 def camera_status():
-    """两路相机的连接状态。前端用它显示「正面已连接 / 背面重连中」。"""
-    r = _board_get("/status", {}, _SHORT_TIMEOUT)
+    """两路相机的连接状态。前端用它显示「正面已连接 / 背面重连中」。
+
+    ★ 板内预览服务(8091)暂时不可达时返回 200 降级状态，不再 503：
+      503 会让 Qt 控制台连续 3 次失败后把整页判成"板子离线"，连不依赖
+      8091 的屏幕相机预览也一起停掉。降级后前端保持"板子在线"，前/后
+      两路显示具体离线原因；预览服务恢复时 source_ok 自动翻回 true，
+      Qt 已有的 `!wasOk -> startStream` 逻辑会自动续流，无需人工重连。
+    """
+    try:
+        r = _board_get("/status", {}, _SHORT_TIMEOUT)
+    except HTTPException as e:
+        reason = "板内预览服务不可达" if e.status_code == 503 else "板内预览服务响应异常"
+        return _degraded_status(reason)
     if r.status_code != 200:
-        raise HTTPException(status_code=r.status_code, detail="板子返回异常")
-    return r.json()
+        return _degraded_status(f"板内预览服务返回 {r.status_code}")
+    data = r.json()
+    if isinstance(data, dict):
+        data.setdefault("preview_online", True)
+    return data
+
+
+def _degraded_status(reason: str) -> dict:
+    """预览服务不可用时的降级状态：两路相机都标离线，但整页仍算在线。"""
+    return {
+        "preview_online": False,
+        "fps_cap": 0,
+        "cameras": [
+            {"name": "front", "source_ok": False, "err": reason},
+            {"name": "back", "source_ok": False, "err": reason},
+        ],
+    }
 
 
 @router.get("/resolution")

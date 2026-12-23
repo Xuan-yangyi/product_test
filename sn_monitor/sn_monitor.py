@@ -1050,17 +1050,27 @@ def main():
             port=args.preview_port, fps=args.preview_fps, res=args.preview_res,
             preview=_pv_cam, jpeg_quality=args.preview_jpeg_quality)
 
-    # 正面(识别路): 冷启动允许短等待, 但有界 —— 源不通就退出, 不无限挂着。
-    # 旧行为(reconnect 无限循环)会让服务在源缺失时永久卡在启动期, 连预览端口都起不来。
+    # 正面(识别路): 冷启动先短等待, 仍未通就**进程内低频等待**, 不退出。
+    # 旧行为(退出交 systemd Restart=always)会让服务每 ~30s 重启一次, 8091
+    # 预览端口跟着断, 前端/Qt 连续拿不到 /status 就把整页判成"板子离线"
+    # (连不依赖 8091 的屏幕相机预览也被停掉)。现在预览端口保持监听,
+    # 相机一恢复就自动接上, 无需人工重启服务。
     cap = open_verified(args.rtsp)       # 校验活流, 挡 0x0 半死流
     if cap is None:
         print("首次打开失败/坏流, 有界重连等待源...")
         cap = reconnect_bounded(args.rtsp, max_tries=args.start_reconnect_tries,
                                 probe_gap=args.start_reconnect_gap,
                                 max_secs=args.start_reconnect_secs)
-    if cap is None:
-        print("[退出] 正面源不可达且重连用尽 —— 由 systemd 按 Restart=always 重试"
-              "(预览端口已在监听, 可从前端看到离线状态)")
+    while cap is None and not STOP:
+        gap = args.start_reconnect_gap if args.start_reconnect_gap > 0 else 5.0
+        print(f"  ⏳ 正面源不可达, {gap:.0f}s 后重试(进程保持运行, 预览端口在线)")
+        time.sleep(gap)
+        cap = open_verified(args.rtsp)
+        if cap is not None:
+            print("  ✅ 正面源已恢复")
+            reset_decode_errs()
+            mark_reconnect()
+    if cap is None:                      # 只可能是收到 SIGTERM/SIGINT
         reader.run = False
         if reader2:
             reader2.run = False
