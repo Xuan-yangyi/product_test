@@ -116,6 +116,18 @@ def service_restart(service: str) -> None:
     subprocess.run(["systemctl", "restart", service], check=True, timeout=60)
 
 
+def restart_ui_if_active() -> None:
+    """OTA 更新了 frontend/dist，HDMI kiosk 需要重启才能加载新页面。"""
+    try:
+        r = subprocess.run(["systemctl", "is-active", "--quiet", "product-test-ui"],
+                           timeout=10)
+        if r.returncode == 0:
+            subprocess.run(["systemctl", "restart", "product-test-ui"],
+                           timeout=30, check=False)
+    except Exception:
+        pass
+
+
 def backup_item(root: Path, backup: Path, rel: str) -> bool:
     src = root / rel
     if not src.exists():
@@ -235,6 +247,7 @@ def main() -> int:
             cur = health_version(a.health_url)
             raise RuntimeError(f"升级后健康检查失败（当前版本 {cur or '不可达'}）")
 
+        restart_ui_if_active()
         rep.write("done", 100, f"已升级到 {a.version}")
         return 0
     except Exception as e:
@@ -246,6 +259,7 @@ def main() -> int:
                     restore(root, backup, rel)
                 service_restart(a.service)
                 ok = wait_health(a.health_url, "", timeout=90)
+                restart_ui_if_active()
                 if ok:
                     rep.write("failed", 100,
                               f"升级失败，已回滚旧版本: {e}", error=str(e))

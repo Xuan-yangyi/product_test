@@ -457,6 +457,7 @@ journalctl -u product-test -f</code></pre>
           <li>点击「立即更新」后显示下载/校验/安装/重启进度条；</li>
           <li>有测试任务运行或升级进行中时禁止升级；</li>
           <li>升级包必须匹配清单 SHA256；安装后健康检查失败会自动回滚旧版本并重启。</li>
+          <li>升级成功会同时重启 HDMI kiosk（若在运行），加载新前端页面。</li>
         </ul>
         <p>构建 OTA 包：</p>
         <pre><code>./scripts/package_ota.sh          # 使用 VERSION
