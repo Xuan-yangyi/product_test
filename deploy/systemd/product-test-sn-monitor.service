@@ -16,8 +16,8 @@ Environment=PP_OCR_DIR=@ROOT@/deploy/ocr_runtime/python
 WorkingDirectory=@ROOT@/sn_monitor
 # 相机地址按现场修改
 ExecStart=/usr/bin/python3 @ROOT@/sn_monitor/sn_monitor.py \
-  --rtsp rtsp://192.168.150.9:8554/live0 --idle 0 --mi 5 --profile big \
-  --rtsp2 rtsp://192.168.150.8:8554/live0 \
+  --rtsp rtsp://192.168.150.9:554/stream1 --idle 0 --mi 5 --profile big \
+  --rtsp2 rtsp://192.168.150.8:554/stream1 \
   --preview-port 8091 --preview-res 1080p --preview-fps 8.0
 Restart=always
 RestartSec=5
