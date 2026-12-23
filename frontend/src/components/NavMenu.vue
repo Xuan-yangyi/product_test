@@ -53,7 +53,7 @@
     </el-menu-item>
     <el-menu-item index="/sn-captures">
       <el-icon><Picture /></el-icon>
-      <span>SN 抓拍</span>
+      <span>外观检测</span>
     </el-menu-item>
     <el-menu-item index="/camera-preview">
       <el-icon><VideoCamera /></el-icon>

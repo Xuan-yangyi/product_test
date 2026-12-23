@@ -272,7 +272,7 @@ class StationTask:
         self._log("任务已恢复")
         return self.manager.get(self.task_id)
 
-    def cancel(self) -> dict:
+    def cancel(self, release_pool: bool = True) -> dict:
         self._stop.set()
         self._resume.set()
         fid = self._current_flow_id
@@ -285,7 +285,8 @@ class StationTask:
         self._log("收到取消请求")
         # 任务可能处于 paused 且没有存活线程（例如服务重启后），直接收尾
         if not self._thread or not self._thread.is_alive():
-            self._release_claims()
+            if release_pool:
+                self._release_claims()
             self._update(status="stopped", hidden=1, message="已取消",
                          finished_at=_now(), current_step="stopped",
                          current_flow_id="")
@@ -356,7 +357,7 @@ class StationTask:
                 if rid:
                     con.execute(
                         f"UPDATE {table} SET status='unused', reserve_token=NULL, "
-                        f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning')",
+                        f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning','retry')",
                         (rid,))
             con.commit()
         finally:
@@ -407,6 +408,7 @@ class StationTask:
             "server_ip": self.cfg.get("server_ip", ""),
             "sn_id": sn["id"],
             "mac_id": mac["id"],
+            "pre_reserved": str(sn.get("status")) in ("reserved", "burning", "retry"),
             "station_id": self.cfg.get("station_ip", ""),
             "loop_cycle": True,
         }
@@ -416,6 +418,30 @@ class StationTask:
         """本任务对应的号池批次：优先工单号，其次产测码。"""
         key = str(self.cfg.get("wo_no") or self.cfg.get("test_code") or "").strip()
         return f"IDH-{key}" if key else ""
+
+    def _pick_retry(self):
+        """上一轮失败时保留在本工位的 SN/MAC，恢复后优先重测同一颗。"""
+        sid = self.cfg.get("current_sn_id")
+        mid = self.cfg.get("current_mac_id")
+        if not sid or not mid:
+            return None, None
+        con = _db()
+        try:
+            sn = con.execute(
+                "SELECT * FROM oem_sn_pool WHERE id=? AND status IN ('reserved','burning','retry')",
+                (sid,)).fetchone()
+            mac = con.execute(
+                "SELECT * FROM oem_mac_pool WHERE id=? AND status IN ('reserved','burning','retry')",
+                (mid,)).fetchone()
+            if not sn or not mac:
+                return None, None
+            line = str(self.cfg.get("line") or "SM13")
+            batch = self._batch()
+            if sn["line"] != line or (batch and sn["batch"] != batch):
+                return None, None
+            return dict(sn), dict(mac)
+        finally:
+            con.close()
 
     @staticmethod
     def _pick_next(line: str, batch: str = ""):
@@ -585,8 +611,10 @@ class StationTask:
                 if not self._wait_if_paused():
                     break
 
-                # 2) 自动取号（无串口，不等断电；先准备 OEM，SSH 探测在 _booting 里延时 20s）
-                sn, mac = self._pick_next(line, self._batch())
+                # 2) 自动取号（优先沿用本工位上一轮失败的号）
+                sn, mac = self._pick_retry()
+                if not sn or not mac:
+                    sn, mac = self._pick_next(line, self._batch())
                 if not sn or not mac:
                     sn, mac = self._wait_for_next_ids(line)
                 if not sn or not mac:
@@ -754,7 +782,9 @@ class StationTask:
             logger.exception("工位任务异常")
             self._log(f"任务异常: {e}")
             status = "failed"
-            self._release_claims()
+            # 测试失败时保留本工位号用于重测；只有主动取消/停止才释放
+            if self._stop.is_set():
+                self._release_claims()
             msg = str(e)
             short = "接口测试失败，详见错误与测试用例" if "接口测试失败" in msg else msg
             self._update(status="failed", message=short, last_error=msg,
@@ -932,10 +962,23 @@ class StationTaskManager:
                     raise ValueError(f"工位 {ip} 已有任务（{exists['id']}，{exists['status']}）")
                 # 同一工位停止/失败后再建任务：复用行，保留历史 runs，重新开始
                 task_id = exists["id"]
+                # 上次测试失败的号标记为 retry，换新任务时继续沿用，避免跳到下一颗 SN
+                rid_sn, rid_mac = exists["current_sn_id"], exists["current_mac_id"]
+                if rid_sn and rid_mac:
+                    try:
+                        r = con.execute(
+                            "SELECT status FROM oem_sn_pool WHERE id=?", (rid_sn,)).fetchone()
+                        m = con.execute(
+                            "SELECT status FROM oem_mac_pool WHERE id=?", (rid_mac,)).fetchone()
+                        if r and m and r["status"] == "retry" and m["status"] == "retry":
+                            fields["current_sn_id"] = rid_sn
+                            fields["current_mac_id"] = rid_mac
+                    except Exception:
+                        pass
                 with self._lock:
                     old = self._tasks.pop(task_id, None)
                 if old:
-                    old.cancel()
+                    old.cancel(release_pool=False)
                 _rotate_task_log(task_id)
                 sets = ",".join(f"{k}=?" for k in fields)
                 con.execute(f"UPDATE station_tasks SET {sets} WHERE id=?",
@@ -1020,7 +1063,7 @@ class StationTaskManager:
                     if rid:
                         con.execute(
                             f"UPDATE {table} SET status='unused', reserve_token=NULL, "
-                            f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning')",
+                            f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning','retry')",
                             (rid,))
                 con.commit()
             finally:

@@ -105,6 +105,66 @@
       <div class="tip">产测码由操作员在「工单任务」页输入，不在这里保存。</div>
     </el-card>
 
+    <!-- 软件 OTA 升级 -->
+    <el-card shadow="never" class="section-card station-card">
+      <template #header>
+        <div class="card-head">
+          <span>软件升级</span>
+          <el-tag size="small" type="info">当前版本 {{ ota.current_version || '-' }}</el-tag>
+        </div>
+      </template>
+      <el-form :inline="true" label-width="100px">
+        <el-form-item label="版本清单地址">
+          <el-input v-model="ota.manifest_url" placeholder="http://10.80.40.31:8088/product_test_update.json"
+                    style="width: 380px" />
+        </el-form-item>
+        <el-form-item label="定期检测">
+          <el-switch v-model="ota.auto_check" />
+        </el-form-item>
+        <el-form-item label="间隔(小时)">
+          <el-input-number v-model="ota.interval_hours" :min="0.25" :max="168" :step="0.5" />
+        </el-form-item>
+        <el-form-item>
+          <el-button size="small" :loading="savingOta" @click="saveOtaConfig">保存</el-button>
+          <el-button size="small" type="primary" :loading="checkingOta" @click="checkOta">检查更新</el-button>
+        </el-form-item>
+      </el-form>
+
+      <el-alert v-if="otaStatus.update?.available" type="success" :closable="false" show-icon
+                style="margin-bottom: 10px">
+        <template #title>
+          发现新版本 {{ otaStatus.update.latest_version }}（当前 {{ otaStatus.current_version }}）
+        </template>
+        <div style="white-space: pre-wrap; margin: 4px 0">{{ otaStatus.update.notes || '无更新说明' }}</div>
+        <el-button size="small" type="primary" :loading="startingOta"
+                   :disabled="!otaStatus.can_update" @click="startOta">立即更新</el-button>
+        <span v-if="otaStatus.active_tests?.length" class="tip" style="margin-left: 8px">
+          有测试任务运行中，暂不能升级
+        </span>
+      </el-alert>
+      <el-alert v-else-if="otaStatus.check_error" type="warning" :closable="false" show-icon
+                :title="otaStatus.check_error" style="margin-bottom: 10px" />
+
+      <div v-if="otaStatus.state && otaStatus.state !== 'idle'" class="ota-progress">
+        <div class="ota-line">
+          <el-tag size="small" :type="otaStatus.state === 'failed' ? 'danger'
+                    : otaStatus.state === 'done' ? 'success' : 'warning'">
+            {{ otaStateText(otaStatus.state) }}
+          </el-tag>
+          <span class="tip">{{ otaStatus.message }}</span>
+        </div>
+        <el-progress :percentage="otaStatus.percent || 0" :stroke-width="12"
+                     :status="otaStatus.state === 'failed' ? 'exception'
+                              : otaStatus.state === 'done' ? 'success' : undefined" />
+        <div v-if="otaStatus.error" class="tip" style="color: var(--el-color-danger)">
+          {{ otaStatus.error }}
+        </div>
+      </div>
+      <div class="tip">
+        升级会重启产测服务；有测试任务运行时禁止升级。升级失败会自动回滚旧版本。
+      </div>
+    </el-card>
+
     <div class="profile-layout">
       <!-- 左侧 Profile 列表 -->
       <el-card shadow="never" class="profile-list-card">
@@ -294,7 +354,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Delete, UploadFilled, Connection } from '@element-plus/icons-vue'
 import { configApi } from '@/api/config'
@@ -483,6 +543,101 @@ async function saveIdhConfig() {
   }
 }
 
+// ---- 软件 OTA 升级 ----
+const ota = reactive<any>({ current_version: '', manifest_url: '', auto_check: true, interval_hours: 6 })
+const otaStatus = ref<any>({ state: 'idle', percent: 0, message: '', update: {}, can_update: true })
+const savingOta = ref(false)
+const checkingOta = ref(false)
+const startingOta = ref(false)
+let otaTimer: number | undefined
+
+const OTA_STATE_TEXT: Record<string, string> = {
+  idle: '空闲', starting: '准备', downloading: '下载中', verifying: '校验中',
+  extracting: '解压中', backing_up: '备份中', installing: '安装中',
+  restarting: '重启服务', rolling_back: '回滚中', done: '完成', failed: '失败',
+}
+function otaStateText(s: string) { return OTA_STATE_TEXT[s] || s || '空闲' }
+
+async function loadOta() {
+  try {
+    const c: any = await http.get('/system/update/config', { silent: true } as any)
+    ota.current_version = c?.current_version || ''
+    ota.manifest_url = c?.manifest_url || ''
+    ota.auto_check = c?.auto_check !== false
+    ota.interval_hours = Number(c?.interval_hours || 6)
+    await refreshOtaStatus()
+  } catch { /* 忽略 */ }
+}
+
+async function refreshOtaStatus() {
+  try {
+    otaStatus.value = await http.get('/system/update/status', { silent: true } as any)
+    if (['starting', 'downloading', 'verifying', 'extracting', 'backing_up',
+         'installing', 'restarting', 'rolling_back'].includes(otaStatus.value.state)) {
+      startOtaPolling()
+    }
+  } catch { /* 服务重启期间可能短暂失败 */ }
+}
+
+function startOtaPolling() {
+  if (otaTimer) return
+  otaTimer = window.setInterval(async () => {
+    await refreshOtaStatus()
+    if (!['starting', 'downloading', 'verifying', 'extracting', 'backing_up',
+          'installing', 'restarting', 'rolling_back'].includes(otaStatus.value.state)) {
+      stopOtaPolling()
+    }
+  }, 1500)
+}
+function stopOtaPolling() {
+  if (otaTimer) { window.clearInterval(otaTimer); otaTimer = undefined }
+}
+
+async function saveOtaConfig() {
+  savingOta.value = true
+  try {
+    const c: any = await http.post('/system/update/config', {
+      manifest_url: ota.manifest_url,
+      auto_check: ota.auto_check,
+      interval_hours: ota.interval_hours,
+    }, { silent: true } as any)
+    ota.current_version = c?.current_version || ota.current_version
+    ElMessage.success('升级配置已保存')
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '保存升级配置失败')
+  } finally {
+    savingOta.value = false
+  }
+}
+
+async function checkOta() {
+  checkingOta.value = true
+  try {
+    const r: any = await http.post('/system/update/check', {}, { timeout: 30000, silent: true } as any)
+    if (r?.available) ElMessage.success(`发现新版本 ${r.latest_version}`)
+    else ElMessage.success(`当前已是最新版本 ${r.current_version}`)
+    await refreshOtaStatus()
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '检查更新失败')
+    await refreshOtaStatus()
+  } finally {
+    checkingOta.value = false
+  }
+}
+
+async function startOta() {
+  startingOta.value = true
+  try {
+    otaStatus.value = await http.post('/system/update/start', {}, { timeout: 30000, silent: true } as any)
+    ElMessage.success('已开始升级，请勿断电')
+    startOtaPolling()
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '启动升级失败')
+  } finally {
+    startingOta.value = false
+  }
+}
+
 async function saveStorage() {
   if (!storageRoot.value) return
   savingStorage.value = true
@@ -537,9 +692,12 @@ onMounted(async () => {
   loadStorage()
   loadStations()
   loadIdhConfig()
+  loadOta()
   await loadProfiles()
   loadDtsOptions()
 })
+
+onBeforeUnmount(() => { stopOtaPolling() })
 
 async function loadDtsOptions() {
   try {
@@ -725,6 +883,8 @@ function formatDate(iso: string): string {
 .station-card { margin-bottom: 16px; }
 .station-toolbar { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
 .station-toolbar .tip { font-size: 12px; color: var(--text-secondary); }
+.ota-progress { margin: 8px 0 12px; }
+.ota-line { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .profile-layout {
   display: flex;
   gap: 20px;

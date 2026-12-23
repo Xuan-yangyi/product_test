@@ -76,7 +76,7 @@
               已存板子，待上传产测系统
               <el-tooltip placement="top">
                 <template #content>
-                  本卡片只读板子上的文件，<b>不写数据库</b>，所以产测页「SN 抓拍」<br />
+                  本卡片只读板子上的文件，<b>不写数据库</b>，所以产测页「外观检测」<br />
                   看到的仍是 uploader 正式上传后的记录（约 5s 延迟）。
                 </template>
                 <el-icon class="cap-help"><QuestionFilled /></el-icon>
@@ -155,7 +155,7 @@
 
       <template #footer>
         <el-button @click="finishDialog = false">返回继续调机</el-button>
-        <el-button type="primary" @click="goSnCapture">去「SN 抓拍」看结果</el-button>
+        <el-button type="primary" @click="goSnCapture">去「外观检测」看结果</el-button>
       </template>
     </el-dialog>
   </div>

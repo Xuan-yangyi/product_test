@@ -1073,6 +1073,26 @@ def _sn_in_work_order(sn: str, cfg: dict, wo: str = "") -> bool:
         con.close()
 
 
+def format_fail_item(label: str, msg: str) -> str:
+    """把步骤名/消息整理成不重复的失败项，例如「以太网检测」。"""
+    def clean(s: str) -> str:
+        s = re.sub(r"^\s*步骤\s*", "", str(s or "").strip())
+        s = re.sub(r"\s*(失败|通过|跳过)\s*$", "", s).strip()
+        return s
+
+    left, right = clean(label), clean(msg)
+    if not left:
+        return right
+    if not right or left == right:
+        return left
+    # 消息只是步骤名的重复（如「步骤 以太网检测 失败」）时只保留步骤名
+    if left in right and len(right) <= len(left) + 10:
+        return left
+    if right in left:
+        return left
+    return f"{left}: {right}"
+
+
 def _task_fail_items(task: dict) -> List[str]:
     """从测试记录中提取失败项（步骤名 + 消息），供 IDH 展示具体失败事项。"""
     items: List[str] = []
@@ -1085,7 +1105,7 @@ def _task_fail_items(task: dict) -> List[str]:
             continue
         label = str(step.get("step_label") or step.get("step_name") or "").strip()
         msg = str(step.get("message") or "").strip()
-        text = f"{label}: {msg}" if label and msg else (label or msg)
+        text = format_fail_item(label, msg)
         if text and text not in items:
             items.append(text)
     if not items:

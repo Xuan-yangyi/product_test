@@ -13,11 +13,13 @@ from .api.camera import router as camera_router
 from .api.oem_api import router as oem_router
 from .api.idh_api import router as idh_router
 from .api.production_api import router as production_router
+from .api.system_api import router as system_router
+from .services import update_service
 import os as _os
 import socket as _socket
 import logging as _logging
 
-app = FastAPI(title="Athena2 Product Test", version="2.1.17")
+app = FastAPI(title="Athena2 Product Test", version=update_service.current_version())
 
 # 安全加固（默认不改变原有可用性）：
 # - PT_CORS_ORIGINS：逗号分隔的白名单；不设置时仅同源可用（前端与 API 同端口，无需 CORS）
@@ -62,6 +64,7 @@ app.include_router(camera_router)
 app.include_router(oem_router)
 app.include_router(idh_router)
 app.include_router(production_router)
+app.include_router(system_router)
 
 _outbox_task = None
 
@@ -104,6 +107,12 @@ async def startup_event():
         _logging.getLogger("uvicorn").info(f"production runtime: {_info}")
     except Exception as e:
         _logging.getLogger("uvicorn").warning(f"生产运行时初始化失败: {e}")
+
+    # 软件 OTA：后台定期检查版本清单
+    try:
+        update_service.start_scheduler()
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"OTA 检查线程启动失败: {e}")
 
     # IDH 待回传队列：断网时排队的回填报文，由后台定时补传
     global _outbox_task

@@ -434,6 +434,7 @@ class FlowManager:
 
             # 1) 取号池里的 SN/MAC（校验收属产品线且未使用）
             line = params.get("line") or "SM13"
+            pre_reserved = bool(params.get("pre_reserved"))
             sn = self._pool_row("sn", params.get("sn_id"))
             mac = self._pool_row("mac", params.get("mac_id"))
             if not sn or not mac:
@@ -441,7 +442,10 @@ class FlowManager:
             for row, kind in ((sn, "SN"), (mac, "MAC")):
                 if row["line"] != line:
                     raise ValueError(f"{kind} 属于 {row['line']} 号池，与当前产品线 {line} 不一致")
-                if row["status"] != "unused":
+                if pre_reserved:
+                    if row["status"] not in ("reserved", "burning", "retry"):
+                        raise ValueError(f"{kind} 预占状态异常：{row['status']}")
+                elif row["status"] != "unused":
                     raise ValueError(f"{kind} {row['sn0'] if kind == 'SN' else row['mac0']} "
                                      f"当前状态为 {row['status']}，不能用于生产")
             flow["params"].update({"sn0": sn["sn0"], "sn1": sn["sn1"],
@@ -450,17 +454,24 @@ class FlowManager:
             # 2) 占用号池（原子认领，失败立刻退出，避免两条流程抢同一号）
             from ..oem_service import get_oem_service
             svc = get_oem_service()
-            svc.reserve("sn", [sn["id"]])
-            flow["claimed"]["sn"] = [sn["id"]]
-            try:
-                svc.reserve("mac", [mac["id"]])
+            if pre_reserved:
+                # 本工位上一轮未完成的号：继续沿用，不再重复认领
+                flow["claimed"]["sn"] = [sn["id"]]
                 flow["claimed"]["mac"] = [mac["id"]]
-            except Exception:
-                svc.release("sn", [sn["id"]])
-                flow["claimed"]["sn"] = []
-                raise
-            self._log(flow, f"已占用号池 SN id={sn['id']} / MAC id={mac['id']}")
-            self._touch_claims(flow)
+                self._touch_claims(flow)
+                self._log(flow, f"沿用本工位未完成号 SN id={sn['id']} / MAC id={mac['id']}")
+            else:
+                svc.reserve("sn", [sn["id"]])
+                flow["claimed"]["sn"] = [sn["id"]]
+                try:
+                    svc.reserve("mac", [mac["id"]])
+                    flow["claimed"]["mac"] = [mac["id"]]
+                except Exception:
+                    svc.release("sn", [sn["id"]])
+                    flow["claimed"]["sn"] = []
+                    raise
+                self._log(flow, f"已占用号池 SN id={sn['id']} / MAC id={mac['id']}")
+                self._touch_claims(flow)
 
             # 3) 固件校验（文件名必须是纯文件名，防止路径穿越）
             # 配置的固件目录本身允许是软链（如 tftp -> /data/tftp）；
@@ -652,8 +663,8 @@ class FlowManager:
                 pkt, addr = s.recvfrom(4096)
                 op = _struct.unpack(">H", pkt[:2])[0]
                 if op == 5:
-                    raise RuntimeError(
-                        pkt[4:].decode("utf-8", "replace").strip("\x00"))
+                    msg = pkt[4:].decode("utf-8", "replace").strip("\x00")
+                    raise RuntimeError(f"{name}: TFTP 错误 {msg}")
                 if op != 6:                       # OACK
                     raise RuntimeError(f"预期 OACK，收到 opcode {op}")
                 s.sendto(_struct.pack(">HH", 4, 0), addr)   # ACK OACK
@@ -670,30 +681,29 @@ class FlowManager:
             finally:
                 s.close()
 
-        # 多工位后 OEM 文件名按设备 IP 区分（oem_<ip>.bin），auto_tftp 的
-        # root 是固件包目录（boot.scr 直接位于 root），旧自检的 oem.bin /
-        # <包名>/boot.scr 会误报“文件不存在”。两种布局都兼容。
-        oem_name = str(flow.get("oem_file") or "oem.bin")
         try:
-            n = fetch(oem_name)
+            oem_name = str(flow.get("oem_file") or "oem.bin")
+            try:
+                n = fetch(oem_name)
+            except Exception as e:
+                raise RuntimeError(f"拉取 {oem_name} 失败: {e}")
             if n != 512:
                 raise RuntimeError(f"{oem_name} 大小异常: {n}")
             if is_package:
-                boot_name = ""
-                last_error: Exception | None = None
-                for candidate in ("boot.scr", f"{fw_name}/boot.scr"):
+                # auto_tftp 的 root 就是固件包目录，boot.scr 在根目录；
+                # 兼容旧的非 auto 会话目录结构（tftp/boot.scr）。
+                n2 = 0
+                last_err = None
+                for boot_name in ("boot.scr", f"{fw_name}/boot.scr"):
                     try:
-                        n2 = fetch(candidate)
+                        n2 = fetch(boot_name)
                         if n2 > 0:
-                            boot_name = candidate
                             break
-                    except Exception as e:  # 换下一种布局再试
-                        last_error = e
-                if not boot_name:
-                    raise RuntimeError(
-                        f"boot.scr 拉取失败: {last_error}" if last_error else "boot.scr 为空")
-            self._log(flow, f"TFTP 自检通过（{oem_name}"
-                            + ("/boot.scr" if is_package else "") + "）")
+                    except Exception as e:
+                        last_err = e
+                if n2 <= 0:
+                    raise RuntimeError(f"boot.scr 拉取失败: {last_err or '为空'}")
+            self._log(flow, f"TFTP 自检通过（{oem_name}" + ("/boot.scr" if is_package else "") + "）")
         except Exception as e:
             raise RuntimeError(f"TFTP 自检失败（板子会拉不到文件）: {e}")
 
@@ -743,6 +753,22 @@ class FlowManager:
                 finally:
                     con.close()
                 self._log(flow, "号池已标记为已使用")
+            elif flow["params"].get("loop_cycle") and flow.get("status") == "failed":
+                # 工位循环任务测试失败：号改为 retry 并绑定本工位，
+                # 不受 reserved TTL 回收影响，恢复后继续重测这一颗。
+                con = _db()
+                try:
+                    now = _now()
+                    for table, ids in (("oem_sn_pool", sn_ids), ("oem_mac_pool", mac_ids)):
+                        marks = ",".join("?" for _ in ids)
+                        con.execute(
+                            f"UPDATE {table} SET status='retry', reserve_token=NULL, "
+                            f"reserved_at=NULL, test_id=?, device_ip=? WHERE id IN ({marks})",
+                            [flow.get("test_id", ""), flow["params"].get("device_ip", "")] + ids)
+                    con.commit()
+                finally:
+                    con.close()
+                self._log(flow, "测试失败，号标记 retry 并保留在本工位等待重测")
             else:
                 if sn_ids:
                     svc.release("sn", sn_ids)
@@ -917,7 +943,7 @@ class FlowManager:
                 "firmware_file": flow["firmware"]["name"],
                 # tftp 包目录名：u-boot 侧用 /$ota_path/boot.scr 拉升级脚本
                 "ota_path": flow["firmware"]["name"] if flow["firmware"].get("kind") == "package" else "",
-                "oem_file": flow.get("oem_file") or "oem.bin",
+                "oem_file": "oem.bin",
                 "oem_size": "0x200",
                 "tftp_blocksize": str(cfg.get("tftp", {}).get("blocksize", 1468)),
                 "ethact": params.get("ethact") or cfg.get("uboot", {}).get("ethact") or "ethernet@290e0000",
@@ -1325,7 +1351,7 @@ class FlowManager:
                         continue
                     label = s.get("step_label") or s.get("step_name") or ""
                     msg = s.get("message") or ""
-                    text = f"{label}: {msg}" if label and msg else (label or msg)
+                    text = idh_service.format_fail_item(label, msg)
                     if text:
                         fail_items.append(text)
             task = {

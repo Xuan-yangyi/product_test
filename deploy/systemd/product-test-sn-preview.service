@@ -1,0 +1,21 @@
+[Unit]
+Description=SN preview ffmpeg push (dual sub-stream -> MediaMTX)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+# 相机子码流地址可用环境变量覆盖
+#Environment=FRONT_RTSP=rtsp://192.168.150.9:8554/live1
+#Environment=BACK_RTSP=rtsp://192.168.150.8:8554/live1
+ExecStart=/bin/bash @ROOT@/sn_monitor/deploy/preview_supervisor.sh
+Restart=always
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

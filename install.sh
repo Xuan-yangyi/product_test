@@ -7,6 +7,7 @@
 #   sudo ./install.sh --offline
 #   sudo ./install.sh --check
 #   sudo ./install.sh --with-kiosk
+#   sudo ./install.sh --with-sn-monitor
 #   sudo ./install.sh --force
 #
 # 默认行为：
@@ -33,6 +34,7 @@ PREFIX="${PT_PREFIX:-/data/product_test}"
 USE_VENV=1
 WITH_MEDIAMTX=1
 WITH_KIOSK=0
+WITH_SN_MONITOR=0
 SKIP_APT=0
 SKIP_PIP=0
 OFFLINE=0
@@ -50,6 +52,7 @@ while [ $# -gt 0 ]; do
         --system-python) USE_VENV=0; shift ;;
         --no-mediamtx) WITH_MEDIAMTX=0; shift ;;
         --with-kiosk) WITH_KIOSK=1; shift ;;
+        --with-sn-monitor) WITH_SN_MONITOR=1; shift ;;
         --skip-apt) SKIP_APT=1; shift ;;
         --skip-pip) SKIP_PIP=1; shift ;;
         --offline) OFFLINE=1; SKIP_APT=1; shift ;;
@@ -178,7 +181,7 @@ if [ "$OFFLINE" -eq 0 ] && [ "$SKIP_APT" -eq 0 ]; then
     apt-get update -qq || warn "apt-get update 失败，继续尝试安装"
     PKGS="python3 python3-pip python3-venv curl ca-certificates alsa-utils tar gzip"
     if [ "$WITH_KIOSK" -eq 1 ]; then
-        PKGS="$PKGS libqt5webenginewidgets5 fonts-noto-cjk"
+        PKGS="$PKGS libqt5webenginewidgets5 libgl1-mesa-dri fonts-noto-cjk"
     fi
     # shellcheck disable=SC2086
     apt-get install -y --no-install-recommends $PKGS || \
@@ -378,17 +381,65 @@ if [ "$WITH_MEDIAMTX" -eq 1 ] && [ -x /opt/mediamtx/mediamtx ]; then
     info "product-test-mediamtx 已启动"
 fi
 
+if [ "$WITH_SN_MONITOR" -eq 1 ]; then
+    info "安装 SN 识别监控（已并入本仓库）"
+    if ! /usr/bin/python3 -c "import cv2, numpy" 2>/dev/null; then
+        warn "系统 python 缺少 opencv/numpy，尝试安装 opencv-python-headless"
+        /usr/bin/python3 -m pip install opencv-python-headless || warn "opencv 安装失败，SN 监控可能无法启动"
+    fi
+    if ! /usr/bin/python3 -c "import flask" 2>/dev/null; then
+        /usr/bin/python3 -m pip install flask || warn "flask 安装失败，调机预览将不可用（识别不受影响）"
+    fi
+    mkdir -p "$ROOT/sn_monitor/data/sn_results" "$ROOT/sn_monitor/data/debug"
+    for u in sn-monitor sn-monitor-big sn-uploader sn-preview-ffmpeg; do
+        systemctl disable --now "$u.service" 2>/dev/null || true
+    done
+    install_unit deploy/systemd/product-test-sn-monitor.service product-test-sn-monitor.service
+    install_unit deploy/systemd/product-test-sn-uploader.service product-test-sn-uploader.service
+    install_unit deploy/systemd/product-test-sn-preview.service product-test-sn-preview.service
+    systemctl daemon-reload
+    systemctl enable --now product-test-sn-monitor.service product-test-sn-uploader.service product-test-sn-preview.service
+    info "SN 监控已启动：journalctl -u product-test-sn-monitor -f"
+fi
+
 if [ "$WITH_KIOSK" -eq 1 ]; then
-    if [ -x qt_kiosk/build/product-test-ui ]; then
-        sed -e "s|/data/product_test|$ROOT|g" qt_kiosk/product-test-ui.service \
-            > /etc/systemd/system/product-test-ui.service
-        systemctl daemon-reload
-        systemctl disable --now SophonHDMI 2>/dev/null || true
-        systemctl enable product-test-ui
-        systemctl restart product-test-ui
-        info "product-test-ui（HDMI kiosk）已启动"
+    KIOSK_BIN=""
+    if [ -x qt_kiosk/prebuilt/product-test-ui ]; then
+        KIOSK_BIN=qt_kiosk/prebuilt/product-test-ui
+        mkdir -p qt_kiosk/build
+        install -m 0755 "$KIOSK_BIN" qt_kiosk/build/product-test-ui
+    elif [ -x qt_kiosk/build/product-test-ui ]; then
+        KIOSK_BIN=qt_kiosk/build/product-test-ui
+    fi
+    if [ -z "$KIOSK_BIN" ]; then
+        warn "未找到 qt_kiosk 预编译二进制，跳过 kiosk"
     else
-        warn "未找到 qt_kiosk/build/product-test-ui，跳过 kiosk"
+        MISSING="$(ldd qt_kiosk/build/product-test-ui 2>/dev/null | grep 'not found' || true)"
+        if [ -n "$MISSING" ]; then
+            warn "kiosk 依赖库缺失，暂不启用（保留 SophonHDMI）:"
+            echo "$MISSING" | sed 's/^/    /'
+            if [ "$OFFLINE" -eq 0 ] && [ "$SKIP_APT" -eq 0 ]; then
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                    libqt5webenginewidgets5 libgl1-mesa-dri fonts-noto-cjk || true
+                MISSING="$(ldd qt_kiosk/build/product-test-ui 2>/dev/null | grep 'not found' || true)"
+            fi
+        fi
+        if [ -n "$MISSING" ]; then
+            warn "仍缺少 Qt WebEngine 运行库，跳过 kiosk；可先安装 libqt5webenginewidgets5"
+        else
+            sed -e "s|/data/product_test|$ROOT|g" qt_kiosk/product-test-ui.service \
+                > /etc/systemd/system/product-test-ui.service
+            if [ -f qt_kiosk/99-cjk-fonts.conf ]; then
+                install -m 0644 qt_kiosk/99-cjk-fonts.conf /etc/fonts/conf.d/99-cjk-fonts.conf
+                fc-cache -f >/dev/null 2>&1 || true
+            fi
+            id linaro >/dev/null 2>&1 && usermod -aG input linaro || true
+            systemctl daemon-reload
+            systemctl disable --now SophonHDMI 2>/dev/null || true
+            systemctl enable product-test-ui
+            systemctl restart product-test-ui
+            info "product-test-ui（HDMI kiosk）已启动"
+        fi
     fi
 fi
 
