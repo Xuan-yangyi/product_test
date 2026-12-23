@@ -233,6 +233,12 @@ def _canonical_items(data: dict) -> List[dict]:
                     for k in ("sn", "device_sn", "mac0", "mac1")}
         else:
             continue
+        # 3.x：工单可能只有 Device SN。平台会把 sn 回填为 device_sn；
+        # 本地再做一次兜底，保证 sn 始终非空，作为行标识和回填键。
+        if not item["sn"]:
+            item["sn"] = item["device_sn"]
+        if not item["device_sn"]:
+            item["device_sn"] = item["sn"]
         if not item["sn"] or item["sn"] in seen:
             continue
         seen.add(item["sn"])
