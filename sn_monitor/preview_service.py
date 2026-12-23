@@ -41,8 +41,8 @@ from flask import Flask, Response, request, jsonify          # noqa: E402
 
 # 相机出厂带 RTSP 服务，但"谁在推"由相机自己决定。8554 是默认口。
 CAMERAS = {
-    "front": os.environ.get("PREVIEW_RTSP_FRONT", "rtsp://192.168.1.9:8554/live0"),
-    "back":  os.environ.get("PREVIEW_RTSP_BACK",  "rtsp://192.168.1.8:8554/live0"),
+    "front": os.environ.get("PREVIEW_RTSP_FRONT", "rtsp://192.168.150.9:554/stream1"),
+    "back":  os.environ.get("PREVIEW_RTSP_BACK",  "rtsp://192.168.150.8:554/stream1"),
 }
 
 # 分辨率档位：网页下拉框的值 → (宽, 高)。0 表示原始尺寸（4K 全幅）。

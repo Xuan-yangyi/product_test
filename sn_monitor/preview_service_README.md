@@ -37,7 +37,7 @@
 ```python
 from preview_service import CameraPuller
 
-p = CameraPuller(rtsp_url="rtsp://192.168.1.9:8554/live0", name="front")
+p = CameraPuller(rtsp_url="rtsp://192.168.150.9:554/stream1", name="front")
 p.start()                      # 起独立拉流线程
 frame = p.latest(timeout=2.0)  # 取最新帧（latest-slot，非阻塞语义）
 p.set_resolution("720p")       # 运行中切换分辨率
@@ -52,8 +52,8 @@ st = p.status()                # 字典：seq / age / source_ok / avg_ms ...
 
 ```bash
 python3 preview_service.py \
-    --rtsp  rtsp://192.168.1.9:8554/live0 \
-    --rtsp2 rtsp://192.168.1.8:8554/live0 \
+    --rtsp  rtsp://192.168.150.9:554/stream1 \
+    --rtsp2 rtsp://192.168.150.8:554/stream1 \
     --port  8090 \
     --res   4k
 ```

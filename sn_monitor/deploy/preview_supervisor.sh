@@ -22,10 +22,10 @@ set -u
 
 FFMPEG=/opt/sophon/sophon-ffmpeg_2.2.0/bin/ffmpeg
 
-# 子码流: live1(前) 与 live1(后)。h264_bm 只能吃 BM1688 硬解输出, 不能走 pipe:0。
+# 主码流: /stream1(前) 与 /stream1(后)。h264_bm 只能吃 BM1688 硬解输出, 不能走 pipe:0。
 declare -A URL=(
-  [front]="${FRONT_RTSP:-rtsp://192.168.1.9:8554/live1}"
-  [back]="${BACK_RTSP:-rtsp://192.168.1.8:8554/live1}"
+  [front]="${FRONT_RTSP:-rtsp://192.168.150.9:554/stream1}"
+  [back]="${BACK_RTSP:-rtsp://192.168.150.8:554/stream1}"
 )
 declare -A RTMP=(
   [front]="${FRONT_RTMP:-rtmp://127.0.0.1:1935/cam_front}"
