@@ -652,7 +652,8 @@ class FlowManager:
                 pkt, addr = s.recvfrom(4096)
                 op = _struct.unpack(">H", pkt[:2])[0]
                 if op == 5:
-                    raise RuntimeError(pkt[4:].decode("latin1", "replace").strip("\x00"))
+                    raise RuntimeError(
+                        pkt[4:].decode("utf-8", "replace").strip("\x00"))
                 if op != 6:                       # OACK
                     raise RuntimeError(f"预期 OACK，收到 opcode {op}")
                 s.sendto(_struct.pack(">HH", 4, 0), addr)   # ACK OACK
@@ -669,15 +670,30 @@ class FlowManager:
             finally:
                 s.close()
 
+        # 多工位后 OEM 文件名按设备 IP 区分（oem_<ip>.bin），auto_tftp 的
+        # root 是固件包目录（boot.scr 直接位于 root），旧自检的 oem.bin /
+        # <包名>/boot.scr 会误报“文件不存在”。两种布局都兼容。
+        oem_name = str(flow.get("oem_file") or "oem.bin")
         try:
-            n = fetch("oem.bin")
+            n = fetch(oem_name)
             if n != 512:
-                raise RuntimeError(f"oem.bin 大小异常: {n}")
+                raise RuntimeError(f"{oem_name} 大小异常: {n}")
             if is_package:
-                n2 = fetch(f"{fw_name}/boot.scr")
-                if n2 <= 0:
-                    raise RuntimeError("boot.scr 为空")
-            self._log(flow, "TFTP 自检通过（oem.bin" + ("/boot.scr" if is_package else "") + "）")
+                boot_name = ""
+                last_error: Exception | None = None
+                for candidate in ("boot.scr", f"{fw_name}/boot.scr"):
+                    try:
+                        n2 = fetch(candidate)
+                        if n2 > 0:
+                            boot_name = candidate
+                            break
+                    except Exception as e:  # 换下一种布局再试
+                        last_error = e
+                if not boot_name:
+                    raise RuntimeError(
+                        f"boot.scr 拉取失败: {last_error}" if last_error else "boot.scr 为空")
+            self._log(flow, f"TFTP 自检通过（{oem_name}"
+                            + ("/boot.scr" if is_package else "") + "）")
         except Exception as e:
             raise RuntimeError(f"TFTP 自检失败（板子会拉不到文件）: {e}")
 
@@ -901,7 +917,7 @@ class FlowManager:
                 "firmware_file": flow["firmware"]["name"],
                 # tftp 包目录名：u-boot 侧用 /$ota_path/boot.scr 拉升级脚本
                 "ota_path": flow["firmware"]["name"] if flow["firmware"].get("kind") == "package" else "",
-                "oem_file": "oem.bin",
+                "oem_file": flow.get("oem_file") or "oem.bin",
                 "oem_size": "0x200",
                 "tftp_blocksize": str(cfg.get("tftp", {}).get("blocksize", 1468)),
                 "ethact": params.get("ethact") or cfg.get("uboot", {}).get("ethact") or "ethernet@290e0000",
