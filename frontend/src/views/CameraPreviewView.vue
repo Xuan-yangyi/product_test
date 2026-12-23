@@ -128,15 +128,7 @@
       </el-alert>
 
       <div class="step">
-        <div class="step-title">① 确认档位</div>
-        <el-radio-group v-model="profile">
-          <el-radio-button label="big">大板 big（双路，背面同步抓拍）</el-radio-button>
-          <el-radio-button label="small">小板 small（单路）</el-radio-button>
-        </el-radio-group>
-      </div>
-
-      <div class="step">
-        <div class="step-title">② 在板子上启动（含预览）</div>
+        <div class="step-title">在板子上启动（含预览）</div>
         <div class="cmd" v-for="(line, i) in commands" :key="i">
           <code>{{ line }}</code>
           <el-button size="small" text @click="copy(line)">复制</el-button>
@@ -258,7 +250,6 @@ function sampleScreen() {
 const tick = ref(0)                    // 换值即强制 <img> 重连
 const fps = ref(0)
 const finishDialog = ref(false)
-const profile = ref<'big' | 'small'>('big')
 
 // —— 底部回显 ——
 const cap = ref<LatestCapture>({ ok: true, has: false })
@@ -270,14 +261,11 @@ const curResHint = computed(
 )
 
 // V3.0：不再有"停预览→重启推流"的步骤，一条命令起识别（预览随之内嵌启动）
-const commands = computed(() => {
-  const svc = profile.value === 'big' ? 'sn-monitor-big' : 'sn-monitor'
-  return [
-    `sudo systemctl restart ${svc}`,
-    `sudo systemctl status ${svc}`,
-    'tail -f /data/soph_SN/logs/sn_monitor.service.log',
-  ]
-})
+const commands = [
+  'sudo systemctl restart product-test-sn-monitor',
+  'sudo systemctl status product-test-sn-monitor',
+  'journalctl -u product-test-sn-monitor -f',
+]
 
 type ViewState = 'init' | 'running' | 'stalled' | 'stopped'
 
