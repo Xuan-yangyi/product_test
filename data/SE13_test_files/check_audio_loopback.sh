@@ -13,7 +13,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORKDIR=${SCRIPT_DIR}/audio_test/ref
 TX=$WORKDIR/promise_16k_32bit_8ch_12s.wav
-RX=$WORKDIR/test_v218.wav
+RX=/tmp/test_v218.wav
 TMP=/tmp/loopback_test
 
 MEMBERSHIP_THRESH=0.90

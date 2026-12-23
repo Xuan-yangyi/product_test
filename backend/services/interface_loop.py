@@ -28,6 +28,18 @@ logger = logging.getLogger(__name__)
 API_BASE = "http://127.0.0.1:8099/api/v1"
 MAX_TASKS = 10
 
+# 循环任务无人值守，人工确认项会一直等 interaction（900s）导致整轮卡死；
+# 这些用例只保留给单次接口测试，循环里直接跳过。
+MANUAL_CASES = {"led_check", "hdmi_check", "power_key_check",
+                "reset_key_check", "rtc_cell_check"}
+
+
+def filter_manual_options(opts) -> dict:
+    """去掉需要人工确认的用例，循环任务必须能无人值守跑完。"""
+    if not isinstance(opts, dict):
+        return {}
+    return {k: v for k, v in opts.items() if k not in MANUAL_CASES}
+
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -256,6 +268,14 @@ class InterfaceLoopTask:
                 opts = json.loads(opts)
             except Exception:
                 opts = {}
+        if isinstance(opts, dict):
+            # 无人值守循环不能停在人工确认步骤上
+            removed = sorted(set(opts) & MANUAL_CASES)
+            if removed:
+                opts = filter_manual_options(opts)
+                self._log(f"循环任务跳过人工检查项: {', '.join(removed)}")
+            else:
+                opts = filter_manual_options(opts)
         payload = {
             "test_type": self.cfg.get("test_type") or "se13_interface_test",
             "product_model": self.cfg.get("product_model") or "",

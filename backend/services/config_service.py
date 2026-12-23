@@ -1225,8 +1225,10 @@ class ConfigService:
 
                                 missing = sorted(set(local_map) - set(remote_map))
                                 extra = sorted(set(remote_map) - set(local_map))
-                                # DTS_TYPE.txt 由 DTS 切换步骤在设备端生成，不属于上传文件集合
-                                _KNOWN_REMOTE_EXTRA = {"DTS_TYPE.txt"}
+                                # 设备端测试脚本自己生成的文件，不属于上传文件集合；
+                                # SE13 的音频回环测试会把录音写到 audio_test/ref/。
+                                _KNOWN_REMOTE_EXTRA = {"DTS_TYPE.txt",
+                                                       "audio_test/ref/test_v218.wav"}
                                 for fname in [f for f in extra if f in _KNOWN_REMOTE_EXTRA]:
                                     _push_log(f"  忽略远端生成文件: {fname}")
                                 extra = [f for f in extra if f not in _KNOWN_REMOTE_EXTRA]
@@ -1238,8 +1240,9 @@ class ConfigService:
                                     _push_log(f"  远端缺失: {fname}")
                                     all_ok = False
                                 for fname in extra:
-                                    _push_log(f"  远端多余: {fname}")
-                                    all_ok = False
+                                    # 多余文件不影响测试（多数是上一轮脚本生成的），
+                                    # 只告警；缺失/MD5 不匹配仍然失败。
+                                    _push_log(f"  远端多余（忽略）: {fname}")
                                 for fname in mismatch:
                                     _push_log(f"  MD5 不匹配: {fname} (期望={local_map[fname][:8]}..., "
                                               f"实际={remote_map[fname][:8]}...)")

@@ -36,6 +36,7 @@ class IdhPage : public PageWidget {
 
   void loadStations();
   void loadProdConfig();
+  void loadProfiles();
   void loadHistory();
   void fetchOrder();
   void showOrder();
@@ -54,6 +55,7 @@ class IdhPage : public PageWidget {
   QString inferLine() const;
   QString testTypeFor(const QString &kind) const;
   QString kindLabel(const QString &kind) const;
+  QString profileForOrder() const;
   QJsonObject ensureIdhTask();
 
   void setBusy(bool busy);
@@ -94,6 +96,7 @@ class IdhPage : public PageWidget {
   QJsonObject m_order;
   QJsonArray m_history;
   QJsonArray m_stations;
+  QJsonArray m_profiles;
   QJsonObject m_prodConfig;
   QJsonObject m_importInfo;
   QJsonObject m_createdInfo;

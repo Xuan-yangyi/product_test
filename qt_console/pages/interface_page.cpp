@@ -388,11 +388,12 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
       headHost);
   head->addWidget(m_loopHint, 1);
   m_loopRefresh = new QPushButton(QStringLiteral("刷新"), headHost);
+  m_loopTest = new QPushButton(QStringLiteral("查看测试"), headHost);
   m_loopPause = new QPushButton(QStringLiteral("暂停"), headHost);
   m_loopResume = new QPushButton(QStringLiteral("恢复"), headHost);
   m_loopStop = new QPushButton(QStringLiteral("停止"), headHost);
-  for (QPushButton *button : {m_loopRefresh, m_loopPause, m_loopResume,
-                              m_loopStop}) {
+  for (QPushButton *button : {m_loopRefresh, m_loopTest, m_loopPause,
+                              m_loopResume, m_loopStop}) {
     button->setObjectName(QStringLiteral("linkButton"));
     head->addWidget(button);
   }
@@ -417,6 +418,8 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
 
   connect(m_loopRefresh, &QPushButton::clicked, this,
           [this]() { loadLoopTasks(); });
+  connect(m_loopTest, &QPushButton::clicked, this,
+          [this]() { showLoopTest(); });
   connect(m_loopPause, &QPushButton::clicked, this, [this]() {
     loopAction(QStringLiteral("pause"));
   });
@@ -560,6 +563,85 @@ void InterfacePage::loopAction(const QString &action) {
                     false);
         loadLoopTasks();
       });
+}
+
+void InterfacePage::showLoopTest() {
+  const QString id = selectedLoopId();
+  if (id.isEmpty()) {
+    Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
+    return;
+  }
+  QJsonObject task;
+  for (const QJsonObject &row : m_loopTasks) {
+    if (row.value(QStringLiteral("id")).toString() == id) {
+      task = row;
+      break;
+    }
+  }
+  const QString testId =
+      task.value(QStringLiteral("current_test_id")).toString();
+  if (testId.isEmpty()) {
+    Toast::show(this, QStringLiteral("当前没有进行中的接口测试"), true);
+    return;
+  }
+
+  auto *dialog = new QDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QStringLiteral("接口测试详情 %1").arg(testId));
+  dialog->resize(760, 520);
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setContentsMargins(16, 14, 16, 14);
+  layout->setSpacing(8);
+  auto *summary = new QLabel(QStringLiteral("加载中…"), dialog);
+  summary->setWordWrap(true);
+  layout->addWidget(summary);
+  auto *text = new QPlainTextEdit(dialog);
+  text->setReadOnly(true);
+  layout->addWidget(text, 1);
+  auto *close = new QPushButton(QStringLiteral("关闭"), dialog);
+  auto *buttons = new QHBoxLayout();
+  buttons->addStretch(1);
+  buttons->addWidget(close);
+  layout->addLayout(buttons);
+  connect(close, &QPushButton::clicked, dialog, &QDialog::close);
+
+  QPointer<QDialog> dialogGuard(dialog);
+  QPointer<QLabel> summaryGuard(summary);
+  QPointer<QPlainTextEdit> textGuard(text);
+  api()->get(
+      QStringLiteral("tests/") + testId,
+      [dialogGuard, summaryGuard, textGuard](const QJsonDocument &doc, bool ok,
+                                             const QString &error) {
+        if (!dialogGuard || !summaryGuard || !textGuard) return;
+        if (!ok) {
+          summaryGuard->setText(
+              QStringLiteral("加载测试详情失败：%1").arg(error.left(200)));
+          return;
+        }
+        const QJsonObject data = doc.object();
+        summaryGuard->setText(
+            QStringLiteral("测试 %1 · 状态 %2 · 当前步骤 %3 · IP %4 · SN %5")
+                .arg(data.value(QStringLiteral("test_id")).toString(),
+                     data.value(QStringLiteral("status")).toString(),
+                     data.value(QStringLiteral("current_step_name")).toString(),
+                     data.value(QStringLiteral("device_ip")).toString(),
+                     data.value(QStringLiteral("serial_number")).toString()));
+        QStringList lines;
+        for (const QJsonValue &value :
+             data.value(QStringLiteral("steps")).toArray()) {
+          const QJsonObject step = value.toObject();
+          const QString name =
+              step.value(QStringLiteral("step_name")).toString().isEmpty()
+                  ? step.value(QStringLiteral("name")).toString()
+                  : step.value(QStringLiteral("step_name")).toString();
+          lines << QStringLiteral("[%1] %2  %3")
+                       .arg(step.value(QStringLiteral("result")).toString(),
+                            name,
+                            step.value(QStringLiteral("message")).toString());
+        }
+        textGuard->setPlainText(lines.join(QLatin1Char('\n')));
+      });
+  dialog->show();
 }
 
 void InterfacePage::attachActions() {

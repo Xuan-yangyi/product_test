@@ -337,6 +337,26 @@ async function loadProdConfig() {
   catch { prodCfg.value = {} }
 }
 
+const profiles = ref<any[]>([])
+async function loadProfiles() {
+  try {
+    const r: any = await http.get('/config/profiles', { silent: true } as any)
+    profiles.value = r?.profiles || []
+  } catch { profiles.value = [] }
+}
+
+// 接口测试的 profile 必须跟工单产品型号匹配（SE13 工单不能用 SM13 的模板）
+function profileForOrder(): string {
+  const model = String(oem.value.product || order.value?.product_model || '').toUpperCase()
+  const key = model.split('(')[0].trim()
+  if (key) {
+    const hit = profiles.value.find((p: any) =>
+      String(p?.name || '').toUpperCase().includes(key))
+    if (hit?.name) return hit.name
+  }
+  return prodCfg.value?.test?.profile || ''
+}
+
 async function loadStations() {
   try {
     const r: any = await http.get('/production/stations', { silent: true } as any)
@@ -552,7 +572,7 @@ async function createTasks() {
         wo_no: snap.wo_no || order.value.wo_no || '',
         test_type: testTypeFor('interface'),
         product_model: oem.value.product || order.value.product_model || '',
-        profile: prodCfg.value?.test?.profile || '',
+        profile: profileForOrder(),
         test_options: snap.test_options || order.value.test_options || {},
       }
       const r: any = await http.post('/interface/loop/tasks/batch', body,
@@ -582,7 +602,7 @@ async function createTasks() {
         : {
             wo_no: snap.wo_no || order.value.wo_no || '',
             test_code: code,
-            profile: prodCfg.value?.test?.profile || '',
+            profile: profileForOrder(),
             test_options: snap.test_options || order.value.test_options || {},
             source: 'idh',
           },
@@ -644,6 +664,7 @@ function copySns() {
 onMounted(() => {
   loadStations()
   loadProdConfig()
+  loadProfiles()
   loadHistory()
 })
 </script>

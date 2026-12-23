@@ -48,6 +48,7 @@ class InterfacePage : public PageWidget {
   void buildLoopCard(QVBoxLayout *layout);
   void loadLoopTasks();
   void loopAction(const QString &action);
+  void showLoopTest();
   QString selectedLoopId() const;
 
   bool isCv84x6() const;
@@ -118,6 +119,7 @@ class InterfacePage : public PageWidget {
   DataTable *m_loopTable = nullptr;
   QLabel *m_loopHint = nullptr;
   QPushButton *m_loopRefresh = nullptr;
+  QPushButton *m_loopTest = nullptr;
   QPushButton *m_loopPause = nullptr;
   QPushButton *m_loopResume = nullptr;
   QPushButton *m_loopStop = nullptr;

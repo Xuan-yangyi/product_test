@@ -35,6 +35,11 @@
         <el-table-column label="轮次" width="90">
           <template #default="{ row }">{{ row.current_cycle || 0 }}</template>
         </el-table-column>
+        <el-table-column label="当前步骤" min-width="130">
+          <template #default="{ row }">
+            <span>{{ row.current_step || '-' }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="通过/失败" width="100">
           <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
         </el-table-column>
@@ -48,8 +53,10 @@
           </template>
         </el-table-column>
         <el-table-column prop="message" label="说明" min-width="220" show-overflow-tooltip />
-        <el-table-column label="操作" width="210" fixed="right">
+        <el-table-column label="操作" width="270" fixed="right">
           <template #default="{ row }">
+            <el-button v-if="row.current_test_id" link type="primary"
+                       @click="openLoopTest(row)">查看测试</el-button>
             <el-button v-if="row.status === 'running' || row.status === 'pausing'"
                        link type="warning" @click="loopAction(row, 'pause')">暂停</el-button>
             <el-button v-if="row.status === 'paused' || row.status === 'stopped'"
@@ -412,6 +419,7 @@ import http from '@/api/http'
 import { configApi } from '@/api/config'
 import { testApi } from '@/api/test'
 import { useProductLine } from '@/stores/productLine'
+import { useRouter } from 'vue-router'
 
 const { current: currentLine, defaultTestType, config: plConfig } = useProductLine()
 
@@ -502,6 +510,15 @@ let detailRefreshTimer: any = null
 let interactionTimer: any = null
 let loopTimer: any = null
 const loopTasks = ref<any[]>([])
+const router = useRouter()
+
+function openLoopTest(row: any) {
+  if (!row?.current_test_id) {
+    ElMessage.info('当前没有进行中的接口测试')
+    return
+  }
+  router.push(`/test-run/${row.current_test_id}`)
+}
 
 function loopStatusText(s: string) {
   return ({ running: '运行中', pausing: '暂停中', paused: '已暂停',

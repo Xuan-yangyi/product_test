@@ -560,8 +560,21 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 没有 `last_passed_sn`（首轮）时直接测试。连续失败达到
 `max_consecutive_failures` 也会 `paused`；`max_cycles>0` 达到轮次后 `stopped`。
 
-### 13.6 Web 入口
+**人工检查项**：循环任务无人值守，会自动从 `test_options` 中移除
+`led_check / hdmi_check / power_key_check / reset_key_check / rtc_cell_check`，
+避免卡在 900s 的人工确认交互上。需要人工确认的项目请使用单次接口测试。
+
+**上传校验**：设备端脚本自己生成的额外文件（如
+`audio_test/ref/test_v218.wav`）只告警不判失败；文件缺失或 MD5 不一致仍然失败。
+SE13 音频回环脚本已把录音改到 `/tmp`，不再污染测试目录。
+
+### 13.6 Web / Qt 入口
 
 - 「工单任务 → 接口测试 → 勾选循环任务（按工位）」调用批量接口；
-- 「接口测试」页顶部显示循环任务表，3s 轮询，支持暂停/恢复/停止。
+  接口测试的 `profile` 按工单产品型号自动匹配（如 SE13 工单用 SE13 profile），
+  不再固定用生产配置里的 SM13 profile。
+- 「接口测试」页顶部显示循环任务表，3s 轮询，支持暂停/恢复/停止；
+  有 `current_test_id` 时可点「查看测试」进入 `/test-run/{id}` 查看步骤和日志。
+- Qt 控制台：IDH 页「接口循环测试」创建；接口页循环任务卡可「查看测试」弹窗
+  查看状态、当前步骤和步骤结果。
 

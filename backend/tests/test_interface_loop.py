@@ -139,3 +139,13 @@ def test_collect_device_info_uses_sn_when_batch_has_both(tmp_path, mocker):
     tm._collect_device_info("t1", {"ssh_client": _fake_ssh("DEV0001"),
                                    "params": tm._tests["t1"]["params"]})
     assert tm._tests["t1"]["serial_number"] == "SN0001"
+
+
+def test_filter_manual_options_for_unattended_loop():
+    from backend.services.interface_loop import filter_manual_options
+    opts = {"eth_check": True, "led_check": True, "hdmi_check": True,
+            "power_key_check": True, "reset_key_check": True,
+            "rtc_cell_check": True, "usb_check": False}
+    assert filter_manual_options(opts) == {
+        "eth_check": True, "usb_check": False}
+    assert filter_manual_options("not-a-dict") == {}

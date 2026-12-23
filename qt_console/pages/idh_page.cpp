@@ -302,6 +302,7 @@ void IdhPage::addInfoRow(QGridLayout *grid, int row, int column,
 void IdhPage::activate() {
   loadStations();
   loadProdConfig();
+  loadProfiles();
   loadHistory();
 }
 
@@ -321,6 +322,34 @@ void IdhPage::loadProdConfig() {
              [this](const QJsonDocument &doc, bool ok, const QString &) {
                if (ok) m_prodConfig = doc.object();
              });
+}
+
+void IdhPage::loadProfiles() {
+  api()->get(QStringLiteral("config/profiles"),
+             [this](const QJsonDocument &doc, bool ok, const QString &) {
+               if (ok)
+                 m_profiles =
+                     doc.object().value(QStringLiteral("profiles")).toArray();
+             });
+}
+
+QString IdhPage::profileForOrder() const {
+  const QJsonObject oem =
+      m_order.value(QStringLiteral("oem_config")).toObject();
+  QString model =
+      jstr(oem, "product", jstr(m_order, "product_model")).toUpper();
+  const int paren = model.indexOf(QLatin1Char('('));
+  if (paren >= 0) model = model.left(paren);
+  model = model.trimmed();
+  if (!model.isEmpty()) {
+    for (const QJsonValue &value : m_profiles) {
+      const QString name =
+          value.toObject().value(QStringLiteral("name")).toString();
+      if (name.toUpper().contains(model)) return name;
+    }
+  }
+  return jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
+              "profile");
 }
 
 void IdhPage::loadHistory() {
@@ -850,10 +879,7 @@ void IdhPage::createTasks() {
                       {QStringLiteral("test_code"), code},
                       {QStringLiteral("wo_no"),
                        jstr(snap, "wo_no", jstr(m_order, "wo_no"))},
-                      {QStringLiteral("profile"),
-                       jstr(m_prodConfig.value(QStringLiteral("test"))
-                                .toObject(),
-                            "profile")},
+                      {QStringLiteral("profile"), profileForOrder()},
                       {QStringLiteral("test_type"), testTypeFor(kind)},
                       {QStringLiteral("product_model"),
                        jstr(oem, "product",
@@ -910,11 +936,8 @@ void IdhPage::createTasks() {
                     params.insert(QStringLiteral("chip_model"),
                                   QStringLiteral("cv84x6"));
                   } else {
-                    params.insert(
-                        QStringLiteral("profile"),
-                        jstr(m_prodConfig.value(QStringLiteral("test"))
-                                 .toObject(),
-                             "profile"));
+                    params.insert(QStringLiteral("profile"),
+                                  profileForOrder());
                     params.insert(QStringLiteral("test_options"),
                                   snap.value(QStringLiteral("test_options")));
                     params.insert(QStringLiteral("source"),
@@ -930,9 +953,7 @@ void IdhPage::createTasks() {
                      jstr(oem, "product", jstr(m_order, "product_model"))},
                     {QStringLiteral("devices"), devices},
                     {QStringLiteral("write_oem"), false},
-                    {QStringLiteral("oem_profile"),
-                     jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
-                          "profile")}};
+                    {QStringLiteral("oem_profile"), profileForOrder()}};
                 api()->post(
                     QStringLiteral("tests/cluster"), cluster,
                     [this, kind](const QJsonDocument &doc, bool ok,
