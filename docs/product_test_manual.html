@@ -805,6 +805,24 @@ POST {base_url}/public/test/{test_code}/aging
         </ul>
         <p>工单所有待测 SN 的接口测试都回填后，IDH 侧进行中的测试任务自动标记 completed。</p>
 
+        <h3>9.3.1 设备身份上传（只下发 Device SN 的型号）</h3>
+        <pre><code>POST {base_url}/public/test/{test_code}/identity
+# 旧接口兼容：POST {base_url}/public/test/{wo_no}/{test_code}/identity
+{
+  "items": [
+    {"device_sn": "SE13A...", "sn": "已有SN", "mac0": "AA:BB:CC:DD:EE:FF", "mac1": "..."}
+  ]
+}</code></pre>
+        <ul>
+          <li><code>device_sn</code> 必填，必须属于该工单；<code>sn/mac0/mac1</code> 可选，传了才更新；</li>
+          <li>用于工单只预生成 Device SN、不预生成 SN/MAC 的型号（如 SE13）；</li>
+          <li>本机接口：<code>POST /api/v1/idh/identity</code>、
+              <code>POST /api/v1/idh/identity/from-device</code>（读取设备 OEM 后上传）；</li>
+          <li>SE13 OEM 烧录成功后会自动读取板上 SN/Device SN/MAC 并上传；
+              使用 <code>cfg/idh_config.json</code> 中配置的产测码，或在烧录请求中带
+              <code>test_code</code>。</li>
+        </ul>
+
         <h3>9.4 OEM 字段格式（写入 eMMC boot1）</h3>
         <table>
           <tr><th>偏移</th><th>长度</th><th>字段</th><th>格式</th></tr>
