@@ -7,12 +7,14 @@
         <slot />
       </div>
     </div>
+    <UpdateNotifier />
   </div>
 </template>
 
 <script setup lang="ts">
 import NavMenu from './NavMenu.vue'
 import StatusBar from './StatusBar.vue'
+import UpdateNotifier from './UpdateNotifier.vue'
 </script>
 
 <style scoped>
