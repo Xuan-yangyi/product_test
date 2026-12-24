@@ -156,7 +156,15 @@ class TestExecutor:
         "4g_check", "wifi_check", "bluetooth_check", "io_check",
     }
     # 有顺序语义、永不并行的步骤
-    _SERIAL_STEPS = {"upload_test_files", "set_interface_flag", "remove_test_files"}
+    # 老化链路必须严格串行：上传包 → 启动老化 → 监控到出结果 → 清理。
+    # 这些步骤一旦进入并行车道，清理会在 monitor_aging 还挂着的时候被提前拉起
+    # （实测 step 5=run_aging_test、6=monitor 未完成、7=remove 已执行），
+    # 表现为"上传完就清理，根本没老化"。
+    _SERIAL_STEPS = {
+        "upload_test_files", "set_interface_flag", "remove_test_files",
+        "upload_aging_files", "run_aging_test", "monitor_aging",
+        "remove_aging_files", "set_aging_flag",
+    }
 
     def _parallelizable(self, step) -> bool:
         """能否进入并行车道：自动检查阶段 + 不独占设备 + 不需要静态人工弹窗。"""
