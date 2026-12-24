@@ -991,6 +991,20 @@ def _save_fill_history(con, code: str, wo: str, items: List[dict],
     con.commit()
 
 
+def _is_identity_conflict(error: object) -> bool:
+    """平台明确拒绝改绑（SN/MAC 已属于另一个 Device SN）。
+
+    这类错误重试多少次都不会成功，必须由平台管理员先解绑；不能悄悄降级成
+    “只传 Device/MAC”或丢弃 SN，否则平台数据会半更新。
+    """
+    text = str(error or "")
+    keys = (
+        "SN 已存在", "SN已存在", "MAC 地址已存在", "MAC已存在",
+        "MAC 已存在", "已绑定", "已被绑定", "不能改绑", "已关联",
+    )
+    return any(k in text for k in keys)
+
+
 def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> dict:
     """3.0.3：按 Device SN 上传设备实际读取到的 SN/MAC。
 
@@ -1135,7 +1149,15 @@ def upload_device_identity(device_ip: str, wo_no: str = "",
         logger.info(f"IDH 身份回传完成: {item['device_sn']} {res.get('updated')}")
         return {**res, "ok": True, "item": item}
     except Exception as e:
-        logger.warning(f"IDH 身份回传失败，转入待回传队列: {e}")
+        conflict = _is_identity_conflict(e)
+        if conflict:
+            logger.warning(
+                f"IDH 身份回传冲突（不再自动重试，需平台解绑）: "
+                f"Device SN={item.get('device_sn') if item else ''} "
+                f"SN={item.get('sn') if item else ''} "
+                f"MAC0={item.get('mac0') if item else ''}: {e}")
+        else:
+            logger.warning(f"IDH 身份回传失败，转入待回传队列: {e}")
         try:
             # 读不到设备时无法知道 device_sn，只能记日志；能读到但上传失败则入队
             if item is None:
@@ -1143,10 +1165,10 @@ def upload_device_identity(device_ip: str, wo_no: str = "",
                 record_device_identity(item["device_sn"], item.get("sn", ""),
                                        item.get("mac0", ""), item.get("mac1", ""),
                                        source="test")
-            _enqueue_identity([item], wo, code, str(e))
+            _enqueue_identity([item], wo, code, str(e), blocked=conflict)
         except Exception as e2:
             logger.warning(f"身份回传入队失败: {e2}")
-        return {"ok": False, "error": str(e), "item": item}
+        return {"ok": False, "conflict": conflict, "error": str(e), "item": item}
 
 
 def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
@@ -1916,7 +1938,9 @@ def list_outbox(limit: int = 50) -> dict:
             "SELECT COUNT(*) FROM idh_outbox WHERE status='sent'").fetchone()[0]
         dead = con.execute(
             "SELECT COUNT(*) FROM idh_outbox WHERE status='dead'").fetchone()[0]
-        return {"pending": pending, "sent": sent, "dead": dead,
+        blocked = con.execute(
+            "SELECT COUNT(*) FROM idh_outbox WHERE status='blocked'").fetchone()[0]
+        return {"pending": pending, "sent": sent, "dead": dead, "blocked": blocked,
                 "items": [dict(r) for r in rows]}
     finally:
         con.close()
@@ -1924,11 +1948,30 @@ def list_outbox(limit: int = 50) -> dict:
 
 
 
-def _enqueue_identity(items: List[dict], wo_no: str, test_code: str, error: str = "") -> int:
+def _mark_outbox_blocked(outbox_id: int, error: str) -> None:
+    if not outbox_id:
+        return
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    try:
+        _ensure_outbox(con)
+        con.execute(
+            "UPDATE idh_outbox SET status='blocked', last_error=?, updated_at=? WHERE id=?",
+            (str(error)[:500], now, outbox_id))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _enqueue_identity(items: List[dict], wo_no: str, test_code: str,
+                      error: str = "", blocked: bool = False) -> int:
     ds = str((items[0] if items else {}).get("device_sn") or "unknown")
-    return _enqueue(test_id=f"identity:{test_code}:{ds}", sn=ds, passed=True,
-                    detail={}, wo_no=wo_no, test_code=test_code, error=error,
-                    identity_items=items)
+    outbox_id = _enqueue(test_id=f"identity:{test_code}:{ds}", sn=ds, passed=True,
+                         detail={}, wo_no=wo_no, test_code=test_code, error=error,
+                         identity_items=items)
+    if blocked:
+        _mark_outbox_blocked(outbox_id, error)
+    return outbox_id
 
 def flush_outbox(force: bool = False) -> dict:
     """补传待回传记录。
@@ -1955,7 +1998,8 @@ def flush_outbox(force: bool = False) -> dict:
             con.row_factory = sqlite3.Row
             if force:
                 rows = con.execute(
-                    "SELECT * FROM idh_outbox WHERE status='pending' ORDER BY id ASC"
+                    "SELECT * FROM idh_outbox WHERE status IN ('pending','blocked') "
+                    "ORDER BY id ASC"
                 ).fetchall()
             else:
                 rows = con.execute(
@@ -1971,7 +2015,7 @@ def flush_outbox(force: bool = False) -> dict:
             try:
                 cur = con.execute(
                     "UPDATE idh_outbox SET status='sending', updated_at=? "
-                    "WHERE id=? AND status='pending'", (now, row["id"]))
+                    "WHERE id=? AND status IN ('pending','blocked')", (now, row["id"]))
                 con.commit()
                 claimed = cur.rowcount == 1
             finally:
@@ -2013,8 +2057,14 @@ def flush_outbox(force: bool = False) -> dict:
                     sent += 1
                 else:
                     attempts = int(row["attempts"] or 0) + 1
-                    # 反复失败（工单号错、平台拒绝等）不再无限重试，标 dead 交人工处理
-                    status = "dead" if attempts >= MAX_ATTEMPTS else "pending"
+                    # 身份冲突是平台侧绑定问题，重试不会成功；直接 blocked，
+                    # 管理员解绑后点“立即补传”(force) 会重新处理 blocked 行。
+                    if (item is not None and item.get("kind") == "identity"
+                            and _is_identity_conflict(last_error)):
+                        status = "blocked"
+                    else:
+                        # 反复失败（工单号错、平台拒绝等）不再无限重试，标 dead 交人工处理
+                        status = "dead" if attempts >= MAX_ATTEMPTS else "pending"
                     nxt = datetime.now().timestamp() + _backoff_seconds(attempts)
                     nxt_s = datetime.fromtimestamp(nxt).strftime("%Y-%m-%d %H:%M:%S")
                     con.execute(

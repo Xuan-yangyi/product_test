@@ -766,6 +766,7 @@ class OemService:
                 message = "全部字段烧录并回读校验通过"
 
             # SE13：烧录完成后读取板上实际 SN/Device SN/MAC，按 Device SN 上传 IDH
+            identity_item = None
             if success and is_se13:
                 try:
                     from . import idh_service
@@ -776,22 +777,28 @@ class OemService:
                         v = (actual.get(key) or "").strip()
                         if v:
                             item[target] = v
+                    identity_item = item
                     idh_service.record_device_identity(
                         ds, item.get("sn", ""), item.get("mac0", ""),
                         item.get("mac1", ""), source="oem_burn")
                     identity_result = idh_service.upload_identity(
                         [item], req.get("wo_no", ""), req.get("test_code", ""))
                 except Exception as e:
+                    conflict = idh_service._is_identity_conflict(e) if "idh_service" in locals() else False
                     # 未配置产测码时不入队，避免产生永远补传不了的记录
                     if "产测码" in str(e):
                         identity_result = {"error": str(e)}
-                    else:
+                    elif identity_item:
                         try:
                             idh_service._enqueue_identity(
-                                [item], req.get("wo_no", ""), req.get("test_code", ""), str(e))
-                            identity_result = {"queued": True, "error": str(e)}
+                                [identity_item], req.get("wo_no", ""),
+                                req.get("test_code", ""), str(e), blocked=conflict)
+                            identity_result = {"queued": True, "blocked": conflict,
+                                               "error": str(e)}
                         except Exception as e2:
                             identity_result = {"error": f"{e}; {e2}"}
+                    else:
+                        identity_result = {"error": str(e)}
             else:
                 identity_result = None
         except Exception as e:

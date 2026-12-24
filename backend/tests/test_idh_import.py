@@ -229,10 +229,12 @@ def test_upload_device_identity_keeps_item_on_platform_reject(mocker):
     res = idh_service.upload_device_identity("1.2.3.4", "WO1", "TEST1234", "SE13")
 
     assert res["ok"] is False
+    assert res["conflict"] is True
     assert res["item"] == item
     assert "SN 已存在" in res["error"]
     enq.assert_called_once()
     assert enq.call_args[0][0] == [item]
+    assert enq.call_args.kwargs["blocked"] is True
 
 
 def test_auto_fill_accepts_interface_claim_and_reports_identity(mocker):
@@ -297,3 +299,114 @@ def test_sn_in_work_order_accepts_device_only_item(tmp_path, mocker):
 
     assert idh_service._sn_in_work_order("DEV1", {}, "WO1") is True
     assert idh_service._sn_in_work_order("DEV9", {}, "WO1") is False
+
+
+def test_identity_conflict_detection():
+    assert idh_service._is_identity_conflict("IDH 返回错误：SN 已存在: X")
+    assert idh_service._is_identity_conflict(
+        "IDH 返回错误：MAC 地址已存在: E0:A5:09:03:0E:97")
+    assert not idh_service._is_identity_conflict("无法连接 IDH 平台：timed out")
+    assert not idh_service._is_identity_conflict("IDH 返回错误：参数错误")
+
+
+def test_identity_transient_error_stays_pending(tmp_path, mocker):
+    from backend.config import Config
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    item = {"device_sn": "DEV1", "sn": "SN1"}
+    mocker.patch.object(idh_service, "_load", return_value={
+        "enabled": True, "base_url": "http://idh", "test_code": "", "wo_no": ""})
+    mocker.patch.object(idh_service, "read_device_identity", return_value=item)
+    mocker.patch.object(idh_service, "record_device_identity")
+    mocker.patch.object(idh_service, "upload_identity",
+                        side_effect=RuntimeError("无法连接 IDH 平台：timed out"))
+    enq = mocker.patch.object(idh_service, "_enqueue_identity")
+
+    res = idh_service.upload_device_identity("1.2.3.4", "WO1", "TEST1234", "SE13")
+    assert res["ok"] is False
+    assert res["conflict"] is False
+    assert enq.call_args.kwargs["blocked"] is False
+
+
+def test_identity_conflict_is_blocked_not_pending(tmp_path, mocker):
+    from backend.config import Config
+    import sqlite3
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    item = {"device_sn": "DEV1", "sn": "SN1", "mac0": "e0a509030e97"}
+    oid = idh_service._enqueue_identity(
+        [item], "WO1", "TEST1234",
+        "IDH 返回错误：SN 已存在: SN1（Device SN OLDDEV）", blocked=True)
+    assert oid
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        row = con.execute("SELECT status,last_error FROM idh_outbox WHERE id=?",
+                          (oid,)).fetchone()
+    finally:
+        con.close()
+    assert row[0] == "blocked"
+    assert "SN 已存在" in row[1]
+    stats = idh_service.list_outbox()
+    assert stats["blocked"] == 1
+    assert stats["pending"] == 0
+
+
+def test_force_retry_processes_blocked_after_unbind(tmp_path, mocker):
+    from backend.config import Config
+    import sqlite3
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    mocker.patch.object(idh_service, "_load", return_value={
+        "enabled": True, "base_url": "http://idh", "test_code": "", "wo_no": ""})
+    item = {"device_sn": "DEV1", "sn": "SN1"}
+    oid = idh_service._enqueue_identity(
+        [item], "WO1", "TEST1234", "MAC 地址已存在", blocked=True)
+    up = mocker.patch.object(idh_service, "upload_identity", return_value={"updated": 1})
+
+    # 自动重试不处理 blocked
+    assert idh_service.flush_outbox(force=False)["sent"] == 0
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        assert con.execute("SELECT status FROM idh_outbox WHERE id=?", (oid,)).fetchone()[0] == "blocked"
+    finally:
+        con.close()
+
+    # 管理员解绑后手动“立即补传”会重新处理 blocked
+    assert idh_service.flush_outbox(force=True)["sent"] == 1
+    up.assert_called_once()
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        assert con.execute("SELECT status FROM idh_outbox WHERE id=?", (oid,)).fetchone()[0] == "sent"
+    finally:
+        con.close()
+
+
+def test_save_work_order_preserves_device_readback_identity(tmp_path, mocker):
+    import json
+    import sqlite3
+    from backend.config import Config
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    base = {"test_code": "TEST1234", "wo_no": "WO1", "sn_list": ["DEV1"]}
+    idh_service.save_work_order({
+        **base,
+        "items": [{"sn": "SN-REAL", "device_sn": "DEV1",
+                   "mac0": "e0a509030e97", "mac1": "e0a509030e33",
+                   "sn_readback": True}],
+    })
+    # 平台重新拉取只返回待测项，不带回读 SN/MAC
+    idh_service.save_work_order({
+        **base,
+        "items": [{"sn": "", "device_sn": "DEV1", "mac0": "", "mac1": ""}],
+    })
+
+    con = sqlite3.connect(tmp_path / "results.db")
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute(
+            "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+            ("TEST1234",)).fetchone()
+        item = json.loads(row["payload_json"])["items"][0]
+    finally:
+        con.close()
+    assert item["sn"] == "SN-REAL"
+    assert item["mac0"] == "e0a509030e97"
+    assert item["mac1"] == "e0a509030e33"
+    assert item["sn_readback"] is True
