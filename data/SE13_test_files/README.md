@@ -9,7 +9,6 @@
 | `test_io.sh` | GPIO + Relay | 单板 `bash test_io.sh` | DO1↔DI1(Pin176↔184), DO2↔DI2(Pin180↔186) |
 | `test_rs232.sh` | RS232 双板 | A端 `echo linaro \| sudo -S bash test_rs232.sh --mode tester [--baudrate 115200] [--batch]`; B端 `bash test_rs232.sh --mode server [--baudrate 115200]` | TX(Pin182)↔RX, RX(Pin178)↔TX 交叉 |
 | `test_rs485.sh` | RS485 双板 | A端 `echo linaro \| sudo -S bash test_rs485.sh --mode tester [--baudrate 115200] [--batch]`; B端 `bash test_rs485.sh --mode server [--baudrate 115200]` | A↔A, B↔B 平行 |
-| `test_can.sh` | CAN | 自测 `bash test_can.sh --mode loopback`; 双板 `--mode server\|tester` | H↔H, L↔L |
 | `test_network.sh` | 以太网 | `bash test_network.sh` | eth0→路由器, eth1→PC直连 |
 | `test_wifi.sh` | WiFi (PCIe) | `bash test_wifi.sh [-v] [--scan]` | WiFi天线连接 (扫描需要) |
 | `test_memory_storage.sh` | eMMC/内存 | `bash test_memory_storage.sh` | 无 |
@@ -135,31 +134,23 @@ echo linaro | sudo -S bash test_rs485.sh --mode tester --baudrate <rate>
 
 ---
 
-### test_can.sh — CAN 通信
+### test_phoenix.sh — 凤凰端子检查（CAN + RS232 + RS485）
 
-**测试内容**: CAN 帧收发, 支持 loopback 自测和双板通信
+**测试内容**: 485/232 ↔ CAN 双向收发。接口测试配置里勾选的 CAN/RS232/RS485
+会合并成一次 `phoenix_check`，统一由 `test_phoenix.sh` 验证。
 
-**自测 (无需接线)**:
+**运行**:
 ```bash
-bash test_can.sh --mode loopback
-```
-自动配置 can0 为 loopback 模式, 发送 `ID=0x55 data=0x12 0x23 0x34`, candump 接收验证。
-
-**双板通信**:
-```bash
-# B端 (串口): candump 监听
-ip link set can0 up type can bitrate 250000
-candump can0
-
-# A端 (SSH): 发送
-bash test_can.sh --mode tester
+bash test_phoenix.sh
 ```
 
-**接线**: can0 H↔H, L↔L (凤凰端子 Pin14/16)
+**接线**: 凤凰端子 485/232/CAN 按工装连接；CAN 必须保持 `loopback off`，
+否则帧只在芯片内部回环，232/485 转换器收不到。
 
-**判定**: `QA_PASS_CAN` — 收到回环帧 / `QA_FAIL_CAN`
+**判定**: `QA_PASS_PHOENIX` / `QA_FAIL_PHOENIX`
 
-**注意**: SE13 cansend 语法为 `cansend <iface> -i <ID> <hex bytes>`, candump 无 `-n` 选项。
+**串口字节数**: 板上 `stty` 在 `raw` 之后不保证 `opost/onlcr` 生效，脚本显式写
+`\r\n`（每帧固定 8 字节），不依赖终端输出转换。
 
 ---
 

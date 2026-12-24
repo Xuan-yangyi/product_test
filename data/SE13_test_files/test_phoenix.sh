@@ -32,7 +32,7 @@ stty -F /dev/ttyS4 115200 raw -echo clocal cs8 -cstopb -parenb -crtscts || {
 # SE13 实测：标称 300000 时线上约 250k（与转换器 250k 匹配）；SE9 原脚本用的是 250000
 CAN_BITRATE=${CAN_BITRATE:-250000}
 ip link set can0 down
-# 前面的 test_can.sh --mode loopback 可能留下 loopback on；必须显式关闭，
+# 如果之前手工跑过 CAN loopback 自测，can0 可能仍是 loopback on；必须显式关闭，
 # 否则 cansend 只在本芯片内部回环，232/485 转换器收不到帧。
 ip link set can0 up type can bitrate $CAN_BITRATE loopback off
 
@@ -67,9 +67,7 @@ fi
 # check 485/232 send to can
 ip link set can0 down
 ip link set can0 up type can bitrate $CAN_BITRATE loopback off
-candump can0 &
 sleep 1
-pid_can=$!
 rx_can_0=$(ifconfig can0 | grep "RX packets" | awk '{print $5}')
 # 显式写 CRLF，每次固定 8 字节（见文件头的 stty 说明）
 printf '121212\r\n' > /dev/ttyS2
@@ -77,7 +75,6 @@ sleep 1
 rx_can_1=$(ifconfig can0 | grep "RX packets" | awk '{print $5}')
 printf '343434\r\n' > /dev/ttyS4
 sleep 1
-kill -9 $pid_can
 rx_can_2=$(ifconfig can0 | grep "RX packets" | awk '{print $5}')
 bytes_485_can=`expr $rx_can_1 - $rx_can_0`
 bytes_232_can=`expr $rx_can_2 - $rx_can_1`
