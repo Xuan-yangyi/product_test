@@ -28,13 +28,14 @@
 MainWindow::MainWindow(const QString &apiBase, QWidget *parent)
     : QMainWindow(parent), m_api(new ApiClient(apiBase, this)) {
   setWindowTitle(QStringLiteral("Product Test 原生控制台"));
-  // The logical layout is 1920x1080; the launcher sets QT_SCALE_FACTOR from
-  // the panel resolution so other screens keep the same apparent size.
+  // The logical layout is 1920x1080; run_console.sh sets QT_SCALE_FACTOR
+  // from the panel resolution so any screen keeps the same apparent size.
+  QSize available(1920, 1080);
   if (auto *screen = QGuiApplication::primaryScreen())
-    resize(screen->availableGeometry().size());
-  else
-    resize(1920, 1080);
-  setMinimumSize(1280, 720);
+    available = screen->availableGeometry().size();
+  resize(available);
+  // 小屏时最小尺寸不能超过可用区域，否则窗口会被裁掉。
+  setMinimumSize(qMin(1280, available.width()), qMin(720, available.height()));
 
   buildUi();
   restoreSession();

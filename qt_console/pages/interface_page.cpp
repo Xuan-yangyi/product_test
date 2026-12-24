@@ -19,6 +19,7 @@
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QProgressBar>
@@ -392,8 +393,9 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   m_loopPause = new QPushButton(QStringLiteral("暂停"), headHost);
   m_loopResume = new QPushButton(QStringLiteral("恢复"), headHost);
   m_loopStop = new QPushButton(QStringLiteral("停止"), headHost);
+  m_loopDelete = new QPushButton(QStringLiteral("删除"), headHost);
   for (QPushButton *button : {m_loopRefresh, m_loopTest, m_loopPause,
-                              m_loopResume, m_loopStop}) {
+                              m_loopResume, m_loopStop, m_loopDelete}) {
     button->setObjectName(QStringLiteral("linkButton"));
     head->addWidget(button);
   }
@@ -432,6 +434,8 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   connect(m_loopStop, &QPushButton::clicked, this, [this]() {
     loopAction(QStringLiteral("stop"));
   });
+  connect(m_loopDelete, &QPushButton::clicked, this,
+          [this]() { loopDelete(); });
 
   m_loopTimer = new QTimer(this);
   m_loopTimer->setInterval(3000);
@@ -573,6 +577,32 @@ void InterfacePage::loopAction(const QString &action) {
                     false);
         loadLoopTasks();
       });
+}
+
+void InterfacePage::loopDelete() {
+  const QString id = selectedLoopId();
+  if (id.isEmpty()) {
+    Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
+    return;
+  }
+  const auto ret = QMessageBox::question(
+      this, QStringLiteral("确认删除"),
+      QStringLiteral("删除选中循环任务？\n"
+                     "任务配置和轮次记录会被清空；已测试的 SN 保持占用，"
+                     "OEM 检查失败或未跑出结果的会释放。"),
+      QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+  if (ret != QMessageBox::Yes) return;
+  api()->del(QStringLiteral("interface/loop/tasks/") + id,
+             [this](const QJsonDocument &, bool ok, const QString &error) {
+               if (!ok) {
+                 Toast::show(this,
+                             QStringLiteral("删除失败：%1").arg(error.left(160)),
+                             true);
+                 return;
+               }
+               Toast::show(this, QStringLiteral("任务已删除，数据已清空"), false);
+               loadLoopTasks();
+             });
 }
 
 void InterfacePage::showLoopTest() {

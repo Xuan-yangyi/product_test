@@ -48,6 +48,7 @@ class InterfacePage : public PageWidget {
   void buildLoopCard(QVBoxLayout *layout);
   void loadLoopTasks();
   void loopAction(const QString &action);
+  void loopDelete();
   void showLoopTest();
   QString selectedLoopId() const;
 
@@ -123,6 +124,7 @@ class InterfacePage : public PageWidget {
   QPushButton *m_loopPause = nullptr;
   QPushButton *m_loopResume = nullptr;
   QPushButton *m_loopStop = nullptr;
+  QPushButton *m_loopDelete = nullptr;
   QTimer *m_loopTimer = nullptr;
   QVector<QJsonObject> m_loopTasks;
 

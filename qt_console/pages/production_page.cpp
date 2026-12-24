@@ -17,6 +17,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -1755,6 +1756,17 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
               [this, id]() { cancelTask(id); });
       opsLayout->addWidget(cancel);
     }
+    if (status == QStringLiteral("stopped") ||
+        status == QStringLiteral("failed")) {
+      auto *del = new QPushButton(QStringLiteral("删除"), ops);
+      del->setObjectName(QStringLiteral("linkButton"));
+      del->setStyleSheet(
+          QStringLiteral("color:%1;")
+              .arg(QString::fromLatin1(Theme::Danger)));
+      connect(del, &QPushButton::clicked, this,
+              [this, id]() { deleteTask(id); });
+      opsLayout->addWidget(del);
+    }
     opsLayout->addStretch(1);
     m_taskTable->setCellWidget(row, 9, ops);
   }
@@ -1911,6 +1923,30 @@ void ProductionPage::cancelTask(const QString &taskId) {
                                    false);
                 loadTasks();
               });
+}
+
+void ProductionPage::deleteTask(const QString &taskId) {
+  if (taskId.isEmpty()) return;
+  const auto ret = QMessageBox::question(
+      this, QStringLiteral("确认删除"),
+      QStringLiteral("删除该工位任务？\n"
+                     "任务配置和轮次记录会被清空；已经写入 OEM 的 SN/MAC "
+                     "会保持占用，OEM 检查失败或未写 OEM 的会释放回号池。"),
+      QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+  if (ret != QMessageBox::Yes) return;
+  api()->del(QStringLiteral("production/loop/tasks/") + taskId,
+             [this, taskId](const QJsonDocument &, bool ok,
+                            const QString &error) {
+               if (!ok) {
+                 emit statusMessage(
+                     error.isEmpty() ? QStringLiteral("删除失败") : error, true);
+                 return;
+               }
+               if (m_detailTaskId == taskId) closeTaskDetail();
+               emit statusMessage(QStringLiteral("任务已删除，SN/MAC 已按规则处理"),
+                                  false);
+               loadTasks();
+             });
 }
 
 void ProductionPage::openTaskCreate() {
