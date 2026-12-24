@@ -1158,12 +1158,17 @@ class ConfigService:
                                 "sm13_interface_test": "/data/SM13_test_files",
                                 "sm13_aging_test": "/data/SM13_test_files",
                             }.get(_test_type, "/data/SE9_test_files")
-                            # 合并成一个 SSH 通道执行，减少设备端 channel 占用；
-                            # 递归 chown 解决历史 root 文件无法被 linaro SFTP 覆盖。
-                            ssh.exec_cmd(
+                            # 合并成一个 SSH 通道执行，减少设备端 channel 占用。
+                            # 注意必须 bash -c 包住整条 && 链：否则 sudo 只作用于
+                            # 第一个命令，后面的 chown/chmod 仍以 linaro 运行，
+                            # 历史 root 文件不会被改属主，解压就会 Permission denied。
+                            import shlex as _shlex_up
+                            _prep = (
                                 f"mkdir -p {_remote_dir} && "
                                 f"chown -R linaro:linaro {_remote_dir} && "
-                                f"chmod -R u+rwX {_remote_dir}",
+                                f"chmod -R u+rwX {_remote_dir}")
+                            ssh.exec_cmd(
+                                "bash -c " + _shlex_up.quote(_prep),
                                 timeout=20, sudo=True, sudo_password="linaro")
 
                             # 打包上传：先传一个 tar.gz，再在设备解压。
@@ -1219,11 +1224,18 @@ class ConfigService:
                                         _push_log(f"  重连设备异常: {_re}")
                                     _time_up.sleep(2)
                                 if ok:
-                                    _out, _err, _code = ssh.exec_cmd(
+                                    # 以 root 解压：目标目录里可能有历史 root 文件；
+                                    # 解压后再 chown 回 linaro，保证后续脚本可执行。
+                                    _extract = (
                                         f"tar -xzf {remote_tar} -C {_remote_dir} && "
                                         f"rm -f {remote_tar} && "
-                                        f"chmod +x {_remote_dir}/*.sh",
-                                        timeout=120)
+                                        f"chown -R linaro:linaro {_remote_dir} && "
+                                        f"chmod -R u+rwX {_remote_dir} && "
+                                        f"chmod +x {_remote_dir}/*.sh")
+                                    _out, _err, _code = ssh.exec_cmd(
+                                        "bash -c " + _shlex_up.quote(_extract),
+                                        timeout=120, sudo=True,
+                                        sudo_password="linaro")
                                     if _code == 0:
                                         _push_log("测试文件打包上传并解压完成")
                                         all_ok = True
@@ -1541,11 +1553,20 @@ class ConfigService:
                         return ok
                     return execute
 
+                # 脚本步骤必须用 script_cmd_cfg.ini 的 case_timeout，
+                # 不能统一写死 30s（SD 卡 120s、USB/HDMI 180s 会被提前杀掉）
+                _section = CASE_TO_SECTION.get(name, name)
+                try:
+                    _cfg_timeout = int(
+                        (script_runner.get_test_cases().get(_section) or {})
+                        .get("timeout") or 30)
+                except Exception:
+                    _cfg_timeout = 30
                 step = TestStep(
                     name=name,
                     label=case["label"],
                     execute=make_execute(name, script_runner),
-                    timeout=30,
+                    timeout=_cfg_timeout,
                     required=False,
                 )
             if step is not None:
