@@ -142,6 +142,8 @@ def test_tftp_peer_root_routing(tmp_path):
     for d in (default, se13, sm13, pkg):
         d.mkdir()
     (default / "oem_default.bin").write_bytes(b"d")
+    # 共享目录误放了别的工位 OEM：映射客户端不能通过回退拿到
+    (default / "oem_192_168_66_83.bin").write_bytes(b"x")
     (se13 / "oem_192_168_66_82.bin").write_bytes(b"s")
     (sm13 / "oem_192_168_66_83.bin").write_bytes(b"m")
     (pkg / "boot.scr").write_bytes(b"boot")
@@ -156,7 +158,9 @@ def test_tftp_peer_root_routing(tmp_path):
         sm13 / "oem_192_168_66_83.bin"
     assert srv._resolve("oem_default.bin", "192.168.66.99") == \
         default / "oem_default.bin"
-    # 映射 root 没有的文件回退到固件包
+    # 映射客户端只能拿自己的 OEM，不能回退共享目录取别家 OEM
+    assert srv._resolve("oem_192_168_66_83.bin", "192.168.66.82") is None
+    # 映射 root 没有的 boot 文件仍回退到固件包
     assert srv._resolve("boot.scr", "192.168.66.82") == pkg / "boot.scr"
 
 

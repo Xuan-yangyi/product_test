@@ -446,10 +446,15 @@ class TFTPServer:
             return None
         allowed: list[Path] = []
         mapped = self._peer_roots.get(str(peer_ip or "").strip())
+        strict_oem = bool(mapped) and name.startswith("oem_") and name.endswith(".bin")
         if mapped:
             allowed.append(mapped)
-        allowed.append(self._root)
-        allowed.extend(self._extra_roots)
+        # oem_<IP>.bin 是工位/产品专属文件：已映射的客户端只能取自己 root
+        # 下的 OEM，不能回退到共享目录拿到别的工位 OEM。
+        # 其它文件（boot.scr/fip.bin 等）仍回退共享 root 和固件包。
+        if not strict_oem:
+            allowed.append(self._root)
+            allowed.extend(self._extra_roots)
         seen = set()
         uniq = []
         for base in allowed:
