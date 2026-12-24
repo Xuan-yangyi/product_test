@@ -72,6 +72,15 @@ class TestConfigService:
             if c["name"] in ("drive_check", "4g_check", "5g_check", "wifi_check", "bluetooth_check"):
                 assert c["enabled"] is False, f"{c['name']} should be disabled"
 
+    def test_se13_sdcard_case_enabled_and_timeout(self, cs):
+        """SE13 必须能展示 sdcard_check，并使用 ini 的 120s 超时"""
+        cases = {c["name"]: c for c in cs.get_test_cases("se13_interface_test")}
+        assert cases["sdcard_check"]["enabled"] is True
+        assert cases["sdcard_check"]["group"] == "外设自动检查"
+        steps = cs.build_test_steps("se13_interface_test", "SE13", {"params": {}})
+        step = next(s for s in steps if s.name == "sdcard_check")
+        assert step.timeout == 120
+
     def test_get_templates(self, cs):
         """模板数据"""
         templates = cs.get_product_templates()

@@ -2,6 +2,23 @@
 
 > 快速功能验证，每个脚本 <1 分钟。稳定性压测见 `../stress/`。
 
+## 设备上的目录生命周期
+
+刷机/重启后 DUT 上没有 `/data/SE13_test_files` 是正常现象，**刷机不会把测试脚本复制到 DUT**。
+平台测试会自动注入 `upload_test_files`：把平台
+`/data/product_test/data/SE13_test_files/` 递归上传到 DUT `/data/SE13_test_files/`，
+并校验 md5；测试结束如果启用了 `remove_test_files`，该目录会被删除。
+
+所以：
+
+- 从产测平台跑接口测试：不需要手工部署，上传步骤会创建目录；
+- 手工在 DUT 上跑 `test_phoenix.sh` 等脚本：先手工上传/恢复目录，否则脚本不存在；
+- 平台本地 `/data/product_test/data/SE13_test_files/` 必须存在且包含当前脚本，
+  否则上传步骤会以“本地目录不存在/远端缺失”失败，而不是 CAN/232 失败。
+
+当前产测只通过 `test_phoenix.sh` 覆盖 CAN/RS232/RS485；旧的独立 `test_can.sh`
+已从本分支移除，不要依赖它做自动测试。
+
 ## 脚本清单
 
 | 脚本 | 接口 | 运行方式 | 接线要求 |
@@ -12,6 +29,7 @@
 | `test_network.sh` | 以太网 | `bash test_network.sh` | eth0→路由器, eth1→PC直连 |
 | `test_wifi.sh` | WiFi (PCIe) | `bash test_wifi.sh [-v] [--scan]` | WiFi天线连接 (扫描需要) |
 | `test_memory_storage.sh` | eMMC/内存 | `bash test_memory_storage.sh` | 无 |
+| `test_sdcard.sh` | SD 卡检测/读写 | `bash test_sdcard.sh` | 插入 SD 卡（不格式化，写 4MB 后删除） |
 | `test_usb.sh` | USB | `bash test_usb.sh` | 插入U盘 |
 | `test_usb_flash.sh` | USB 存储设备 (U盘/SD读卡器) | `bash test_usb_flash.sh [-v] [--size N]` | 插入USB存储设备 |
 | `test_4g_modem.sh` | 4G 模块 (Fibocom/通用) | `bash test_4g_modem.sh [-v]` | 插入4G模块+SIM卡+天线 |
