@@ -14,7 +14,8 @@
 | `test_usb.sh` | SE13 USB 控制器与存储读写（SM13 不再使用） | 复用 SE13 |
 | `test_usb_sm13.sh` | SM13 USB：USB0 device/UVC 虚拟摄像头 + USB1 host；U 盘可选 | SM13 专属 |
 | `test_usb_uvc.sh` | 配置/检查 USB0 UVC gadget（640x480 YUYV 30fps） | SM13 专属 |
-| `test_sdcard.sh` | SD 卡检测/读写（挂载 FAT32 后 4MB 写入/回读 md5） | SM13 专属 |
+| `check_sdcard.sh` | SD 设备节点检测（`/dev/mmcblkX` 是否存在，产测 `sdcard_check` 使用） | SM13 专属 |
+| `test_sdcard.sh` | SD 卡完整读写（挂载 FAT32 后 4MB 写入/回读 md5，手工调试用） | SM13 专属 |
 | `set_interface_flag.sh` | 写入接口标志 | 复用 SE13 |
 | `check_audio_all.sh` / `check_audio_loopback.sh` | 音频片内回环（case_a + case_b） | 复用 SE13 |
 | `test_i2c_pmbus.sh` | IIC0 SCL↔SDA GPIO 回环 + PMBUS(DVFS) 电压检测 | SM13 专属（GPIO/电压判据版） |
@@ -38,7 +39,8 @@
 |--------|------|
 | `test_can_loopback.sh` | CAN0_TX/RX 物理短接（PWM2/PWM3 切 GPIO 电平读写） |
 | `test_usb_sm13.sh` / `test_usb_uvc.sh` | USB0 接 PC（UVC 枚举/出图）；不接时只验证 gadget 已绑定 |
-| `test_sdcard.sh` | 插入 SD 卡（FAT32，至少 8MB 可用空间） |
+| `check_sdcard.sh` | 插入 SD 卡（只检查设备节点） |
+| `test_sdcard.sh` | 插入 SD 卡（FAT32，至少 8MB 可用空间，完整读写） |
 | `test_uart_loopback.sh` | J1702 1x2 座子短接（TX↔RX 自回环） |
 | `test_usb1_uart0_loopback.sh` | UART0 的 USB-UART 桥插 USB1；UART0 控制台 getty/login 正常运行（提供回显） |
 | `test_usb0_rtc_uart_loopback.sh` | RTC UART 的 USB-UART 桥插 USB0；USB0 切 host；`/dev/mem` 可访问；C906/MCU 共用 RTC UART，脚本保存/恢复寄存器 |
