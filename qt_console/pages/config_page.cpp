@@ -1063,7 +1063,7 @@ QWidget *ConfigPage::buildOtaTab() {
   form->setVerticalSpacing(10);
   m_otaManifest = new QLineEdit(page);
   m_otaManifest->setPlaceholderText(QStringLiteral(
-      "http://10.80.40.31:8088/product_test_update.json"));
+      "http://123.56.73.173/product-test-ota/product_test_update.json"));
   form->addRow(QStringLiteral("版本清单地址"), m_otaManifest);
   m_otaAutoCheck = new QCheckBox(QStringLiteral("定期检测"), page);
   form->addRow(QStringLiteral("定期检测"), m_otaAutoCheck);

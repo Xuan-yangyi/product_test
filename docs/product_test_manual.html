@@ -294,7 +294,7 @@
       <!-- ================================================================== -->
       <section id="downloads">
         <h2>下载与文件</h2>
-        <p>以下文件由产测平台盒子 <code>10.80.40.31:8088</code> 提供下载：</p>
+        <p>离线安装包/SD 文件由产测平台盒子 <code>10.80.40.31:8088</code> 提供；软件 OTA 升级包与版本清单由公网发布服务器 <code>123.56.73.173</code> 提供：</p>
         <table>
           <tr><th>文件</th><th>内容</th><th>大小 / SHA256</th></tr>
           <tr>
@@ -303,12 +303,12 @@
             <td>118 MB<br><code>c3eb592fece94d949e66954409a0633d4c0cf6046ea161f891df988e4e90e16b</code></td>
           </tr>
           <tr>
-            <td><a href="http://10.80.40.31:8088/product_test_ota_2.2.1_arm64v8.tar.gz">软件 OTA 升级包 2.2.1</a></td>
+            <td><a href="http://123.56.73.173/product-test-ota/product_test_ota_2.2.1_arm64v8.tar.gz">软件 OTA 升级包 2.2.1</a></td>
             <td>用于「配置管理 → 软件升级」或自动检测升级</td>
-            <td>41 MB<br><code>2c749ab89e3a0174a1dabdee7c9080eb1b4fb82c872d6bc1bd6df3927b188860</code></td>
+            <td>41 MB<br><code>SHA256 见 product_test_update.json</code></td>
           </tr>
           <tr>
-            <td><a href="http://10.80.40.31:8088/product_test_update.json">OTA 版本清单</a></td>
+            <td><a href="http://123.56.73.173/product-test-ota/product_test_update.json">OTA 版本清单</a></td>
             <td>平台定期读取的 <code>product_test_update.json</code></td>
             <td>—</td>
           </tr>
@@ -452,7 +452,7 @@ journalctl -u product-test -f</code></pre>
           「配置管理 → 软件升级」手动检查。
         </p>
         <ul>
-          <li>版本清单默认：<code>http://10.80.40.31:8088/product_test_update.json</code>；</li>
+          <li>版本清单默认：<code>http://123.56.73.173/product-test-ota/product_test_update.json</code>；</li>
           <li>可配置定期检测开关与间隔（默认 6 小时），只提示、不自动安装；</li>
           <li>点击「立即更新」后显示下载/校验/安装/重启进度条；</li>
           <li>有测试任务运行或升级进行中时禁止升级；</li>

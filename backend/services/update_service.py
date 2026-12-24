@@ -8,7 +8,7 @@
 清单格式：
 {
   "version": "2.2.1",
-  "url": "http://10.80.40.31:8088/product_test_ota_2.2.1_arm64v8.tar.gz",
+  "url": "http://123.56.73.173/product-test-ota/product_test_ota_2.2.1_arm64v8.tar.gz",
   "sha256": "....",
   "size": 12345678,
   "notes": "更新内容...",
@@ -40,7 +40,7 @@ STATUS_PATH = OTA_DIR / "status.json"
 VERSION_PATH = Config.ATHENA2_ROOT / "VERSION"
 
 DEFAULT_CONFIG = {
-    "manifest_url": "http://10.80.40.31:8088/product_test_update.json",
+    "manifest_url": "http://123.56.73.173/product-test-ota/product_test_update.json",
     "auto_check": True,
     "interval_hours": 6,
 }

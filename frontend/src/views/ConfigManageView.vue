@@ -156,7 +156,7 @@
       </template>
       <el-form :inline="true" label-width="100px">
         <el-form-item label="版本清单地址">
-          <el-input v-model="ota.manifest_url" placeholder="http://10.80.40.31:8088/product_test_update.json"
+          <el-input v-model="ota.manifest_url" placeholder="http://123.56.73.173/product-test-ota/product_test_update.json"
                     style="width: 380px" />
         </el-form-item>
         <el-form-item label="定期检测">
