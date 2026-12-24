@@ -332,6 +332,31 @@ class StationTask:
                          current_flow_id="")
         return self.manager.get(self.task_id)
 
+    def delete(self) -> dict:
+        """删除任务并清空数据；本轮 SN/MAC 无论通过与否都还回号池。"""
+        self._stop.set()
+        self._resume.set()
+        fid = self._current_flow_id
+        if fid:
+            try:
+                get_flow_manager().abort(fid)
+            except Exception:
+                pass
+        th = getattr(self, "_thread", None)
+        if th and th.is_alive():
+            th.join(timeout=10)
+        self._release_claims(force=True)
+        con = _db()
+        try:
+            con.execute("DELETE FROM station_task_runs WHERE task_id=?",
+                        (self.task_id,))
+            con.execute("DELETE FROM station_tasks WHERE id=?", (self.task_id,))
+            con.commit()
+        finally:
+            con.close()
+        self._log("任务已删除，SN/MAC 已释放回号池")
+        return {"id": self.task_id, "status": "deleted"}
+
     # ------------------------------------------------------------------ DB
     def _update(self, **kw) -> None:
         kw["updated_at"] = _now()
@@ -385,18 +410,20 @@ class StationTask:
         except Exception as e:
             self._log(f"清理 SD 标记失败（忽略）: {e}")
 
-    def _release_claims(self) -> None:
+    def _release_claims(self, force: bool = False) -> None:
         """任务取消/服务重启时，释放本轮可能占用的号。
 
         创建任务时预取的号是 used；如果本轮没有测试通过（取消/失败/还没
         开始跑），取消任务要把它释放回 unused，否则会被永久占着。
-        本轮已通过的号保持 used，避免同一 SN 被烧到第二块板。
+        本轮已通过的号默认保持 used；删除任务时 force=True，连同已通过的
+        SN/MAC 一起还回池子。
         """
         sna = self.cfg.get("current_sn_id")
         maca = self.cfg.get("current_mac_id")
         if not sna and not maca:
             return
-        keep_used = str(self.cfg.get("last_result") or "").lower() == "pass"
+        keep_used = (not force
+                     and str(self.cfg.get("last_result") or "").lower() == "pass")
         statuses = ["reserved", "burning", "retry"]
         if not keep_used:
             statuses.append("used")
@@ -1365,6 +1392,15 @@ class StationTaskManager:
         if not t:
             return None
         return t.cancel()
+
+    def delete(self, task_id: str) -> dict | None:
+        t = self._task(task_id)
+        if not t:
+            return None
+        res = t.delete()
+        with self._lock:
+            self._tasks.pop(task_id, None)
+        return res
 
     # ------------------------------------------------------------------ 恢复
     def _recover(self) -> None:

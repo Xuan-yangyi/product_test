@@ -255,6 +255,15 @@ def cancel_loop_task(task_id: str):
     return {"code": 0, "data": task}
 
 
+@router.delete("/loop/tasks/{task_id}")
+def delete_loop_task(task_id: str):
+    """删除工位任务并清空数据；本轮 SN/MAC 还回号池。"""
+    task = get_station_task_manager().delete(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"code": 0, "data": task}
+
+
 # 兼容旧的单循环接口
 @router.post("/loop/start")
 def start_loop(req: LoopRequest):

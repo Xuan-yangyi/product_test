@@ -456,3 +456,40 @@ def test_cancel_keeps_used_pair_after_pass(tmp_path, mocker):
         con.close()
     assert sn["status"] == "used"
     assert mac["status"] == "used"
+
+
+def test_delete_force_releases_used_sn_mac(tmp_path, mocker):
+    import sqlite3
+    from backend.config import Config
+    from backend.services.production.station_loop import StationTask
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    con = sqlite3.connect(tmp_path / "results.db")
+    for table in ("oem_sn_pool", "oem_mac_pool"):
+        con.execute(f"CREATE TABLE {table}(id INTEGER PRIMARY KEY, status TEXT, "
+                    "reserve_token TEXT, reserved_at TEXT)")
+        con.execute(f"INSERT INTO {table}(id,status) VALUES(1,'used')")
+    con.commit()
+    con.close()
+
+    task = object.__new__(StationTask)
+    task.task_id = "t1"
+    task.cfg = {"current_sn_id": 1, "current_mac_id": 1, "last_result": "pass"}
+    task._log = lambda msg: None
+
+    # 普通取消：已通过的任务保留 used
+    task._release_claims()
+    con = sqlite3.connect(tmp_path / "results.db")
+    try:
+        assert con.execute("SELECT status FROM oem_sn_pool WHERE id=1").fetchone()[0] == "used"
+    finally:
+        con.close()
+
+    # 删除任务：force 释放 used 的 SN 和 MAC
+    task._release_claims(force=True)
+    con = sqlite3.connect(tmp_path / "results.db")
+    try:
+        assert con.execute("SELECT status FROM oem_sn_pool WHERE id=1").fetchone()[0] == "unused"
+        assert con.execute("SELECT status FROM oem_mac_pool WHERE id=1").fetchone()[0] == "unused"
+    finally:
+        con.close()

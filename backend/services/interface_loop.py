@@ -313,10 +313,10 @@ class InterfaceLoopTask:
         try:
             con.execute("DELETE FROM interface_loop_runs WHERE task_id=?",
                         (self.task_id,))
-            # 已通过的 claim 保留（代表该 SN 已完成），未通过的释放给工单
+            # 删除任务时把该任务占用的 SN 全部释放回工单（含已通过）
             try:
-                con.execute("DELETE FROM interface_loop_sn_claims WHERE task_id=? "
-                            "AND status<>'passed'", (self.task_id,))
+                con.execute("DELETE FROM interface_loop_sn_claims WHERE task_id=?",
+                            (self.task_id,))
             except Exception:
                 pass  # 老库可能还没有 claim 表
             con.execute("DELETE FROM interface_loop_tasks WHERE id=?",

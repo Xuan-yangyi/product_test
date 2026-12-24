@@ -196,7 +196,7 @@
             <el-table-column label="成功/失败" width="90">
               <template #default="{ row }">{{ row.total_pass || 0 }} / {{ row.total_fail || 0 }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="240" fixed="right">
+            <el-table-column label="操作" width="290" fixed="right">
               <template #default="{ row }">
                 <el-button link type="primary" @click="openTaskDetail(row)">详情</el-button>
                 <el-button v-if="row.status === 'running'" link type="warning"
@@ -205,6 +205,8 @@
                            @click="resumeTask(row)">恢复</el-button>
                 <el-button v-if="row.status !== 'stopped'" link type="danger"
                            @click="cancelTask(row)">取消</el-button>
+                <el-button v-if="['stopped', 'failed'].includes(row.status)"
+                           link type="danger" @click="deleteTask(row)">删除</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -469,6 +471,8 @@
                    type="success" @click="resumeTask(taskDetail)">恢复</el-button>
         <el-button v-if="taskDetail && !['stopped', 'failed'].includes(taskDetail.status)"
                    type="danger" @click="cancelTask(taskDetail)">取消任务</el-button>
+        <el-button v-if="taskDetail && ['stopped', 'failed'].includes(taskDetail.status)"
+                   type="danger" @click="deleteTask(taskDetail)">删除任务</el-button>
         <el-button @click="taskDetailVisible = false">关闭</el-button>
       </template>
     </el-dialog>
@@ -988,6 +992,32 @@ async function cancelTask(row: any) {
     ElMessage.info('任务已取消并从列表移除')
     await loadTasks()
   } catch (e: any) { ElMessage.error(e?.message || '取消失败') }
+}
+
+async function deleteTask(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `删除工位「${row.name || row.station_ip}」的任务？\n` +
+      '任务配置、轮次记录会被清空，本轮占用的 SN/MAC 无论是否通过都会还回号池，且不可恢复。',
+      '确认删除',
+      {
+        type: 'warning',
+        confirmButtonText: '删除',
+        confirmButtonClass: 'el-button--danger',
+        cancelButtonText: '取消',
+      },
+    )
+  } catch {
+    return
+  }
+  try {
+    await http.delete(`/production/loop/tasks/${row.id}`)
+    if (taskDetailVisible.value && taskDetail.value?.id === row.id) {
+      taskDetailVisible.value = false
+    }
+    ElMessage.success('任务已删除，SN/MAC 已释放回号池')
+    await loadTasks()
+  } catch (e: any) { ElMessage.error(e?.message || '删除失败') }
 }
 
 function startTaskPolling() {

@@ -534,4 +534,4 @@ def test_delete_task_clears_task_and_run_data(tmp_path, mocker):
         rows = con.execute("SELECT device_sn,status FROM interface_loop_sn_claims").fetchall()
     finally:
         con.close()
-    assert [(r["device_sn"], r["status"]) for r in rows] == [("DEV2", "passed")]
+    assert rows == []  # 删除任务后 SN claim 全部释放
