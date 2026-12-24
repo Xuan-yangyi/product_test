@@ -41,6 +41,48 @@ def _is_under(path: Path, base: Path) -> bool:
         return False
 
 
+def sync_tftp_root(root, package) -> int:
+    """把固件包内容（硬链接优先）同步到产品 TFTP 目录。
+
+    oem_*.bin / config.txt / OEMconfig.ini 属于任务/产品动态文件，不覆盖。
+    同一文件系统用硬链接，避免每个产品复制一份 1GB+ 固件。
+    """
+    import os
+    import shutil
+    from pathlib import Path
+
+    root = Path(root)
+    pkg = Path(package)
+    if not pkg.is_dir():
+        return 0
+    root.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for src in pkg.rglob("*"):
+        if not src.is_file():
+            continue
+        if src.name.startswith("oem_") or src.name in ("config.txt", "OEMconfig.ini"):
+            continue
+        dst = root / src.relative_to(pkg)
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists() or dst.is_symlink():
+                ss = src.stat()
+                ds = dst.stat()
+                if (ss.st_dev, ss.st_ino) == (ds.st_dev, ds.st_ino):
+                    continue
+                if dst.is_dir():
+                    continue
+                dst.unlink()
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+            count += 1
+        except Exception:
+            continue
+    return count
+
+
 class TFTPServer:
     def __init__(self, root: str | Path = ".", bind: str = "0.0.0.0", port: int = 69,
                  on_event: Optional[Callable[[dict], None]] = None):
@@ -437,22 +479,21 @@ class TFTPServer:
     def _resolve(self, filename: str, peer_ip: str = "") -> Optional[Path]:
         """把请求的文件名解析到 root 或该客户端 IP 的映射 root 内。
 
-        客户端 IP 映射优先（U-Boot ipaddr 就是工位 IP），这样同一个 69 端口
-        可以给 SE13/SM13 等不同产品返回各自的 oem_<IP>.bin；映射目录没有的
-        文件再回退到主 root 和固件包 extra root。
+        客户端 IP 映射优先（U-Boot ipaddr 就是工位 IP）。已映射的客户端
+        只使用自己的产品目录，不再回退共享 root/固件包；产品目录里的
+        boot.scr/fip.bin 等由 sync_tftp_root 从固件包同步（硬链接）。
+        未映射客户端仍使用主 root + extra root。
         """
         name = filename.replace("\\", "/").lstrip("/")
         if not name or ".." in name.split("/"):
             return None
         allowed: list[Path] = []
         mapped = self._peer_roots.get(str(peer_ip or "").strip())
-        strict_oem = bool(mapped) and name.startswith("oem_") and name.endswith(".bin")
         if mapped:
+            # 按 IP 映射的客户端只使用自己的产品 TFTP 目录：
+            # 固件/启动脚本/OEM 都在该目录内，不再回退共享 root。
             allowed.append(mapped)
-        # oem_<IP>.bin 是工位/产品专属文件：已映射的客户端只能取自己 root
-        # 下的 OEM，不能回退到共享目录拿到别的工位 OEM。
-        # 其它文件（boot.scr/fip.bin 等）仍回退共享 root 和固件包。
-        if not strict_oem:
+        else:
             allowed.append(self._root)
             allowed.extend(self._extra_roots)
         seen = set()

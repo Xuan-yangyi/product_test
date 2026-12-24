@@ -160,8 +160,10 @@ def test_tftp_peer_root_routing(tmp_path):
         default / "oem_default.bin"
     # 映射客户端只能拿自己的 OEM，不能回退共享目录取别家 OEM
     assert srv._resolve("oem_192_168_66_83.bin", "192.168.66.82") is None
-    # 映射 root 没有的 boot 文件仍回退到固件包
-    assert srv._resolve("boot.scr", "192.168.66.82") == pkg / "boot.scr"
+    # 严格映射：产品目录没有的 boot 文件也不再回退共享/固件包
+    assert srv._resolve("boot.scr", "192.168.66.82") is None
+    # 未映射客户端仍走共享 root + 固件包
+    assert srv._resolve("boot.scr", "192.168.66.99") == pkg / "boot.scr"
 
 
 def test_load_peer_roots_from_config(tmp_path):
@@ -174,3 +176,29 @@ def test_load_peer_roots_from_config(tmp_path):
     mapping = load_peer_roots(cfg)
     assert list(mapping) == ["192.168.66.82"]
     assert (tmp_path / "SE13").is_dir()
+
+
+def test_sync_tftp_root_links_package_but_keeps_dynamic_files(tmp_path):
+    from backend.services.production.tftp_server import sync_tftp_root
+
+    pkg = tmp_path / "pkg"
+    root = tmp_path / "SE13"
+    pkg.mkdir()
+    root.mkdir()
+    (pkg / "boot.scr").write_bytes(b"boot")
+    (pkg / "fip.bin").write_bytes(b"fip")
+    (pkg / "config.txt").write_bytes(b"pkg-config")
+    (pkg / "oem_1.2.3.4.bin").write_bytes(b"pkg-oem")
+    (root / "config.txt").write_bytes(b"product-config")
+    (root / "oem_1.2.3.4.bin").write_bytes(b"product-oem")
+
+    n = sync_tftp_root(root, pkg)
+
+    assert n == 2
+    assert (root / "boot.scr").read_bytes() == b"boot"
+    assert (root / "fip.bin").read_bytes() == b"fip"
+    # 动态文件不被固件包覆盖
+    assert (root / "config.txt").read_bytes() == b"product-config"
+    assert (root / "oem_1.2.3.4.bin").read_bytes() == b"product-oem"
+    # 同文件系统优先硬链接
+    assert (root / "boot.scr").stat().st_ino == (pkg / "boot.scr").stat().st_ino

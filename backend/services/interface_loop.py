@@ -451,6 +451,23 @@ class InterfaceLoopTask:
         except Exception:
             pkg = None
 
+        # 映射模式下产品目录必须自包含：把固件包内容同步进去，
+        # 这样严格按 IP root 解析时 boot.scr/fip.bin 也能从本产品目录拿到。
+        if pkg:
+            try:
+                from .production.tftp_server import sync_tftp_root
+                _target = None
+                if peer_mapping:
+                    _target = peer_mapping.get(
+                        str(self.cfg.get("station_ip") or "").strip())
+                if _target is None:
+                    _target = product_tftp_dir(line)
+                _n = sync_tftp_root(_target, pkg)
+                self._log(f"产品 TFTP 目录已同步固件文件: {_target} "
+                          f"(新增/更新 {_n} 个)")
+            except Exception as e:
+                self._log(f"同步产品 TFTP 目录失败（忽略）: {e}")
+
         srv = get_tftp_server()
         if srv.running:
             cur = str(srv.status().get("root") or "")

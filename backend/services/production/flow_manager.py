@@ -785,6 +785,32 @@ class FlowManager:
                                 f"不能切换 root 到 {desired_root}")
                         self._tftp.stop()
                         self._tftp.set_extra_root(None)
+                # 按 IP 映射时产品目录必须自包含：把固件包同步到该工位
+                # 对应的 peer root（硬链接，不额外占空间），否则严格解析
+                # 下 boot.scr/fip.bin 会找不到。
+                if peer_mapping or task_tftp_root:
+                    try:
+                        from .tftp_server import sync_tftp_root
+                        _sync_targets = []
+                        if task_tftp_root:
+                            _sync_targets.append(task_tftp_root)
+                        if peer_mapping:
+                            _pr = (peer_mapping.get(str(tftp_ip))
+                                   or peer_mapping.get(str(params.get("device_ip") or "")))
+                            if _pr:
+                                _sync_targets.append(_pr)
+                        _seen = set()
+                        for _t in _sync_targets:
+                            _tp = Path(_t).resolve()
+                            if _tp in _seen:
+                                continue
+                            _seen.add(_tp)
+                            if fw_path.is_dir():
+                                _n = sync_tftp_root(_tp, fw_path)
+                                self._log(flow, f"产品 TFTP 目录已同步固件: "
+                                                f"{_tp} ({_n} 个)")
+                    except Exception as _se:
+                        self._log(flow, f"同步产品 TFTP 目录失败（忽略）: {_se}")
                 self._tftp.set_root(_root_path)
                 self._tftp.set_extra_root(fw_path if fw_path.is_dir() else fw_path.parent)
                 self._tftp.reset_peer(tftp_ip)

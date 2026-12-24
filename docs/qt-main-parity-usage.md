@@ -294,8 +294,11 @@ sudo systemctl restart product-test-console.service
 - **TFTP 按 IP 映射（界面配置）**：配置管理页新增「TFTP 按 IP 映射」，维护
   `客户端IP → TFTP Root`（存 `production_config.json` 的 `tftp.peer_roots`）。
   内置 TFTP 按请求来源 IP（U-Boot ipaddr）选择 root，同一个 69 端口可同时给
-  SE13/SM13 等不同产品供文件；未命中的 IP 回退到共享 `/data/tftp`，root 没有
-  的文件再回退固件包 extra root。配置保存后立即应用到正在运行的服务。
+  SE13/SM13 等不同产品供文件。**已配置映射的 IP 只使用自己的产品目录**，不再
+  回退共享 root/固件包；启动时会把固件包内容（boot.scr/fip.bin 等）用硬链接
+  同步进该产品目录（oem_*.bin/config.txt 保留任务生成版本），因此 SE13、SM13
+  可以各自使用不同固件且互不串文件。未配置映射的 IP 仍走共享 `/data/tftp`
+  + 固件包 extra root。配置保存后立即应用到正在运行的服务。
 - **产品专属 TFTP root**：创建工位任务时按产品线自动创建并使用
   `data/Firmware/<LINE>`（SE13 / SM13，如 `/data/product_test/data/Firmware/SE13`）；
   页面传空或传全局 `/data/tftp` 都会落到产品目录。产品目录只放本产品的
