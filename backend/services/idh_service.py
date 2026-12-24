@@ -1602,7 +1602,24 @@ def _sn_in_work_order(sn: str, cfg: dict, wo: str = "") -> bool:
         row = con.execute(
             "SELECT 1 FROM oem_bindings WHERE batch=? AND sn0=? AND result='pass' LIMIT 1",
             (f"IDH-{wo}", sn)).fetchone()
-        return bool(row)
+        if row:
+            return True
+        # SE13 / 只有 Device SN 的工单不会产生 oem_bindings；接口测试仍应回填。
+        # 该 SN 在本工单 items 里即视为有效（成功/失败都上报）。
+        try:
+            order = con.execute(
+                "SELECT payload_json FROM idh_work_orders "
+                "WHERE wo_no=? OR test_code=? LIMIT 1", (wo, wo)).fetchone()
+            data = json.loads((order[0] if order else "") or "{}")
+            if (data.get("sn_required") is False
+                    or data.get("mac_required") is False):
+                for item in data.get("items") or []:
+                    if sn in (str(item.get("device_sn") or "").strip(),
+                              str(item.get("sn") or "").strip()):
+                        return True
+        except Exception:
+            pass
+        return False
     except Exception:
         return False
     finally:

@@ -275,3 +275,25 @@ def test_auto_fill_accepts_interface_claim_and_reports_identity(mocker):
     assert detail["device_sn"] == "DEV1"
     assert detail["mac0"] == "e0a509030e97"
     assert detail["mac1"] == "e0a509030e33"
+
+
+def test_sn_in_work_order_accepts_device_only_item(tmp_path, mocker):
+    import json
+    import sqlite3
+    from backend.config import Config
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    con = sqlite3.connect(tmp_path / "results.db")
+    con.execute("CREATE TABLE oem_bindings(batch TEXT, sn0 TEXT, result TEXT)")
+    con.execute("CREATE TABLE idh_work_orders("
+                "wo_no TEXT, test_code TEXT, payload_json TEXT)")
+    con.execute("INSERT INTO idh_work_orders VALUES(?,?,?)", (
+        "WO1", "TEST1234",
+        json.dumps({"sn_required": False, "mac_required": False,
+                    "items": [{"sn": "", "device_sn": "DEV1",
+                               "mac0": "", "mac1": ""}]})))
+    con.commit()
+    con.close()
+
+    assert idh_service._sn_in_work_order("DEV1", {}, "WO1") is True
+    assert idh_service._sn_in_work_order("DEV9", {}, "WO1") is False
