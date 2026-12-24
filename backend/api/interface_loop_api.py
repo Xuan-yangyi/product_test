@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -11,6 +12,8 @@ from pydantic import BaseModel
 
 from ..services.interface_loop import get_interface_loop_manager
 from ..services.production import station_config
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/interface/loop", tags=["interface-loop"])
 
@@ -85,7 +88,24 @@ def create_batch(req: InterfaceLoopBatchReq):
         raise HTTPException(status_code=400, detail="缺少接口测试类型 test_type")
 
     opts = req.test_options or {}
-    if not opts and (req.wo_no or req.test_code):
+    # 工单平台是测试项的唯一来源：创建任务时重新拉一次工单，
+    # 避免使用上一次缓存的 idh_batches.test_options（平台改过配置后
+    # 仍会把已删除的项，例如 drive_check，带进新任务）。
+    platform_opts = {}
+    if req.wo_no or req.test_code:
+        try:
+            from ..services import idh_service
+            order = idh_service.fetch_work_order(req.wo_no, req.test_code)
+            platform_opts = order.get("test_options") or {}
+            if platform_opts:
+                logger.info(
+                    "接口循环任务测试项按工单平台刷新: %s 项启用",
+                    sum(1 for v in platform_opts.values() if v))
+        except Exception as e:
+            logger.warning("创建接口循环任务时刷新工单测试项失败，使用本地选项: %s", e)
+    if platform_opts:
+        opts = platform_opts
+    elif not opts and (req.wo_no or req.test_code):
         try:
             from ..services import idh_service
             opts = idh_service.get_batch_test_options(req.wo_no or req.test_code)

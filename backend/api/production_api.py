@@ -1,6 +1,7 @@
 """生产测试流 API（与现有页面隔离，复用号池/接口测试能力）"""
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Optional
@@ -13,6 +14,8 @@ from ..services.production.flow_manager import (
     expected_tftp_files, get_flow_manager, load_config, save_config,
 )
 from ..services.production.station_loop import get_station_task_manager
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/production", tags=["production"])
 
@@ -571,7 +574,18 @@ def create_loop_tasks_batch(req: BatchTasksRequest):
     }
     opts = req.test_options or {}
     batch_key = req.wo_no or req.test_code
-    if not opts and batch_key:
+    # 与接口循环一致：创建任务时重新拉工单，平台删除的测试项不能靠旧缓存复活。
+    platform_opts = {}
+    if batch_key:
+        try:
+            from ..services import idh_service
+            order = idh_service.fetch_work_order(req.wo_no, req.test_code)
+            platform_opts = order.get("test_options") or {}
+        except Exception as e:
+            logger.warning("创建生产循环任务时刷新工单测试项失败，使用本地选项: %s", e)
+    if platform_opts:
+        opts = platform_opts
+    elif not opts and batch_key:
         try:
             from ..services import idh_service
             opts = idh_service.get_batch_test_options(batch_key)
