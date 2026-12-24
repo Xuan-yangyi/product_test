@@ -405,6 +405,7 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
                            QStringLiteral("当前 Device SN"),
                            QStringLiteral("上次通过"),
                            QStringLiteral("轮次"),
+                           QStringLiteral("当前步骤/说明"),
                            QStringLiteral("最近结果"),
                            QStringLiteral("任务")});
   m_loopTable->setMinimumHeight(150);
@@ -443,7 +444,7 @@ QString InterfacePage::selectedLoopId() const {
   if (!m_loopTable) return QString();
   const int row = m_loopTable->currentRow();
   if (row < 0) return QString();
-  QTableWidgetItem *cell = m_loopTable->item(row, 6);
+  QTableWidgetItem *cell = m_loopTable->item(row, 7);
   return cell ? cell->text() : QString();
 }
 
@@ -521,9 +522,16 @@ void InterfacePage::loadLoopTasks() {
               row, 4,
               mk(QString::number(
                   task.value(QStringLiteral("current_cycle")).toInt())));
-          m_loopTable->setItem(row, 5, mk(result.left(200)));
+          QString stepText =
+              task.value(QStringLiteral("current_step")).toString();
+          if (!message.isEmpty()) {
+            if (!stepText.isEmpty()) stepText += QStringLiteral(" · ");
+            stepText += message;
+          }
+          m_loopTable->setItem(row, 5, mk(stepText.left(220)));
+          m_loopTable->setItem(row, 6, mk(result.left(200)));
           m_loopTable->setItem(
-              row, 6,
+              row, 7,
               mk(task.value(QStringLiteral("id")).toString()));
         }
         m_loopTable->setUpdatesEnabled(true);
