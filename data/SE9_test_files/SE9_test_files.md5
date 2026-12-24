@@ -13,7 +13,7 @@
 639b0118f3e35098517d8ed25d954153  ./burn_sn.sh
 6536654158a55a2ea7f2933f8a56ec62  ./check_emmc.sh
 7237111eabfabde75307961b9a8b40e8  ./test_phoenix/echo_service.service
-762ad5fb675ab2e0d2d6c33a95aa2e81  ./test_phoenix.sh
+4ffb161db3b71cd40426a4ae439a42f5  ./test_phoenix.sh
 7d4422487649a38e409b18e075fbe73f  ./test_bluetooth.sh
 98199939c3e0901cc2b54c32b39f20fe  ./test_4g/get_signal.py
 9d9fcf1cde82064ae16349b9a37366fa  ./test_audio/tinyplay
