@@ -18,14 +18,33 @@ BIN="${PT_CONSOLE_BIN:-$HERE/build/product-test-console}"
 
 modes_file=""
 mode="${PT_SCREEN_MODE:-}"
-if [ -z "$mode" ]; then
-  for d in /sys/class/drm/card0-*/; do
-    [ "$(cat "$d/status" 2>/dev/null || true)" = "connected" ] || continue
-    case "$d" in *HDMI*) ;; *) continue ;; esac
-    modes_file="$d/modes"
-    mode="$(head -n1 "$modes_file" 2>/dev/null || true)"
-    [ -n "$mode" ] && break
+# 上电时 HDMI 的 EDID 可能还没就绪：此时 modes 会先给 1024x768 兜底，
+# 过一会儿才出现面板真正支持的 1920x1080。这里最多等 8 秒再取。
+wait_modes_file() {
+  local deadline=$((SECONDS + 8))
+  while :; do
+    for d in /sys/class/drm/card0-*/; do
+      [ "$(cat "$d/status" 2>/dev/null || true)" = "connected" ] || continue
+      case "$d" in *HDMI*) ;; *) continue ;; esac
+      if [ -s "$d/modes" ]; then
+        echo "$d/modes"
+        return 0
+      fi
+    done
+    [ "$SECONDS" -ge "$deadline" ] && return 1
+    sleep 0.5
   done
+}
+if [ -z "$mode" ]; then
+  if modes_file="$(wait_modes_file)"; then
+    # 产测布局按 1920x1080 设计；只要面板支持就优先用它，
+    # 不要被 EDID 兜底时的 1024x768 "首选模式" 带偏。
+    if grep -qx "1920x1080" "$modes_file" 2>/dev/null; then
+      mode="1920x1080"
+    else
+      mode="$(head -n1 "$modes_file" 2>/dev/null || true)"
+    fi
+  fi
 fi
 
 # 首选模式超过 1080p 时，优先用面板 EDID 里的原生 1920x1080
