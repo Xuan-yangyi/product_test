@@ -332,6 +332,24 @@ class StationTask:
                          current_flow_id="")
         return self.manager.get(self.task_id)
 
+    def mark_defective(self) -> dict:
+        """标记当前产品不良：SN/MAC 置为 defective，不再分配；任务停止。"""
+        sna = self.cfg.get("current_sn_id")
+        maca = self.cfg.get("current_mac_id")
+        con = _db()
+        try:
+            for table, rid in (("oem_sn_pool", sna), ("oem_mac_pool", maca)):
+                if rid:
+                    con.execute(
+                        f"UPDATE {table} SET status='defective', "
+                        f"reserve_token=NULL, reserved_at=NULL WHERE id=?", (rid,))
+            con.commit()
+        finally:
+            con.close()
+        self._log("已标记当前产品不良，SN/MAC 不再分配")
+        self.cancel(release_pool=False)
+        return self.manager.get(self.task_id)
+
     def delete(self) -> dict:
         """删除任务并清空数据；本轮 SN/MAC 无论通过与否都还回号池。"""
         self._stop.set()
@@ -1135,13 +1153,36 @@ class StationTaskManager:
         self._recover()
 
     # ------------------------------------------------------------------ 查询
+    @staticmethod
+    def _oem_burned_for_row(row: dict) -> bool:
+        sid = row.get("current_sn_id")
+        if not sid:
+            return False
+        con = _db()
+        try:
+            sn = con.execute("SELECT * FROM oem_sn_pool WHERE id=?", (sid,)).fetchone()
+            if not sn:
+                return False
+            return bool(con.execute(
+                "SELECT 1 FROM oem_bindings WHERE (sn0=? OR sn1=?) "
+                "AND result='pass' LIMIT 1", (sn["sn0"], sn["sn1"])).fetchone())
+        except Exception:
+            return False
+        finally:
+            con.close()
+
     def list(self) -> list[dict]:
         con = _db()
         try:
             rows = con.execute(
                 "SELECT * FROM station_tasks WHERE COALESCE(hidden,0)=0 "
                 "ORDER BY created_at DESC").fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["oem_burned"] = self._oem_burned_for_row(d)
+                out.append(d)
+            return out
         finally:
             con.close()
 
@@ -1154,6 +1195,7 @@ class StationTaskManager:
             d = dict(row)
         finally:
             con.close()
+        d["oem_burned"] = self._oem_burned_for_row(d)
         try:
             p = _log_dir() / f"{task_id}.log"
             if p.exists():
@@ -1430,6 +1472,12 @@ class StationTaskManager:
         with self._lock:
             self._tasks.pop(task_id, None)
         return res
+
+    def mark_defective(self, task_id: str) -> dict | None:
+        t = self._task(task_id)
+        if not t:
+            return None
+        return t.mark_defective()
 
     # ------------------------------------------------------------------ 恢复
     def _recover(self) -> None:

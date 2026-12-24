@@ -66,6 +66,9 @@
                        link type="primary" @click="loopAction(row, 'resume')">恢复</el-button>
             <el-button v-if="row.status !== 'stopped'"
                        link type="danger" @click="loopAction(row, 'stop')">停止</el-button>
+            <el-button v-if="row.status === 'stopped' && row.last_result === 'fail'
+                              && row.current_step !== 'oem_failed'"
+                       link type="danger" @click="loopDefective(row)">不良品</el-button>
             <el-button v-if="row.status === 'stopped' || row.status === 'paused'"
                        link type="danger" @click="loopDelete(row)">删除</el-button>
           </template>
@@ -695,6 +698,27 @@ async function loadLoopTasks() {
     // 接口不可用时保留上一帧，避免表格闪空
   }
 }
+async function loopDefective(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `将工位 ${row.name || row.station_no}（${row.station_ip}）的当前产品标记为不良品？\n` +
+      '当前 SN 会标记为 defective 不再复用，随后使用工单下一个 SN 创建新任务。',
+      '确认不良品',
+      { type: 'warning', confirmButtonText: '标记不良品', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const r: any = await http.post(`/interface/loop/tasks/${row.id}/failure-action`,
+      { action: 'defective' })
+    ElMessage.success(`已标记不良品，新任务 SN=${r?.current_device_sn || '待领取'}`)
+    await loadLoopTasks()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || e?.message || '标记失败')
+  }
+}
+
 async function loopDelete(row: any) {
   try {
     await ElMessageBox.confirm(

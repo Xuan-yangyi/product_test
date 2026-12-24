@@ -209,6 +209,58 @@ def stop_task(task_id: str):
     return {"code": 0, "data": task}
 
 
+class FailureActionReq(BaseModel):
+    action: str = "retry"
+
+
+@router.post("/tasks/{task_id}/failure-action")
+def loop_failure_action(task_id: str, req: FailureActionReq):
+    """测试失败后的产品处置：retry=恢复测试（同 SN），defective=不良品。"""
+    mgr = get_interface_loop_manager()
+    task = mgr.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    action = str(req.action or "").strip().lower()
+    if action == "retry":
+        return {"code": 0, "data": mgr.resume(task_id)}
+    if action != "defective":
+        raise HTTPException(status_code=400, detail="action 必须是 retry 或 defective")
+    old = mgr._task(task_id)
+    if not old:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    old.mark_defective()
+    try:
+        opts = old.cfg.get("test_options") or {}
+        if isinstance(opts, str):
+            import json as _json
+            opts = _json.loads(opts or "{}")
+        oem = old.cfg.get("oem_config") or {}
+        if isinstance(oem, str):
+            import json as _json
+            oem = _json.loads(oem or "{}")
+        cfg = {
+            "name": old.cfg.get("name"),
+            "station_no": old.cfg.get("station_no"),
+            "station_ip": old.cfg.get("station_ip"),
+            "test_code": old.cfg.get("test_code"),
+            "wo_no": old.cfg.get("wo_no"),
+            "profile": old.cfg.get("profile"),
+            "test_type": old.cfg.get("test_type"),
+            "product_model": old.cfg.get("product_model"),
+            "test_options": opts,
+            "oem_config": oem,
+            "max_cycles": old.cfg.get("max_cycles"),
+            "max_consecutive_failures": old.cfg.get("max_consecutive_failures"),
+            "sn_same_wait_seconds": old.cfg.get("sn_same_wait_seconds"),
+            "sn_same_retries": old.cfg.get("sn_same_retries"),
+            "test_timeout": old.cfg.get("test_timeout"),
+        }
+        new_task = mgr.create(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"code": 0, "data": new_task}
+
+
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str):
     r = get_interface_loop_manager().delete(task_id)

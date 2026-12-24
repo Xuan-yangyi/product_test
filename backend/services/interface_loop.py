@@ -286,7 +286,7 @@ class InterfaceLoopTask:
             self._update(status="running", pause_requested=0, message="已恢复")
         return self.manager.get(self.task_id) or {}
 
-    def stop(self) -> dict:
+    def stop(self, release_claim: bool = True) -> dict:
         self._stop.set()
         self._resume.set()
         tid = self._current_test_id
@@ -295,14 +295,15 @@ class InterfaceLoopTask:
                 httpx.post(f"{API_BASE}/tests/{tid}/stop", timeout=10)
             except Exception:
                 pass
-        try:
-            from . import idh_service
-            ds = str(self.cfg.get("current_device_sn") or "").strip()
-            if ds:
-                idh_service.release_work_order_sn_claim(
-                    str(self.cfg.get("test_code") or ""), ds, self.task_id)
-        except Exception:
-            pass
+        if release_claim:
+            try:
+                from . import idh_service
+                ds = str(self.cfg.get("current_device_sn") or "").strip()
+                if ds:
+                    idh_service.release_work_order_sn_claim(
+                        str(self.cfg.get("test_code") or ""), ds, self.task_id)
+            except Exception:
+                pass
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
         try:
@@ -337,6 +338,20 @@ class InterfaceLoopTask:
             con.commit()
         finally:
             con.close()
+
+    def mark_defective(self) -> None:
+        """标记当前产品不良：当前 SN claim 置 defective，不再复用；停止任务。"""
+        ds = str(self.cfg.get("current_device_sn") or "").strip()
+        code = str(self.cfg.get("test_code") or "").strip()
+        if ds and code:
+            try:
+                from . import idh_service
+                idh_service.set_work_order_sn_claim(code, ds, self.task_id,
+                                                    "defective")
+            except Exception as e:
+                self._log(f"标记 SN {ds} 不良失败: {e}")
+        self.stop(release_claim=False)
+        self._log(f"已标记产品不良: SN={ds}")
 
     def _wait_if_paused(self) -> bool:
         if not self._pause.is_set():
@@ -1080,7 +1095,10 @@ class InterfaceLoopManager:
             task = self._task(tid)
             if task:
                 try:
-                    task.stop()
+                    # 已测试过的 SN 不释放（OEM 可能已落盘）；未测试的才释放
+                    _release = (not str(task.cfg.get("last_result") or "")
+                                or str(task.cfg.get("current_step") or "") == "oem_failed")
+                    task.stop(release_claim=_release)
                     th = getattr(task, "_thread", None)
                     if th and th.is_alive():
                         th.join(timeout=10)

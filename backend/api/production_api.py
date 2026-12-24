@@ -264,6 +264,45 @@ def delete_loop_task(task_id: str):
     return {"code": 0, "data": task}
 
 
+class FailureActionReq(BaseModel):
+    action: str = "retry"
+
+
+@router.post("/loop/tasks/{task_id}/failure-action")
+def loop_failure_action(task_id: str, req: FailureActionReq):
+    """测试失败后的产品处置：retry=恢复测试（同 SN/MAC），defective=不良品。"""
+    mgr = get_station_task_manager()
+    task = mgr.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    action = str(req.action or "").strip().lower()
+    if action == "retry":
+        return {"code": 0, "data": mgr.resume(task_id)}
+    if action != "defective":
+        raise HTTPException(status_code=400, detail="action 必须是 retry 或 defective")
+    # 标记不良：当前 SN/MAC 不再分配，然后用同工位配置取下一组号继续
+    mgr.mark_defective(task_id)
+    params = {k: v for k, v in task.items() if k in {
+        "name", "station_ip", "line", "server_ip", "firmware", "tftp_root",
+        "station_no", "test_options", "wo_no", "wo_id", "test_code",
+        "idh_task_no", "idh_task_id", "profile", "product_type", "module_type",
+        "product", "chip", "hw_version", "test_timeout", "dts_type",
+        "restore_dts", "test_type", "max_cycles", "max_consecutive_failures",
+        "wait_down_timeout",
+    }}
+    if isinstance(params.get("test_options"), str):
+        import json as _json
+        try:
+            params["test_options"] = _json.loads(params["test_options"] or "{}")
+        except Exception:
+            params["test_options"] = {}
+    try:
+        new_task = mgr.create(params)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"code": 0, "data": new_task}
+
+
 # 兼容旧的单循环接口
 @router.post("/loop/start")
 def start_loop(req: LoopRequest):

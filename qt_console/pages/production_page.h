@@ -73,6 +73,7 @@ class ProductionPage : public PageWidget {
   void resumeTask(const QString &taskId);
   void cancelTask(const QString &taskId);
   void deleteTask(const QString &taskId);
+  void markDefective(const QString &taskId);
   void openTaskCreate();
 
   // ---- 单次流程 ----

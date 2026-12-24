@@ -205,6 +205,8 @@
                            @click="resumeTask(row)">恢复</el-button>
                 <el-button v-if="row.status !== 'stopped'" link type="danger"
                            @click="cancelTask(row)">取消</el-button>
+                <el-button v-if="row.status === 'failed' && row.oem_burned"
+                           link type="danger" @click="markDefective(row)">不良品</el-button>
                 <el-button v-if="['stopped', 'failed'].includes(row.status)"
                            link type="danger" @click="deleteTask(row)">删除</el-button>
               </template>
@@ -992,6 +994,25 @@ async function cancelTask(row: any) {
     ElMessage.info('任务已取消并从列表移除')
     await loadTasks()
   } catch (e: any) { ElMessage.error(e?.message || '取消失败') }
+}
+
+async function markDefective(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `将工位「${row.name || row.station_ip}」的当前产品标记为不良品？\n` +
+      '当前 SN/MAC 会标记为 defective 不再分配，随后使用下一组 SN/MAC 创建新任务。',
+      '确认不良品',
+      { type: 'warning', confirmButtonText: '标记不良品', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const r: any = await http.post(`/production/loop/tasks/${row.id}/failure-action`,
+      { action: 'defective' })
+    ElMessage.success(`已标记不良品，新任务 SN=${r?.current_sn || '待领取'}`)
+    await loadTasks()
+  } catch (e: any) { ElMessage.error(e?.message || '标记失败') }
 }
 
 async function deleteTask(row: any) {

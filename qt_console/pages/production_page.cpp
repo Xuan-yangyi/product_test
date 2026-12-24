@@ -1756,6 +1756,17 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
               [this, id]() { cancelTask(id); });
       opsLayout->addWidget(cancel);
     }
+    if (status == QStringLiteral("failed") &&
+        task.value(QStringLiteral("oem_burned")).toBool()) {
+      auto *bad = new QPushButton(QStringLiteral("不良品"), ops);
+      bad->setObjectName(QStringLiteral("linkButton"));
+      bad->setStyleSheet(
+          QStringLiteral("color:%1;")
+              .arg(QString::fromLatin1(Theme::Danger)));
+      connect(bad, &QPushButton::clicked, this,
+              [this, id]() { markDefective(id); });
+      opsLayout->addWidget(bad);
+    }
     if (status == QStringLiteral("stopped") ||
         status == QStringLiteral("failed")) {
       auto *del = new QPushButton(QStringLiteral("删除"), ops);
@@ -1920,6 +1931,33 @@ void ProductionPage::cancelTask(const QString &taskId) {
                 }
                 if (m_detailTaskId == taskId) closeTaskDetail();
                 emit statusMessage(QStringLiteral("任务已取消并从列表移除"),
+                                   false);
+                loadTasks();
+              });
+}
+
+void ProductionPage::markDefective(const QString &taskId) {
+  if (taskId.isEmpty()) return;
+  const auto ret = QMessageBox::question(
+      this, QStringLiteral("确认不良品"),
+      QStringLiteral("将当前产品标记为不良品？\n"
+                     "当前 SN/MAC 会标记为 defective 不再分配，"
+                     "随后使用下一组 SN/MAC 创建新任务。"),
+      QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+  if (ret != QMessageBox::Yes) return;
+  QJsonObject body;
+  body.insert(QStringLiteral("action"), QStringLiteral("defective"));
+  api()->post(QStringLiteral("production/loop/tasks/") + taskId +
+                  QStringLiteral("/failure-action"),
+              body,
+              [this](const QJsonDocument &, bool ok, const QString &error) {
+                if (!ok) {
+                  emit statusMessage(
+                      error.isEmpty() ? QStringLiteral("标记不良品失败") : error,
+                      true);
+                  return;
+                }
+                emit statusMessage(QStringLiteral("已标记不良品，已创建下一组号的任务"),
                                    false);
                 loadTasks();
               });

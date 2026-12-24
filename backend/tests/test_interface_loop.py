@@ -477,8 +477,9 @@ def test_replace_station_tasks_hides_existing(tmp_path, mocker):
     class _T:
         def __init__(self, tid):
             self.tid = tid
+            self.cfg = {"last_result": "", "current_step": ""}
 
-        def stop(self):
+        def stop(self, release_claim=True):
             stopped.append(self.tid)
 
     mgr._task = lambda tid: _T(tid)
@@ -643,3 +644,20 @@ def test_delete_releases_claims_after_oem_check_failure(tmp_path, mocker):
                            ).fetchone()[0] == 0
     finally:
         con.close()
+
+
+def test_mark_defective_keeps_claim_and_stops_without_release(mocker):
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"current_device_sn": "DEV1", "test_code": "TEST1234"}
+    task._log = lambda msg: None
+    called = {}
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim",
+                 side_effect=lambda *a: called.setdefault("claim", a))
+    stops = []
+    task.stop = lambda release_claim=True: stops.append(release_claim)
+
+    task.mark_defective()
+
+    assert called["claim"][3] == "defective"
+    assert stops == [False]

@@ -525,3 +525,34 @@ def test_oem_burned_detection_keeps_claims_on_failure(tmp_path, mocker):
     con.commit()
     con.close()
     assert task._oem_burned_for_current() is True
+
+
+def test_mark_defective_sets_pool_status(tmp_path, mocker):
+    import sqlite3
+    from backend.config import Config
+    from backend.services.production.station_loop import StationTask
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    con = sqlite3.connect(tmp_path / "results.db")
+    for t in ("oem_sn_pool", "oem_mac_pool"):
+        con.execute(f"CREATE TABLE {t}(id INTEGER PRIMARY KEY, status TEXT, "
+                    "reserve_token TEXT, reserved_at TEXT)")
+        con.execute(f"INSERT INTO {t}(id,status) VALUES(1,'used')")
+    con.commit(); con.close()
+
+    task = object.__new__(StationTask)
+    task.task_id = "t1"
+    task.cfg = {"current_sn_id": 1, "current_mac_id": 1}
+    task._log = lambda msg: None
+    task.cancel = lambda release_pool=True: None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+
+    task.mark_defective()
+
+    con = sqlite3.connect(tmp_path / "results.db")
+    try:
+        assert con.execute("SELECT status FROM oem_sn_pool WHERE id=1").fetchone()[0] == "defective"
+        assert con.execute("SELECT status FROM oem_mac_pool WHERE id=1").fetchone()[0] == "defective"
+    finally:
+        con.close()

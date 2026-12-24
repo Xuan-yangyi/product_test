@@ -2,10 +2,10 @@
 # Launch the console at the panel's preferred mode and derive the Qt scale
 # factor so the logical layout stays 1920x1080 on any screen.
 #
-#   1920x1080 -> 1.000   1366x768 -> 0.711   1280x720 -> 0.667
-#   1024x600  -> 0.500（下限），逻辑布局仍是 1920x1080，整体等比缩小。
-#   大于 1080p 的面板优先降到 1920x1080（避免 LLVMpipe 合成黑屏），
-#   所以 scale 通常不超过 1.0。
+#   1920x1080 -> 1.000
+#   小于 1080p 的面板保持 1.0：EGLFS/LLVMpipe 对 <1 的小数缩放支持不好，
+#   会出现文字不渲染、图层错位。小屏由窗口布局压缩/滚动适配。
+#   大于 1080p 的面板优先降到 1920x1080（避免 LLVMpipe 合成黑屏）。
 #
 # 面板首选模式高于 1920x1080 时降到 1920x1080：产测界面的逻辑布局本来就是
 # 1080p，而 2560x1440@60 的 TMDS 时钟是 241.5MHz（1080p 只有 148.5MHz），
@@ -68,7 +68,7 @@ fi
 scale="$(awk -v w="$width" -v h="$height" 'BEGIN {
   s = w / 1920.0; t = h / 1080.0;
   if (t < s) s = t;
-  if (s < 0.5) s = 0.5;
+  if (s < 1.0) s = 1.0;
   if (s > 3.0) s = 3.0;
   printf "%.6f", s
 }')"

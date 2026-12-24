@@ -394,8 +394,10 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   m_loopResume = new QPushButton(QStringLiteral("恢复"), headHost);
   m_loopStop = new QPushButton(QStringLiteral("停止"), headHost);
   m_loopDelete = new QPushButton(QStringLiteral("删除"), headHost);
+  m_loopDefective = new QPushButton(QStringLiteral("不良品"), headHost);
   for (QPushButton *button : {m_loopRefresh, m_loopTest, m_loopPause,
-                              m_loopResume, m_loopStop, m_loopDelete}) {
+                              m_loopResume, m_loopStop, m_loopDelete,
+                              m_loopDefective}) {
     button->setObjectName(QStringLiteral("linkButton"));
     head->addWidget(button);
   }
@@ -436,6 +438,8 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   });
   connect(m_loopDelete, &QPushButton::clicked, this,
           [this]() { loopDelete(); });
+  connect(m_loopDefective, &QPushButton::clicked, this,
+          [this]() { loopDefective(); });
 
   m_loopTimer = new QTimer(this);
   m_loopTimer->setInterval(3000);
@@ -577,6 +581,49 @@ void InterfacePage::loopAction(const QString &action) {
                     false);
         loadLoopTasks();
       });
+}
+
+void InterfacePage::loopDefective() {
+  const int row = m_loopTable ? m_loopTable->currentRow() : -1;
+  if (row < 0 || row >= m_loopTasks.size()) {
+    Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
+    return;
+  }
+  const QJsonObject task = m_loopTasks.at(row);
+  const QString id = task.value(QStringLiteral("id")).toString();
+  const QString step = task.value(QStringLiteral("current_step")).toString();
+  if (task.value(QStringLiteral("status")).toString() !=
+          QStringLiteral("stopped") ||
+      task.value(QStringLiteral("last_result")).toString() !=
+          QStringLiteral("fail") ||
+      step == QStringLiteral("oem_failed")) {
+    Toast::show(this, QStringLiteral("当前任务不能标记不良品"), true);
+    return;
+  }
+  const auto ret = QMessageBox::question(
+      this, QStringLiteral("确认不良品"),
+      QStringLiteral("将当前产品标记为不良品？\n"
+                     "当前 SN 会标记为 defective 不再复用，"
+                     "随后使用工单下一个 SN 创建新任务。"),
+      QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+  if (ret != QMessageBox::Yes) return;
+  QJsonObject body;
+  body.insert(QStringLiteral("action"), QStringLiteral("defective"));
+  api()->post(QStringLiteral("interface/loop/tasks/") + id +
+                  QStringLiteral("/failure-action"),
+              body,
+              [this](const QJsonDocument &, bool ok, const QString &error) {
+                if (!ok) {
+                  Toast::show(this,
+                              QStringLiteral("标记不良品失败：%1")
+                                  .arg(error.left(160)),
+                              true);
+                  return;
+                }
+                Toast::show(this, QStringLiteral("已标记不良品，已创建下一个 SN 的任务"),
+                            false);
+                loadLoopTasks();
+              });
 }
 
 void InterfacePage::loopDelete() {
