@@ -608,6 +608,14 @@ SN**，而是从产测码对应的工单里按顺序原子领取（`interface_lo
   断开后才进入下一轮并领取下一个工单 SN
 - `max_cycles>0` 达到轮次后 `stopped`
 
+**失败后“恢复”= 重新开始**：任务因接口测试失败进入 `stopped`（`last_result=fail`、
+`current_step=failed`）后，点击“恢复”会先清空上一轮失败记录——删除该任务的
+`interface_loop_runs` 历史、清空 `last_result/last_error/current_test_id`，轮次与
+通过/失败计数归零，再把状态置为 `running`，重新领取同一个未完成 SN 并测试。
+详情页因此不再显示上一次的 FAIL 和 case 结果，而是从空记录开始，测试执行到哪
+一项就显示哪一项（详情弹窗每 2s 刷新当前测试的 steps）。暂停后恢复（未失败）
+不受影响，不会清空记录。
+
 **接口循环保持 TFTP 端口**：创建/恢复接口循环任务、以及每轮启动测试前，都会
 确保内置 TFTP 服务在 69 端口运行，root=`data/Firmware/<LINE>`，extra root=
 固件包目录；这样 U-Boot 自动 TFTP 可直接拉 `oem_<IP>.bin`/`boot.scr`。任务暂停

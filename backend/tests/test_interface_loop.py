@@ -199,6 +199,60 @@ def test_loop_stops_after_failed_round(mocker):
     assert updates["current_step"] == "failed"
 
 
+def test_resume_after_failure_resets_records(mocker):
+    task = _bare_task()
+    task.cfg.update(status="stopped", last_result="fail",
+                    current_step="failed", current_cycle=2)
+    updates = {}
+    task._update = lambda **kw: updates.update(kw)
+    con = mocker.MagicMock()
+    mocker.patch("backend.services.interface_loop._db", return_value=con)
+
+    task._reset_failed_run()
+
+    sql = con.execute.call_args[0][0]
+    assert "DELETE FROM interface_loop_runs" in sql
+    assert updates["last_result"] == ""
+    assert updates["current_test_id"] == ""
+    assert updates["current_cycle"] == 0
+    assert updates["total_pass"] == 0
+    assert updates["total_fail"] == 0
+    assert updates["current_step"] == "starting"
+    assert task._current_test_id == ""
+
+
+def test_resume_failed_task_clears_then_starts(mocker):
+    task = _bare_task()
+    task.cfg.update(last_result="fail", current_step="failed")
+    task._thread = None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._ensure_tftp = lambda: None
+    reset = mocker.patch.object(task, "_reset_failed_run")
+    started = []
+    task.start = lambda **kw: started.append(kw)
+
+    task.resume()
+
+    reset.assert_called_once_with()
+    assert started and started[0].get("message") == "已恢复，重新开始"
+
+
+def test_resume_paused_task_keeps_records(mocker):
+    task = _bare_task()
+    task.cfg.update(last_result="pass", current_step="paused")
+    task._thread = None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._ensure_tftp = lambda: None
+    reset = mocker.patch.object(task, "_reset_failed_run")
+    task.start = lambda **kw: None
+
+    task.resume()
+
+    reset.assert_not_called()
+
+
 def test_loop_waits_for_ssh_down_after_pass(mocker):
     task = _bare_task()
     updates = {}

@@ -174,17 +174,32 @@ class InterfaceLoopTask:
         logger.info("[%s] %s", self.task_id, msg)
 
     # ---------------------------------------------------------------- 控制
-    def start(self) -> None:
+    def start(self, message: str = "接口循环任务运行中") -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
         self._pause.clear()
         self._resume.clear()
-        self._update(status="running", message="接口循环任务运行中",
+        self._update(status="running", message=message,
                      finished_at=None, last_error="", consecutive_failures=0)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"if-loop-{self.task_id}")
         self._thread.start()
+
+    def _reset_failed_run(self) -> None:
+        """失败后恢复：清掉上一轮失败记录，详情页从零重新显示。"""
+        con = _db()
+        try:
+            con.execute("DELETE FROM interface_loop_runs WHERE task_id=?",
+                        (self.task_id,))
+            con.commit()
+        finally:
+            con.close()
+        self._current_test_id = ""
+        self._update(current_test_id="", current_step="starting",
+                     last_result="", last_error="", current_cycle=0,
+                     total_pass=0, total_fail=0, consecutive_failures=0,
+                     message="已恢复，重新开始")
 
     def pause(self) -> dict:
         self._resume.clear()
@@ -195,6 +210,11 @@ class InterfaceLoopTask:
         return self.manager.get(self.task_id) or {}
 
     def resume(self) -> dict:
+        # 上一轮失败后恢复：视为重新开始，先清空失败状态和历史记录
+        failed = (str(self.cfg.get("last_result") or "").lower() == "fail"
+                  or str(self.cfg.get("current_step") or "") == "failed")
+        if failed:
+            self._reset_failed_run()
         # 恢复时先把本产品的 TFTP 端口打开（端口被其它产品占用会记录错误）
         try:
             self._ensure_tftp()
@@ -203,7 +223,7 @@ class InterfaceLoopTask:
         self._pause.clear()
         self._resume.set()
         if not self._thread or not self._thread.is_alive():
-            self.start()
+            self.start(message="已恢复，重新开始")
         else:
             self._update(status="running", pause_requested=0, message="已恢复")
         return self.manager.get(self.task_id) or {}
