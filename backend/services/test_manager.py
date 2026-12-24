@@ -145,10 +145,26 @@ class TestManager:
             import asyncio as _asyncio
             from ..engine.ssh_client import SSHClient
             ssh_client = SSHClient()
-            # SE9 设备使用 linaro 用户；放线程池执行，避免阻塞事件循环
-            if await _asyncio.to_thread(
-                ssh_client.connect, task["device_ip"], user="linaro", password="linaro", timeout=10
-            ):
+            # SE9 设备使用 linaro 用户；放线程池执行，避免阻塞事件循环。
+            # ★ 单次连接不够：设备刚开机/刚刷完机时，sshd 和 eth0 地址还在收敛，
+            #   11 秒前探测"SSH 就绪"、下一次新连接却瞬间失败（409 无法连接）是
+            #   现场真实故障。这里做 6 次、间隔 2s 的重试，吸收启动期瞬态。
+            _ssh_ok = False
+            _ssh_attempts = 6
+            for _attempt in range(1, _ssh_attempts + 1):
+                if await _asyncio.to_thread(
+                    ssh_client.connect, task["device_ip"], user="linaro",
+                    password="linaro", timeout=5,
+                ):
+                    _ssh_ok = True
+                    break
+                logger.warning(
+                    f"SSH 连接失败({_attempt}/{_ssh_attempts}): {task['device_ip']}"
+                    + ("，2s 后重试" if _attempt < _ssh_attempts else "")
+                )
+                if _attempt < _ssh_attempts:
+                    await _asyncio.sleep(2)
+            if _ssh_ok:
                 logger.info(f"SSH 连接成功: {task['device_ip']}")
                 context["ssh_client"] = ssh_client
                 # SSH 连接建立后立即启动 syslog 监控（独立于测试步骤）
