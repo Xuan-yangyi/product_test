@@ -41,6 +41,55 @@ def _decode_roi(roi, scales=(2.0, 3.0)) -> str:
     return ""
 
 
+def _decode_datamatrix(gray):
+    """可选的 Data Matrix 解码（标签上的方块码，不是 QR Code）。
+
+    现场 ABB 标签常用 Data Matrix；OpenCV QRCodeDetector 解不了。
+    优先 zxing-cpp，其次 pylibdmtx（需要系统 libdmtx）。
+    未安装时静默跳过，不影响原 QR 流程。
+    """
+    variants = [gray]
+    try:
+        variants.append(cv2.createCLAHE(3.0, (8, 8)).apply(gray))
+    except Exception:
+        pass
+    texts = []
+    try:
+        import zxingcpp
+        fmt = getattr(getattr(zxingcpp, "BarcodeFormat", None), "DataMatrix", None)
+        for im in variants:
+            for sc in (1, 2, 3):
+                src = im if sc == 1 else cv2.resize(
+                    im, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+                try:
+                    results = (zxingcpp.read_barcodes(src, formats=fmt)
+                               if fmt is not None else zxingcpp.read_barcodes(src))
+                except Exception:
+                    continue
+                for r in results:
+                    texts.append(str(getattr(r, "text", "") or ""))
+    except Exception:
+        pass
+    if not texts:
+        try:
+            from pylibdmtx.pylibdmtx import decode as _dmdecode
+            for im in variants:
+                for sc in (1, 2, 3, 4):
+                    src = im if sc == 1 else cv2.resize(
+                        im, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+                    try:
+                        for r in _dmdecode(src, timeout=800):
+                            texts.append(r.data.decode("utf-8", "ignore"))
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+    for text in texts:
+        sn = normalize_sn(text)
+        if sn:
+            return sn, "datamatrix"
+    return "", ""
+
 def decode_qr(img, budget: float = 1.8):
     """返回 (sn, how)；解不出返回 ("", "")。"""
     if img is None or getattr(img, "size", 0) == 0:
@@ -66,6 +115,12 @@ def decode_qr(img, budget: float = 1.8):
             sn = _decode_roi(roi)
             if sn:
                 return sn, "detect"
+
+    # 1.5) Data Matrix（ABB 等标签上的方块码）兜底
+    if time.time() - t0 < budget:
+        dm_sn, dm_how = _decode_datamatrix(gray)
+        if dm_sn:
+            return dm_sn, dm_how
 
     # 2) 中心裁剪（QR 常在画面中部）
     if time.time() - t0 < budget:
