@@ -4,7 +4,9 @@
 支持多任务并行调度。
 """
 import asyncio
+import json
 import logging
+import re
 import uuid
 from datetime import datetime
 from typing import Dict, Optional
@@ -726,6 +728,13 @@ class TestManager:
         if len(buf) > self.LOG_BUFFER_MAX:
             del buf[:len(buf) - self.LOG_BUFFER_MAX]
 
+        # 落盘：服务重启或页面晚打开时仍能补拉历史日志
+        try:
+            with open(self._run_log_path(test_id), "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.warning(f"[{test_id}] 日志落盘失败: {e}")
+
         from ..api.ws import broadcast_to_test
         await broadcast_to_test(test_id, "log", {
             "level": level,
@@ -736,15 +745,53 @@ class TestManager:
 
     # 每任务保留的日志条数上限，够覆盖一次接口测试全过程
     LOG_BUFFER_MAX = 2000
+    _LOG_FILE_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+    def _run_log_path(self, test_id: str):
+        from ..config import Config
+        safe = self._LOG_FILE_UNSAFE.sub("_", str(test_id))[:120] or "test"
+        Config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        return Config.LOG_DIR / f"run_{safe}.jsonl"
+
+    def _load_run_log_file(self, test_id: str) -> list[dict]:
+        try:
+            path = self._run_log_path(test_id)
+            if not path.exists():
+                return []
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception as e:
+            logger.warning(f"[{test_id}] 读取日志文件失败: {e}")
+            return []
+        out = []
+        for line in lines[-self.LOG_BUFFER_MAX:]:
+            try:
+                item = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(item, dict) and "seq" in item:
+                out.append(item)
+        return out
 
     def get_logs(self, test_id: str, after_seq: int = 0, limit: int = 500):
-        """按序号增量取日志，返回 (entries, 最新 seq)。"""
+        """按序号增量取日志，返回 (entries, 最新 seq)。
+
+        内存缓冲优先（seq 连续）；页面首次打开/服务重启后缓冲为空时，
+        回退到落盘的 run_<test_id>.jsonl 历史。
+        """
         buf = self._log_buffers.get(test_id) or []
-        latest = buf[-1]["seq"] if buf else 0
+        disk = self._load_run_log_file(test_id) if (not buf or after_seq <= 0) else []
+        pool = buf or disk
+        latest = max(
+            buf[-1]["seq"] if buf else 0,
+            disk[-1]["seq"] if disk else 0,
+        )
         if after_seq <= 0:
-            entries = buf[-limit:]
+            entries = pool[-limit:]
         else:
-            entries = [e for e in buf if e["seq"] > after_seq][:limit]
+            entries = [e for e in pool if int(e.get("seq") or 0) > after_seq][:limit]
+            if not entries and disk and buf:
+                entries = [e for e in disk
+                           if int(e.get("seq") or 0) > after_seq][:limit]
         return entries, latest
 
     def _on_log_sync_helper(self, test_id, level, source, message):

@@ -26,6 +26,8 @@ export const testApi = {
 
   getTest: (id: string) => http.get(`/tests/${id}`),
   listTests: () => http.get('/tests'),
+  getRunLogs: (id: string, afterSeq = 0, limit = 500) =>
+    http.get(`/tests/${id}/logs`, { params: { after_seq: afterSeq, limit } }),
 
   sendInteraction: (id: string, data: { action: string; value?: string }) =>
     http.post(`/tests/${id}/interact`, data),

@@ -78,9 +78,46 @@ const { connected, messages, connect, disconnect } = useWebSocket(testId)
 
 // Track how many messages we've already processed to avoid duplicates
 let processedCount = 0
+// 实时日志：WebSocket 只覆盖在线期间的推送，页面晚打开/刷新会丢日志。
+// 通过 /tests/{id}/logs?after_seq= 增量补拉内存缓冲与落盘历史。
+const logSeq = ref(0)
+let logTimer: any = null
+const logKeys = new Set<string>()
+
+function appendLog(raw: any) {
+  const item = {
+    timestamp: raw?.timestamp || '',
+    level: raw?.level || 'INFO',
+    source: raw?.source || '',
+    message: raw?.message || '',
+  }
+  const key = `${item.timestamp}|${item.source}|${item.message}`
+  if (logKeys.has(key)) return
+  logKeys.add(key)
+  logs.push(item)
+}
+
+async function fetchLogs() {
+  try {
+    const res: any = await testApi.getRunLogs(testId, logSeq.value)
+    const entries = res?.logs || []
+    for (const e of entries) {
+      const seq = Number(e.seq || 0)
+      if (seq > 0) {
+        if (seq <= logSeq.value) continue
+        logSeq.value = seq
+      }
+      appendLog(e)
+    }
+  } catch (e) {
+    // 测试对象可能已被清理，保留已有日志
+  }
+}
 
 onMounted(async () => {
   connect()
+  await fetchLogs()
+  logTimer = setInterval(fetchLogs, 1500)
   try {
     const res: any = await testApi.getTest(testId)
     testInfo.value = res
@@ -88,6 +125,10 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (logTimer) {
+    clearInterval(logTimer)
+    logTimer = null
+  }
   disconnect()
 })
 
@@ -97,7 +138,7 @@ watch(messages, (msgs) => {
     const msg = msgs[i]
     switch (msg.type) {
       case 'log':
-        logs.push(msg.data as any)
+        appendLog(msg.data)
         break
       case 'step_update':
         if (testInfo.value) {
