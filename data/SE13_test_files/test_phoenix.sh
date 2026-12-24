@@ -6,12 +6,11 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # ============================================================================
-# SE13 CAN / RS232 / RS485 独立回环检查
+# SE13 凤凰端子回环检查（当前工装）
 #
-# 不再经过凤凰端子 232/485<->CAN 转接器，改为三项独立自回环：
-#   RS232: ttyS4（GPIO2/3 -> UART4），工装短接 TX-RX
-#   RS485: ttyS2（UART2），工装短接 485 A/B
-#   CAN:   can0 内部 loopback，无需外部接线
+#   RS232: ttyS4（GPIO2/3 -> UART4），工装短接 TX-RX，写/读回必须一致
+#   CAN:   can0 -> CAN/RS485 转换器 -> RS485 A/B 回环 -> 转换器 -> can0
+#          使用 loopback off，走真实外部链路；收到自己发的 <0x055> 即通过
 #
 # 平台仍按 QA_PASS_PHOENIX / QA_FAIL_PHOENIX 判定。
 # ============================================================================
@@ -19,8 +18,12 @@ fi
 TEST_MODULE=PHOENIX
 CAN_BITRATE=${CAN_BITRATE:-250000}
 SERIAL_BAUD=${SERIAL_BAUD:-115200}
+# 单板 UART RS485 自回环默认关闭：半双工收发器发送时关闭接收、无 local echo，
+# 单板短接 A/B 实测 RX=0；需双板交叉连接，见 test_rs485.sh。
+RS485_SELF_LOOP=${RS485_SELF_LOOP:-0}
 PASS_CNT=0
 FAIL_CNT=0
+SKIP_CNT=0
 FAILED_ITEMS=""
 CAN_LOG="/tmp/phoenix_can_$$.log"
 CAN_STARTED=0
@@ -29,8 +32,10 @@ READ_PIDS=""
 log_info() { echo "[INFO]  $(date '+%H:%M:%S') $*"; }
 log_pass() { echo "[PASS]  $*"; }
 log_fail() { echo "[FAIL]  $*"; }
+log_skip() { echo "[SKIP]  $*"; }
 
 add_pass() { PASS_CNT=$((PASS_CNT + 1)); }
+add_skip() { SKIP_CNT=$((SKIP_CNT + 1)); log_skip "$1"; }
 add_fail() {
     FAIL_CNT=$((FAIL_CNT + 1))
     if [ -z "$FAILED_ITEMS" ]; then FAILED_ITEMS="$1"; else FAILED_ITEMS="$FAILED_ITEMS, $1"; fi
@@ -50,20 +55,13 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# 串口自回环：写固定字节，读回必须完全一致。
-# 读线程用 timeout cat，避免阻塞；每次先 drain 掉旧数据。
-serial_rx_count() {
-    grep '^2:' /proc/tty/driver/serial 2>/dev/null | \
-        awk -F '[: ,]' '{ print $12; exit }'
-}
-
+# RS232 自回环：写固定 CRLF 字节，读回必须完全一致。
 serial_loopback() {
     local name="$1" dev="$2" payload="$3"
+    local hint="${4:-回读内容不一致}"
     local tx="/tmp/phoenix_tx_${name}.bin"
     local rx="/tmp/phoenix_rx_${name}.bin"
     local pid=""
-    local rx_before=""
-    [ "$name" = "RS485" ] && rx_before=$(serial_rx_count)
 
     command -v timeout >/dev/null 2>&1 || { add_fail "$name: 缺少 timeout 命令"; return; }
     [ -c "$dev" ] || { add_fail "$name: 设备 $dev 不存在"; return; }
@@ -103,41 +101,33 @@ serial_loopback() {
     else
         log_info "$name: 期望 $(od -An -tx1 "$tx" | tr -s ' ')"
         log_info "$name: 实际 $(od -An -tx1 "$rx" | tr -s ' ')"
-        if [ "$name" = "RS485" ]; then
-            local rx_after delta
-            rx_after=$(serial_rx_count)
-            delta="?"
-            if [ -n "$rx_before" ] && [ -n "$rx_after" ]; then
-                delta=$((rx_after - rx_before))
-            fi
-            log_info "RS485: /proc/tty/driver/serial ttyS2 RX before=$rx_before after=$rx_after delta=$delta"
-            log_info "RS485: 若 delta=0，请确认工装已短接 RS485 A/B，且 485 收发器供电/方向控制正常"
-        fi
-        add_fail "$name: 回读内容不一致"
+        add_fail "$name: $hint"
     fi
 }
 
-can_loopback() {
-    log_info "=== CAN 内部 loopback (can0, $CAN_BITRATE) ==="
+# CAN0 -> CAN/RS485 转换器 -> RS485 A/B 回环 -> CAN0
+# 必须 loopback off，否则内部回环会掩盖转换器/RS485 链路问题。
+can_external_loopback() {
+    log_info "=== CAN(转换器+RS485) 回环 (can0, $CAN_BITRATE) ==="
     command -v candump >/dev/null 2>&1 || { add_fail "CAN: 缺少 candump"; return; }
     command -v cansend >/dev/null 2>&1 || { add_fail "CAN: 缺少 cansend"; return; }
     ip link show can0 >/dev/null 2>&1 || { add_fail "CAN: can0 不存在"; return; }
 
     ip link set can0 down 2>/dev/null || true
-    ip link set can0 up type can bitrate "$CAN_BITRATE" loopback on 2>/dev/null || {
-        add_fail "CAN: 设置 loopback on 失败"
+    ip link set can0 up type can bitrate "$CAN_BITRATE" loopback off 2>/dev/null || {
+        add_fail "CAN: 设置 loopback off 失败"
         return
     }
     CAN_STARTED=1
 
     : > "$CAN_LOG"
-    # Let timeout kill candump and wait for it to exit, so its final output is
-    # flushed.  Killing the timeout wrapper early can leave candump running
-    # and make the log empty even though the loopback frame was received.
-    stdbuf -oL timeout -s KILL 4 candump can0 > "$CAN_LOG" 2>/dev/null &
+    # 用 -s KILL + wait 让 timeout 结束 candump，保证 stdout 已经 flush；
+    # 不能提前 kill，否则 CAN 帧可能还在用户态缓冲里。
+    stdbuf -oL timeout -s KILL 6 candump can0 > "$CAN_LOG" 2>/dev/null &
     local pid=$!
     READ_PIDS="$READ_PIDS $pid"
-    # Wait until candump has opened can0 and printed its interface line.
+
+    # 等 candump 打开 can0 并打印 interface 行
     local ready=0
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         [ -s "$CAN_LOG" ] && { ready=1; break; }
@@ -145,8 +135,7 @@ can_loopback() {
     done
     [ "$ready" = "1" ] || sleep 0.4
 
-    # Send a few times: loopback is occasionally lost if the first frame is
-    # queued before candump finishes binding.  Any frame is enough.
+    # 转换器/RS485 往返可能比纯内部 loopback 慢，重复发几帧提高稳定性
     local sent=0
     for _ in 1 2 3; do
         if cansend can0 -i 0x55 0x12 0x23 0x34 2>/dev/null; then
@@ -160,43 +149,51 @@ can_loopback() {
         READ_PIDS=${READ_PIDS% $pid}
         return
     fi
-    sleep 2.5
+    sleep 4
     wait "$pid" 2>/dev/null || true
     READ_PIDS=${READ_PIDS% $pid}
 
     if grep -q "<0x055>" "$CAN_LOG" 2>/dev/null; then
-        log_pass "CAN: 收到自己发送的 <0x055> 帧"
+        local n
+        n=$(grep -c "<0x055>" "$CAN_LOG" 2>/dev/null || echo 0)
+        log_pass "CAN: 经转换器+RS485 回环收到 <0x055>（$n 帧）"
         add_pass
     else
         log_info "CAN: 未收到回环帧，candump 输出："
         cat "$CAN_LOG" 2>/dev/null || true
-        add_fail "CAN: 未收到 loopback 帧"
+        add_fail "CAN: 未收到回环帧（检查 CAN/RS485 转换器供电、A/B 接线、250k 波特率）"
     fi
+
     # 立即恢复 loopback off，避免影响后续用例
     ip link set can0 down 2>/dev/null || true
     ip link set can0 up type can bitrate "$CAN_BITRATE" loopback off 2>/dev/null || true
     CAN_STARTED=0
 }
 
-# 串口测试需要输入侧先就绪，避免把旧数据当成本次回读
 date
-log_info "SE13 CAN/RS232/RS485 独立回环开始"
+log_info "SE13 凤凰端子回环开始：RS232 自回环 + CAN/RS485 转换器回环"
 
-# RS485: UART2 -> ttyS2
-cvi_pinmux -w UART2_TX/UART2_TX >/dev/null 2>&1
-cvi_pinmux -w UART2_RX/UART2_RX >/dev/null 2>&1
-serial_loopback "RS485" /dev/ttyS2 'RS485_LOOP\r\n'
-
-# RS232: GPIO2/3 -> UART4 -> ttyS4
+# RS232: GPIO2/3 -> UART4 -> ttyS4，工装短接 TX/RX
 cvi_pinmux -w GPIO2/UART4_TX >/dev/null 2>&1
 cvi_pinmux -w GPIO3/UART4_RX >/dev/null 2>&1
-serial_loopback "RS232" /dev/ttyS4 'RS232_LOOP\r\n'
+serial_loopback "RS232" /dev/ttyS4 'RS232_LOOP\r\n' \
+    "回读内容不一致（检查工装 RS232 TX/RX 是否短接）"
 
-# CAN 内部 loopback
-can_loopback
+# 单板 UART RS485 自回环：默认 SKIP；换支持 local echo 的收发器后再开
+if [ "$RS485_SELF_LOOP" = "1" ]; then
+    cvi_pinmux -w UART2_TX/UART2_TX >/dev/null 2>&1
+    cvi_pinmux -w UART2_RX/UART2_RX >/dev/null 2>&1
+    serial_loopback "RS485" /dev/ttyS2 'RS485_LOOP\r\n' \
+        "回读内容不一致（检查 RS485 A/B 短接及收发器 echo）"
+else
+    add_skip "RS485: 单板自回环跳过（半双工无 local echo，需双板交叉连接，见 test_rs485.sh）"
+fi
+
+# CAN0 经外部转换器 -> RS485 回环 -> CAN0
+can_external_loopback
 
 echo "=============================================="
-echo "  PASS: $PASS_CNT  FAIL: $FAIL_CNT"
+echo "  PASS: $PASS_CNT  FAIL: $FAIL_CNT  SKIP: $SKIP_CNT"
 if [ "$FAIL_CNT" -gt 0 ]; then
     echo "  失败项: $FAILED_ITEMS"
     echo "=============================================="

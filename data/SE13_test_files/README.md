@@ -16,7 +16,9 @@
 - 平台本地 `/data/product_test/data/SE13_test_files/` 必须存在且包含当前脚本，
   否则上传步骤会以“本地目录不存在/远端缺失”失败，而不是 CAN/232 失败。
 
-当前产测只通过 `test_phoenix.sh` 覆盖 CAN/RS232/RS485；旧的独立 `test_can.sh`
+当前产测只通过 `test_phoenix.sh`：RS232 工装短接 TX/RX 自回环，CAN0 经
+CAN/RS485 转换器和 RS485 A/B 回环做外部回环；单板 UART RS485 自回环默认 SKIP
+（半双工无 local echo，需双板连接，见 test_rs485.sh）。旧的独立 `test_can.sh`
 已从本分支移除，不要依赖它做自动测试。
 
 ## 脚本清单
@@ -152,30 +154,32 @@ echo linaro | sudo -S bash test_rs485.sh --mode tester --baudrate <rate>
 
 ---
 
-### test_phoenix.sh — CAN/RS232/RS485 回环检查
+### test_phoenix.sh — RS232 / CAN+RS485 回环检查
 
-**测试内容**: 三项独立自回环，不再经过凤凰端子 232/485↔CAN 转接器。
+**测试内容**: 当前工装为 RS232 TX/RX 短接，CAN0 经 CAN/RS485 转换器与 RS485 A/B 回环。
 
 1. **RS232 自回环**：`/dev/ttyS4`（GPIO2/GPIO3 pinmux 成 UART4_TX/RX），
    工装短接 RS232 TX↔RX；raw 115200 发送 `"RS232_LOOP\r\n"`，读回内容必须完全一致。
-2. **RS485 回环**：`/dev/ttyS2`（UART2_TX/RX pinmux），工装短接 485 A/B；
-   raw 115200 发送 `"RS485_LOOP\r\n"`，读回内容必须完全一致。
-3. **CAN 回环**：`can0` 内部 loopback（250000），`candump` + `cansend 0x55` 验证
-   收到自己发送的帧；测试结束恢复 `loopback off`。
+2. **RS485 单板自回环**：`/dev/ttyS2`，默认 **SKIP**。半双工 RS485 发送时关闭接收、
+   无 local echo，单板短接 A/B 实测 RX=0；需双板交叉连接，见 `test_rs485.sh`。
+   代码保留，`RS485_SELF_LOOP=1` 时才执行并参与 FAIL 判定。
+3. **CAN/RS485 外部回环**：`can0` 使用 `loopback off`，250000 bitrate；
+   `candump` + `cansend 0x55 12 23 34`，帧经 CAN/RS485 转换器和 RS485 A/B 回环后
+   必须收到 `<0x055>`。测试结束恢复 `loopback off`。
 
 **接线**:
 
 - RS232：工装短接 TX/RX
-- RS485：工装短接 A/B
-- CAN：无需外部接线（内部 loopback）
+- CAN：CAN0 ↔ CAN/RS485 转换器，转换器 RS485 A/B 回环
+- 单板 RS485 UART 自回环默认不使用
 
 **运行**: `bash test_phoenix.sh`
 
-**判定**: 三项全部通过输出 `QA_PASS_PHOENIX`；任一项失败输出
-`QA_FAIL_PHOENIX` 并打印具体失败项（RS232/RS485/CAN）。
+**判定**: 未开启 RS485 单板自回环时，RS232+CAN 全部通过输出 `QA_PASS_PHOENIX`；
+RS485 显示 SKIP，不判 QA_FAIL。显式 `RS485_SELF_LOOP=1` 失败才会 FAIL。
 
 **说明**: 平台 case 名仍是 `phoenix_check`；显示名称保留
-「凤凰端子检查」以兼容旧配置，实际内容已改为三项独立回环。
+「凤凰端子检查」以兼容旧配置。
 
 ---
 
