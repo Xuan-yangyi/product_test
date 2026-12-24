@@ -251,6 +251,68 @@
       </template>
     </el-dialog>
 
+    <!-- 老化设备发现 -->
+    <el-dialog v-model="agingDiscoverVisible" title="老化设备发现" width="920px" destroy-on-close>
+      <el-descriptions :column="3" border size="small">
+        <el-descriptions-item label="产测码">{{ order?.test_code || codeInput }}</el-descriptions-item>
+        <el-descriptions-item label="工单号">{{ order?.wo_no || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="期望 Device SN">{{ agingScan?.expected ?? snRows.length }}</el-descriptions-item>
+      </el-descriptions>
+      <el-form :inline="true" label-width="100px" style="margin-top: 12px">
+        <el-form-item :label="isCv84Aging ? '老化时长' : '老化轮数'">
+          <el-input-number v-model="agingValue" :min="1" :max="isCv84Aging ? 9999 : 99999" />
+          <span class="hint" style="margin-left: 6px">{{ isCv84Aging ? '小时' : '轮' }}</span>
+        </el-form-item>
+        <el-form-item v-if="!isCv84Aging" label="重启次数">
+          <el-input-number v-model="agingReboot" :min="0" :max="9999" />
+        </el-form-item>
+      </el-form>
+      <div class="station-actions">
+        <el-button type="primary" :loading="agingDiscovering" @click="scanAgingDevices">
+          扫描 eth0 网段
+        </el-button>
+        <span class="hint" v-if="agingScan">
+          网段 {{ agingScan.subnet || '-' }} · 扫描 {{ agingScan.scanned }} ·
+          在线 {{ agingScan.alive }} · 匹配 {{ agingScan.matched?.length || 0 }} ·
+          缺失 {{ agingScan.missing?.length || 0 }}
+        </span>
+      </div>
+      <el-table v-if="agingScan" :data="agingDiscoverRows" size="small" height="320"
+                style="margin-top: 12px" empty-text="没有在线设备">
+        <el-table-column label="选择" width="60">
+          <template #default="{ row }">
+            <el-checkbox :model-value="agingSelected.includes(row.ip)"
+                         :disabled="!row.matched"
+                         @change="toggleAgingIp(row.ip, $event)" />
+          </template>
+        </el-table-column>
+        <el-table-column prop="ip" label="IP" width="130" />
+        <el-table-column prop="device_sn" label="Device SN" min-width="170" />
+        <el-table-column prop="sn" label="SN" min-width="160" />
+        <el-table-column prop="mac0" label="MAC0" min-width="140" />
+        <el-table-column prop="module_type" label="型号" min-width="140" />
+        <el-table-column label="状态" width="120">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.matched ? 'success' : 'danger'">
+              {{ row.matched ? '匹配' : '未匹配' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="reason" label="说明" min-width="180" show-overflow-tooltip />
+      </el-table>
+      <el-alert v-if="agingScan?.missing?.length" type="warning" :closable="false"
+                show-icon style="margin-top: 10px"
+                :title="`缺失 Device SN：${agingScan.missing.join('、')}`" />
+      <template #footer>
+        <el-button @click="agingDiscoverVisible = false">取消</el-button>
+        <el-button type="primary" :loading="agingCreating"
+                   :disabled="agingDiscovering || !agingSelected.length"
+                   @click="createAgingTasks">
+          创建 {{ agingSelected.length }} 个老化任务
+        </el-button>
+      </template>
+    </el-dialog>
+
     <!-- 创建结果 -->
     <el-card v-if="createdInfo" shadow="never" class="section-card">
       <template #header><span>创建结果</span></template>
@@ -284,6 +346,11 @@ const importInfo = ref<any>(null)
 
 const typeDialog = ref(false)
 const stationDialog = ref(false)
+const agingDiscoverVisible = ref(false)
+const agingDiscovering = ref(false)
+const agingCreating = ref(false)
+const agingScan = ref<any>(null)
+const agingSelected = ref<string[]>([])
 const testKind = ref<TestKind>('production')
 const stations = ref<any[]>([])
 const selectedStations = ref<number[]>([])
@@ -324,6 +391,15 @@ const isCv84Aging = computed(() => {
 const targetPath = computed(() => ({
   production: '/production', interface: '/interface-test', aging: '/cluster-aging',
 }[testKind.value]))
+
+const agingDiscoverRows = computed(() => {
+  const scan = agingScan.value
+  if (!scan) return []
+  return [
+    ...(scan.matched || []).map((r: any) => ({ ...r, matched: true, reason: '' })),
+    ...(scan.unmatched || []).map((r: any) => ({ ...r, matched: false })),
+  ]
+})
 
 function errMsg(e: any, fallback: string) {
   const d = e?.response?.data?.detail
@@ -471,10 +547,95 @@ function chooseKind(kind: TestKind) {
   testKind.value = kind
   typeDialog.value = false
   resetSelection()
+  if (kind === 'aging') {
+    agingScan.value = null
+    agingSelected.value = []
+    agingDiscoverVisible.value = true
+    return
+  }
   if (!enabledStations.value.length) {
     ElMessage.warning('请先在配置管理中添加工位 IP')
   }
   stationDialog.value = true
+}
+
+function toggleAgingIp(ip: string, checked: boolean) {
+  if (checked) {
+    if (!agingSelected.value.includes(ip)) agingSelected.value.push(ip)
+  } else {
+    agingSelected.value = agingSelected.value.filter((x) => x !== ip)
+  }
+}
+
+async function scanAgingDevices() {
+  const code = order.value?.test_code || codeInput.value
+  if (!code) { ElMessage.warning('请先获取工单'); return }
+  agingDiscovering.value = true
+  agingScan.value = null
+  agingSelected.value = []
+  try {
+    const r: any = await http.post('/idh/aging/discover', {
+      test_code: code,
+      wo_no: order.value?.wo_no || '',
+      interface: 'eth0',
+      timeout: 2,
+    }, { timeout: 120000 } as any)
+    agingScan.value = r?.data || r
+    agingSelected.value = (agingScan.value?.matched || []).map((x: any) => x.ip)
+    if (!agingScan.value?.matched?.length) {
+      ElMessage.warning('没有匹配到本工单的设备')
+    } else {
+      ElMessage.success(`匹配 ${agingScan.value.matched.length} 台设备`)
+    }
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '扫描失败'))
+  } finally {
+    agingDiscovering.value = false
+  }
+}
+
+async function createAgingTasks() {
+  if (!agingSelected.value.length) return
+  const code = order.value?.test_code || codeInput.value
+  const rows = agingDiscoverRows.value.filter(
+    (r: any) => r.matched && agingSelected.value.includes(r.ip))
+  if (!rows.length) return
+  agingCreating.value = true
+  createdInfo.value = null
+  try {
+    const line = inferLine()
+    switchTo(line)
+    const devices = rows.map((r: any) => ({
+      ip: r.ip,
+      params: isCv84Aging.value
+        ? { aging_time: agingValue.value * 3600, chip_model: 'cv84x6',
+            wo_no: order.value?.wo_no || '', test_code: code }
+        : { loop: agingValue.value, reboot: agingReboot.value,
+            chip_model: 'bm1688', wo_no: order.value?.wo_no || '',
+            test_code: code },
+    }))
+    const res: any = await http.post('/tests/cluster', {
+      test_type: testTypeFor('aging'),
+      product_model: oem.value.product || order.value?.product_model || '',
+      devices,
+      write_oem: false,
+      oem_profile: prodCfg.value?.test?.profile || null,
+    }, { timeout: 60000 } as any)
+    await http.post(`/tests/cluster/${res.cluster_id}/start`, {},
+      { timeout: 60000 } as any)
+    createdInfo.value = {
+      ok: true,
+      message: `已创建 ${rows.length} 个老化任务`,
+      detail: `集群 ${res.cluster_id}，设备：${rows.map((r: any) => r.ip).join('、')}`,
+    }
+    ElMessage.success(createdInfo.value.message)
+    agingDiscoverVisible.value = false
+    router.push('/cluster-aging')
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '创建老化任务失败'))
+  } finally {
+    agingCreating.value = false
+  }
 }
 
 function gotoConfig() {

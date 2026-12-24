@@ -651,8 +651,218 @@ void IdhPage::openTypeDialog() {
   connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
   if (dialog.exec() == QDialog::Accepted && !chosen.isEmpty()) {
     m_testKind = chosen;
-    openStationDialog(chosen);
+    if (chosen == QStringLiteral("aging")) {
+      openAgingDiscovery();
+    } else {
+      openStationDialog(chosen);
+    }
   }
+}
+
+void IdhPage::openAgingDiscovery() {
+  QDialog dialog(this);
+  dialog.setWindowTitle(QStringLiteral("老化设备发现"));
+  dialog.setMinimumSize(920, 620);
+  auto *layout = new QVBoxLayout(&dialog);
+  layout->setContentsMargins(20, 18, 20, 16);
+  layout->setSpacing(10);
+
+  auto *info = mutedLabel(
+      QStringLiteral("扫描 eth0 所在网段，通过 SSH 读取 /factory/OEMconfig.ini，"
+                     "只列出 DEVICE_SN 属于本工单的设备。"),
+      &dialog);
+  info->setWordWrap(true);
+  layout->addWidget(info);
+
+  auto *top = new QHBoxLayout();
+  auto *hours = new QSpinBox(&dialog);
+  hours->setRange(1, 240);
+  hours->setValue(m_agingHours);
+  top->addWidget(new QLabel(QStringLiteral("老化时长（小时）"), &dialog));
+  top->addWidget(hours);
+  auto *scan = new QPushButton(QStringLiteral("扫描 eth0 网段"), &dialog);
+  scan->setObjectName(QStringLiteral("primary"));
+  top->addSpacing(12);
+  top->addWidget(scan);
+  auto *summary = mutedLabel(QStringLiteral("尚未扫描"), &dialog);
+  top->addSpacing(8);
+  top->addWidget(summary, 1);
+  layout->addLayout(top);
+
+  auto *table = new DataTable(&dialog);
+  table->setHeaders({QStringLiteral("选择"), QStringLiteral("IP"),
+                     QStringLiteral("Device SN"), QStringLiteral("SN"),
+                     QStringLiteral("MAC0"), QStringLiteral("型号"),
+                     QStringLiteral("状态"), QStringLiteral("说明")});
+  table->setColumnWidth(0, 55);
+  table->setColumnWidth(1, 130);
+  table->setColumnWidth(6, 90);
+  table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+  table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+  table->horizontalHeader()->setSectionResizeMode(7, QHeaderView::Stretch);
+  layout->addWidget(table, 1);
+
+  auto *actions = new QHBoxLayout();
+  auto *selectAll = new QPushButton(QStringLiteral("全选匹配"), &dialog);
+  auto *selectNone = new QPushButton(QStringLiteral("清空"), &dialog);
+  auto *create = new QPushButton(QStringLiteral("创建老化任务"), &dialog);
+  create->setObjectName(QStringLiteral("primary"));
+  create->setEnabled(false);
+  actions->addWidget(selectAll);
+  actions->addWidget(selectNone);
+  actions->addStretch(1);
+  actions->addWidget(create);
+  layout->addLayout(actions);
+
+  const QString code = orderCode();
+  QObject::connect(scan, &QPushButton::clicked, &dialog,
+                   [this, &dialog, table, summary, create, scan, code]() {
+    if (code.isEmpty()) {
+      showError(QStringLiteral("缺少产测码"));
+      return;
+    }
+    scan->setEnabled(false);
+    summary->setText(QStringLiteral("扫描中（最长 120s）…"));
+    table->setRowCountSafe(0);
+    QJsonObject body{
+        {QStringLiteral("test_code"), code},
+        {QStringLiteral("wo_no"), jstr(m_order, "wo_no")},
+        {QStringLiteral("interface"), QStringLiteral("eth0")},
+        {QStringLiteral("timeout"), 2}};
+    api()->post(QStringLiteral("idh/aging/discover"), body,
+                [this, &dialog, table, summary, create, scan](
+                    const QJsonDocument &doc, bool ok, const QString &error) {
+      scan->setEnabled(true);
+      if (!ok) {
+        summary->setText(QStringLiteral("扫描失败：%1").arg(apiError(doc, error)));
+        create->setEnabled(false);
+        return;
+      }
+      const QJsonObject data = doc.object().value(QStringLiteral("data")).toObject();
+      const QJsonArray matched = data.value(QStringLiteral("matched")).toArray();
+      const QJsonArray unmatched = data.value(QStringLiteral("unmatched")).toArray();
+      const QJsonArray missing = data.value(QStringLiteral("missing")).toArray();
+      summary->setText(
+          QStringLiteral("网段 %1 · 扫描 %2 · 在线 %3 · 匹配 %4 · 缺失 %5")
+              .arg(jstr(data, "subnet"))
+              .arg(data.value(QStringLiteral("scanned")).toInt())
+              .arg(data.value(QStringLiteral("alive")).toInt())
+              .arg(matched.size()).arg(missing.size()));
+      int row = 0;
+      table->setRowCountSafe(matched.size() + unmatched.size());
+      auto addRow = [&](const QJsonObject &item, bool matchedRow) {
+        auto *check = new QTableWidgetItem();
+        check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable |
+                        (matchedRow ? Qt::ItemIsSelectable : Qt::NoItemFlags));
+        check->setCheckState(matchedRow ? Qt::Checked : Qt::Unchecked);
+        table->setItem(row, 0, check);
+        table->setItem(row, 1, new QTableWidgetItem(jstr(item, "ip")));
+        table->setItem(row, 2, new QTableWidgetItem(jstr(item, "device_sn")));
+        table->setItem(row, 3, new QTableWidgetItem(jstr(item, "sn")));
+        table->setItem(row, 4, new QTableWidgetItem(jstr(item, "mac0")));
+        table->setItem(row, 5, new QTableWidgetItem(jstr(item, "module_type")));
+        table->setItem(row, 6,
+                       new QTableWidgetItem(matchedRow ? QStringLiteral("匹配")
+                                                       : QStringLiteral("未匹配")));
+        table->setItem(row, 7, new QTableWidgetItem(jstr(item, "reason")));
+        row++;
+      };
+      for (const QJsonValue &v : matched) addRow(v.toObject(), true);
+      for (const QJsonValue &v : unmatched) addRow(v.toObject(), false);
+      create->setEnabled(!matched.isEmpty());
+    });
+  });
+
+  auto setAll = [table](bool on) {
+    for (int r = 0; r < table->rowCount(); ++r) {
+      auto *check = table->item(r, 0);
+      if (check && (check->flags() & Qt::ItemIsUserCheckable))
+        check->setCheckState(on ? Qt::Checked : Qt::Unchecked);
+    }
+  };
+  QObject::connect(selectAll, &QPushButton::clicked, &dialog,
+                   [setAll]() { setAll(true); });
+  QObject::connect(selectNone, &QPushButton::clicked, &dialog,
+                   [setAll]() { setAll(false); });
+  QObject::connect(create, &QPushButton::clicked, &dialog,
+                   [this, &dialog, table, hours]() {
+    QStringList ips;
+    for (int r = 0; r < table->rowCount(); ++r) {
+      auto *check = table->item(r, 0);
+      auto *ip = table->item(r, 1);
+      if (check && ip && check->checkState() == Qt::Checked)
+        ips.append(ip->text());
+    }
+    if (ips.isEmpty()) {
+      showError(QStringLiteral("请选择至少一个匹配设备"));
+      return;
+    }
+    m_agingHours = hours->value();
+    dialog.accept();
+    createAgingFromIps(ips);
+  });
+
+  if (dialog.exec() != QDialog::Accepted) return;
+}
+
+void IdhPage::createAgingFromIps(const QStringList &ips) {
+  if (ips.isEmpty()) return;
+  const QString code = orderCode();
+  const QJsonObject oem = m_order.value(QStringLiteral("oem_config")).toObject();
+  const QString text =
+      (jstr(oem, "chip") + QStringLiteral(" ") + jstr(oem, "product") +
+       QStringLiteral(" ") + jstr(m_order, "product_model")).toUpper();
+  const bool cv84 = text.contains(QStringLiteral("CV84")) ||
+                    text.contains(QStringLiteral("SE13")) ||
+                    text.contains(QStringLiteral("SM13"));
+  QJsonArray devices;
+  for (const QString &ip : ips) {
+    QJsonObject params{
+        {QStringLiteral("wo_no"), jstr(m_order, "wo_no")},
+        {QStringLiteral("test_code"), code}};
+    if (cv84) {
+      params.insert(QStringLiteral("aging_time"), m_agingHours * 3600);
+      params.insert(QStringLiteral("chip_model"), QStringLiteral("cv84x6"));
+    } else {
+      params.insert(QStringLiteral("loop"), m_agingHours);
+      params.insert(QStringLiteral("reboot"), 0);
+      params.insert(QStringLiteral("chip_model"), QStringLiteral("bm1688"));
+    }
+    devices.append(QJsonObject{{QStringLiteral("ip"), ip},
+                               {QStringLiteral("params"), params}});
+  }
+  setBusy(true);
+  QJsonObject cluster{
+      {QStringLiteral("test_type"), testTypeFor(QStringLiteral("aging"))},
+      {QStringLiteral("product_model"),
+       jstr(oem, "product", jstr(m_order, "product_model"))},
+      {QStringLiteral("devices"), devices},
+      {QStringLiteral("write_oem"), false},
+      {QStringLiteral("oem_profile"), profileForOrder()}};
+  api()->post(QStringLiteral("tests/cluster"), cluster,
+              [this](const QJsonDocument &doc, bool ok, const QString &error) {
+    if (!ok) {
+      setBusy(false);
+      showError(QStringLiteral("创建老化任务失败：%1").arg(apiError(doc, error)));
+      return;
+    }
+    const QString clusterId = jstr(doc.object(), "cluster_id");
+    api()->post(QStringLiteral("tests/cluster/") + clusterId +
+                    QStringLiteral("/start"),
+                QJsonObject(),
+                [this, clusterId](const QJsonDocument &startDoc, bool startOk,
+                                  const QString &startError) {
+      setBusy(false);
+      if (!startOk) {
+        showError(QStringLiteral("启动老化任务失败：%1")
+                      .arg(apiError(startDoc, startError)));
+        return;
+      }
+      emit statusMessage(
+          QStringLiteral("已创建并启动老化集群 %1").arg(clusterId), false);
+      emit navigate(Route::Aging, {});
+    });
+  });
 }
 
 void IdhPage::openStationDialog(const QString &kind) {

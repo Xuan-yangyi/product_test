@@ -68,6 +68,29 @@ class ReleaseReq(BaseModel):
     dry_run: bool = True
 
 
+class AgingDiscoverReq(BaseModel):
+    test_code: str
+    wo_no: str = ""
+    interface: str = "eth0"
+    timeout: int = 2
+    device_sns: List[str] = []
+
+
+@router.post("/aging/discover")
+def aging_discover(req: AgingDiscoverReq):
+    """扫描工位网段，按本工单 Device SN 匹配在线设备。"""
+    from ..services import aging_discovery
+    try:
+        return {"code": 0, "data": aging_discovery.discover(
+            req.test_code, req.wo_no, req.interface, req.timeout,
+            req.device_sns)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("老化设备发现失败")
+        raise HTTPException(status_code=500, detail=f"老化设备发现失败: {e}")
+
+
 @router.get("/config")
 def get_config():
     return idh_service.public_config()

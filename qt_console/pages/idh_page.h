@@ -44,6 +44,8 @@ class IdhPage : public PageWidget {
 
   void openTypeDialog();
   void openStationDialog(const QString &kind);
+  void openAgingDiscovery();
+  void createAgingFromIps(const QStringList &ips);
   void createTasks();
   void openHistoryDetail(const QString &testCode);
   void loadSavedOrder(const QString &testCode);
