@@ -1158,14 +1158,13 @@ class ConfigService:
                                 "sm13_interface_test": "/data/SM13_test_files",
                                 "sm13_aging_test": "/data/SM13_test_files",
                             }.get(_test_type, "/data/SE9_test_files")
-                            ssh.exec_cmd(f"mkdir -p {_remote_dir}", timeout=10,
-                                        sudo=True, sudo_password="linaro")
-                            # 递归 chown：历史版本可能由 root 写入（例如手工 sudo 安装的
-                            # 脚本），linaro 的 SFTP 无法覆盖，会报“上传失败”。
-                            ssh.exec_cmd(f"chown -R linaro:linaro {_remote_dir}", timeout=10,
-                                        sudo=True, sudo_password="linaro")
-                            ssh.exec_cmd(f"chmod -R u+rwX {_remote_dir}", timeout=10,
-                                        sudo=True, sudo_password="linaro")
+                            # 合并成一个 SSH 通道执行，减少设备端 channel 占用；
+                            # 递归 chown 解决历史 root 文件无法被 linaro SFTP 覆盖。
+                            ssh.exec_cmd(
+                                f"mkdir -p {_remote_dir} && "
+                                f"chown -R linaro:linaro {_remote_dir} && "
+                                f"chmod -R u+rwX {_remote_dir}",
+                                timeout=20, sudo=True, sudo_password="linaro")
 
                             # 打包上传：先传一个 tar.gz，再在设备解压。
                             # 几十个 SFTP 小文件逐个传，遇到网络抖动/权限问题会
@@ -1197,15 +1196,34 @@ class ConfigService:
                                 size_mb = _os_up2.path.getsize(tar_local) / 1024.0 / 1024.0
                                 _push_log(f"  打包 {packed} 个文件（{size_mb:.2f} MB），"
                                           f"上传 {remote_tar}")
-                                ok = ssh.upload_file(tar_local, remote_tar)
-                                if not ok:
-                                    _push_log("  压缩包上传失败，重试一次")
+                                import time as _time_up
+                                _ip = str(context.get("device_ip") or "")
+                                ok = False
+                                for _attempt in range(1, 4):
                                     ok = ssh.upload_file(tar_local, remote_tar)
+                                    if ok:
+                                        break
+                                    _push_log(f"  压缩包上传失败（第 {_attempt}/3 次）")
+                                    if _attempt >= 3:
+                                        break
+                                    # 设备端可能重置了 SSH 通道：重连后再传
+                                    try:
+                                        ssh.close()
+                                        if _ip and ssh.connect(
+                                                _ip, user="linaro",
+                                                password="linaro", timeout=10):
+                                            _push_log("  已重连设备，2s 后重试上传")
+                                        else:
+                                            _push_log("  重连设备失败，2s 后重试")
+                                    except Exception as _re:
+                                        _push_log(f"  重连设备异常: {_re}")
+                                    _time_up.sleep(2)
                                 if ok:
                                     _out, _err, _code = ssh.exec_cmd(
-                                        f"tar -xzf {remote_tar} -C {_remote_dir}",
+                                        f"tar -xzf {remote_tar} -C {_remote_dir} && "
+                                        f"rm -f {remote_tar} && "
+                                        f"chmod +x {_remote_dir}/*.sh",
                                         timeout=120)
-                                    ssh.exec_cmd(f"rm -f {remote_tar}", timeout=10)
                                     if _code == 0:
                                         _push_log("测试文件打包上传并解压完成")
                                         all_ok = True

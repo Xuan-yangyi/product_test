@@ -688,7 +688,8 @@ class TestManager:
         ip = str(task.get("device_ip") or "").strip()
         if not ip:
             return
-        cmd = (
+        import shlex
+        inner = (
             "for f in /etc/netplan/*.yaml; do "
             "  [ -e \"$f\" ] || continue; "
             "  bak=$(ls -1t \"$f\".bak* 2>/dev/null | head -1); "
@@ -696,6 +697,8 @@ class TestManager:
             "done; "
             "ls -l /etc/netplan/*.yaml 2>/dev/null | head -5"
         )
+        # sudo -S 后不能直接跟 shell 关键字 for；显式交给 bash -c
+        cmd = "bash -c " + shlex.quote(inner)
         try:
             ssh = ssh_client
             if ssh is None:

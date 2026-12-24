@@ -29,6 +29,7 @@ def test_restore_uses_bak_without_netplan_apply(mocker):
     cmd = ssh.exec_cmd.call_args[0][0]
     assert ".bak" in cmd
     assert "cp -a" in cmd
+    assert cmd.startswith("bash -c ")
     assert "netplan apply" not in cmd
     ssh.exec_cmd.assert_called_once()
     tm._on_log.assert_awaited()
