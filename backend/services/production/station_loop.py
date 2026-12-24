@@ -465,8 +465,9 @@ class StationTask:
             pass
         finally:
             con.close()
-        # 保守处理：已经有 pass/fail 结果，就认为 OEM 已落盘，不再复用
-        return str(self.cfg.get("last_result") or "").lower() in ("pass", "fail")
+        # 有 pass 结果但没有 binding 记录：测试通过说明 OEM 已正常写入，保留占用。
+        # fail 且没有 binding（典型是 SSH 后 OEM 检查失败）→ 释放资源。
+        return str(self.cfg.get("last_result") or "").lower() == "pass"
 
     # ------------------------------------------------------------------ 循环
     def _wait_if_paused(self) -> bool:

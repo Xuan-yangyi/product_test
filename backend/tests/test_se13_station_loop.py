@@ -515,5 +515,13 @@ def test_oem_burned_detection_keeps_claims_on_failure(tmp_path, mocker):
     task.cfg = {"current_sn_id": 1, "current_mac_id": 1, "last_result": ""}
     assert task._oem_burned_for_current() is False
 
+    # OEM 检查失败（fail 且没有 binding）→ 删除时释放
     task.cfg["last_result"] = "fail"
+    assert task._oem_burned_for_current() is False
+
+    # 有 binding → 已写入 boot 分区，保留
+    con = sqlite3.connect(tmp_path / "results.db")
+    con.execute("INSERT INTO oem_bindings(sn0,sn1,result) VALUES('SN1','DEV1','pass')")
+    con.commit()
+    con.close()
     assert task._oem_burned_for_current() is True

@@ -577,3 +577,69 @@ def test_verify_oem_checks_sm13_sn_and_mac():
             pass
         else:
             raise AssertionError("应抛 OemCheckError")
+
+
+def test_delete_keeps_claims_after_test_failure(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.interface_loop import _db, ensure_tables
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    ensure_tables()
+    con = _db()
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS interface_loop_sn_claims("
+                    "test_code TEXT, device_sn TEXT, task_id TEXT, "
+                    "status TEXT, seq INTEGER)")
+        con.execute("INSERT INTO interface_loop_tasks(id,station_ip,status) "
+                    "VALUES('t1','1.2.3.4','stopped')")
+        con.execute("INSERT INTO interface_loop_sn_claims VALUES"
+                    "('TEST1234','DEV1','t1','failed',0)")
+        con.commit()
+    finally:
+        con.close()
+
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"last_result": "fail", "current_step": "failed"}
+    task.stop = lambda: None
+    task.delete()
+
+    con = _db()
+    try:
+        assert con.execute("SELECT COUNT(*) FROM interface_loop_sn_claims"
+                           ).fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_delete_releases_claims_after_oem_check_failure(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.interface_loop import _db, ensure_tables
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    ensure_tables()
+    con = _db()
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS interface_loop_sn_claims("
+                    "test_code TEXT, device_sn TEXT, task_id TEXT, "
+                    "status TEXT, seq INTEGER)")
+        con.execute("INSERT INTO interface_loop_tasks(id,station_ip,status) "
+                    "VALUES('t1','1.2.3.4','stopped')")
+        con.execute("INSERT INTO interface_loop_sn_claims VALUES"
+                    "('TEST1234','DEV1','t1','failed',0)")
+        con.commit()
+    finally:
+        con.close()
+
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"last_result": "fail", "current_step": "oem_failed"}
+    task.stop = lambda: None
+    task.delete()
+
+    con = _db()
+    try:
+        assert con.execute("SELECT COUNT(*) FROM interface_loop_sn_claims"
+                           ).fetchone()[0] == 0
+    finally:
+        con.close()

@@ -319,9 +319,12 @@ class InterfaceLoopTask:
             con.execute("DELETE FROM interface_loop_runs WHERE task_id=?",
                         (self.task_id,))
             # 已经测试过（pass/fail）说明 OEM 可能已写入 boot 分区，
-            # 删除任务也不能把 SN 放回去复用；只有从未跑出结果的才释放。
-            keep_claims = str(self.cfg.get("last_result") or "").lower() in (
-                "pass", "fail")
+            # 删除任务也不能把 SN 放回去复用。
+            # 例外：SSH 连上后 OEM 检查就失败（current_step=oem_failed），
+            # 说明没有正确的 OEM 可用，删除时释放 SN。
+            keep_claims = (
+                str(self.cfg.get("last_result") or "").lower() in ("pass", "fail")
+                and str(self.cfg.get("current_step") or "") != "oem_failed")
             if not keep_claims:
                 try:
                     con.execute(
