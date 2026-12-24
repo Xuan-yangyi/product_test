@@ -494,3 +494,44 @@ def test_replace_station_tasks_hides_existing(tmp_path, mocker):
         con.close()
     assert hidden["old1"] == 1 and hidden["old2"] == 1
     assert hidden["other"] == 0
+
+
+def test_delete_task_clears_task_and_run_data(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.interface_loop import _db, ensure_tables
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    ensure_tables()
+    con = _db()
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS interface_loop_sn_claims("
+                    "test_code TEXT, device_sn TEXT, task_id TEXT, "
+                    "status TEXT, seq INTEGER)")
+        con.execute("INSERT INTO interface_loop_tasks(id,station_ip,status) "
+                    "VALUES('t1','1.2.3.4','stopped')")
+        con.execute("INSERT INTO interface_loop_runs(task_id,cycle,device_sn) "
+                    "VALUES('t1',1,'DEV1')")
+        con.execute("INSERT INTO interface_loop_sn_claims"
+                    "(test_code,device_sn,task_id,status,seq) "
+                    "VALUES('TEST1234','DEV1','t1','failed',0)")
+        con.execute("INSERT INTO interface_loop_sn_claims"
+                    "(test_code,device_sn,task_id,status,seq) "
+                    "VALUES('TEST1234','DEV2','t1','passed',1)")
+        con.commit()
+    finally:
+        con.close()
+
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.stop = lambda: None
+
+    task.delete()
+
+    con = _db()
+    try:
+        assert con.execute("SELECT COUNT(*) FROM interface_loop_tasks").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM interface_loop_runs").fetchone()[0] == 0
+        rows = con.execute("SELECT device_sn,status FROM interface_loop_sn_claims").fetchall()
+    finally:
+        con.close()
+    assert [(r["device_sn"], r["status"]) for r in rows] == [("DEV2", "passed")]

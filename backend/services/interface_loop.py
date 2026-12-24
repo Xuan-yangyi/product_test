@@ -307,10 +307,20 @@ class InterfaceLoopTask:
         return self.manager.get(self.task_id) or {}
 
     def delete(self) -> None:
+        """删除任务并清空本任务的运行数据（不可恢复）。"""
         self.stop()
         con = _db()
         try:
-            con.execute("UPDATE interface_loop_tasks SET hidden=1 WHERE id=?", (self.task_id,))
+            con.execute("DELETE FROM interface_loop_runs WHERE task_id=?",
+                        (self.task_id,))
+            # 已通过的 claim 保留（代表该 SN 已完成），未通过的释放给工单
+            try:
+                con.execute("DELETE FROM interface_loop_sn_claims WHERE task_id=? "
+                            "AND status<>'passed'", (self.task_id,))
+            except Exception:
+                pass  # 老库可能还没有 claim 表
+            con.execute("DELETE FROM interface_loop_tasks WHERE id=?",
+                        (self.task_id,))
             con.commit()
         finally:
             con.close()
@@ -1116,6 +1126,8 @@ class InterfaceLoopManager:
         if not t:
             return None
         t.delete()
+        with self._lock:
+            self._tasks.pop(task_id, None)
         return {"id": task_id, "status": "deleted"}
 
 

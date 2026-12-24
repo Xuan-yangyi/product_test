@@ -54,7 +54,7 @@
           </template>
         </el-table-column>
         <el-table-column prop="message" label="说明" min-width="220" show-overflow-tooltip />
-        <el-table-column label="操作" width="320" fixed="right">
+        <el-table-column label="操作" width="370" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary"
                        @click="openLoopDetail(row)">详情</el-button>
@@ -66,6 +66,8 @@
                        link type="primary" @click="loopAction(row, 'resume')">恢复</el-button>
             <el-button v-if="row.status !== 'stopped'"
                        link type="danger" @click="loopAction(row, 'stop')">停止</el-button>
+            <el-button v-if="row.status === 'stopped' || row.status === 'paused'"
+                       link type="danger" @click="loopDelete(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -693,6 +695,34 @@ async function loadLoopTasks() {
     // 接口不可用时保留上一帧，避免表格闪空
   }
 }
+async function loopDelete(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `删除工位 ${row.name || row.station_no}（${row.station_ip}）的循环任务？\n` +
+      '任务配置、轮次记录和未通过的 SN 占用都会被清空，且不可恢复。',
+      '确认删除',
+      {
+        type: 'warning',
+        confirmButtonText: '删除',
+        confirmButtonClass: 'el-button--danger',
+        cancelButtonText: '取消',
+      },
+    )
+  } catch {
+    return
+  }
+  try {
+    await http.delete(`/interface/loop/tasks/${row.id}`)
+    ElMessage.success('任务已删除，数据已清空')
+    if (loopDetailVisible.value && loopDetail.value?.id === row.id) {
+      loopDetailVisible.value = false
+    }
+    await loadLoopTasks()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || e?.message || '删除失败')
+  }
+}
+
 async function loopAction(row: any, action: string) {
   if (action === 'stop') {
     try {
