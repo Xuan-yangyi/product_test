@@ -176,3 +176,40 @@ def test_display_order_keeps_legacy_sm13_sn(tmp_path, mocker):
     })
     assert out["items"][0]["sn"] == "SNLEGACY"
     assert out["items"][0]["sn_from_device"] is False
+
+
+def test_interface_claims_follow_work_order_order(tmp_path, mocker):
+    from backend.config import Config
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    from backend.services import idh_service
+
+    data = idh_service._normalize_order_data({
+        "wo_no": "WO1", "test_code": "ABCD1234",
+        "items": [{"device_sn": "DEV-A"}, {"device_sn": "DEV-B"},
+                  {"device_sn": "DEV-C"}],
+    }, "ABCD1234")
+    idh_service.save_work_order(data)
+
+    a1 = idh_service.claim_next_work_order_sn("ABCD1234", "WO1", "taskA")
+    b1 = idh_service.claim_next_work_order_sn("ABCD1234", "WO1", "taskB")
+    assert [a1["device_sn"], b1["device_sn"]] == ["DEV-A", "DEV-B"]
+
+    # 同一任务再次领取，未完成/失败的 claim 会复用原 SN
+    assert idh_service.claim_next_work_order_sn(
+        "ABCD1234", "WO1", "taskA")["device_sn"] == "DEV-A"
+
+    idh_service.set_work_order_sn_claim("ABCD1234", "DEV-A", "taskA", "passed")
+    a2 = idh_service.claim_next_work_order_sn("ABCD1234", "WO1", "taskA")
+    assert a2["device_sn"] == "DEV-C"
+
+    idh_service.set_work_order_sn_claim("ABCD1234", "DEV-C", "taskA", "passed")
+    assert idh_service.claim_next_work_order_sn(
+        "ABCD1234", "WO1", "taskA") is None
+
+    # 取消未通过的任务会释放 claim 给其它任务
+    idh_service.set_work_order_sn_claim("ABCD1234", "DEV-B", "taskB", "failed")
+    assert idh_service.claim_next_work_order_sn(
+        "ABCD1234", "WO1", "taskB")["device_sn"] == "DEV-B"
+    idh_service.release_work_order_sn_claim("ABCD1234", "DEV-B", "taskB")
+    assert idh_service.claim_next_work_order_sn(
+        "ABCD1234", "WO1", "taskC")["device_sn"] == "DEV-B"

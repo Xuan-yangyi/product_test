@@ -23,15 +23,20 @@ def test_decide_continue_without_previous_pass():
 def test_worker_pauses_when_station_unreachable(tmp_path, mocker):
     from backend.config import Config
     mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    mocker.patch.object(InterfaceLoopTask, "pregenerate_oem", lambda self: None)
     mocker.patch.object(
-        InterfaceLoopTask, "_read_device_sn",
+        InterfaceLoopTask, "_claim_item",
+        return_value={"device_sn": "DEV1", "sn": "SN1",
+                      "mac0": "", "mac1": ""})
+    mocker.patch.object(
+        InterfaceLoopTask, "_check_device",
         side_effect=RuntimeError("SSH 连接 10.255.255.1 失败"))
 
     mgr = InterfaceLoopManager()
     task = mgr.create({
         "station_no": 1, "station_ip": "10.255.255.1",
         "test_type": "se13_interface_test", "product_model": "SE13",
-        "sn_same_retries": 3, "sn_same_wait_seconds": 1,
+        "test_code": "ABCD1234",
     })
     tid = task["id"]
     deadline = time.time() + 5
@@ -42,7 +47,8 @@ def test_worker_pauses_when_station_unreachable(tmp_path, mocker):
             break
         time.sleep(0.05)
     assert row["status"] == "paused"
-    assert row["current_step"] == "error"
+    assert row["current_step"] == "paused"
+    assert row["current_device_sn"] == "DEV1"
     assert "10.255.255.1" in (row.get("message") or "")
 
 
@@ -167,8 +173,11 @@ def _bare_task():
     task._current_test_id = ""
     task._log = lambda msg: None
     task._wait_if_paused = lambda: True
-    task._read_device_sn = lambda: "DEV1"
-    task._wait_for_new_sn = lambda ds: ("continue", ds)
+    task._claim_item = lambda: {"device_sn": "DEV1", "sn": "SN1",
+                                "mac0": "", "mac1": ""}
+    task._check_device = lambda ds: {}
+    task._write_oem_item = lambda item: None
+    task._release_tftp = lambda: None
     return task
 
 
@@ -180,6 +189,7 @@ def test_loop_stops_after_failed_round(mocker):
     task._wait_test = lambda tid: (False, ["USB检查: fail"], "err")
     con = mocker.MagicMock()
     mocker.patch("backend.services.interface_loop._db", return_value=con)
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
 
     task._run()
 
@@ -199,6 +209,7 @@ def test_loop_waits_for_ssh_down_after_pass(mocker):
     task._wait_for_ssh_down = lambda: False      # SSH 一直连着
     con = mocker.MagicMock()
     mocker.patch("backend.services.interface_loop._db", return_value=con)
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
 
     task._run()
 

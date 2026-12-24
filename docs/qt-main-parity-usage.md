@@ -488,9 +488,11 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 
 ## 13. 接口测试按工位循环（Web 后端，Qt 页面接入说明）
 
-接口循环与生产循环平行，但**不占号池、不走 TFTP**：每个工位固定 IP，worker 通过 SSH
-读取 `/factory/OEMconfig.ini` 的 `DEVICE_SN`，换板后创建并启动一个普通接口测试，
-等待结果、记录 run，再进入下一轮。服务重启后 `running` 任务自动恢复。
+接口循环与生产循环平行：每个工位固定 IP。测试用的 Device SN **不再取设备当前
+SN**，而是从产测码对应的工单里按顺序原子领取（`interface_loop_sn_claims`），
+测试任务和 OEM bin 都用这个工单 SN；设备实际 SN 只用于提示不一致。
+接口循环也会保持 TFTP 69 端口、root 指向本产品目录，供 U-Boot 自动 TFTP 使用。
+服务重启后 `running` 任务自动恢复。
 
 ### 13.1 数据表
 
@@ -542,7 +544,7 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 |---|---|---|
 | `running` | 运行中 | 绿色，可暂停/停止 |
 | `pausing` | 当前测试完成后暂停 | 黄色，可停止 |
-| `paused` | 已暂停（含连续失败、Device SN 未更换、SSH 不可达、启动失败） | 黄色，可恢复/停止 |
+| `paused` | 已暂停（工单无可用 SN、设备不可用/SSH 不可达、启动失败） | 黄色，可恢复/停止 |
 | `stopped` | 已停止/达到计划轮次 | 灰色，可恢复/删除 |
 
 失败原因看 `current_step` 与 `message`：`current_step=error` 表示 worker 异常
@@ -557,7 +559,7 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 | `name` / `station_no` / `station_ip` | string/int/string | 工位信息 |
 | `test_code` / `wo_no` / `profile` / `test_type` / `product_model` | string | 测试参数 |
 | `current_device_sn` | string | 本轮读到的 DEVICE_SN |
-| `last_passed_sn` | string | 上一次通过的 DEVICE_SN，换板判断基准 |
+| `last_passed_sn` | string | 上一轮通过的工单 Device SN |
 | `current_cycle` | int | 已开始轮次 |
 | `total_pass` / `total_fail` | int | 累计通过/失败 |
 | `consecutive_failures` | int | 当前连续失败数 |
@@ -580,13 +582,18 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 `DEVICE_SN`，其它线优先 `SN`。这样 `auto_fill_on_complete()` 的
 `_sn_in_work_order()` 才能匹配到绑定并回填 IDH。
 
-### 13.5 换板判断
+### 13.5 Device SN 顺序领取 / 单轮规则
 
-上次通过 `last_passed_sn=SN_A` 时，worker 再读到同一 SN，会等待
-`sn_same_wait_seconds`（默认 30s）后重读，最多重试 `sn_same_retries`（默认 3）次；
-期间任一读数变化即继续测试新板，仍相同则 `paused` 并提示换板。
-没有 `last_passed_sn`（首轮）时直接测试。连续失败达到
-`max_consecutive_failures` 也会 `paused`；`max_cycles>0` 达到轮次后 `stopped`。
+- 任务创建和每轮开始都从 `idh_work_orders` 的 items 顺序里原子领取第一个未
+  claim 的 Device SN（claim 表 `interface_loop_sn_claims`）；多工位并发不会领到
+  同一个 SN
+- 同一任务暂停/失败后恢复，会复用它未完成的 claim（同一 SN）；成功标记
+  `passed`，失败标记 `failed`，取消时释放未通过的 claim
+- 测试任务 `serial_number` 和 `oem_<IP>.bin` 都使用这个工单 SN；设备实际
+  DEVICE_SN 不一致只记日志提示，不改变本轮测试号
+- 一块板只跑一轮；失败立即 `stopped`；成功后 SSH 不断开时停在 `waiting_unplug`，
+  断开后才进入下一轮并领取下一个工单 SN
+- `max_cycles>0` 达到轮次后 `stopped`
 
 **接口循环保持 TFTP 端口**：创建/恢复接口循环任务、以及每轮启动测试前，都会
 确保内置 TFTP 服务在 69 端口运行，root=`data/Firmware/<LINE>`，extra root=

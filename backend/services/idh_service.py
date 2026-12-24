@@ -618,6 +618,137 @@ def _result_state(status: str, result: str = "") -> str:
     return s.upper() if s else ""
 
 
+def _work_order_claim_items(test_code: str, wo_no: str = "") -> list[dict]:
+    """按工单快照的原始顺序返回待测 Device SN（用于接口循环顺序取号）。"""
+    code = normalize_test_code(test_code)
+    if not code:
+        return []
+    data = {}
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        row = con.execute(
+            "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+            (code,)).fetchone()
+        if row:
+            try:
+                data = json.loads(row["payload_json"] or "{}")
+            except Exception:
+                data = {}
+    finally:
+        con.close()
+    if not data.get("items"):
+        try:
+            data = fetch_work_order(wo_no, code)
+        except Exception:
+            return []
+    out, seen = [], set()
+    for item in data.get("items") or []:
+        ds = str(item.get("device_sn") or item.get("sn") or "").strip()
+        if not ds or ds in seen:
+            continue
+        seen.add(ds)
+        out.append({
+            "device_sn": ds,
+            "sn": str(item.get("sn") or ds).strip(),
+            "mac0": str(item.get("mac0") or "").strip(),
+            "mac1": str(item.get("mac1") or "").strip(),
+        })
+    return out
+
+
+def _ensure_claim_table(con) -> None:
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS interface_loop_sn_claims(
+            test_code TEXT NOT NULL,
+            device_sn TEXT NOT NULL,
+            task_id TEXT,
+            status TEXT,
+            seq INTEGER DEFAULT 0,
+            updated_at TEXT,
+            PRIMARY KEY(test_code, device_sn)
+        )
+    """)
+
+
+def claim_next_work_order_sn(test_code: str, wo_no: str, task_id: str):
+    """按工单顺序原子领取下一个 Device SN；同一任务未完成的 claim 会复用。"""
+    code = normalize_test_code(test_code)
+    if not code or not task_id:
+        return None
+    items = _work_order_claim_items(code, wo_no)
+    if not items:
+        return None
+    now = datetime.now().isoformat(timespec="seconds")
+    con = _results_db()
+    try:
+        _ensure_claim_table(con)
+        con.execute("BEGIN IMMEDIATE")
+        for seq, item in enumerate(items):
+            ds = item["device_sn"]
+            row = con.execute(
+                "SELECT * FROM interface_loop_sn_claims "
+                "WHERE test_code=? AND device_sn=?", (code, ds)).fetchone()
+            if row is None:
+                con.execute(
+                    "INSERT INTO interface_loop_sn_claims"
+                    "(test_code,device_sn,task_id,status,seq,updated_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (code, ds, task_id, "in_progress", seq, now))
+                con.commit()
+                return item
+            if row["task_id"] == task_id and row["status"] in ("in_progress", "failed"):
+                con.execute(
+                    "UPDATE interface_loop_sn_claims SET status='in_progress', "
+                    "updated_at=? WHERE test_code=? AND device_sn=?",
+                    (now, code, ds))
+                con.commit()
+                return item
+        con.commit()
+        return None
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def set_work_order_sn_claim(test_code: str, device_sn: str, task_id: str,
+                            status: str) -> None:
+    code = normalize_test_code(test_code)
+    if not code or not device_sn:
+        return
+    con = _results_db()
+    try:
+        _ensure_claim_table(con)
+        con.execute(
+            "UPDATE interface_loop_sn_claims SET status=?, updated_at=? "
+            "WHERE test_code=? AND device_sn=? AND task_id=?",
+            (str(status), datetime.now().isoformat(timespec="seconds"),
+             code, str(device_sn), task_id))
+        con.commit()
+    finally:
+        con.close()
+
+
+def release_work_order_sn_claim(test_code: str, device_sn: str,
+                                task_id: str) -> None:
+    """取消任务时释放未通过的 claim；已 passed 的保留。"""
+    code = normalize_test_code(test_code)
+    if not code or not device_sn:
+        return
+    con = _results_db()
+    try:
+        _ensure_claim_table(con)
+        con.execute(
+            "DELETE FROM interface_loop_sn_claims WHERE test_code=? "
+            "AND device_sn=? AND task_id=? AND status<>'passed'",
+            (code, str(device_sn), task_id))
+        con.commit()
+    finally:
+        con.close()
+
+
 def get_work_order_detail(test_code: str) -> dict:
     """工单快照 + 每个 SN 最近的生产 / 接口 / 老化结果。"""
     code = normalize_test_code(test_code)

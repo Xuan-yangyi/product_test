@@ -212,6 +212,14 @@ class InterfaceLoopTask:
                 httpx.post(f"{API_BASE}/tests/{tid}/stop", timeout=10)
             except Exception:
                 pass
+        try:
+            from . import idh_service
+            ds = str(self.cfg.get("current_device_sn") or "").strip()
+            if ds:
+                idh_service.release_work_order_sn_claim(
+                    str(self.cfg.get("test_code") or ""), ds, self.task_id)
+        except Exception:
+            pass
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
         try:
@@ -375,19 +383,56 @@ class InterfaceLoopTask:
             srv.stop()
             self._log("接口循环结束，TFTP 已关闭")
 
+    def _claim_item(self):
+        """从产测码工单中按顺序原子领取下一个 Device SN。"""
+        from . import idh_service
+        return idh_service.claim_next_work_order_sn(
+            str(self.cfg.get("test_code") or ""),
+            str(self.cfg.get("wo_no") or ""),
+            self.task_id)
+
+    def _check_device(self, assigned_sn: str) -> dict:
+        """确认设备 SSH 可达；实际 SN 只用于提示，不作为本轮测试 SN。"""
+        oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
+        actual = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+        if actual and actual != str(assigned_sn):
+            self._log(f"注意：设备实际 DEVICE_SN={actual} 与工单 Device SN={assigned_sn} 不一致，"
+                      "本轮仍按工单 SN 测试")
+        return oem
+
+    def _write_oem_item(self, item: dict) -> None:
+        """用工单 Device SN（和工单 MAC）生成 oem_<IP>.bin，不依赖设备当前 SN。"""
+        try:
+            self._ensure_tftp()
+            from .production.oem_file import write_station_oem
+            written, errors = write_station_oem(
+                self._line(), str(self.cfg.get("station_ip") or ""),
+                str(item.get("sn") or ""), str(item.get("device_sn") or ""),
+                str(item.get("mac0") or ""), str(item.get("mac1") or ""),
+                self._product_fields())
+            if written:
+                self._log("已生成 OEM: " + ", ".join(written))
+            for err in errors:
+                self._log(f"生成 OEM 失败: {err}")
+        except Exception as e:
+            self._log(f"生成 OEM 异常: {e}")
+
     def pregenerate_oem(self) -> None:
-        """创建任务时若设备可达，先按实际 OEM 生成一份 bin。"""
+        """创建任务时先从工单按序领取 Device SN，生成 OEM 并打开 TFTP。"""
         try:
             self._ensure_tftp()
         except Exception as e:
             self._log(f"接口循环打开 TFTP 失败: {e}")
         try:
-            oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
-            ds = str(oem.get("sn1") or oem.get("sn0") or "").strip()
-            if ds:
-                self._write_oem(oem, ds)
+            item = self._claim_item()
+            if not item:
+                self._log("创建时领取 Device SN 跳过：工单没有可用号")
+                return
+            self._update(current_device_sn=item["device_sn"],
+                         message=f"工单 Device SN={item['device_sn']}")
+            self._write_oem_item(item)
         except Exception as e:
-            self._log(f"创建时预生成 OEM 跳过（设备暂不可达）: {e}")
+            self._log(f"创建时领取 Device SN/预生成 OEM 失败: {e}")
 
     def _read_device_sn(self) -> str:
         oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
@@ -548,21 +593,32 @@ class InterfaceLoopTask:
                 if not self._wait_if_paused():
                     break
                 cycle = int(self.cfg.get("current_cycle") or 0) + 1
-                self._update(current_cycle=cycle, current_step="reading_sn",
-                             message="读取设备 Device SN")
-                ds = self._read_device_sn()
-                self._update(current_device_sn=ds)
-                decision, ds = self._wait_for_new_sn(ds)
-                if decision == "stop":
-                    break
-                if decision == "pause":
-                    self._update(status="paused", current_step="paused",
-                                 message=f"Device SN 未更换（{ds}），已暂停，请换板后恢复",
-                                 last_error="device_sn_not_changed")
-                    self._log(f"Device SN 未更换（{ds}），任务暂停")
+                self._update(current_cycle=cycle, current_step="claiming_sn",
+                             message="从工单按顺序领取 Device SN")
+                item = self._claim_item()
+                if not item:
+                    self._update(status="paused", current_step="waiting_sn",
+                                 message="工单没有可用 Device SN，任务暂停")
+                    self._log("工单没有可用 Device SN，任务暂停")
                     return
-                self._update(current_device_sn=ds, current_step="starting_test",
-                             message=f"启动接口测试 Device SN={ds}")
+                ds = str(item["device_sn"])
+                # OEM 只依赖工单 SN/MAC，不依赖设备当前状态；先写文件再检查设备
+                self._update(current_device_sn=ds, current_step="writing_oem",
+                             message=f"工单 Device SN={ds}，生成 OEM")
+                self._write_oem_item(item)
+                self._update(current_step="checking_device",
+                             message=f"工单 Device SN={ds}，检查设备")
+                try:
+                    self._check_device(ds)
+                except Exception as e:
+                    # 设备没上电/SSH 不通：保留 claim，恢复后同一任务继续用这个 SN
+                    self._update(status="paused", current_step="paused",
+                                 message=f"设备不可用（{ds}）：{e}",
+                                 last_error=str(e))
+                    self._log(f"设备不可用，任务暂停: {e}")
+                    return
+                self._update(current_step="starting_test",
+                             message=f"启动接口测试 Device SN={ds}（工单顺序）")
                 started = _now()
                 test_id = self._start_test(ds)
                 passed, fails, err = self._wait_test(test_id)
@@ -582,6 +638,13 @@ class InterfaceLoopTask:
                 # 完成后保留 current_test_id，详情中间栏继续显示这一轮的 case 结果，
                 # 直到下一轮新测试覆盖它。
                 if passed:
+                    try:
+                        from . import idh_service
+                        idh_service.set_work_order_sn_claim(
+                            str(self.cfg.get("test_code") or ""), ds,
+                            self.task_id, "passed")
+                    except Exception as e:
+                        self._log(f"标记工单 SN 通过失败: {e}")
                     self._update(last_passed_sn=ds, consecutive_failures=0,
                                  total_pass=int(self.cfg.get("total_pass") or 0) + 1,
                                  last_result="pass", last_error="",
@@ -603,6 +666,13 @@ class InterfaceLoopTask:
                         return
                 else:
                     cons = int(self.cfg.get("consecutive_failures") or 0) + 1
+                    try:
+                        from . import idh_service
+                        idh_service.set_work_order_sn_claim(
+                            str(self.cfg.get("test_code") or ""), ds,
+                            self.task_id, "failed")
+                    except Exception as e:
+                        self._log(f"标记工单 SN 失败失败: {e}")
                     # 接口循环只跑一轮：本轮失败立即停止，不再重试/下一轮
                     self._update(consecutive_failures=cons,
                                  total_fail=int(self.cfg.get("total_fail") or 0) + 1,
