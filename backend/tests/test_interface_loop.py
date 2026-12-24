@@ -206,3 +206,49 @@ def test_loop_waits_for_ssh_down_after_pass(mocker):
     assert updates["current_test_id"] == "T1"    # 结果留在详情
     assert updates["last_result"] == "pass"
     assert "status" not in updates or updates["status"] != "stopped"
+
+
+def test_interface_loop_writes_oem_with_actual_identity(tmp_path, mocker):
+    from backend.services.production import oem_file
+    from backend.services.production.oem_bin import parse_oem_bin
+
+    mocker.patch.object(oem_file, "OEM_TFTP_DIR", tmp_path / "tftp")
+    mocker.patch.object(oem_file, "product_tftp_dir",
+                        lambda line: (tmp_path / "Firmware" / line))
+    mocker.patch.object(oem_file, "load_config", return_value={})
+    mocker.patch.object(oem_file.firmware_service, "package_dir", return_value=None)
+
+    written, errors = oem_file.write_station_oem(
+        "SM13", "192.168.66.82", "SN9", "DEV9",
+        "E0A509030E6A", "E0A509030E6B",
+        {"product_type": "0x16", "module_type": "S64-N3-83-10",
+         "dts_type": "cv84x6_sm13v1_32G", "product": "SM13",
+         "chip": "CV84X6", "hw_version": "V1"})
+
+    assert errors == []
+    assert written
+    path = tmp_path / "Firmware" / "SM13" / "oem_192_168_66_82.bin"
+    assert path.is_file()
+    parsed = parse_oem_bin(path.read_bytes())
+    assert parsed["SN"] == "SN9"
+    assert parsed["DEVICE_SN"] == "DEV9"
+    assert parsed["MAC0"] == "e0a509030e6a"
+
+
+def test_interface_task_reads_sn_and_writes_oem(mocker):
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82",
+                "test_type": "sm13_interface_test",
+                "product_model": "SM13", "profile": ""}
+    task._log = lambda msg: None
+    wrote = []
+    task._write_oem = lambda oem, ds: wrote.append((oem, ds))
+    oem = {"sn0": "SN9", "sn1": "DEV9",
+           "mac0": "E0A509030E6A", "mac1": "E0A509030E6B"}
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = oem
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+
+    assert task._read_device_sn() == "DEV9"
+    assert wrote == [(oem, "DEV9")]

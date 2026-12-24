@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -239,11 +240,79 @@ class InterfaceLoopTask:
         return not self._stop.is_set()
 
     # ---------------------------------------------------------------- 设备
+    def _line(self) -> str:
+        text = (str(self.cfg.get("test_type") or "") + " " +
+                str(self.cfg.get("product_model") or "")).upper()
+        return "SE13" if "SE13" in text else "SM13"
+
+    def _product_fields(self) -> dict:
+        """优先按 profile 的 OEMconfig.ini 取产品字段，缺省用型号默认值。"""
+        defaults = {
+            "SE13": {"product_type": "0x01", "module_type": "S64-A0-A3-10",
+                     "dts_type": "cv84x6_se13v1_32G", "product": "SE13",
+                     "chip": "CV84X6", "hw_version": "V1", "vender": "SOPHGO"},
+            "SM13": {"product_type": "0x16", "module_type": "S64-N3-83-10",
+                     "dts_type": "cv84x6_sm13v1_32G", "product": "SM13",
+                     "chip": "CV84X6", "hw_version": "V1", "vender": "SOPHGO"},
+        }
+        line = self._line()
+        out = dict(defaults.get(line, defaults["SM13"]))
+        profile = str(self.cfg.get("profile") or "").strip()
+        if not profile:
+            return out
+        try:
+            from .config_service import ConfigService
+            p = ConfigService().get_profile(profile) or {}
+            content = str(p.get("oem_content") or "")
+            vals = {}
+            for ln in content.splitlines():
+                m = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$", ln)
+                if m:
+                    vals[m.group(1).upper()] = m.group(2).strip()
+            mapping = {
+                "PRODUCT_TYPE": "product_type", "MODULE_TYPE": "module_type",
+                "DTS_TYPE": "dts_type", "PRODUCT": "product", "CHIP": "chip",
+                "HW_VERSION": "hw_version", "VENDER": "vender",
+            }
+            for key, target in mapping.items():
+                if vals.get(key):
+                    out[target] = vals[key]
+        except Exception as e:
+            logger.warning("接口循环读取 profile %s 失败（用默认值）: %s", profile, e)
+        return out
+
+    def _write_oem(self, oem: dict, device_sn: str) -> None:
+        """接口循环也按设备实际 SN/MAC 刷新 oem_<工位IP>.bin。"""
+        try:
+            from .production.oem_file import write_station_oem
+            written, errors = write_station_oem(
+                self._line(), str(self.cfg.get("station_ip") or ""),
+                str(oem.get("sn0") or ""), str(oem.get("sn1") or device_sn or ""),
+                str(oem.get("mac0") or ""), str(oem.get("mac1") or ""),
+                self._product_fields())
+            if written:
+                self._log("已生成 OEM: " + ", ".join(written))
+            for err in errors:
+                self._log(f"生成 OEM 失败: {err}")
+        except Exception as e:
+            self._log(f"生成 OEM 异常: {e}")
+
+    def pregenerate_oem(self) -> None:
+        """创建任务时若设备可达，先按实际 OEM 生成一份 bin。"""
+        try:
+            oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
+            ds = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+            if ds:
+                self._write_oem(oem, ds)
+        except Exception as e:
+            self._log(f"创建时预生成 OEM 跳过（设备暂不可达）: {e}")
+
     def _read_device_sn(self) -> str:
         oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
-        ds = str(oem.get("sn1") or "").strip()
+        ds = str(oem.get("sn1") or oem.get("sn0") or "").strip()
         if not ds:
             raise RuntimeError("设备 OEM 区没有 DEVICE_SN")
+        self._write_oem(oem, ds)
         return ds
 
     def _wait_for_new_sn(self, first: str) -> tuple[str, str]:
@@ -573,6 +642,7 @@ class InterfaceLoopManager:
         task = InterfaceLoopTask(self, dict(row))
         with self._lock:
             self._tasks[task_id] = task
+        task.pregenerate_oem()
         task.start()
         return self.get(task_id) or {}
 

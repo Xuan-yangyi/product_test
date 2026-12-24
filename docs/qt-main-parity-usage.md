@@ -588,6 +588,11 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 没有 `last_passed_sn`（首轮）时直接测试。连续失败达到
 `max_consecutive_failures` 也会 `paused`；`max_cycles>0` 达到轮次后 `stopped`。
 
+**接口循环也生成 OEM bin**：接口循环任务在创建时（设备可达）以及每轮读取
+Device SN 时，会用设备实际身份刷新 `oem_<工位IP>.bin`：SM13 写实际 SN/MAC，
+SE13 写 SN/MAC 全 0 + 实际 DEVICE_SN。写入 `/data/tftp`、`data/Firmware/<LINE>`、
+固件包目录；接口循环本身不烧录，文件供 U-Boot 自动 TFTP 使用。
+
 **接口循环的单轮/换板规则**：
 
 - 一块板只跑一轮；本轮测试失败 → 任务立即 `stopped`，不再重试/开下一轮
