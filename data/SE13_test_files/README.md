@@ -152,23 +152,30 @@ echo linaro | sudo -S bash test_rs485.sh --mode tester --baudrate <rate>
 
 ---
 
-### test_phoenix.sh — 凤凰端子检查（CAN + RS232 + RS485）
+### test_phoenix.sh — CAN/RS232/RS485 回环检查
 
-**测试内容**: 485/232 ↔ CAN 双向收发。接口测试配置里勾选的 CAN/RS232/RS485
-会合并成一次 `phoenix_check`，统一由 `test_phoenix.sh` 验证。
+**测试内容**: 三项独立自回环，不再经过凤凰端子 232/485↔CAN 转接器。
 
-**运行**:
-```bash
-bash test_phoenix.sh
-```
+1. **RS232 自回环**：`/dev/ttyS4`（GPIO2/GPIO3 pinmux 成 UART4_TX/RX），
+   工装短接 RS232 TX↔RX；raw 115200 发送 `"RS232_LOOP\r\n"`，读回内容必须完全一致。
+2. **RS485 回环**：`/dev/ttyS2`（UART2_TX/RX pinmux），工装短接 485 A/B；
+   raw 115200 发送 `"RS485_LOOP\r\n"`，读回内容必须完全一致。
+3. **CAN 回环**：`can0` 内部 loopback（250000），`candump` + `cansend 0x55` 验证
+   收到自己发送的帧；测试结束恢复 `loopback off`。
 
-**接线**: 凤凰端子 485/232/CAN 按工装连接；CAN 必须保持 `loopback off`，
-否则帧只在芯片内部回环，232/485 转换器收不到。
+**接线**:
 
-**判定**: `QA_PASS_PHOENIX` / `QA_FAIL_PHOENIX`
+- RS232：工装短接 TX/RX
+- RS485：工装短接 A/B
+- CAN：无需外部接线（内部 loopback）
 
-**串口字节数**: 板上 `stty` 在 `raw` 之后不保证 `opost/onlcr` 生效，脚本显式写
-`\r\n`（每帧固定 8 字节），不依赖终端输出转换。
+**运行**: `bash test_phoenix.sh`
+
+**判定**: 三项全部通过输出 `QA_PASS_PHOENIX`；任一项失败输出
+`QA_FAIL_PHOENIX` 并打印具体失败项（RS232/RS485/CAN）。
+
+**说明**: 平台 case 名仍是 `phoenix_check`；显示名称保留
+「凤凰端子检查」以兼容旧配置，实际内容已改为三项独立回环。
 
 ---
 
