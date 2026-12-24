@@ -1167,33 +1167,60 @@ class ConfigService:
                             ssh.exec_cmd(f"chmod -R u+rwX {_remote_dir}", timeout=10,
                                         sudo=True, sudo_password="linaro")
 
-                            # 递归上传（支持 audio_test/ref 等子目录）
+                            # 打包上传：先传一个 tar.gz，再在设备解压。
+                            # 几十个 SFTP 小文件逐个传，遇到网络抖动/权限问题会
+                            # 部分失败且难定位；单包传输失败可直接重试整个包。
                             import os as _os_up2
-                            all_ok = True
-                            for root, _dirs, files in _os_up2.walk(str(local_dir)):
-                                rel = _os_up2.path.relpath(root, str(local_dir))
-                                remote_root = _remote_dir if rel == "." else f"{_remote_dir}/{rel}"
-                                if rel != ".":
-                                    ssh.exec_cmd(f"mkdir -p {remote_root}", timeout=10,
-                                                 sudo=True, sudo_password="linaro")
-                                    ssh.exec_cmd(f"chown linaro:linaro {remote_root}", timeout=10,
-                                                 sudo=True, sudo_password="linaro")
-                                for fname in files:
-                                    if fname.endswith(".md5"):
-                                        continue
-                                    local_path = _os_up2.path.join(root, fname)
-                                    shown = f"{rel}/{fname}" if rel != "." else fname
-                                    _push_log(f"  上传: {shown}")
-                                    remote_path = f"{remote_root}/{fname}"
-                                    ok = ssh.upload_file(local_path, remote_path)
-                                    if not ok:
-                                        # 偶发 SFTP/网络抖动，重试一次再判失败
-                                        _push_log(f"  上传失败，重试: {shown}")
-                                        ok = ssh.upload_file(local_path, remote_path)
-                                    if not ok:
-                                        _push_log(f"  上传失败: {shown}")
-                                        all_ok = False
-
+                            import tarfile as _tarfile
+                            import tempfile as _tempfile
+                            all_ok = False
+                            tar_local = None
+                            _safe_id = "".join(
+                                ch for ch in str(test_id or "")
+                                if ch.isalnum() or ch in "-_") or "upload"
+                            remote_tar = f"/tmp/pt_test_files_{_safe_id}.tar.gz"
+                            try:
+                                fd, tar_local = _tempfile.mkstemp(
+                                    prefix="pt_test_files_", suffix=".tar.gz")
+                                _os_up2.close(fd)
+                                packed = 0
+                                with _tarfile.open(tar_local, "w:gz") as _tf:
+                                    for root, _dirs, files in _os_up2.walk(str(local_dir)):
+                                        for fname in files:
+                                            if fname.endswith(".md5"):
+                                                continue
+                                            lpath = _os_up2.path.join(root, fname)
+                                            arcname = _os_up2.path.relpath(
+                                                lpath, str(local_dir))
+                                            _tf.add(lpath, arcname=arcname)
+                                            packed += 1
+                                size_mb = _os_up2.path.getsize(tar_local) / 1024.0 / 1024.0
+                                _push_log(f"  打包 {packed} 个文件（{size_mb:.2f} MB），"
+                                          f"上传 {remote_tar}")
+                                ok = ssh.upload_file(tar_local, remote_tar)
+                                if not ok:
+                                    _push_log("  压缩包上传失败，重试一次")
+                                    ok = ssh.upload_file(tar_local, remote_tar)
+                                if ok:
+                                    _out, _err, _code = ssh.exec_cmd(
+                                        f"tar -xzf {remote_tar} -C {_remote_dir}",
+                                        timeout=120)
+                                    ssh.exec_cmd(f"rm -f {remote_tar}", timeout=10)
+                                    if _code == 0:
+                                        _push_log("测试文件打包上传并解压完成")
+                                        all_ok = True
+                                    else:
+                                        _push_log(f"  解压失败: {(_err or _out or '')[:200]}")
+                                else:
+                                    _push_log("  压缩包上传失败")
+                            except Exception as _e:
+                                _push_log(f"  打包上传异常: {_e}")
+                            finally:
+                                if tar_local:
+                                    try:
+                                        _os_up2.unlink(tar_local)
+                                    except Exception:
+                                        pass
                             if all_ok:
                                 ssh.exec_cmd(f"chmod +x {_remote_dir}/*.sh", timeout=10,
                                             sudo=True, sudo_password="linaro")
