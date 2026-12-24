@@ -130,6 +130,49 @@ speed_check() {
         || log_warn "$eth: 速率=$speed (期望 1000Mb/s)"
 }
 
+ETH1_SAVED_ADDRS=""
+ETH1_IP_APPLIED=0
+
+# eth1 用运行时 ip addr 配置：绝不动 netplan。
+# 原因：netplan generate + networkctl reload 会让 systemd-networkd 连带重配
+# eth0（日志里能看到 "eth0: Withdrawing address record for 192.168.150.3"），
+# 平台 SSH 会瞬间断连，表现为"SSH 不可达"。
+apply_eth1_runtime() {
+    if [ -z "$ETH1_IP" ]; then
+        log_fail "config.txt 缺少 eth1ip，无法设置 eth1"
+        add_result "以太网连通性" "FAIL" "config.txt 缺少 eth1ip"
+        print_summary
+    fi
+    ip link show eth1 >/dev/null 2>&1 || {
+        log_fail "eth1 不存在"
+        add_result "以太网连通性" "FAIL" "eth1 不存在"
+        print_summary
+    }
+    ETH1_SAVED_ADDRS=$(ip -4 -o addr show dev eth1 scope global 2>/dev/null | \
+                       awk '{print $4}' | tr '\n' ' ')
+    run_sudo ip addr flush dev eth1 scope global 2>/dev/null
+    run_sudo ip addr add "${ETH1_IP}/24" dev eth1 2>/dev/null
+    run_sudo ip link set eth1 up 2>/dev/null
+    ETH1_IP_APPLIED=1
+    if ! wait_addr eth1 "$ETH1_IP" 10; then
+        log_fail "eth1 等待 10s 仍未设置到 ${ETH1_IP}"
+        add_result "以太网连通性" "FAIL" "eth1 IP ${ETH1_IP} 设置超时(10s)"
+        print_summary
+    fi
+    log_pass "eth1: IP ${ETH1_IP}/24 设置成功（运行时，不改 netplan）"
+}
+
+restore_eth1_runtime() {
+    [ "$ETH1_IP_APPLIED" -eq 1 ] || return 0
+    run_sudo ip addr flush dev eth1 scope global 2>/dev/null
+    local a
+    for a in $ETH1_SAVED_ADDRS; do
+        run_sudo ip addr add "$a" dev eth1 2>/dev/null
+    done
+    ETH1_IP_APPLIED=0
+    log_info "已恢复 eth1 原始地址"
+}
+
 ping_with_retry() {   # eth target [tries] [src]
     local eth="$1" target="$2" tries="${3:-8}" src="${4:-}" i
     [ -z "$target" ] && return 1
@@ -350,7 +393,7 @@ test_eth_basic() {
             add_result "以太网连通性" "FAIL" "config.txt 缺少 eth1ip"
             eth_fail=$((eth_fail+1))
         else
-            apply_eth1_netplan
+            apply_eth1_runtime
             local target1="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
             log_info "eth1: src=$ETH1_IP target=$target1"
             if ping_with_retry eth1 "$target1" 8 "$ETH1_IP"; then
@@ -417,7 +460,7 @@ test_eth_exception() {
 main() {
     parse_args "$@"
     # 不管测试成功失败，退出时恢复原始 netplan；只有真正改过 eth0 IP 才回滚 eth0
-    trap 'restore_netplan; if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP:-$SD_IPADDR}/24" dev eth0 2>/dev/null; fi; if [ "$ETH0_IP_APPLIED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; run_sudo networkctl reconfigure eth0 >/dev/null 2>&1; fi' EXIT
+    trap 'restore_eth1_runtime; restore_netplan; if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${SD_IPADDR:-$ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi; if [ "$ETH0_IP_APPLIED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi' EXIT
     log_info "SE13 网络接口测试开始"
     load_sd_config
 
