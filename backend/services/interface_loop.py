@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -189,6 +190,11 @@ class InterfaceLoopTask:
         return self.manager.get(self.task_id) or {}
 
     def resume(self) -> dict:
+        # 恢复时先把本产品的 TFTP 端口打开（端口被其它产品占用会记录错误）
+        try:
+            self._ensure_tftp()
+        except Exception as e:
+            self._log(f"恢复时打开 TFTP 失败: {e}")
         self._pause.clear()
         self._resume.set()
         if not self._thread or not self._thread.is_alive():
@@ -208,6 +214,10 @@ class InterfaceLoopTask:
                 pass
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
+        try:
+            self._release_tftp()
+        except Exception:
+            pass
         return self.manager.get(self.task_id) or {}
 
     def delete(self) -> None:
@@ -297,8 +307,80 @@ class InterfaceLoopTask:
         except Exception as e:
             self._log(f"生成 OEM 异常: {e}")
 
+    def _ensure_tftp(self) -> None:
+        """接口循环也保持 TFTP 端口打开，root 指向本产品目录。"""
+        from .production import firmware_service
+        from .production.flow_manager import load_config, product_tftp_dir
+        from .production.tftp_server import get_tftp_server
+
+        line = self._line()
+        root = product_tftp_dir(line).resolve()
+        pkg = None
+        try:
+            pkg = Path(firmware_service.package_dir(load_config())).resolve()
+            if not pkg.is_dir():
+                pkg = None
+        except Exception:
+            pkg = None
+
+        srv = get_tftp_server()
+        if srv.running:
+            cur = str(srv.status().get("root") or "")
+            try:
+                cur = str(Path(cur).resolve())
+            except Exception:
+                pass
+            if cur and Path(cur) != root:
+                raise RuntimeError(
+                    f"TFTP 已被其它目录占用（{cur}），本任务需要 {root}")
+        srv.set_root(root)
+        if pkg:
+            srv.set_extra_root(pkg)
+        if not srv.start():
+            raise RuntimeError(
+                "TFTP 端口 69 启动失败: " + str(srv.status().get("error") or "未知错误"))
+        self._log(f"接口循环 TFTP 已打开 root={root}")
+
+    def _release_tftp(self) -> None:
+        """任务停止/失败时，如果同产品线没有其它接口任务或生产流程，关闭端口。"""
+        from .production.flow_manager import get_flow_manager, product_tftp_dir
+        from .production.tftp_server import get_tftp_server
+
+        line = self._line()
+        root = product_tftp_dir(line).resolve()
+        con = _db()
+        try:
+            active = con.execute(
+                "SELECT COUNT(*) FROM interface_loop_tasks WHERE id<>? "
+                "AND status IN ('running','pausing','paused') "
+                "AND COALESCE(hidden,0)=0", (self.task_id,)).fetchone()[0]
+        finally:
+            con.close()
+        if active:
+            return
+        try:
+            flows = get_flow_manager().list(30)
+            if any((f or {}).get("status") == "running" for f in flows):
+                return
+        except Exception:
+            pass
+        srv = get_tftp_server()
+        if not srv.running:
+            return
+        try:
+            cur = Path(str(srv.status().get("root") or "")).resolve()
+        except Exception:
+            cur = None
+        if cur == root:
+            srv.stop()
+            self._log("接口循环结束，TFTP 已关闭")
+
     def pregenerate_oem(self) -> None:
         """创建任务时若设备可达，先按实际 OEM 生成一份 bin。"""
+        try:
+            self._ensure_tftp()
+        except Exception as e:
+            self._log(f"接口循环打开 TFTP 失败: {e}")
         try:
             oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
             ds = str(oem.get("sn1") or oem.get("sn0") or "").strip()
@@ -338,6 +420,7 @@ class InterfaceLoopTask:
 
     # ---------------------------------------------------------------- 测试
     def _start_test(self, device_sn: str) -> str:
+        self._ensure_tftp()
         opts = self.cfg.get("test_options") or {}
         if isinstance(opts, str):
             try:
@@ -508,6 +591,10 @@ class InterfaceLoopTask:
                         self._update(status="stopped", current_step="done",
                                      message=f"达到计划轮次 {max_cycles}",
                                      finished_at=_now())
+                        try:
+                            self._release_tftp()
+                        except Exception:
+                            pass
                         return
                     # 同一块板 SSH 不断开时绝不自动开下一轮
                     if not self._wait_for_ssh_down():
@@ -525,6 +612,10 @@ class InterfaceLoopTask:
                                  message=(f"Device SN {ds} 测试失败，任务停止"
                                           + (f"：{fails[0]}" if fails else "")))
                     self._log(f"Device SN {ds} 测试失败，任务停止")
+                    try:
+                        self._release_tftp()
+                    except Exception:
+                        pass
                     return
                 self._update(current_step="waiting_next", message="等待下一块板")
         except Exception as e:

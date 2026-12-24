@@ -588,6 +588,12 @@ git push origin feature/qt-main-parity     # 仅推特性分支
 没有 `last_passed_sn`（首轮）时直接测试。连续失败达到
 `max_consecutive_failures` 也会 `paused`；`max_cycles>0` 达到轮次后 `stopped`。
 
+**接口循环保持 TFTP 端口**：创建/恢复接口循环任务、以及每轮启动测试前，都会
+确保内置 TFTP 服务在 69 端口运行，root=`data/Firmware/<LINE>`，extra root=
+固件包目录；这样 U-Boot 自动 TFTP 可直接拉 `oem_<IP>.bin`/`boot.scr`。任务暂停
+时端口保持；任务停止/失败/达到轮次，且没有其它接口任务或生产流程使用时关闭。
+不同产品线同时占用不同 root 会明确报错（单 TFTP 实例限制）。
+
 **接口循环也生成 OEM bin**：接口循环任务在创建时（设备可达）以及每轮读取
 Device SN 时，会用设备实际身份刷新 `oem_<工位IP>.bin`：SM13 写实际 SN/MAC，
 SE13 写 SN/MAC 全 0 + 实际 DEVICE_SN。写入 `/data/tftp`、`data/Firmware/<LINE>`、

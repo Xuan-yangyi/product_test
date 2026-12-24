@@ -252,3 +252,56 @@ def test_interface_task_reads_sn_and_writes_oem(mocker):
 
     assert task._read_device_sn() == "DEV9"
     assert wrote == [(oem, "DEV9")]
+
+
+def _iface_task_for_tftp():
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"station_ip": "192.168.66.82",
+                "test_type": "se13_interface_test",
+                "product_model": "SE13", "profile": ""}
+    task._log = lambda msg: None
+    return task
+
+
+def test_interface_loop_opens_tftp_with_product_root(tmp_path, mocker):
+    from pathlib import Path
+    root = tmp_path / "Firmware" / "SE13"
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    mocker.patch("backend.services.production.flow_manager.product_tftp_dir",
+                 return_value=root)
+    mocker.patch("backend.services.production.flow_manager.load_config",
+                 return_value={})
+    mocker.patch("backend.services.production.firmware_service.package_dir",
+                 return_value=pkg)
+    srv = mocker.Mock()
+    srv.running = False
+    srv.status.return_value = {"root": str(root)}
+    srv.start.return_value = True
+    mocker.patch("backend.services.production.tftp_server.get_tftp_server",
+                 return_value=srv)
+
+    task = _iface_task_for_tftp()
+    task._ensure_tftp()
+
+    srv.set_root.assert_called_once_with(root.resolve())
+    srv.set_extra_root.assert_called_once_with(pkg.resolve())
+    srv.start.assert_called_once()
+
+
+def test_interface_loop_refuses_other_tftp_root(tmp_path, mocker):
+    root = tmp_path / "Firmware" / "SE13"
+    other = tmp_path / "Firmware" / "SM13"
+    mocker.patch("backend.services.production.flow_manager.product_tftp_dir",
+                 return_value=root)
+    srv = mocker.Mock()
+    srv.running = True
+    srv.status.return_value = {"root": str(other)}
+    mocker.patch("backend.services.production.tftp_server.get_tftp_server",
+                 return_value=srv)
+
+    task = _iface_task_for_tftp()
+    import pytest
+    with pytest.raises(RuntimeError, match="已被其它目录占用"):
+        task._ensure_tftp()
