@@ -285,7 +285,8 @@ sudo systemctl restart product-test-console.service
   `data/Firmware/<LINE>`、全局共享目录、固件包目录（有号才生成，不影响创建）。
   SE13 的 OEM 块里 SN0/MAC0/MAC1 全为 0，DEVICE_SN 和产品字段按任务配置填写；
   U-Boot 会把设备内置 SN/MAC 合并后再写 boot1，平台不会覆盖设备原有 SN/MAC。
-  SM13 行为保持不变。
+  SM13 同样在创建任务时原子取走一对 SN/MAC 并立即标记 used；两个工位并发
+  创建时只会有一个占到同一组号，另一个自动取下一组，不会再出现 SN 重用。
 - **产品专属 TFTP root**：创建工位任务时按产品线自动创建并使用
   `data/Firmware/<LINE>`（SE13 / SM13，如 `/data/product_test/data/Firmware/SE13`）；
   页面传空或传全局 `/data/tftp` 都会落到产品目录。产品目录只放本产品的

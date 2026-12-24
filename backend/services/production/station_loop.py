@@ -480,7 +480,8 @@ class StationTask:
             mac = None
             if mid:
                 mac = con.execute(
-                    "SELECT * FROM oem_mac_pool WHERE id=? AND status IN ('reserved','burning','retry')",
+                    "SELECT * FROM oem_mac_pool WHERE id=? "
+                    "AND status IN ('reserved','burning','retry','used')",
                     (mid,)).fetchone()
             if not sn or (not is_se13 and not mac):
                 return None, None
@@ -587,6 +588,54 @@ class StationTask:
             sn["status"] = "used"
             return sn
         return None
+
+    @staticmethod
+    def _mark_pool_used(table: str, rid: int) -> None:
+        con = _db()
+        try:
+            con.execute(
+                f"UPDATE {table} SET status='used', used_at=?, "
+                "reserve_token=NULL, reserved_at=NULL WHERE id=?",
+                (_now(), rid))
+            con.commit()
+        finally:
+            con.close()
+
+    @staticmethod
+    def _claim_first_pair(line: str, batch: str = ""):
+        """SM13 创建任务时原子取走一对 SN/MAC 并立即标记 used。
+
+        和 SE13 的 _claim_first_sn 同一套防冲突逻辑：两个工位同时 create 时
+        只有一个能 reserve 成功，另一个重新挑；已 used 的号不会被 _pick_next 选中。
+        """
+        from ..oem_service import get_oem_service
+        svc = get_oem_service()
+        for _ in range(5):
+            sn, mac = StationTask._pick_next(line, batch)
+            if not sn or not mac:
+                return None, None
+            try:
+                svc.reserve("sn", [sn["id"]])
+            except ValueError as e:
+                if "已在" in str(e) or "不能用于生产" in str(e):
+                    return None, None
+                continue
+            try:
+                svc.reserve("mac", [mac["id"]])
+            except Exception:
+                try:
+                    svc.release("sn", [sn["id"]])
+                except Exception:
+                    pass
+                continue
+            StationTask._mark_pool_used("oem_sn_pool", sn["id"])
+            StationTask._mark_pool_used("oem_mac_pool", mac["id"])
+            sn = dict(sn)
+            mac = dict(mac)
+            sn["status"] = "used"
+            mac["status"] = "used"
+            return sn, mac
+        return None, None
 
     def _reserved_sn(self):
         """取本任务创建时预占的 SN（仅 SE13 创建时预生成使用）。"""
@@ -1201,25 +1250,44 @@ class StationTaskManager:
                                    (task_id,)).fetchone())
         finally:
             con.close()
-        # SE13：先原子预占一个 Device SN，保证多工位同时创建时不会生成
-        # 相同 DEVICE_SN 的 oem_<IP>.bin；worker 第一轮直接沿用该 reserved 行。
-        if (str(row.get("line") or "SM13").upper() == "SE13"
-                and not row.get("current_sn_id")):
+        # 创建任务时就取号并标记 used，多工位并发创建不会拿到同一个 SN：
+        # - SE13：只取 Device SN（无 MAC）
+        # - SM13：取 SN+MAC 一对
+        line_key = str(row.get("line") or "SM13").upper()
+        if line_key in ("SE13", "SM13") and not row.get("current_sn_id"):
             key = str(row.get("wo_no") or row.get("test_code") or "").strip()
             batch = f"IDH-{key}" if key else ""
-            claimed = StationTask._claim_first_sn("SE13", batch)
-            if claimed:
-                con = _db()
-                try:
-                    con.execute(
-                        "UPDATE station_tasks SET current_sn_id=?, current_sn=?, updated_at=? "
-                        "WHERE id=?",
-                        (claimed["id"], claimed["sn0"], _now(), task_id))
-                    con.commit()
-                finally:
-                    con.close()
-                row["current_sn_id"] = claimed["id"]
-                row["current_sn"] = claimed["sn0"]
+            if line_key == "SE13":
+                claimed = StationTask._claim_first_sn("SE13", batch)
+                if claimed:
+                    con = _db()
+                    try:
+                        con.execute(
+                            "UPDATE station_tasks SET current_sn_id=?, current_sn=?, "
+                            "updated_at=? WHERE id=?",
+                            (claimed["id"], claimed["sn0"], _now(), task_id))
+                        con.commit()
+                    finally:
+                        con.close()
+                    row["current_sn_id"] = claimed["id"]
+                    row["current_sn"] = claimed["sn0"]
+            else:
+                csn, cmac = StationTask._claim_first_pair("SM13", batch)
+                if csn and cmac:
+                    con = _db()
+                    try:
+                        con.execute(
+                            "UPDATE station_tasks SET current_sn_id=?, current_mac_id=?, "
+                            "current_sn=?, current_mac=?, updated_at=? WHERE id=?",
+                            (csn["id"], cmac["id"], csn["sn0"], cmac["mac0"],
+                             _now(), task_id))
+                        con.commit()
+                    finally:
+                        con.close()
+                    row["current_sn_id"] = csn["id"]
+                    row["current_mac_id"] = cmac["id"]
+                    row["current_sn"] = csn["sn0"]
+                    row["current_mac"] = cmac["mac0"]
         task = StationTask(self, task_id, row)
         with self._lock:
             self._tasks[task_id] = task

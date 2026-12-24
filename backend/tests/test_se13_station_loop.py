@@ -309,3 +309,83 @@ def test_flow_identity_failure_does_not_break_test(mocker):
     fm._report_identity(flow, "10.0.0.5")  # 不抛异常
 
     assert any("身份回传异常" in x for x in logs)
+
+
+def test_claim_first_pair_distinct_for_sm13(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.oem_service import get_oem_service
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    try:
+        con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                    "VALUES('SM13','SN0','DEV0','unused','IDH-W1')")
+        con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                    "VALUES('SM13','SN1','DEV1','unused','IDH-W1')")
+        con.execute("INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
+                    "VALUES('SM13','M0','M0B','unused','IDH-W1')")
+        con.execute("INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
+                    "VALUES('SM13','M1','M1B','unused','IDH-W1')")
+        con.commit()
+    finally:
+        con.close()
+
+    sn_a, mac_a = station_loop.StationTask._claim_first_pair("SM13", "IDH-W1")
+    sn_b, mac_b = station_loop.StationTask._claim_first_pair("SM13", "IDH-W1")
+
+    assert sn_a and mac_a and sn_b and mac_b
+    assert sn_a["id"] != sn_b["id"]
+    assert mac_a["id"] != mac_b["id"]
+    con = svc._db()
+    try:
+        sn_status = [r["status"] for r in con.execute(
+            "SELECT status FROM oem_sn_pool WHERE id IN (?,?)",
+            (sn_a["id"], sn_b["id"]))]
+        mac_status = [r["status"] for r in con.execute(
+            "SELECT status FROM oem_mac_pool WHERE id IN (?,?)",
+            (mac_a["id"], mac_b["id"]))]
+    finally:
+        con.close()
+    assert sn_status == ["used", "used"]
+    assert mac_status == ["used", "used"]
+
+
+def test_create_sm13_task_preclaims_pair(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.oem_service import get_oem_service
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    mocker.patch.object(station_loop, "OEM_TFTP_DIR", tmp_path / "tftp")
+    mocker.patch.object(station_loop, "product_tftp_base", lambda: tmp_path / "Firmware")
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    try:
+        con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                    "VALUES('SM13','SN9','DEV9','unused','IDH-W9')")
+        con.execute("INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
+                    "VALUES('SM13','M9','M9B','unused','IDH-W9')")
+        con.commit()
+    finally:
+        con.close()
+
+    mocker.patch.object(station_loop.StationTask, "start", lambda self: None)
+    mgr = station_loop.StationTaskManager()
+    task = mgr.create({
+        "line": "SM13", "station_ip": "10.0.0.9",
+        "server_ip": "10.0.0.1", "firmware": "tftp",
+        "wo_no": "W9",
+    })
+    assert task["current_sn_id"] and task["current_mac_id"]
+    assert task["current_sn"] == "SN9"
+    assert task["current_mac"] == "M9"
+    con = svc._db()
+    try:
+        sn = con.execute("SELECT status FROM oem_sn_pool WHERE id=?",
+                         (task["current_sn_id"],)).fetchone()
+        mac = con.execute("SELECT status FROM oem_mac_pool WHERE id=?",
+                          (task["current_mac_id"],)).fetchone()
+    finally:
+        con.close()
+    assert sn["status"] == "used"
+    assert mac["status"] == "used"
