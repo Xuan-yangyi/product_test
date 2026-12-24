@@ -23,6 +23,8 @@ import urllib.request
 from datetime import datetime, timedelta
 from typing import List, Optional
 
+import httpx
+
 from ..config import Config
 
 logger = logging.getLogger(__name__)
@@ -1701,12 +1703,97 @@ def _task_fail_items(task: dict) -> List[str]:
     return items
 
 
+def _looks_like_timeout(task: dict) -> bool:
+    """老化日志监控/步骤超时：用于把上传原因标记成 timeout。"""
+    parts = [str(task.get("error_message") or ""), str(task.get("message") or "")]
+    for step in task.get("steps") or []:
+        if isinstance(step, dict):
+            parts.append(str(step.get("message") or ""))
+            parts.append(str(step.get("step_name") or ""))
+    text = " ".join(parts).lower()
+    return ("超时" in text) or ("timeout" in text) or ("timed out" in text)
+
+
+def upload_aging_log(task: dict, reason: str = "",
+                     cfg: Optional[dict] = None) -> str:
+    """把老化日志上传到 IDH，返回日志 URL；失败只记日志并返回空串。
+
+    上传发生在结果回填之前，URL 会随测试结果写进 IDH 的 aging_result，
+    工单平台就能直接下载完整 log。
+    """
+    cfg = cfg or _load()
+    if not (cfg.get("enabled") and cfg.get("base_url")):
+        return ""
+    p = task.get("params") or {}
+    wo = str(task.get("wo_no") or p.get("wo_no") or cfg.get("wo_no") or "").strip()
+    code = str(task.get("test_code") or p.get("test_code")
+               or cfg.get("test_code") or "").strip()
+    if not code:
+        return ""
+    try:
+        code = normalize_test_code(code)
+    except ValueError:
+        return ""
+    sn = str(task.get("serial_number") or task.get("board_sn") or "").strip()
+    test_id = str(task.get("test_id") or "").strip()
+    if not sn or not test_id:
+        return ""
+
+    chunks = []
+    for label, name in (("aging", f"aging_{test_id}.log"),
+                        ("syslog", f"syslog_{test_id}.log")):
+        path = Config.LOG_DIR / name
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                chunks.append((label, name, path.read_bytes()))
+        except Exception as e:
+            logger.warning(f"读取 {label} 日志失败（忽略）: {e}")
+    if not chunks:
+        logger.info(f"老化日志不存在，跳过上传: test_id={test_id}")
+        return ""
+
+    blob = b"".join(
+        f"===== {label} ({name}) =====\n".encode("utf-8") + data + b"\n"
+        for label, name, data in chunks)
+    limit = 20 * 1024 * 1024
+    if len(blob) > limit:
+        note = f"[日志超过 {limit} 字节，已截断，只保留最后 {limit} 字节]\n".encode()
+        blob = note + blob[-(limit - len(note)):]
+
+    path = (f"/public/test/{_quote(wo)}/{_quote(code)}/log" if wo
+            else f"/public/test/{_quote(code)}/log")
+    url = (cfg.get("base_url") or "").rstrip("/") + path
+    filename = f"{sn}_{test_id}_{reason or 'log'}.txt"
+    try:
+        _throttle()
+        timeout = max(60.0, float(cfg.get("timeout") or 15))
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(
+                url,
+                files={"file": (filename, blob, "text/plain")},
+                data={"sn": sn, "test_id": test_id,
+                      "reason": reason or "", "test_type": "aging"})
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        payload = resp.json()
+        if payload.get("code") not in (0, None):
+            raise RuntimeError(str(payload.get("message") or payload)[:200])
+        log_url = str((payload.get("data") or {}).get("url") or "")
+        if log_url:
+            logger.info(f"老化日志已上传: {log_url} ({len(blob)}B)")
+        return log_url
+    except Exception as e:
+        logger.warning(f"老化日志上传失败（保留本地日志）: {e}")
+        return ""
+
+
 def auto_fill_on_complete(task: dict) -> Optional[dict]:
     """测试完成时的自动回填入口（失败只记日志，不影响测试主流程）。
 
     只回填「本工单批次烧录成功」的 SN，避免工程调试的测试被当作正式结果上报。
     test_type 含 aging 的走老化接口，其余走接口测试接口。
     """
+    log_url = ""
     try:
         cfg = _load()
         _p = task.get("params") or {}
@@ -1746,6 +1833,14 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         is_aging = "aging" in str(task.get("test_type") or "").lower()
         test_type = "aging" if is_aging else "interface"
         fail_items = [] if passed else _task_fail_items(task)
+        # 老化结束/失败/日志监控超时：先把日志传到 IDH，URL 随后写进结果
+        if is_aging:
+            reason = ("completed" if status == "completed"
+                      else ("timeout" if _looks_like_timeout(task) else "failed"))
+            try:
+                log_url = upload_aging_log(task, reason, cfg=cfg)
+            except Exception as _e:
+                logger.warning(f"老化日志上传异常（忽略）: {_e}")
         detail = {
             "test_id": task.get("test_id", ""),
             "product_model": task.get("product_model", ""),
@@ -1755,6 +1850,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
             "failed": task.get("failed", 0),
             "duration_seconds": task.get("duration_seconds", 0),
         }
+        if log_url:
+            detail["log_url"] = log_url
         # SE13 / Device-SN-only 工单：把设备回读的 SN/Device SN/MAC0/MAC1
         # 一并随测试结果上报，成功和失败都带。
         if identity_item:
@@ -1800,6 +1897,7 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                     "failed": task.get("failed", 0),
                     "duration_seconds": task.get("duration_seconds", 0),
                     **({"fail_items": q_fails} if q_fails else {}),
+                    **({"log_url": log_url} if log_url else {}),
                 },
                 wo_no=q_wo,
                 test_code=q_code,
