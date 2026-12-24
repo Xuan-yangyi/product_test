@@ -70,7 +70,11 @@
       "burn_oem": true,
       "led_check": false,
       "hdmi_check": true,
-      "hdmi_camera_check": false
+      "hdmi_camera_check": false,
+      "4g_check": false,
+      "wifi_check": false,
+      "5g_check": false,
+      "bluetooth_check": false
     }
   }
 ]
