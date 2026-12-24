@@ -97,8 +97,8 @@ usage() {
     echo "选项:"
     echo "  --help, -h             显示帮助"
     echo "  --verbose, -v          详细输出"
-    echo "  --eth0-static-ip IP    给 eth0 配固定 IP（/24），不再依赖 DHCP 与默认网关"
-    echo "                         例: --eth0-static-ip 192.168.150.3"
+    echo "  --eth0-static-ip IP    手工覆盖 eth0 源地址（产线默认用 SD config.txt 的 ipaddr）"
+    echo "                         例: --eth0-static-ip 192.168.150.3（仅调试用）"
     echo "  --peer IP              ping 的目标（默认 eth1 用 192.168.150.224）"
 }
 
@@ -278,7 +278,7 @@ test_eth_basic() {
     gateway=$(ip route 2>/dev/null | grep default | awk '{print $3}' | head -1)
     log_info "网关: ${gateway:-无}"
 
-    local eth0_pass=0 eth1_pass=0 eth1_skip=0 eth_fail=0
+    local eth0_pass=0 eth1_pass=0 eth_fail=0
 
     # ---------------- eth0 ----------------
     if ! ip link show eth0 >/dev/null 2>&1; then
@@ -293,7 +293,9 @@ test_eth_basic() {
             add_result "以太网连通性" "FAIL" "eth0 NO-CARRIER"
             eth_fail=$((eth_fail+1))
         else
-            local expect0="${ETH0_STATIC_IP:-$SD_IPADDR}"
+            # 每个工位的 IP 来自 SD 卡 config.txt 的 ipaddr（平台按工位生成）；
+            # --eth0-static-ip 只作为手工调试覆盖，脚本里不写死任何工位 IP。
+            local expect0="${SD_IPADDR:-$ETH0_STATIC_IP}"
             # 等地址就绪（与 eth1 对齐）；缺失时临时补一个，不改 netplan
             if [ -n "$expect0" ]; then
                 if ! ip_has_addr eth0 "$expect0"; then
@@ -305,13 +307,19 @@ test_eth_basic() {
                     || log_warn "eth0 等待 ${expect0} 就绪超时(30s)"
             fi
             local target0="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-$gateway}}}"
-            log_info "eth0: src=${expect0:-自动} target=${target0:-无} addr=[$(ip -4 -o addr show dev eth0 | awk '{print $4}' | tr '\n' ' ')]"
-            if ping_with_retry eth0 "$target0" 8 "${expect0:-}"; then
+            local src0="$expect0"
+            if [ -z "$src0" ] && [ -n "$target0" ]; then
+                # 没有 SD/覆盖地址时，按路由反查该目标应使用的源地址
+                src0=$(ip route get "$target0" dev eth0 2>/dev/null \
+                       | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
+            fi
+            log_info "eth0: src=${src0:-自动} target=${target0:-无} addr=[$(ip -4 -o addr show dev eth0 | awk '{print $4}' | tr '\n' ' ')]"
+            if ping_with_retry eth0 "$target0" 8 "$src0"; then
                 eth0_pass=1
                 log_pass "eth0: ping $target0 OK"
                 speed_check eth0
             else
-                log_warn "eth0 绑定源地址 ${expect0:-自动} 失败，改用路由自动选源重试"
+                log_warn "eth0 绑定源地址 ${src0:-自动} 失败，改用网口自动选源重试"
                 if ping_with_retry eth0 "$target0" 8 ""; then
                     eth0_pass=1
                     log_pass "eth0: ping $target0 OK（自动源）"
@@ -325,22 +333,25 @@ test_eth_basic() {
         fi
     fi
 
-    # ---------------- eth1 ----------------
+    # ---------------- eth1（必须通过） ----------------
     if ! ip link show eth1 >/dev/null 2>&1; then
-        log_warn "eth1 不存在，跳过"
-        eth1_skip=1
+        log_fail "eth1 不存在"
+        add_result "以太网连通性" "FAIL" "eth1 不存在"
+        eth_fail=$((eth_fail+1))
     else
         ip link set eth1 up 2>/dev/null
         sleep 0.5
         if [ "$(cat /sys/class/net/eth1/carrier 2>/dev/null)" != "1" ]; then
-            log_warn "eth1: NO-CARRIER，跳过 eth1"
-            eth1_skip=1
+            log_fail "eth1: NO-CARRIER"
+            add_result "以太网连通性" "FAIL" "eth1 NO-CARRIER"
+            eth_fail=$((eth_fail+1))
         elif [ -z "$ETH1_IP" ]; then
-            log_warn "SD config.txt 缺少 eth1ip，跳过 eth1（不再判整项失败）"
-            eth1_skip=1
+            log_fail "SD config.txt 缺少 eth1ip"
+            add_result "以太网连通性" "FAIL" "config.txt 缺少 eth1ip"
+            eth_fail=$((eth_fail+1))
         else
             apply_eth1_netplan
-            local target1="${PING_PEER:-${ROUTE_IP:-192.168.150.224}}"
+            local target1="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
             log_info "eth1: src=$ETH1_IP target=$target1"
             if ping_with_retry eth1 "$target1" 8 "$ETH1_IP"; then
                 eth1_pass=1
@@ -354,15 +365,11 @@ test_eth_basic() {
         fi
     fi
 
-    if [ "$eth0_pass" -eq 1 ] && [ "$eth_fail" -eq 0 ]; then
-        if [ "$eth1_skip" -eq 1 ]; then
-            add_result "以太网连通性" "SKIP" "eth0 通过；eth1 未接线/无配置已跳过"
-        else
-            add_result "以太网连通性" "PASS" ""
-        fi
+    if [ "$eth0_pass" -eq 1 ] && [ "$eth1_pass" -eq 1 ] && [ "$eth_fail" -eq 0 ]; then
+        add_result "以太网连通性" "PASS" ""
     else
-        log_fail "以太网连通性未通过（eth0=$eth0_pass eth1=$eth1_pass skip=$eth1_skip fail=$eth_fail）"
-        [ "$eth_fail" -eq 0 ] && add_result "以太网连通性" "FAIL" "eth0 未通过"
+        log_fail "以太网连通性未通过（eth0=$eth0_pass eth1=$eth1_pass fail=$eth_fail）"
+        [ "$eth_fail" -eq 0 ] && add_result "以太网连通性" "FAIL" "eth0/eth1 未同时通过"
     fi
 }
 
