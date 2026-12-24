@@ -316,3 +316,43 @@ def test_interface_loop_refuses_other_tftp_root(tmp_path, mocker):
     import pytest
     with pytest.raises(RuntimeError, match="已被其它目录占用"):
         task._ensure_tftp()
+
+
+def test_tftp_oem_event_updates_task_progress(mocker):
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82"}
+    task._log = lambda msg: None
+    updates = []
+    task._update = lambda **kw: updates.append(kw)
+
+    task._on_tftp_event({"type": "transfer_start",
+                         "file": "oem_192_168_66_82.bin", "size": 512})
+    task._on_tftp_event({"type": "transfer_done",
+                         "file": "oem_192_168_66_82.bin",
+                         "sent": 512, "ok": True})
+
+    assert "正在拉取 OEM" in updates[0]["message"]
+    assert updates[1]["current_step"] == "oem_fetched"
+    assert "OEM 已拉取完成" in updates[1]["message"]
+
+
+def test_check_device_uses_5s_connect_and_reports_network_failure(mocker):
+    import threading
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82"}
+    task._stop = threading.Event()
+    task._pause = threading.Event()
+    task._log = lambda msg: None
+    task._update = lambda **kw: None
+    svc = mocker.Mock()
+    svc.read_device_oem.side_effect = RuntimeError("timed out")
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+    mocker.patch("backend.services.interface_loop.time.sleep")
+    mocker.patch("backend.services.interface_loop.SSH_PROBE_TOTAL", 0)
+
+    import pytest
+    with pytest.raises(RuntimeError, match="网络连接失败"):
+        task._check_device("DEV1")
+
+    svc.read_device_oem.assert_called_with("192.168.66.82", timeout=5)

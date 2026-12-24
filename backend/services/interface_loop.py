@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 
 API_BASE = "http://127.0.0.1:8099/api/v1"
 MAX_TASKS = 10
+# 接口循环等待设备 SSH：每次连接 5s，超时后 5s 重试，累计 5 分钟判网络失败
+SSH_PROBE_TIMEOUT = 5
+SSH_PROBE_INTERVAL = 5
+SSH_PROBE_TOTAL = 300
 
 # 循环任务无人值守，人工确认项会一直等 interaction（900s）导致整轮卡死；
 # 这些用例只保留给单次接口测试，循环里直接跳过。
@@ -151,6 +155,7 @@ class InterfaceLoopTask:
         self._resume = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._current_test_id = ""
+        self._tftp_listener_added = False
 
     # ---------------------------------------------------------------- 状态
     def _update(self, **kw) -> None:
@@ -353,6 +358,7 @@ class InterfaceLoopTask:
         if not srv.start():
             raise RuntimeError(
                 "TFTP 端口 69 启动失败: " + str(srv.status().get("error") or "未知错误"))
+        self._attach_tftp_listener()
         self._log(f"接口循环 TFTP 已打开 root={root}")
 
     def _release_tftp(self) -> None:
@@ -362,6 +368,7 @@ class InterfaceLoopTask:
 
         line = self._line()
         root = product_tftp_dir(line).resolve()
+        self._detach_tftp_listener()
         con = _db()
         try:
             active = con.execute(
@@ -397,7 +404,93 @@ class InterfaceLoopTask:
             str(self.cfg.get("wo_no") or ""),
             self.task_id)
 
+    def _on_tftp_event(self, event: dict) -> None:
+        """监听 TFTP 事件：OEM 被设备拉取时更新任务进度。"""
+        try:
+            fname = str(event.get("file") or "")
+            if not fname:
+                return
+            from .production.flow_manager import station_oem_name
+            want = station_oem_name(str(self.cfg.get("station_ip") or ""))
+            if Path(fname).name != want:
+                return
+            typ = str(event.get("type") or "")
+            if typ == "transfer_start":
+                size = int(event.get("size") or 0)
+                self._update(current_step="oem_fetch",
+                             message=f"设备正在拉取 OEM {want}（{size}B）")
+            elif typ == "transfer_done":
+                if event.get("ok"):
+                    sent = int(event.get("sent") or 0)
+                    self._update(current_step="oem_fetched",
+                                 message=f"OEM 已拉取完成（{sent}B），U-Boot 烧录中")
+                    self._log(f"设备已拉取 OEM {want}（{sent}B）")
+                else:
+                    self._update(message=f"OEM 拉取失败 {want}")
+            elif typ == "transfer_error":
+                self._update(message=f"OEM 拉取异常 {want}: {event.get('error')}")
+        except Exception:
+            pass
+
+    def _attach_tftp_listener(self) -> None:
+        if getattr(self, "_tftp_listener_added", False):
+            return
+        try:
+            from .production.tftp_server import get_tftp_server
+            get_tftp_server().add_event_listener(self._on_tftp_event)
+            self._tftp_listener_added = True
+        except Exception:
+            pass
+
+    def _detach_tftp_listener(self) -> None:
+        if not getattr(self, "_tftp_listener_added", False):
+            return
+        try:
+            from .production.tftp_server import get_tftp_server
+            get_tftp_server().remove_event_listener(self._on_tftp_event)
+        except Exception:
+            pass
+        self._tftp_listener_added = False
+
     def _check_device(self, assigned_sn: str) -> dict:
+        """SSH 探测设备：5s 建连超时，失败每 5s 重试，累计 5 分钟判网络失败。"""
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        deadline = time.time() + SSH_PROBE_TOTAL
+        attempt = 0
+        last_error = ""
+        while not self._stop.is_set():
+            if self._pause.is_set() and not self._wait_if_paused():
+                raise RuntimeError("任务已停止")
+            attempt += 1
+            try:
+                oem = get_oem_service().read_device_oem(ip, timeout=SSH_PROBE_TIMEOUT)
+                actual = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+                if actual and actual != str(assigned_sn):
+                    self._log(f"注意：设备实际 DEVICE_SN={actual} 与工单 Device SN="
+                              f"{assigned_sn} 不一致，本轮仍按工单 SN 测试")
+                return oem
+            except Exception as e:
+                last_error = str(e)
+                remain = max(0, int(deadline - time.time()))
+                self._update(current_step="waiting_ssh",
+                             message=(f"SSH 连接失败（第 {attempt} 次，{SSH_PROBE_TIMEOUT}s 超时），"
+                                      f"{SSH_PROBE_INTERVAL}s 后重试，剩余 {remain}s："
+                                      f"{last_error[:100]}"))
+                self._log(f"SSH 连接失败（第 {attempt} 次），剩余 {remain}s: {last_error}")
+            for _ in range(SSH_PROBE_INTERVAL):
+                if self._stop.is_set():
+                    raise RuntimeError("任务已停止")
+                if self._pause.is_set():
+                    if not self._wait_if_paused():
+                        raise RuntimeError("任务已停止")
+                    deadline = time.time() + SSH_PROBE_TOTAL
+                time.sleep(1)
+            if time.time() >= deadline:
+                raise RuntimeError(
+                    f"网络连接失败：{SSH_PROBE_TOTAL}s 内无法连接 {ip}（最后错误：{last_error}）")
+        raise RuntimeError("任务已停止")
+
+    def _check_device_old(self, assigned_sn: str) -> dict:
         """确认设备 SSH 可达；实际 SN 只用于提示，不作为本轮测试 SN。"""
         oem = get_oem_service().read_device_oem(self.cfg["station_ip"])
         actual = str(oem.get("sn1") or oem.get("sn0") or "").strip()
@@ -623,8 +716,9 @@ class InterfaceLoopTask:
                                  last_error=str(e))
                     self._log(f"设备不可用，任务暂停: {e}")
                     return
-                self._update(current_step="starting_test",
-                             message=f"启动接口测试 Device SN={ds}（工单顺序）")
+                self._update(current_step="device_ready",
+                             message=f"设备 SSH 已就绪，OEM 烧录完成，"
+                                     f"开始接口测试 Device SN={ds}（工单顺序）")
                 started = _now()
                 test_id = self._start_test(ds)
                 passed, fails, err = self._wait_test(test_id)

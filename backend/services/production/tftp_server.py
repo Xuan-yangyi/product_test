@@ -67,9 +67,20 @@ class TFTPServer:
         self._extra_roots: list[Path] = []
         # 按客户端 IP 覆盖主 root：{ip: Path}，用于 SE13/SM13 同时产测
         self._peer_roots: dict[str, Path] = {}
+        self._listeners: list[Callable[[dict], None]] = []
 
     def set_event_handler(self, handler: Optional[Callable[[dict], None]]) -> None:
         self._on_event = handler
+
+    def add_event_listener(self, handler: Callable[[dict], None]) -> None:
+        if handler and handler not in self._listeners:
+            self._listeners.append(handler)
+
+    def remove_event_listener(self, handler: Callable[[dict], None]) -> None:
+        try:
+            self._listeners.remove(handler)
+        except ValueError:
+            pass
 
     def set_extra_root(self, path: str | Path | None) -> None:
         self._extra_roots = [Path(path).resolve()] if path else []
@@ -474,9 +485,12 @@ class TFTPServer:
             pass
 
     def _emit(self, event: dict) -> None:
+        handlers = list(self._listeners)
         if self._on_event:
+            handlers.insert(0, self._on_event)
+        for handler in handlers:
             try:
-                self._on_event(event)
+                handler(event)
             except Exception:
                 pass
 

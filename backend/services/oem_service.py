@@ -885,13 +885,17 @@ class OemService:
                 fields[m.group(1)] = m.group(2).strip()
         return fields
 
-    def read_device_oem(self, device_ip: str) -> dict:
-        """读取设备当前 OEM 信息（用于烧录前防重复校验）"""
+    def read_device_oem(self, device_ip: str, timeout: int = 10) -> dict:
+        """读取设备当前 OEM 信息（用于烧录前防重复校验）。
+
+        timeout 只控制 SSH 建连超时；接口循环用 5 秒做探测。
+        """
         if not device_ip:
             raise ValueError("device_ip 不能为空")
         ssh = SSHClient()
         try:
-            if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
+            if not ssh.connect(device_ip, user="linaro", password="linaro",
+                               timeout=max(1, int(timeout or 10))):
                 raise RuntimeError(f"SSH 连接 {device_ip} 失败")
             f = self._read_oem_fields(ssh)
             return {
