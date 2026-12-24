@@ -357,6 +357,8 @@ def test_create_sm13_task_preclaims_pair(tmp_path, mocker):
     mocker.patch.object(Config, "DATA_DIR", tmp_path)
     mocker.patch.object(station_loop, "OEM_TFTP_DIR", tmp_path / "tftp")
     mocker.patch.object(station_loop, "product_tftp_base", lambda: tmp_path / "Firmware")
+    mocker.patch.object(station_loop, "load_config", return_value={})
+    mocker.patch.object(station_loop.firmware_service, "package_dir", return_value=None)
     svc = get_oem_service()
     svc.ensure_tables()
     con = svc._db()
@@ -364,7 +366,7 @@ def test_create_sm13_task_preclaims_pair(tmp_path, mocker):
         con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
                     "VALUES('SM13','SN9','DEV9','unused','IDH-W9')")
         con.execute("INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
-                    "VALUES('SM13','M9','M9B','unused','IDH-W9')")
+                    "VALUES('SM13','E0A509030E6A','E0A509030E6B','unused','IDH-W9')")
         con.commit()
     finally:
         con.close()
@@ -374,11 +376,14 @@ def test_create_sm13_task_preclaims_pair(tmp_path, mocker):
     task = mgr.create({
         "line": "SM13", "station_ip": "10.0.0.9",
         "server_ip": "10.0.0.1", "firmware": "tftp",
-        "wo_no": "W9",
+        "wo_no": "W9", "product_type": "0x16",
+        "module_type": "S64-N3-83-10",
+        "dts_type": "cv84x6_sm13v1_32G",
+        "product": "SM13", "chip": "CV84X6", "hw_version": "V1.0",
     })
     assert task["current_sn_id"] and task["current_mac_id"]
     assert task["current_sn"] == "SN9"
-    assert task["current_mac"] == "M9"
+    assert task["current_mac"] == "E0A509030E6A"
     con = svc._db()
     try:
         sn = con.execute("SELECT status FROM oem_sn_pool WHERE id=?",
@@ -389,6 +394,14 @@ def test_create_sm13_task_preclaims_pair(tmp_path, mocker):
         con.close()
     assert sn["status"] == "used"
     assert mac["status"] == "used"
+
+    # 创建时就生成 oem_<IP>.bin，内容含本轮 SN/MAC
+    oem = tmp_path / "Firmware" / "SM13" / "oem_10_0_0_9.bin"
+    assert oem.is_file()
+    parsed = parse_oem_bin(oem.read_bytes())
+    assert parsed["SN"] == "SN9"
+    assert parsed["DEVICE_SN"] == "DEV9"
+    assert parsed["MAC0"] == "e0a509030e6a"
 
 
 def _seed_used_pair(tmp_path, mocker):

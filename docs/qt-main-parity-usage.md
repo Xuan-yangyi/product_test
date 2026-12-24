@@ -287,6 +287,7 @@ sudo systemctl restart product-test-console.service
   U-Boot 会把设备内置 SN/MAC 合并后再写 boot1，平台不会覆盖设备原有 SN/MAC。
   SM13 同样在创建任务时原子取走一对 SN/MAC 并立即标记 used；两个工位并发
   创建时只会有一个占到同一组号，另一个自动取下一组，不会再出现 SN 重用。
+  SE13/SM13 都会在创建任务时立即生成 `oem_<工位IP>.bin`（SM13 含 SN/MAC）。
 - **取消任务时的号释放**：本轮未测试通过（还没开始/失败/取消）→ 预取的
   SN/MAC 释放回 `unused`，不会被永久占着；本轮已经通过 → 保持 `used`，
   避免同一 SN 被烧到第二块板。

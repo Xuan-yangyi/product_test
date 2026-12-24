@@ -668,6 +668,22 @@ class StationTask:
         finally:
             con.close()
 
+    def _reserved_mac(self):
+        """取本任务创建时预占的 MAC（SM13 创建时预生成 OEM 使用）。"""
+        mid = self.cfg.get("current_mac_id")
+        if not mid:
+            return None
+        line = str(self.cfg.get("line") or "SM13")
+        con = _db()
+        try:
+            row = con.execute(
+                "SELECT * FROM oem_mac_pool WHERE id=? AND line=? "
+                "AND status IN ('reserved','burning','retry','used')",
+                (mid, line)).fetchone()
+            return dict(row) if row else None
+        finally:
+            con.close()
+
     def pregenerate_oem(self) -> None:
         """用创建时原子预占的 Device SN 生成 oem_<IP>.bin。
 
@@ -684,7 +700,12 @@ class StationTask:
             self._log(msg)
             self._update(message=msg)
             return
-        mac = None
+        mac = self._reserved_mac() if line.upper() == "SM13" else None
+        if line.upper() == "SM13" and not mac:
+            msg = "预生成 OEM 跳过：本任务没有预占 MAC"
+            self._log(msg)
+            self._update(message=msg)
+            return
         fields = oem_text.line_fields(
             line, sn["sn0"], sn["sn1"],
             (mac["mac0"] if mac else ""), (mac["mac1"] if mac else ""),
@@ -736,8 +757,9 @@ class StationTask:
             except Exception as e:
                 errors.append(f"{d}: {e}")
         if written:
-            msg = (f"已预生成 {name}（SN={sn['sn0']} DEVICE_SN={sn['sn1'] or sn['sn0']}）"
-                   f" -> {', '.join(written)}")
+            mac_desc = f" MAC={mac['mac0']}" if mac else ""
+            msg = (f"已预生成 {name}（SN={sn['sn0']} DEVICE_SN={sn['sn1'] or sn['sn0']}"
+                   f"{mac_desc}） -> {', '.join(written)}")
             self._log(msg)
             self._update(message=msg)
         if errors:
@@ -1301,10 +1323,9 @@ class StationTaskManager:
         task = StationTask(self, task_id, row)
         with self._lock:
             self._tasks[task_id] = task
-        # SE13：创建时就落一份 oem_<IP>.bin，U-Boot 上电前即可 TFTP 拉取；
-        # 第一轮 prepare 会用正式认领的 SN 覆盖同名文件。SM13 保持原流程不变。
-        if str(fields.get("line") or "SM13").upper() == "SE13":
-            task.pregenerate_oem()
+        # 创建时就落一份 oem_<IP>.bin，U-Boot 上电前即可 TFTP 拉取；
+        # SE13 用 Device SN，SM13 用刚预占的 SN+MAC；第一轮 prepare 会覆盖。
+        task.pregenerate_oem()
         task.start()
         return self.get(task_id)
 
