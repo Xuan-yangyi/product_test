@@ -40,6 +40,11 @@ MANUAL_CASES = {"led_check", "hdmi_check", "power_key_check",
                 "reset_key_check", "rtc_cell_check"}
 
 
+class OemCheckError(RuntimeError):
+    """设备 OEM 内容与工单/号池不一致：必须停止任务，不能继续测试。"""
+
+
+
 def filter_manual_options(opts) -> dict:
     """循环任务必须无人值守：把人工确认项显式关闭。
 
@@ -313,12 +318,17 @@ class InterfaceLoopTask:
         try:
             con.execute("DELETE FROM interface_loop_runs WHERE task_id=?",
                         (self.task_id,))
-            # 删除任务时把该任务占用的 SN 全部释放回工单（含已通过）
-            try:
-                con.execute("DELETE FROM interface_loop_sn_claims WHERE task_id=?",
-                            (self.task_id,))
-            except Exception:
-                pass  # 老库可能还没有 claim 表
+            # 已经测试过（pass/fail）说明 OEM 可能已写入 boot 分区，
+            # 删除任务也不能把 SN 放回去复用；只有从未跑出结果的才释放。
+            keep_claims = str(self.cfg.get("last_result") or "").lower() in (
+                "pass", "fail")
+            if not keep_claims:
+                try:
+                    con.execute(
+                        "DELETE FROM interface_loop_sn_claims WHERE task_id=?",
+                        (self.task_id,))
+                except Exception:
+                    pass  # 老库可能还没有 claim 表
             con.execute("DELETE FROM interface_loop_tasks WHERE id=?",
                         (self.task_id,))
             con.commit()
@@ -548,8 +558,12 @@ class InterfaceLoopTask:
             pass
         self._tftp_listener_added = False
 
-    def _check_device(self, assigned_sn: str) -> dict:
-        """SSH 探测设备：5s 建连超时，失败每 5s 重试，累计 5 分钟判网络失败。"""
+    def _check_device(self, assigned_sn: str, item: dict | None = None) -> dict:
+        """SSH 探测设备并先做 OEM 检查；不一致立即停止，不进入后续测试。
+
+        网络不可达仍按 5s/5min 重试；OEM 内容不一致属于硬失败，直接抛出
+        OemCheckError 让任务停止。
+        """
         ip = str(self.cfg.get("station_ip") or "").strip()
         deadline = time.time() + SSH_PROBE_TOTAL
         attempt = 0
@@ -560,10 +574,7 @@ class InterfaceLoopTask:
             attempt += 1
             try:
                 oem = get_oem_service().read_device_oem(ip, timeout=SSH_PROBE_TIMEOUT)
-                actual = str(oem.get("sn1") or oem.get("sn0") or "").strip()
-                if actual and actual != str(assigned_sn):
-                    self._log(f"注意：设备实际 DEVICE_SN={actual} 与工单 Device SN="
-                              f"{assigned_sn} 不一致，本轮仍按工单 SN 测试")
+                self._verify_oem(oem, assigned_sn, item or {})
                 return oem
             except Exception as e:
                 last_error = str(e)
@@ -585,6 +596,34 @@ class InterfaceLoopTask:
                 raise RuntimeError(
                     f"网络连接失败：{SSH_PROBE_TOTAL}s 内无法连接 {ip}（最后错误：{last_error}）")
         raise RuntimeError("任务已停止")
+
+    def _verify_oem(self, oem: dict, assigned_sn: str,
+                    item: dict) -> None:
+        """校验设备 OEM 的 SN/DEVICE_SN/MAC 是否与工单/号池一致。"""
+        def _norm(v) -> str:
+            return str(v or "").strip().lower()
+
+        actual_sn = str(oem.get("sn0") or "").strip()
+        actual_dev = str(oem.get("sn1") or "").strip()
+        expect_dev = str(item.get("device_sn") or assigned_sn or "").strip()
+        if not actual_dev:
+            raise OemCheckError(f"设备 OEM 区没有 DEVICE_SN（期望 {expect_dev}）")
+        if expect_dev and _norm(actual_dev) != _norm(expect_dev):
+            raise OemCheckError(
+                f"DEVICE_SN 不一致：设备={actual_dev} 期望={expect_dev}")
+
+        if self._line() == "SM13":
+            expect_sn = str(item.get("sn") or "").strip()
+            if expect_sn and _norm(actual_sn) != _norm(expect_sn):
+                raise OemCheckError(
+                    f"SN 不一致：设备={actual_sn or '空'} 期望={expect_sn}")
+            for key in ("mac0", "mac1"):
+                expect_mac = str(item.get(key) or "").strip()
+                actual_mac = str(oem.get(key) or "").strip()
+                if expect_mac and _norm(actual_mac) != _norm(expect_mac):
+                    raise OemCheckError(
+                        f"{key.upper()} 不一致：设备={actual_mac or '空'} "
+                        f"期望={expect_mac}")
 
     def _check_device_old(self, assigned_sn: str) -> dict:
         """确认设备 SSH 可达；实际 SN 只用于提示，不作为本轮测试 SN。"""
@@ -849,7 +888,26 @@ class InterfaceLoopTask:
                 self._update(current_step="checking_device",
                              message=f"工单 Device SN={ds}，检查设备")
                 try:
-                    self._check_device(ds)
+                    self._check_device(ds, item)
+                except OemCheckError as e:
+                    # OEM 已写入/校验失败：直接停止，不进入后续测试，SN 标记 failed
+                    try:
+                        from . import idh_service
+                        idh_service.set_work_order_sn_claim(
+                            str(self.cfg.get("test_code") or ""), ds,
+                            self.task_id, "failed")
+                    except Exception:
+                        pass
+                    self._update(status="stopped", current_step="oem_failed",
+                                 last_result="fail", last_error=str(e),
+                                 message=f"OEM 检查失败，任务停止：{e}",
+                                 finished_at=_now())
+                    self._log(f"OEM 检查失败，任务停止: {e}")
+                    try:
+                        self._release_tftp()
+                    except Exception:
+                        pass
+                    return
                 except Exception as e:
                     # 设备没上电/SSH 不通：保留 claim，恢复后同一任务继续用这个 SN
                     self._update(status="paused", current_step="paused",

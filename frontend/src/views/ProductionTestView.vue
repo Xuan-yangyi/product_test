@@ -998,7 +998,7 @@ async function deleteTask(row: any) {
   try {
     await ElMessageBox.confirm(
       `删除工位「${row.name || row.station_ip}」的任务？\n` +
-      '任务配置、轮次记录会被清空，本轮占用的 SN/MAC 无论是否通过都会还回号池，且不可恢复。',
+      '任务配置、轮次记录会被清空；已经写入 OEM 的 SN/MAC 会保持占用、不能再复用，只有未写 OEM 的才释放回号池。',
       '确认删除',
       {
         type: 'warning',

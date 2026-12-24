@@ -192,7 +192,7 @@ def _bare_task():
     task._wait_if_paused = lambda: True
     task._claim_item = lambda: {"device_sn": "DEV1", "sn": "SN1",
                                 "mac0": "", "mac1": ""}
-    task._check_device = lambda ds: {}
+    task._check_device = lambda ds, item=None: {}
     task._write_oem_item = lambda item: None
     task._upload_identity_async = lambda: None
     task._release_tftp = lambda: None
@@ -523,6 +523,7 @@ def test_delete_task_clears_task_and_run_data(tmp_path, mocker):
 
     task = object.__new__(InterfaceLoopTask)
     task.task_id = "t1"
+    task.cfg = {"last_result": ""}
     task.stop = lambda: None
 
     task.delete()
@@ -535,3 +536,44 @@ def test_delete_task_clears_task_and_run_data(tmp_path, mocker):
     finally:
         con.close()
     assert rows == []  # 删除任务后 SN claim 全部释放
+
+
+def test_verify_oem_stops_on_device_sn_mismatch():
+    from backend.services.interface_loop import OemCheckError
+
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"test_type": "se13_interface_test", "product_model": "SE13"}
+
+    task._verify_oem({"sn1": "DEV1"}, "DEV1",
+                     {"device_sn": "DEV1"})  # 一致，不抛
+
+    try:
+        task._verify_oem({"sn1": "DEV2"}, "DEV1", {"device_sn": "DEV1"})
+    except OemCheckError as e:
+        assert "DEVICE_SN 不一致" in str(e)
+    else:
+        raise AssertionError("应抛 OemCheckError")
+
+
+def test_verify_oem_checks_sm13_sn_and_mac():
+    from backend.services.interface_loop import OemCheckError
+
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"test_type": "sm13_interface_test", "product_model": "SM13"}
+    item = {"sn": "SN1", "device_sn": "DEV1",
+            "mac0": "e0a509030e97", "mac1": "e0a509030e33"}
+
+    task._verify_oem({"sn0": "SN1", "sn1": "DEV1",
+                      "mac0": "E0A509030E97", "mac1": "e0a509030e33"},
+                     "DEV1", item)
+
+    for bad in ({"sn0": "SNX", "sn1": "DEV1",
+                 "mac0": "e0a509030e97", "mac1": "e0a509030e33"},
+                {"sn0": "SN1", "sn1": "DEV1",
+                 "mac0": "e0a509030e98", "mac1": "e0a509030e33"}):
+        try:
+            task._verify_oem(bad, "DEV1", item)
+        except OemCheckError:
+            pass
+        else:
+            raise AssertionError("应抛 OemCheckError")

@@ -699,7 +699,7 @@ async function loopDelete(row: any) {
   try {
     await ElMessageBox.confirm(
       `删除工位 ${row.name || row.station_no}（${row.station_ip}）的循环任务？\n` +
-      '任务配置、轮次记录和未通过的 SN 占用都会被清空，且不可恢复。',
+      '任务配置和轮次记录会被清空；已经测试过的 SN 会保持占用、不能再复用，只有从未跑出结果的才释放。',
       '确认删除',
       {
         type: 'warning',

@@ -345,7 +345,11 @@ class StationTask:
         th = getattr(self, "_thread", None)
         if th and th.is_alive():
             th.join(timeout=10)
-        self._release_claims(force=True)
+        if self._oem_burned_for_current():
+            # OEM 已写入 boot 分区：SN/MAC 保持 used，不能再给别的板使用
+            self._log("OEM 已写入 boot 分区，删除任务时 SN/MAC 保持 used，不释放")
+        else:
+            self._release_claims(force=True)
         con = _db()
         try:
             con.execute("DELETE FROM station_task_runs WHERE task_id=?",
@@ -439,6 +443,30 @@ class StationTask:
             con.commit()
         finally:
             con.close()
+
+    def _oem_burned_for_current(self) -> bool:
+        """本轮 SN/MAC 是否已经写入过 boot 分区（有 oem_bindings 或已出结果）。"""
+        sna = self.cfg.get("current_sn_id")
+        maca = self.cfg.get("current_mac_id")
+        if not sna and not maca:
+            return False
+        con = _db()
+        try:
+            sn = (con.execute("SELECT * FROM oem_sn_pool WHERE id=?",
+                              (sna,)).fetchone() if sna else None)
+            if sn:
+                row = con.execute(
+                    "SELECT 1 FROM oem_bindings WHERE (sn0=? OR sn1=?) "
+                    "AND result='pass' LIMIT 1",
+                    (sn["sn0"], sn["sn1"])).fetchone()
+                if row:
+                    return True
+        except Exception:
+            pass
+        finally:
+            con.close()
+        # 保守处理：已经有 pass/fail 结果，就认为 OEM 已落盘，不再复用
+        return str(self.cfg.get("last_result") or "").lower() in ("pass", "fail")
 
     # ------------------------------------------------------------------ 循环
     def _wait_if_paused(self) -> bool:

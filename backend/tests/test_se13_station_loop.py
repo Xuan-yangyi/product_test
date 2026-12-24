@@ -493,3 +493,27 @@ def test_delete_force_releases_used_sn_mac(tmp_path, mocker):
         assert con.execute("SELECT status FROM oem_mac_pool WHERE id=1").fetchone()[0] == "unused"
     finally:
         con.close()
+
+
+def test_oem_burned_detection_keeps_claims_on_failure(tmp_path, mocker):
+    import sqlite3
+    from backend.config import Config
+    from backend.services.production.station_loop import StationTask
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    con = sqlite3.connect(tmp_path / "results.db")
+    con.execute("CREATE TABLE oem_sn_pool(id INTEGER PRIMARY KEY, sn0 TEXT, sn1 TEXT)")
+    con.execute("CREATE TABLE oem_mac_pool(id INTEGER PRIMARY KEY, mac0 TEXT, mac1 TEXT)")
+    con.execute("CREATE TABLE oem_bindings(sn0 TEXT, sn1 TEXT, mac0 TEXT, mac1 TEXT, "
+                "result TEXT)")
+    con.execute("INSERT INTO oem_sn_pool VALUES(1,'SN1','DEV1')")
+    con.execute("INSERT INTO oem_mac_pool VALUES(1,'e0a509030e97','e0a509030e33')")
+    con.commit()
+    con.close()
+
+    task = object.__new__(StationTask)
+    task.cfg = {"current_sn_id": 1, "current_mac_id": 1, "last_result": ""}
+    assert task._oem_burned_for_current() is False
+
+    task.cfg["last_result"] = "fail"
+    assert task._oem_burned_for_current() is True
