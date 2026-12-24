@@ -124,7 +124,20 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
             pass
         return False
 
-    # 删除远端临时 tgz（解压已完成，不再需要）
+    # 解压成功后设置权限，再删除远端临时 tgz
+    push_log("设置文件权限...")
+    _, stderr, code = ssh.exec_cmd(
+        f"chmod -R 755 /data/{aging_dir}",
+        timeout=120, sudo=True, sudo_password="linaro",
+    )
+    if code != 0:
+        push_log(f"权限设置失败: {stderr}")
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+        except Exception:
+            pass
+        return False
+
     try:
         ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
     except Exception:
@@ -725,15 +738,6 @@ class ConfigService:
                         ):
                             return False
 
-                        # 3. 设置权限
-                        _push_log("设置文件权限...")
-                        stdout, stderr, code = ssh.exec_cmd(
-                            f"chmod -R 755 /data/{_aging_dir}",
-                            timeout=120, sudo=True, sudo_password="linaro"
-                        )
-                        if code != 0:
-                            _push_log(f"权限设置失败: {stderr}")
-                            return False
                         _push_log("老化文件部署完成")
                         return True
                     return execute

@@ -60,8 +60,13 @@ def test_md5_mismatch_then_success_retries_and_extracts(tmp_path):
     assert len(marker_events) == 1
     assert local_md5 in marker_events[0]
     assert ssh.events.index(marker_events[0]) > ssh.events.index(tar_events[0])
-    # 解压完成后删除临时 tgz
+    # 顺序：解压 → 写标记 → chmod → 删除临时 tgz
+    chmod_events = [e for e in ssh.events if e.startswith("chmod -R 755 ")]
+    assert len(chmod_events) == 1
+    assert ssh.events.index(marker_events[0]) < ssh.events.index(chmod_events[0])
+    assert ssh.events.index(chmod_events[0]) < len(ssh.events) - 1
     assert ssh.events[-1] == "rm -f /data/cv84x6_soc_aging.tgz"
+    # 解压完成后删除临时 tgz（最后一次删除在校验/解压/chmod 之后）
     assert any("MD5 不一致" in line for line in ssh.logs)
 
 
