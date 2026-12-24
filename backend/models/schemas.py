@@ -64,6 +64,8 @@ class TestInfo(BaseModel):
     current_step_name: str = ""
     total_steps: int = 0
     steps: List[dict] = Field(default_factory=list)
+    # 结构化进度（如老化包上传），集群状态接口同名字段
+    progress: dict = Field(default_factory=dict)
 
 class TestStepResult(BaseModel):
     step_index: int

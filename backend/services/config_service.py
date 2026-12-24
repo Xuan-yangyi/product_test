@@ -48,27 +48,44 @@ def _remote_file_md5(ssh, remote_path: str, timeout: int = 120) -> str:
 
 def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
                          remote_tgz: str, push_log, on_progress=None,
-                         timeout: int = 900) -> bool:
+                         timeout: int = 900, on_phase=None) -> bool:
     """上传老化包并校验远端 MD5，不一致时重传（最多 3 次）。
 
+    on_progress(sent, total, attempt)：本次传输已发送/总字节数，attempt 为当前第几次。
+    on_phase(phase, attempt)：阶段切换，phase ∈ transfer/verify/extract/done。
     只有远端 md5 与本地一致才解压并写 .deploy_md5；任何失败都会删除
     远端临时 tgz，避免占用设备空间。
     """
+    def _phase(name, attempt):
+        if on_phase:
+            try:
+                on_phase(name, attempt)
+            except Exception:
+                pass
+
     attempts = AGING_UPLOAD_MAX_ATTEMPTS
     uploaded = False
     for attempt in range(1, attempts + 1):
         push_log(f"上传老化包 (第 {attempt}/{attempts} 次)...")
+        # 每次（重）传都从 0% 重新计算进度
+        _phase("transfer", attempt)
+
+        def _progress(sent, total, _attempt=attempt):
+            if on_progress:
+                on_progress(sent, total, _attempt)
+
         try:
             ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
             _, stderr, code = ssh.pipe_file_to_cmd(
                 local_tgz,
                 f"cat > {shlex.quote(remote_tgz)}",
                 timeout=timeout,
-                on_progress=on_progress,
+                on_progress=_progress,
             )
             if code != 0:
                 push_log(f"第 {attempt} 次上传失败 (exit={code}): {stderr[:200]}")
             else:
+                _phase("verify", attempt)
                 remote_md5 = _remote_file_md5(ssh, remote_tgz)
                 if remote_md5 == local_md5:
                     push_log(f"远端 MD5 校验通过: {remote_md5}")
@@ -96,6 +113,7 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
 
     # 校验通过后才解压
     push_log("校验通过，开始解压老化包...")
+    _phase("extract", attempt)
     _, stderr, code = ssh.exec_cmd(
         f"tar -xzf {shlex.quote(remote_tgz)} -C /data --no-same-owner",
         timeout=timeout,
@@ -142,6 +160,7 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
         ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
     except Exception:
         pass
+    _phase("done", attempt)
     return True
 
 # 测试类型 → test_case_config.ini section 名称映射
@@ -662,9 +681,28 @@ class ConfigService:
 
                         # 提取老化包版本号
                         _tgz_basename = _os.path.basename(local_tgz)
+                        _pkg_total = _os.path.getsize(local_tgz)
                         _version_match = __import__("re").search(r'v(\d+[_\d]*)', _tgz_basename)
                         _aging_version = _version_match.group(1).replace("_", ".") if _version_match else "unknown"
                         _push_log(f"老化测试版本: v{_aging_version}")
+
+                        # 结构化上传进度（写入当前测试任务的 progress.upload，
+                        # 供 /tests/{id} 与集群状态接口返回，Web/Qt 显示进度条）
+                        _on_prog = context.get("_on_progress_callback")
+
+                        def _set_upload_progress(percent, sent, total, attempt, phase):
+                            if not _on_prog:
+                                return
+                            try:
+                                _on_prog(test_id, {"upload": {
+                                    "percent": int(percent),
+                                    "sent": int(sent),
+                                    "total": int(total),
+                                    "attempt": int(attempt),
+                                    "phase": phase,
+                                }})
+                            except Exception:
+                                pass
 
                         # SE13(cv84x6) vs SE9(bm1688/cv186ah) 不同老化目录
                         _aging_dir = "cv84x6_soc_aging" if chip_model in ("cv84x6",) else "soc_aging"
@@ -696,6 +734,7 @@ class ConfigService:
                         if _remote_md5 and _remote_md5 != "NOT_FOUND":
                             if _remote_md5 == _local_md5:
                                 _push_log("设备上老化文件完整且与本地一致，跳过上传（已就绪）")
+                                _set_upload_progress(100, _pkg_total, _pkg_total, 1, "done")
                                 return True
                             else:
                                 _push_log(f"设备上老化文件版本不匹配，将重新部署")
@@ -703,7 +742,7 @@ class ConfigService:
                             _push_log("设备上尚无老化文件，开始部署")
 
                         # 2. 先把 tgz 传到 /data，远端 md5 校验通过后再解压
-                        total_size = _os.path.getsize(local_tgz)
+                        total_size = _pkg_total
                         file_size_mb = total_size / 1024**2
                         remote_tgz = f"/data/{_tgz_basename}"
 
@@ -728,13 +767,22 @@ class ConfigService:
 
                         _push_log(f"开始上传老化包 ({file_size_mb:.0f} MB)...")
 
-                        def on_progress(sent, total):
-                            pct = int(sent / total * 100)
+                        def on_progress(sent, total, attempt=1):
+                            pct = int(sent / total * 100) if total else 0
                             _push_log(f"上传进度: {pct}% ({sent / 1024**2:.0f} / {total / 1024**2:.0f} MB)")
+                            _set_upload_progress(pct, sent, total, attempt, "transfer")
+
+                        def on_phase(phase, attempt=1):
+                            if phase == "transfer":
+                                # 重传时进度从 0 重新计算，并带上新的 attempt
+                                _set_upload_progress(0, 0, _pkg_total, attempt, "transfer")
+                            elif phase in ("verify", "extract", "done"):
+                                _set_upload_progress(100, _pkg_total, _pkg_total,
+                                                     attempt, phase)
 
                         if not upload_aging_package(
                             ssh, local_tgz, _local_md5, _aging_dir, remote_tgz,
-                            _push_log, on_progress,
+                            _push_log, on_progress, on_phase=on_phase,
                         ):
                             return False
 

@@ -85,6 +85,9 @@ class TestManager:
             "created_at": datetime.now(),
             "current_step": 0,
             "total_steps": 0,
+            # 结构化进度：目前用于老化包上传（upload 段），后续可扩展其它步骤。
+            # 每台设备的测试任务独立，集群并行时互不干扰。
+            "progress": {},
         }
         # 调用方已知设备 SN 时（接口循环按工位读取 DEVICE_SN）直接沿用，
         # 避免启动阶段再从板上 grep 到 SN/MAC 表中的其他字段。
@@ -137,6 +140,7 @@ class TestManager:
             "params": task["params"],
             "resource_pool": self.resource_pool,
             "_on_log_callback": self._on_log_sync_helper,
+            "_on_progress_callback": self._set_progress,
             "_start_syslog_monitor": self._start_syslog_monitor,
         }
 
@@ -646,6 +650,12 @@ class TestManager:
             task["current_step"] = step_index + 1
             task["_current_step_name"] = step_name
             task.setdefault("_step_names", {})[step_index] = step_name
+            # 老化包上传步骤开始时重置上传进度，避免显示上一次任务的残留值
+            if step_name == "upload_aging_files":
+                task.setdefault("progress", {})["upload"] = {
+                    "percent": 0, "sent": 0, "total": 0,
+                    "attempt": 1, "phase": "transfer",
+                }
 
     async def _on_step_complete(self, test_id, step_index, result, message, duration):
         # 并行步骤下 _current_step_name 可能被后启动的步骤覆盖；
@@ -667,6 +677,13 @@ class TestManager:
         if test_id in self._tests:
             task = self._tests[test_id]
             task["current_step"] = step_index + 1
+            # 上传步骤结束（成功/失败）后标记为终态，前端据此隐藏进度条
+            if step_name == "upload_aging_files":
+                upload = (task.get("progress") or {}).get("upload")
+                if isinstance(upload, dict):
+                    if result == "pass":
+                        upload["percent"] = 100
+                    upload["phase"] = "done"
             # 同步 steps 列表
             status = self.executor.get_status(test_id)
             if status:
@@ -857,6 +874,28 @@ class TestManager:
                 entries = [e for e in disk
                            if int(e.get("seq") or 0) > after_seq][:limit]
         return entries, latest
+
+    def _set_progress(self, test_id: str, data: dict):
+        """更新测试任务的结构化进度（线程安全，可从步骤执行线程调用）。
+
+        data 形如 {"upload": {"percent": 42, "sent": ..., "total": ...,
+                              "attempt": 2, "phase": "transfer"}}；
+        嵌套 dict 按段合并，避免覆盖同一段里的其它字段。
+        每台设备的任务各自持有 progress，多设备并行互不影响。
+        """
+        task = self._tests.get(test_id)
+        if not task or not isinstance(data, dict):
+            return
+        prog = task.setdefault("progress", {})
+        for section, value in data.items():
+            if isinstance(value, dict):
+                current = prog.get(section)
+                if isinstance(current, dict):
+                    current.update(value)
+                else:
+                    prog[section] = dict(value)
+            else:
+                prog[section] = value
 
     def _on_log_sync_helper(self, test_id, level, source, message):
         """同步版本的日志回调（供线程池中的阻塞步骤使用）

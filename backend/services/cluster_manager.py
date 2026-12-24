@@ -234,12 +234,14 @@ class ClusterManager:
                 "status": status,
                 "error_message": sub.get("error_message", "") or task.get("error_message", ""),
                 "current_step": task.get("current_step", 0),
+                "current_step_name": task.get("current_step_name", ""),
                 "total_steps": task.get("total_steps", 0),
                 "params": sub.get("params", {}),
                 "steps": task.get("steps", []),
                 "loop_progress": loop_progress,
                 "loop_completed": loop_completed,
                 "current_temp": current_temp,
+                "progress": task.get("progress", {}),
             })
 
         # 更新集群整体状态

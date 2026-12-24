@@ -20,6 +20,7 @@
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLineEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -845,6 +846,15 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       nodeUi.result = mutedLabel(QString(), frame);
       nodeUi.temperature = mutedLabel(QString(), frame);
       nodeUi.step = mutedLabel(QString(), frame);
+      nodeUi.upload = new QProgressBar(frame);
+      nodeUi.upload->setRange(0, 100);
+      nodeUi.upload->setValue(0);
+      nodeUi.upload->setTextVisible(false);
+      nodeUi.upload->setFixedHeight(10);
+      nodeUi.upload->hide();
+      nodeUi.uploadText = mutedLabel(QString(), frame);
+      nodeUi.uploadText->setWordWrap(true);
+      nodeUi.uploadText->hide();
       nodeUi.error = mutedLabel(QString(), frame);
       nodeUi.error->setWordWrap(true);
       nodeUi.round->setWordWrap(true);
@@ -854,6 +864,8 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       nodeLayout->addWidget(nodeUi.result);
       nodeLayout->addWidget(nodeUi.temperature);
       nodeLayout->addWidget(nodeUi.step);
+      nodeLayout->addWidget(nodeUi.upload);
+      nodeLayout->addWidget(nodeUi.uploadText);
       nodeLayout->addWidget(nodeUi.error);
 
       QHBoxLayout *buttons = new QHBoxLayout();
@@ -954,6 +966,49 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
             ? QStringLiteral("步骤 %1/%2").arg(currentStep).arg(totalSteps)
             : QString());
     widgets.step->setVisible(totalSteps > 0);
+
+    // 老化包上传进度：后端 progress.upload（phase=done 后隐藏）
+    const QJsonObject upload =
+        node.value(QStringLiteral("progress"))
+            .toObject()
+            .value(QStringLiteral("upload"))
+            .toObject();
+    const QString uploadPhase =
+        upload.value(QStringLiteral("phase")).toString();
+    const bool showUpload = !upload.isEmpty() &&
+                            !uploadPhase.isEmpty() &&
+                            uploadPhase != QStringLiteral("done");
+    if (showUpload) {
+      const int percent =
+          qBound(0, upload.value(QStringLiteral("percent")).toInt(), 100);
+      const double sentMb =
+          upload.value(QStringLiteral("sent")).toDouble() / (1024.0 * 1024.0);
+      const double totalMb =
+          upload.value(QStringLiteral("total")).toDouble() / (1024.0 * 1024.0);
+      const int attempt =
+          qMax(1, upload.value(QStringLiteral("attempt")).toInt());
+      QString label = QStringLiteral("上传进度");
+      if (uploadPhase == QStringLiteral("verify")) {
+        label = QStringLiteral("校验 MD5");
+      } else if (uploadPhase == QStringLiteral("extract")) {
+        label = QStringLiteral("解压老化包");
+      }
+      QString text =
+          totalMb > 0
+              ? QStringLiteral("%1 %2%（%3/%4 MB）")
+                    .arg(label)
+                    .arg(percent)
+                    .arg(QString::number(sentMb, 'f', 0))
+                    .arg(QString::number(totalMb, 'f', 0))
+              : QStringLiteral("%1 %2%").arg(label).arg(percent);
+      if (attempt > 1) {
+        text += QStringLiteral(" · 第 %1 次重传").arg(attempt);
+      }
+      widgets.upload->setValue(percent);
+      widgets.uploadText->setText(text);
+    }
+    widgets.upload->setVisible(showUpload);
+    widgets.uploadText->setVisible(showUpload);
 
     const QString errorMessage =
         node.value(QStringLiteral("error_message")).toString();

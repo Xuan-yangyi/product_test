@@ -165,6 +165,14 @@
               />
               <span class="step-text">步骤 {{ node.current_step }}/{{ node.total_steps }}</span>
             </div>
+            <div class="node-upload" v-if="uploadInfo(node)">
+              <el-progress
+                :percentage="uploadInfo(node)!.percent"
+                :stroke-width="8"
+                :status="uploadInfo(node)!.phase === 'done' ? 'success' : undefined"
+              />
+              <span class="upload-text">{{ uploadText(node) }}</span>
+            </div>
           </div>
         </el-card>
       </div>
@@ -441,6 +449,7 @@ async function startCluster() {
       nodes: detail.nodes || [],
       summary: detail.summary || { total: 0, completed: 0, failed: 0, running: 0 },
     })
+    void hydrateUploadFallback(detail.nodes || [])
 
     ElMessage.success(`老化测试已启动: ${res.cluster_id}`)
 
@@ -476,10 +485,80 @@ async function refreshAllClusters() {
     }
   }
   activeClusters.value = stillActive
+  for (const cluster of stillActive) {
+    void hydrateUploadFallback(cluster.nodes)
+  }
   // 当所有集群结束时停止轮询
   if (stillActive.length === 0 && refreshTimer) {
     clearInterval(refreshTimer)
     refreshTimer = null
+  }
+}
+
+// 上传进度：优先用后端结构化字段 progress.upload；老版本后端没有时
+// 回退解析实时日志中的「上传进度: xx%」行，保证兼容。
+function uploadInfo(node: any): any | null {
+  const up = node?.progress?.upload
+  if (up && up.phase && up.phase !== 'done') {
+    return {
+      percent: Math.min(100, Math.max(0, Number(up.percent) || 0)),
+      sent: Number(up.sent) || 0,
+      total: Number(up.total) || 0,
+      attempt: Number(up.attempt) || 1,
+      phase: up.phase,
+    }
+  }
+  const fb = node?._uploadFallback
+  if (fb && fb.phase !== 'done') return fb
+  return null
+}
+
+function uploadText(node: any): string {
+  const info = uploadInfo(node)
+  if (!info) return ''
+  let label = '上传进度'
+  if (info.phase === 'verify') label = '校验 MD5'
+  else if (info.phase === 'extract') label = '解压老化包'
+  const mb = (v: number) => (v / 1024 / 1024).toFixed(0)
+  let text = info.total > 0
+    ? `${label} ${info.percent}%（${mb(info.sent)}/${mb(info.total)} MB）`
+    : `${label} ${info.percent}%`
+  if (info.attempt > 1) text += ` · 第 ${info.attempt} 次重传`
+  return text
+}
+
+async function hydrateUploadFallback(nodes: any[]) {
+  for (const node of nodes || []) {
+    if (!node || node.status !== 'running') continue
+    if (node?.progress?.upload) continue
+    if (node.current_step_name !== 'upload_aging_files') continue
+    try {
+      const res: any = await http.get(`/tests/${node.test_id}/logs`, {
+        params: { limit: 200 },
+      })
+      const lines = (res.logs || []).map((l: any) => l.message || '')
+      let percent = -1
+      let attempt = 1
+      let sentBytes = 0
+      let totalBytes = 0
+      let phase = 'transfer'
+      for (const line of lines) {
+        const m = line.match(/上传进度:\s*(\d+)%\s*\((\d+)\s*\/\s*(\d+)\s*MB\)/)
+        if (m) {
+          percent = Number(m[1])
+          sentBytes = Number(m[2]) * 1024 * 1024
+          totalBytes = Number(m[3]) * 1024 * 1024
+        }
+        const a = line.match(/上传老化包 \(第 (\d+)\//)
+        if (a) attempt = Number(a[1])
+        if (line.includes('校验通过，开始解压')) phase = 'extract'
+      }
+      if (percent >= 0) {
+        node._uploadFallback = {
+          percent, sent: sentBytes, total: totalBytes, attempt, phase,
+        }
+      }
+    } catch (e) {}
   }
 }
 
@@ -503,6 +582,7 @@ async function refreshSingleCluster(cluster: ActiveCluster) {
     cluster.status = res.status
     cluster.nodes = res.nodes || []
     cluster.summary = res.summary || cluster.summary
+    void hydrateUploadFallback(cluster.nodes)
   } catch (e) {}
 }
 
@@ -720,6 +800,15 @@ function statusText(status: string) {
 .step-text {
   font-size: 11px;
   color: var(--text-secondary);
+}
+.node-upload {
+  margin-top: 6px;
+}
+.upload-text {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
 }
 .summary-text {
   margin-left: 12px;

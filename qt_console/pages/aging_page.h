@@ -19,6 +19,7 @@ class QGridLayout;
 class QJsonDocument;
 class QLabel;
 class QLineEdit;
+class QProgressBar;
 class QPushButton;
 class QSpinBox;
 class QStackedWidget;
@@ -50,6 +51,8 @@ class AgingPage : public PageWidget {
     QLabel *result = nullptr;
     QLabel *temperature = nullptr;
     QLabel *step = nullptr;
+    QProgressBar *upload = nullptr;
+    QLabel *uploadText = nullptr;
     QLabel *error = nullptr;
     QPushButton *start = nullptr;
     QPushButton *stop = nullptr;

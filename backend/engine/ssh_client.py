@@ -182,18 +182,18 @@ class SSHClient:
             with open(local_file, "rb") as f:
                 chunk_size = 1024 * 1024  # 1MB chunks
                 total = 0
-                last_report_mb = 0
+                last_report_pct = -1
                 while True:
                     chunk = f.read(chunk_size)
                     if not chunk:
                         break
                     stdin.write(chunk)
                     total += len(chunk)
-                    # 每 100MB 报告一次进度
-                    current_mb = total // (100 * 1024 * 1024)
-                    if current_mb > last_report_mb:
-                        last_report_mb = current_mb
-                        logger.info(f"管道传输进度: {total / 1024**2:.0f} MB / {total_bytes / 1024**2:.0f} MB")
+                    # 每 5% 报告一次进度，让 Web/Qt 进度条平滑推进
+                    pct = int(total * 100 / total_bytes) if total_bytes else 100
+                    if pct >= last_report_pct + 5:
+                        last_report_pct = pct
+                        logger.info(f"管道传输进度: {total / 1024**2:.0f} MB / {total_bytes / 1024**2:.0f} MB ({pct}%)")
                         if on_progress:
                             on_progress(total, total_bytes)
             stdin.close()
