@@ -1187,6 +1187,10 @@ class ConfigService:
                                     remote_path = f"{remote_root}/{fname}"
                                     ok = ssh.upload_file(local_path, remote_path)
                                     if not ok:
+                                        # 偶发 SFTP/网络抖动，重试一次再判失败
+                                        _push_log(f"  上传失败，重试: {shown}")
+                                        ok = ssh.upload_file(local_path, remote_path)
+                                    if not ok:
                                         _push_log(f"  上传失败: {shown}")
                                         all_ok = False
 

@@ -156,12 +156,17 @@ class ScriptRunner:
             return {"result": "fail", "output": f"未找到测试用例: {case_name} (section={section_name})", "duration": 0}
 
         cmd = case["cmd"]
-        if cmd.startswith("./"):
-            data_dir = TEST_TYPE_TO_DATA_SUBDIR.get(self._test_type, "SE9_test_files")
-            cmd = f"cd /data/{data_dir} && {cmd}"
         timeout = timeout or case["timeout"]
         pass_flag = case["pass_flag"]
-        fail_flag = case["fail_flag"]
+        fail_flag = case["fail_flag"] or "QA_FAIL_SCRIPT"
+        if cmd.startswith("./"):
+            data_dir = TEST_TYPE_TO_DATA_SUBDIR.get(self._test_type, "SE9_test_files")
+            # 目录由 upload_test_files 创建并填充；缺失时给明确原因，
+            # 避免 cd 失败后脚本不执行却被误判为 CAN/232 等硬件失败。
+            guard = (f"if [ ! -d /data/{data_dir} ]; then "
+                     f"echo '{fail_flag}: 测试目录 /data/{data_dir} 不存在"
+                     f"（upload_test_files 未执行或失败）'; exit 1; fi; ")
+            cmd = f"{guard}cd /data/{data_dir} && {cmd}"
 
         logger.info(f"执行测试用例 [{case_name}]: {cmd}")
         start = time.time()
@@ -202,12 +207,15 @@ class ScriptRunner:
             return {"result": "fail", "output": f"未找到测试用例: {case_name} (section={section_name})", "duration": 0}
 
         cmd = case["cmd"]
-        if cmd.startswith("./"):
-            data_dir = TEST_TYPE_TO_DATA_SUBDIR.get(self._test_type, "SE9_test_files")
-            cmd = f"cd /data/{data_dir} && {cmd}"
         timeout = timeout or case["timeout"]
         pass_flag = case["pass_flag"]
-        fail_flag = case["fail_flag"]
+        fail_flag = case["fail_flag"] or "QA_FAIL_SCRIPT"
+        if cmd.startswith("./"):
+            data_dir = TEST_TYPE_TO_DATA_SUBDIR.get(self._test_type, "SE9_test_files")
+            guard = (f"if [ ! -d /data/{data_dir} ]; then "
+                     f"echo '{fail_flag}: 测试目录 /data/{data_dir} 不存在"
+                     f"（upload_test_files 未执行或失败）'; exit 1; fi; ")
+            cmd = f"{guard}cd /data/{data_dir} && {cmd}"
         use_sudo = case.get("sudo", False)
         sudo_password = case.get("sudo_password", "")
 
