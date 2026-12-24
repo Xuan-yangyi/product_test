@@ -550,7 +550,18 @@ def save_work_order(data: dict) -> None:
                 key = _item_key(item)
                 if not key or key in seen:
                     continue
-                items.append(new_by_key.pop(key, item))
+                new_item = new_by_key.pop(key, None)
+                if new_item is None:
+                    items.append(item)
+                else:
+                    # 平台只回待测列表，不带设备回读的 SN/MAC；合并时保留
+                    # 本地已有值，避免恢复任务后 OEM 重新生成时丢号。
+                    for f in ("sn", "mac0", "mac1", "sn_readback",
+                              "sn_from_device", "test_key", "identity_source",
+                              "identity_updated_at"):
+                        if not new_item.get(f) and item.get(f):
+                            new_item[f] = item[f]
+                    items.append(new_item)
                 seen.add(key)
             for key, item in new_by_key.items():
                 if key not in seen:
