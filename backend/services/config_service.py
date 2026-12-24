@@ -1160,7 +1160,11 @@ class ConfigService:
                             }.get(_test_type, "/data/SE9_test_files")
                             ssh.exec_cmd(f"mkdir -p {_remote_dir}", timeout=10,
                                         sudo=True, sudo_password="linaro")
-                            ssh.exec_cmd(f"chown linaro:linaro {_remote_dir}", timeout=10,
+                            # 递归 chown：历史版本可能由 root 写入（例如手工 sudo 安装的
+                            # 脚本），linaro 的 SFTP 无法覆盖，会报“上传失败”。
+                            ssh.exec_cmd(f"chown -R linaro:linaro {_remote_dir}", timeout=10,
+                                        sudo=True, sudo_password="linaro")
+                            ssh.exec_cmd(f"chmod -R u+rwX {_remote_dir}", timeout=10,
                                         sudo=True, sudo_password="linaro")
 
                             # 递归上传（支持 audio_test/ref 等子目录）
