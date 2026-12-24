@@ -1,0 +1,18 @@
+[Unit]
+Description=Product Test camera RTSP to MediaMTX supervisor
+After=network.target product-test-mediamtx.service
+
+[Service]
+Type=simple
+Environment=PREVIEW_FFMPEG=/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg
+Environment=FRONT_RTSP=rtsp://admin:123456@192.168.150.9:554/stream2
+Environment=BACK_RTSP=rtsp://admin:123456@192.168.150.8:554/stream2
+Environment=FRONT_RTMP=rtmp://127.0.0.1:1935/cam_front
+Environment=BACK_RTMP=rtmp://127.0.0.1:1935/cam_back
+ExecStart=/bin/bash /data/product_test/sn_monitor/deploy/preview_supervisor.sh
+Restart=always
+RestartSec=3
+User=root
+
+[Install]
+WantedBy=multi-user.target

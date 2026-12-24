@@ -20,7 +20,7 @@
 # 收到 SIGTERM/SIGINT 时先收掉所有子进程再退(保持单元 KillSignal/TimeoutSec 语义)。
 set -u
 
-FFMPEG=/opt/sophon/sophon-ffmpeg_2.2.0/bin/ffmpeg
+FFMPEG=${PREVIEW_FFMPEG:-/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg}
 
 # 主码流: /stream1(前) 与 /stream1(后)。h264_bm 只能吃 BM1688 硬解输出, 不能走 pipe:0。
 declare -A URL=(
