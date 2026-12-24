@@ -130,3 +130,43 @@ def test_manual_sequence_uses_oem_merge_for_se13():
     assert out[1] == "cvi_oem_merge ${ramdisk_addr_r} 0x200 0"
     assert out[2] == "cvi_oem_merge 0x10000000 0x200 0"
     assert adapt_oem_write_sequence(seq, "SM13") == seq
+
+
+def test_tftp_peer_root_routing(tmp_path):
+    from backend.services.production.tftp_server import TFTPServer
+
+    default = tmp_path / "default"
+    se13 = tmp_path / "SE13"
+    sm13 = tmp_path / "SM13"
+    pkg = tmp_path / "pkg"
+    for d in (default, se13, sm13, pkg):
+        d.mkdir()
+    (default / "oem_default.bin").write_bytes(b"d")
+    (se13 / "oem_192_168_66_82.bin").write_bytes(b"s")
+    (sm13 / "oem_192_168_66_83.bin").write_bytes(b"m")
+    (pkg / "boot.scr").write_bytes(b"boot")
+
+    srv = TFTPServer(root=default)
+    srv.set_extra_root(pkg)
+    srv.set_peer_roots({"192.168.66.82": se13, "192.168.66.83": sm13})
+
+    assert srv._resolve("oem_192_168_66_82.bin", "192.168.66.82") == \
+        se13 / "oem_192_168_66_82.bin"
+    assert srv._resolve("oem_192_168_66_83.bin", "192.168.66.83") == \
+        sm13 / "oem_192_168_66_83.bin"
+    assert srv._resolve("oem_default.bin", "192.168.66.99") == \
+        default / "oem_default.bin"
+    # 映射 root 没有的文件回退到固件包
+    assert srv._resolve("boot.scr", "192.168.66.82") == pkg / "boot.scr"
+
+
+def test_load_peer_roots_from_config(tmp_path):
+    from backend.services.production.flow_manager import load_peer_roots
+    cfg = {"tftp": {"peer_roots": [
+        {"ip": "192.168.66.82", "root": str(tmp_path / "SE13"), "enabled": True},
+        {"ip": "192.168.66.83", "root": str(tmp_path / "SM13"), "enabled": False},
+        {"ip": "bad-ip", "root": str(tmp_path / "bad"), "enabled": True},
+    ]}}
+    mapping = load_peer_roots(cfg)
+    assert list(mapping) == ["192.168.66.82"]
+    assert (tmp_path / "SE13").is_dir()

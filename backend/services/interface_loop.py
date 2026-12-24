@@ -318,14 +318,20 @@ class InterfaceLoopTask:
     def _ensure_tftp(self) -> None:
         """接口循环也保持 TFTP 端口打开，root 指向本产品目录。"""
         from .production import firmware_service
-        from .production.flow_manager import load_config, product_tftp_dir
+        from .production.flow_manager import (
+            OEM_TFTP_DIR, apply_tftp_peer_roots, load_config, product_tftp_dir,
+        )
         from .production.tftp_server import get_tftp_server
 
         line = self._line()
-        root = product_tftp_dir(line).resolve()
+        cfg = load_config()
+        peer_mapping = apply_tftp_peer_roots(cfg)
+        # 有按 IP 映射时用共享 root，peer 由映射选择各自产品目录；
+        # 没有映射时仍用本产品目录。
+        root = (Path(OEM_TFTP_DIR) if peer_mapping else product_tftp_dir(line)).resolve()
         pkg = None
         try:
-            pkg = Path(firmware_service.package_dir(load_config())).resolve()
+            pkg = Path(firmware_service.package_dir(cfg)).resolve()
             if not pkg.is_dir():
                 pkg = None
         except Exception:

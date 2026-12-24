@@ -75,6 +75,47 @@
       </div>
     </el-card>
 
+    <!-- TFTP 按客户端 IP 映射 root（多产品同时产测） -->
+    <el-card shadow="never" class="section-card station-card">
+      <template #header>
+        <div class="card-head">
+          <span>TFTP 按 IP 映射</span>
+          <el-tag size="small" type="info">按 U-Boot ipaddr 匹配</el-tag>
+        </div>
+      </template>
+      <el-table :data="tftpRootRows" size="small" empty-text="还没有映射，默认使用任务/产品 root">
+        <el-table-column label="启用" width="80">
+          <template #default="{ row }"><el-switch v-model="row.enabled" /></template>
+        </el-table-column>
+        <el-table-column label="客户端 IP" min-width="180">
+          <template #default="{ row }">
+            <el-input v-model="row.ip" size="small" placeholder="192.168.66.82" />
+          </template>
+        </el-table-column>
+        <el-table-column label="TFTP Root" min-width="420">
+          <template #default="{ row }">
+            <el-input v-model="row.root" size="small"
+                      placeholder="/data/product_test/data/Firmware/SE13" />
+          </template>
+        </el-table-column>
+        <el-table-column width="70">
+          <template #default="{ $index }">
+            <el-button text type="danger" size="small"
+                       @click="tftpRootRows.splice($index, 1)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div class="station-toolbar">
+        <el-button size="small" @click="addTftpRootRow">添加映射</el-button>
+        <el-button size="small" type="primary" :loading="savingTftpRoots"
+                   @click="saveTftpRoots">保存 TFTP 映射</el-button>
+        <span class="tip">
+          同一个 69 端口按请求来源 IP 返回不同 root；IP 必须等于 U-Boot config.txt 的 ipaddr。
+          映射目录不存在会自动创建，未命中时回退到任务/产品 root。
+        </span>
+      </div>
+    </el-card>
+
     <!-- 工单平台（管理员配置，操作员只需在工单任务页输产测码） -->
     <el-card shadow="never" class="section-card station-card">
       <template #header>
@@ -514,6 +555,48 @@ async function saveStations() {
   }
 }
 
+// ---- TFTP 按 IP 映射 ----
+const tftpRootRows = ref<any[]>([])
+const savingTftpRoots = ref(false)
+
+async function loadTftpRoots() {
+  try {
+    const cfg: any = await http.get('/production/config', { silent: true } as any)
+    const rows = cfg?.tftp?.peer_roots || []
+    tftpRootRows.value = rows.map((r: any) => ({
+      ip: r.ip || '', root: r.root || '', enabled: r.enabled !== false,
+    }))
+  } catch (e) { /* 忽略 */ }
+}
+
+function addTftpRootRow() {
+  tftpRootRows.value.push({ ip: '', root: '', enabled: true })
+}
+
+async function saveTftpRoots() {
+  const rows = tftpRootRows.value
+  for (const r of rows) {
+    if (!String(r.ip || '').trim() || !String(r.root || '').trim()) {
+      ElMessage.warning('IP 和 TFTP Root 都不能为空')
+      return
+    }
+  }
+  savingTftpRoots.value = true
+  try {
+    await http.put('/production/config',
+      { tftp: { peer_roots: rows.map((r: any) => ({
+        ip: String(r.ip).trim(), root: String(r.root).trim(),
+        enabled: r.enabled !== false,
+      })) } }, { timeout: 15000 } as any)
+    ElMessage.success('TFTP 映射已保存并生效')
+    await loadTftpRoots()
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '保存 TFTP 映射失败')
+  } finally {
+    savingTftpRoots.value = false
+  }
+}
+
 // ---- 工单平台（管理员配置） ----
 const idhCfg = reactive<any>({ base_url: '', enabled: false, auto_fill: true })
 const savingIdh = ref(false)
@@ -691,6 +774,7 @@ const testCaseGroups = computed(() => {
 onMounted(async () => {
   loadStorage()
   loadStations()
+  loadTftpRoots()
   loadIdhConfig()
   loadOta()
   await loadProfiles()

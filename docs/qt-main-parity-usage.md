@@ -291,6 +291,11 @@ sudo systemctl restart product-test-console.service
 - **取消任务时的号释放**：本轮未测试通过（还没开始/失败/取消）→ 预取的
   SN/MAC 释放回 `unused`，不会被永久占着；本轮已经通过 → 保持 `used`，
   避免同一 SN 被烧到第二块板。
+- **TFTP 按 IP 映射（界面配置）**：配置管理页新增「TFTP 按 IP 映射」，维护
+  `客户端IP → TFTP Root`（存 `production_config.json` 的 `tftp.peer_roots`）。
+  内置 TFTP 按请求来源 IP（U-Boot ipaddr）选择 root，同一个 69 端口可同时给
+  SE13/SM13 等不同产品供文件；未命中的 IP 回退到共享 `/data/tftp`，root 没有
+  的文件再回退固件包 extra root。配置保存后立即应用到正在运行的服务。
 - **产品专属 TFTP root**：创建工位任务时按产品线自动创建并使用
   `data/Firmware/<LINE>`（SE13 / SM13，如 `/data/product_test/data/Firmware/SE13`）；
   页面传空或传全局 `/data/tftp` 都会落到产品目录。产品目录只放本产品的

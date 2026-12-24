@@ -70,7 +70,8 @@ DEFAULT_CONFIG = {
     "boot": {"ready_regex": "(login:|Buildroot.*login:)", "timeout": 900, "idle_timeout": 180,
              "ssh_delay_seconds": 20},
     "tftp": {"bind": "0.0.0.0", "port": 69, "blocksize": 1468,
-             "windowsize": 16, "external": False, "root": ""},
+             "windowsize": 16, "external": False, "root": "",
+             "peer_roots": []},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
@@ -203,7 +204,54 @@ def save_config(payload: dict) -> dict:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, CONFIG_PATH)
+    try:
+        apply_tftp_peer_roots(cfg)
+    except Exception:
+        pass
     return cfg
+
+
+def load_peer_roots(cfg: dict | None = None) -> dict[str, Path]:
+    """读取 tftp.peer_roots（界面配置）→ {客户端IP: root Path}。"""
+    import ipaddress
+    raw = ((cfg if cfg is not None else load_config()).get("tftp") or {}).get("peer_roots") or []
+    out: dict[str, Path] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("enabled", True) is False:
+            continue
+        ip = str(entry.get("ip") or "").strip()
+        root = str(entry.get("root") or "").strip()
+        if not ip or not root:
+            continue
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            logger.warning("忽略非法 TFTP 映射 IP: %s", ip)
+            continue
+        p = Path(root)
+        if not p.is_absolute():
+            p = Config.ATHENA2_ROOT / p
+        p = p.resolve()
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            logger.warning("TFTP 映射目录不可用: %s", p)
+            continue
+        out[ip] = p
+    return out
+
+
+def apply_tftp_peer_roots(cfg: dict | None = None) -> dict[str, Path]:
+    """把界面配置的按 IP root 映射应用到内置 TFTP 服务。"""
+    mapping = load_peer_roots(cfg)
+    try:
+        from .tftp_server import get_tftp_server
+        get_tftp_server().set_peer_roots(mapping)
+    except Exception as e:
+        logger.warning("应用 TFTP peer_roots 失败: %s", e)
+    return mapping
 
 
 def _db():
@@ -676,6 +724,10 @@ class FlowManager:
             # 6) 启动 TFTP（bind/port 取配置，改配置能生效）
             self._tftp.set_event_handler(lambda e: self._log(flow, f"[tftp] {e}"))
             tftp_cfg = cfg.get("tftp", {})
+            peer_mapping = {} if tftp_cfg.get("external") else apply_tftp_peer_roots(cfg)
+            if peer_mapping:
+                self._log(flow, "TFTP 按 IP 映射: " + ", ".join(
+                    f"{ip}->{p}" for ip, p in peer_mapping.items()))
             if tftp_cfg.get("external"):
                 _root_hint = str(tftp_cfg.get("root") or "").strip()
                 if _root_hint:
@@ -707,6 +759,12 @@ class FlowManager:
                         _root_path = fw_path
                     else:
                         _root_path = session
+                    _root_display = str(_root_path)
+
+                # 有按 IP 映射时默认 root 用共享目录：每个 peer 由映射选择
+                # 自己的产品目录，避免不同产品流程抢 root。OEM 也会写到共享目录。
+                if peer_mapping:
+                    _root_path = OEM_TFTP_DIR
                     _root_display = str(_root_path)
 
                 _oem_name = flow.get("oem_file") or "oem.bin"

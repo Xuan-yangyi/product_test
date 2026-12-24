@@ -65,12 +65,27 @@ class TFTPServer:
         # 允许额外放行的目录：会话目录里的 tftp/ 是指向固件包目录的软链，
         # 解析后落在 root 之外，必须显式登记才能提供（只放行固件包这一层）。
         self._extra_roots: list[Path] = []
+        # 按客户端 IP 覆盖主 root：{ip: Path}，用于 SE13/SM13 同时产测
+        self._peer_roots: dict[str, Path] = {}
 
     def set_event_handler(self, handler: Optional[Callable[[dict], None]]) -> None:
         self._on_event = handler
 
     def set_extra_root(self, path: str | Path | None) -> None:
         self._extra_roots = [Path(path).resolve()] if path else []
+
+    def set_peer_roots(self, mapping: dict | None) -> None:
+        """设置按客户端 IP 的 root 映射（IP -> 目录）。"""
+        out: dict[str, Path] = {}
+        for ip, root in (mapping or {}).items():
+            ip = str(ip or "").strip()
+            if not ip or not root:
+                continue
+            try:
+                out[ip] = Path(root).resolve()
+            except Exception:
+                continue
+        self._peer_roots = out
 
     # ---------------------------------------------------------------- 生命周期
     def _sock_ok(self) -> bool:
@@ -169,6 +184,7 @@ class TFTPServer:
             "bind": self._bind,
             "port": self._port,
             "root": str(self._root),
+            "peer_roots": {k: str(v) for k, v in self._peer_roots.items()},
             "error": self._error,
             "transfer": last,
             "transfers": active,
@@ -237,7 +253,7 @@ class TFTPServer:
         for i in range(0, len(rest) - 1, 2):
             options[rest[i].decode("latin1").lower()] = rest[i + 1].decode("latin1")
 
-        path = self._resolve(filename)
+        path = self._resolve(filename, addr[0])
         if not path:
             logger.warning(f"TFTP 请求的文件无法解析: {filename} peer={addr[0]}:{addr[1]}")
             self._send_error(addr, 1, "文件不存在")
@@ -407,27 +423,36 @@ class TFTPServer:
             retries += 1
         return False
 
-    def _resolve(self, filename: str) -> Optional[Path]:
-        """把请求的文件名解析到 root 内。
+    def _resolve(self, filename: str, peer_ip: str = "") -> Optional[Path]:
+        """把请求的文件名解析到 root 或该客户端 IP 的映射 root 内。
 
-        注意：会话目录里的固件是**软链**，指向 data/Firmware 下的真实文件。
-        所以不能用「resolve 后是否在 root 内」判断（那会把合法的软链判成越界），
-        改为：词法上拒绝绝对路径与 `..`，再确认「解析后的父目录」仍在 root 内。
+        客户端 IP 映射优先（U-Boot ipaddr 就是工位 IP），这样同一个 69 端口
+        可以给 SE13/SM13 等不同产品返回各自的 oem_<IP>.bin；映射目录没有的
+        文件再回退到主 root 和固件包 extra root。
         """
         name = filename.replace("\\", "/").lstrip("/")
         if not name or ".." in name.split("/"):
             return None
-        allowed = [self._root] + self._extra_roots
-        # 先按主根目录找（产品目录里的 oem_<IP>.bin）；主根没有再到
-        # extra_root 找（固件包里的 boot.scr/分片），这样产品目录可以只放
-        # 本产品 OEM，不用复制整包固件。
+        allowed: list[Path] = []
+        mapped = self._peer_roots.get(str(peer_ip or "").strip())
+        if mapped:
+            allowed.append(mapped)
+        allowed.append(self._root)
+        allowed.extend(self._extra_roots)
+        seen = set()
+        uniq = []
         for base in allowed:
+            if base in seen:
+                continue
+            seen.add(base)
+            uniq.append(base)
+        for base in uniq:
             path = base / name
             try:
                 parent = path.parent.resolve()
             except Exception:
                 continue
-            if not any(_is_under(parent, ok) for ok in allowed):
+            if not any(_is_under(parent, ok) for ok in uniq):
                 continue
             if path.is_file():
                 return path
