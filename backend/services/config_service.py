@@ -4,10 +4,12 @@
 解析逻辑与原有 QT 代码保持一致。
 """
 import configparser
+import hashlib
 import json
 import logging
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import List, Dict
 from ..config import Config
@@ -18,6 +20,116 @@ logger = logging.getLogger(__name__)
 # 拼入 shell 的字段名 / 芯片型号白名单，防止命令注入
 _SHELL_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _CHIP_TYPE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+# 老化包上传：每次传输后都校验远端 md5，不一致则重传
+AGING_UPLOAD_MAX_ATTEMPTS = 3
+
+
+def _file_md5(path: str) -> str:
+    """分块计算本地文件 MD5（老化包较大，避免一次性读入内存）"""
+    digest = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(64 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _remote_file_md5(ssh, remote_path: str, timeout: int = 120) -> str:
+    """读取远端文件 MD5，失败返回空串"""
+    stdout, stderr, code = ssh.exec_cmd(
+        f"md5sum {shlex.quote(remote_path)}", timeout=timeout
+    )
+    if code != 0:
+        logger.error(f"读取远端 MD5 失败 [{remote_path}]: {stderr[:200]}")
+        return ""
+    parts = stdout.strip().split()
+    return parts[0].lower() if parts else ""
+
+
+def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
+                         remote_tgz: str, push_log, on_progress=None,
+                         timeout: int = 900) -> bool:
+    """上传老化包并校验远端 MD5，不一致时重传（最多 3 次）。
+
+    只有远端 md5 与本地一致才解压并写 .deploy_md5；任何失败都会删除
+    远端临时 tgz，避免占用设备空间。
+    """
+    attempts = AGING_UPLOAD_MAX_ATTEMPTS
+    uploaded = False
+    for attempt in range(1, attempts + 1):
+        push_log(f"上传老化包 (第 {attempt}/{attempts} 次)...")
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+            _, stderr, code = ssh.pipe_file_to_cmd(
+                local_tgz,
+                f"cat > {shlex.quote(remote_tgz)}",
+                timeout=timeout,
+                on_progress=on_progress,
+            )
+            if code != 0:
+                push_log(f"第 {attempt} 次上传失败 (exit={code}): {stderr[:200]}")
+            else:
+                remote_md5 = _remote_file_md5(ssh, remote_tgz)
+                if remote_md5 == local_md5:
+                    push_log(f"远端 MD5 校验通过: {remote_md5}")
+                    uploaded = True
+                    break
+                push_log(
+                    f"第 {attempt} 次 MD5 不一致: 本地 {local_md5} / 远端 "
+                    f"{remote_md5 or '读取失败'}，准备重传"
+                )
+        except Exception as e:
+            push_log(f"第 {attempt} 次上传异常: {e}")
+        # 失败/不一致时清理临时包
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+        except Exception:
+            pass
+
+    if not uploaded:
+        push_log(f"老化包上传失败：{attempts} 次 MD5 校验均未通过")
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+        except Exception:
+            pass
+        return False
+
+    # 校验通过后才解压
+    push_log("校验通过，开始解压老化包...")
+    _, stderr, code = ssh.exec_cmd(
+        f"tar -xzf {shlex.quote(remote_tgz)} -C /data --no-same-owner",
+        timeout=timeout,
+    )
+    if code != 0:
+        push_log(f"解压失败 (exit={code}): {stderr[:200]}")
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+        except Exception:
+            pass
+        return False
+    push_log("老化包解压完成")
+
+    # 解压成功后才写部署标记，供下次幂等跳过
+    push_log("写入部署标记...")
+    _, stderr, code = ssh.exec_cmd(
+        f"mkdir -p /data/{aging_dir} && echo '{local_md5}' > "
+        f"/data/{aging_dir}/.deploy_md5",
+        timeout=10, sudo=True, sudo_password="linaro",
+    )
+    if code != 0:
+        push_log(f"写入部署标记失败: {stderr}")
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+        except Exception:
+            pass
+        return False
+
+    # 删除远端临时 tgz（解压已完成，不再需要）
+    try:
+        ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+    except Exception:
+        pass
+    return True
 
 # 测试类型 → test_case_config.ini section 名称映射
 # ui_config.ini [test_case] 中的 key 是 snaked_lowercase，
@@ -577,11 +689,12 @@ class ConfigService:
                         else:
                             _push_log("设备上尚无老化文件，开始部署")
 
-                        # 2. 管道传输 tgz → 远程 tar 解压（不占用设备磁盘空间）
+                        # 2. 先把 tgz 传到 /data，远端 md5 校验通过后再解压
                         total_size = _os.path.getsize(local_tgz)
                         file_size_mb = total_size / 1024**2
+                        remote_tgz = f"/data/{_tgz_basename}"
 
-                        # 上传前检查远端 /data 可用空间（解压后体积通常大于 tgz）
+                        # 上传前检查远端 /data 可用空间（tgz + 解压约 2×）
                         try:
                             df_out, _, _ = ssh.exec_cmd("df -k /data", timeout=10)
                             df_lines = [l for l in df_out.splitlines() if l.strip()]
@@ -600,35 +713,19 @@ class ConfigService:
                         except Exception as e:
                             _push_log(f"检查 /data 空间失败（继续上传）: {e}")
 
-                        _push_log(f"开始上传老化包 ({file_size_mb:.0f} MB)，通过管道直传解压...")
+                        _push_log(f"开始上传老化包 ({file_size_mb:.0f} MB)...")
 
                         def on_progress(sent, total):
                             pct = int(sent / total * 100)
                             _push_log(f"上传进度: {pct}% ({sent / 1024**2:.0f} / {total / 1024**2:.0f} MB)")
 
-                        # 使用 --no-same-owner 避免 tar 因权限不足失败，权限由后续 chmod 统一设置
-                        stdout, stderr, code = ssh.pipe_file_to_cmd(
-                            local_tgz,
-                            "tar -xzf - -C /data --no-same-owner",
-                            timeout=900,
-                            on_progress=on_progress,
-                        )
-                        if code != 0:
-                            _push_log(f"上传失败 (exit={code}): {stderr[:200]}")
-                            return False
-                        _push_log("老化包解压完成")
-
-                        # 3. 写入部署标记文件（用于后续快速幂等检查）
-                        _push_log("写入部署标记...")
-                        stdout, stderr, code = ssh.exec_cmd(
-                            f"echo '{_local_md5}' > /data/{_aging_dir}/.deploy_md5",
-                            timeout=10, sudo=True, sudo_password="linaro"
-                        )
-                        if code != 0:
-                            _push_log(f"写入部署标记失败: {stderr}")
+                        if not upload_aging_package(
+                            ssh, local_tgz, _local_md5, _aging_dir, remote_tgz,
+                            _push_log, on_progress,
+                        ):
                             return False
 
-                        # 4. 设置权限
+                        # 3. 设置权限
                         _push_log("设置文件权限...")
                         stdout, stderr, code = ssh.exec_cmd(
                             f"chmod -R 755 /data/{_aging_dir}",
@@ -645,7 +742,7 @@ class ConfigService:
                     name=name,
                     label=case["label"],
                     execute=make_upload_execute(name),
-                    timeout=900,
+                    timeout=2700,
                     required=True,
                 )
             elif name == "run_aging_test":
