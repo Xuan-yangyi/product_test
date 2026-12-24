@@ -52,11 +52,18 @@ trap cleanup EXIT INT TERM
 
 # 串口自回环：写固定字节，读回必须完全一致。
 # 读线程用 timeout cat，避免阻塞；每次先 drain 掉旧数据。
+serial_rx_count() {
+    grep '^2:' /proc/tty/driver/serial 2>/dev/null | \
+        awk -F '[: ,]' '{ print $12; exit }'
+}
+
 serial_loopback() {
     local name="$1" dev="$2" payload="$3"
     local tx="/tmp/phoenix_tx_${name}.bin"
     local rx="/tmp/phoenix_rx_${name}.bin"
     local pid=""
+    local rx_before=""
+    [ "$name" = "RS485" ] && rx_before=$(serial_rx_count)
 
     command -v timeout >/dev/null 2>&1 || { add_fail "$name: 缺少 timeout 命令"; return; }
     [ -c "$dev" ] || { add_fail "$name: 设备 $dev 不存在"; return; }
@@ -96,6 +103,16 @@ serial_loopback() {
     else
         log_info "$name: 期望 $(od -An -tx1 "$tx" | tr -s ' ')"
         log_info "$name: 实际 $(od -An -tx1 "$rx" | tr -s ' ')"
+        if [ "$name" = "RS485" ]; then
+            local rx_after delta
+            rx_after=$(serial_rx_count)
+            delta="?"
+            if [ -n "$rx_before" ] && [ -n "$rx_after" ]; then
+                delta=$((rx_after - rx_before))
+            fi
+            log_info "RS485: /proc/tty/driver/serial ttyS2 RX before=$rx_before after=$rx_after delta=$delta"
+            log_info "RS485: 若 delta=0，请确认工装已短接 RS485 A/B，且 485 收发器供电/方向控制正常"
+        fi
         add_fail "$name: 回读内容不一致"
     fi
 }
@@ -114,24 +131,40 @@ can_loopback() {
     CAN_STARTED=1
 
     : > "$CAN_LOG"
-    timeout 5 candump can0 > "$CAN_LOG" 2>/dev/null &
+    # Let timeout kill candump and wait for it to exit, so its final output is
+    # flushed.  Killing the timeout wrapper early can leave candump running
+    # and make the log empty even though the loopback frame was received.
+    stdbuf -oL timeout -s KILL 4 candump can0 > "$CAN_LOG" 2>/dev/null &
     local pid=$!
     READ_PIDS="$READ_PIDS $pid"
-    sleep 0.5
-    cansend can0 -i 0x55 0x12 0x23 0x34 2>/dev/null || {
+    # Wait until candump has opened can0 and printed its interface line.
+    local ready=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -s "$CAN_LOG" ] && { ready=1; break; }
+        sleep 0.1
+    done
+    [ "$ready" = "1" ] || sleep 0.4
+
+    # Send a few times: loopback is occasionally lost if the first frame is
+    # queued before candump finishes binding.  Any frame is enough.
+    local sent=0
+    for _ in 1 2 3; do
+        if cansend can0 -i 0x55 0x12 0x23 0x34 2>/dev/null; then
+            sent=1
+        fi
+        sleep 0.3
+    done
+    if [ "$sent" = "0" ]; then
         add_fail "CAN: cansend 失败"
-        kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         READ_PIDS=${READ_PIDS% $pid}
         return
-    }
-    sleep 1.5
-
-    kill "$pid" 2>/dev/null || true
+    fi
+    sleep 2.5
     wait "$pid" 2>/dev/null || true
     READ_PIDS=${READ_PIDS% $pid}
 
-    if grep -q "0x055" "$CAN_LOG" 2>/dev/null; then
+    if grep -q "<0x055>" "$CAN_LOG" 2>/dev/null; then
         log_pass "CAN: 收到自己发送的 <0x055> 帧"
         add_pass
     else
