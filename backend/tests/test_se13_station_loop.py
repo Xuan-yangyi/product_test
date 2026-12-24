@@ -389,3 +389,57 @@ def test_create_sm13_task_preclaims_pair(tmp_path, mocker):
         con.close()
     assert sn["status"] == "used"
     assert mac["status"] == "used"
+
+
+def _seed_used_pair(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.oem_service import get_oem_service
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    try:
+        con.execute("INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                    "VALUES('SE13','SN9','DEV9','used','IDH-W9')")
+        con.execute("INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
+                    "VALUES('SE13','M9','M9B','used','IDH-W9')")
+        con.commit()
+        sn_id = con.execute("SELECT id FROM oem_sn_pool").fetchone()[0]
+        mac_id = con.execute("SELECT id FROM oem_mac_pool").fetchone()[0]
+    finally:
+        con.close()
+    return svc, sn_id, mac_id
+
+
+def test_cancel_releases_unpassed_preclaimed_pair(tmp_path, mocker):
+    svc, sn_id, mac_id = _seed_used_pair(tmp_path, mocker)
+    task = object.__new__(station_loop.StationTask)
+    task.cfg = {"current_sn_id": sn_id, "current_mac_id": mac_id,
+                "last_result": ""}
+    task._release_claims()
+
+    con = svc._db()
+    try:
+        sn = con.execute("SELECT status FROM oem_sn_pool WHERE id=?", (sn_id,)).fetchone()
+        mac = con.execute("SELECT status FROM oem_mac_pool WHERE id=?", (mac_id,)).fetchone()
+    finally:
+        con.close()
+    assert sn["status"] == "unused"
+    assert mac["status"] == "unused"
+
+
+def test_cancel_keeps_used_pair_after_pass(tmp_path, mocker):
+    svc, sn_id, mac_id = _seed_used_pair(tmp_path, mocker)
+    task = object.__new__(station_loop.StationTask)
+    task.cfg = {"current_sn_id": sn_id, "current_mac_id": mac_id,
+                "last_result": "pass"}
+    task._release_claims()
+
+    con = svc._db()
+    try:
+        sn = con.execute("SELECT status FROM oem_sn_pool WHERE id=?", (sn_id,)).fetchone()
+        mac = con.execute("SELECT status FROM oem_mac_pool WHERE id=?", (mac_id,)).fetchone()
+    finally:
+        con.close()
+    assert sn["status"] == "used"
+    assert mac["status"] == "used"

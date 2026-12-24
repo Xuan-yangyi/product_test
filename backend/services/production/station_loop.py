@@ -386,19 +386,29 @@ class StationTask:
             self._log(f"清理 SD 标记失败（忽略）: {e}")
 
     def _release_claims(self) -> None:
-        """任务取消/服务重启时，释放本轮可能占用的号。"""
+        """任务取消/服务重启时，释放本轮可能占用的号。
+
+        创建任务时预取的号是 used；如果本轮没有测试通过（取消/失败/还没
+        开始跑），取消任务要把它释放回 unused，否则会被永久占着。
+        本轮已通过的号保持 used，避免同一 SN 被烧到第二块板。
+        """
         sna = self.cfg.get("current_sn_id")
         maca = self.cfg.get("current_mac_id")
         if not sna and not maca:
             return
+        keep_used = str(self.cfg.get("last_result") or "").lower() == "pass"
+        statuses = ["reserved", "burning", "retry"]
+        if not keep_used:
+            statuses.append("used")
+        marks = ",".join("?" for _ in statuses)
         con = _db()
         try:
             for table, rid in (("oem_sn_pool", sna), ("oem_mac_pool", maca)):
                 if rid:
                     con.execute(
                         f"UPDATE {table} SET status='unused', reserve_token=NULL, "
-                        f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning','retry')",
-                        (rid,))
+                        f"reserved_at=NULL WHERE id=? AND status IN ({marks})",
+                        [rid] + statuses)
             con.commit()
         finally:
             con.close()
