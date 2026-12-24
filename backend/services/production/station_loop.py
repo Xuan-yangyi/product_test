@@ -444,8 +444,9 @@ class StationTask:
         maca = self.cfg.get("current_mac_id")
         if not sna and not maca:
             return
-        keep_used = (not force
-                     and str(self.cfg.get("last_result") or "").lower() == "pass")
+        keep_used = (not force and (
+            str(self.cfg.get("last_result") or "").lower() == "pass"
+            or self._oem_burned_for_current()))
         statuses = ["reserved", "burning", "retry"]
         if not keep_used:
             statuses.append("used")

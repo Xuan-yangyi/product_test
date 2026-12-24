@@ -296,14 +296,22 @@ class InterfaceLoopTask:
             except Exception:
                 pass
         if release_claim:
-            try:
-                from . import idh_service
-                ds = str(self.cfg.get("current_device_sn") or "").strip()
-                if ds:
-                    idh_service.release_work_order_sn_claim(
-                        str(self.cfg.get("test_code") or ""), ds, self.task_id)
-            except Exception:
-                pass
+            # 已停止且已经测出 pass/fail 的任务保留 claim（OEM 可能已写入）；
+            # 运行中停止、或 OEM 检查失败、或从未出结果的才释放。
+            _status = str(self.cfg.get("status") or "")
+            _tested = (
+                str(self.cfg.get("last_result") or "").lower() in ("pass", "fail")
+                and _status not in ("running", "pausing")
+                and str(self.cfg.get("current_step") or "") != "oem_failed")
+            if not _tested:
+                try:
+                    from . import idh_service
+                    ds = str(self.cfg.get("current_device_sn") or "").strip()
+                    if ds:
+                        idh_service.release_work_order_sn_claim(
+                            str(self.cfg.get("test_code") or ""), ds, self.task_id)
+                except Exception:
+                    pass
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
         try:
