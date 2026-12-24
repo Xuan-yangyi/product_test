@@ -1714,12 +1714,14 @@ def _looks_like_timeout(task: dict) -> bool:
     return ("超时" in text) or ("timeout" in text) or ("timed out" in text)
 
 
-def upload_aging_log(task: dict, reason: str = "",
-                     cfg: Optional[dict] = None) -> str:
-    """把老化日志上传到 IDH，返回日志 URL；失败只记日志并返回空串。
+def upload_test_log(task: dict, test_type: str = "interface",
+                    reason: str = "", cfg: Optional[dict] = None) -> str:
+    """把测试日志上传到 IDH /public/test/.../log，返回 log_url。
 
-    上传发生在结果回填之前，URL 会随测试结果写进 IDH 的 aging_result，
-    工单平台就能直接下载完整 log。
+    - aging：aging_<test_id>.log + syslog_<test_id>.log
+    - interface：syslog_<test_id>.log + run_<test_id>.jsonl
+    - 只上传一次；失败保留本地日志，不单独重传（结果回填的 outbox 会保留
+      已成功拿到的 log_url）。
     """
     cfg = cfg or _load()
     if not (cfg.get("enabled") and cfg.get("base_url")):
@@ -1739,22 +1741,31 @@ def upload_aging_log(task: dict, reason: str = "",
     if not sn or not test_id:
         return ""
 
+    if test_type == "aging":
+        names = (("aging", f"aging_{test_id}.log"),
+                 ("syslog", f"syslog_{test_id}.log"))
+    else:
+        names = (("syslog", f"syslog_{test_id}.log"),
+                 ("run", f"run_{test_id}.jsonl"))
+
     chunks = []
-    for label, name in (("aging", f"aging_{test_id}.log"),
-                        ("syslog", f"syslog_{test_id}.log")):
+    for label, name in names:
         path = Config.LOG_DIR / name
         try:
             if path.is_file() and path.stat().st_size > 0:
-                chunks.append((label, name, path.read_bytes()))
+                data = path.read_bytes().replace(b"\x00", b"")
+                if data:
+                    chunks.append((label, name, data))
         except Exception as e:
             logger.warning(f"读取 {label} 日志失败（忽略）: {e}")
     if not chunks:
-        logger.info(f"老化日志不存在，跳过上传: test_id={test_id}")
+        logger.info(f"{test_type} 日志不存在，跳过上传: test_id={test_id}")
         return ""
 
     blob = b"".join(
         f"===== {label} ({name}) =====\n".encode("utf-8") + data + b"\n"
         for label, name, data in chunks)
+    blob = blob.replace(b"\x00", b"")
     limit = 20 * 1024 * 1024
     if len(blob) > limit:
         note = f"[日志超过 {limit} 字节，已截断，只保留最后 {limit} 字节]\n".encode()
@@ -1772,7 +1783,7 @@ def upload_aging_log(task: dict, reason: str = "",
                 url,
                 files={"file": (filename, blob, "text/plain")},
                 data={"sn": sn, "test_id": test_id,
-                      "reason": reason or "", "test_type": "aging"})
+                      "reason": reason or "", "test_type": test_type})
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
         payload = resp.json()
@@ -1780,12 +1791,17 @@ def upload_aging_log(task: dict, reason: str = "",
             raise RuntimeError(str(payload.get("message") or payload)[:200])
         log_url = str((payload.get("data") or {}).get("url") or "")
         if log_url:
-            logger.info(f"老化日志已上传: {log_url} ({len(blob)}B)")
+            logger.info(f"{test_type} 日志已上传: {log_url} ({len(blob)}B)")
         return log_url
     except Exception as e:
-        logger.warning(f"老化日志上传失败（保留本地日志）: {e}")
+        logger.warning(f"{test_type} 日志上传失败（保留本地日志，不重传）: {e}")
         return ""
 
+
+def upload_aging_log(task: dict, reason: str = "",
+                     cfg: Optional[dict] = None) -> str:
+    """兼容旧调用：老化日志上传。"""
+    return upload_test_log(task, "aging", reason, cfg)
 
 def auto_fill_on_complete(task: dict) -> Optional[dict]:
     """测试完成时的自动回填入口（失败只记日志，不影响测试主流程）。
@@ -1833,14 +1849,15 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         is_aging = "aging" in str(task.get("test_type") or "").lower()
         test_type = "aging" if is_aging else "interface"
         fail_items = [] if passed else _task_fail_items(task)
-        # 老化结束/失败/日志监控超时：先把日志传到 IDH，URL 随后写进结果
-        if is_aging:
-            reason = ("completed" if status == "completed"
-                      else ("timeout" if _looks_like_timeout(task) else "failed"))
-            try:
-                log_url = upload_aging_log(task, reason, cfg=cfg)
-            except Exception as _e:
-                logger.warning(f"老化日志上传异常（忽略）: {_e}")
+        # 测试结束/失败/超时：先把日志传到 IDH，URL 随后写进结果。
+        # interface 也走 /public/test/.../log，test_type=interface。
+        reason = ("completed" if status == "completed"
+                  else ("timeout" if _looks_like_timeout(task) else "failed"))
+        try:
+            log_url = upload_test_log(
+                task, "aging" if is_aging else "interface", reason, cfg=cfg)
+        except Exception as _e:
+            logger.warning(f"测试日志上传异常（忽略）: {_e}")
         detail = {
             "test_id": task.get("test_id", ""),
             "product_model": task.get("product_model", ""),

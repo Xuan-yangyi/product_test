@@ -76,3 +76,60 @@ def test_looks_like_timeout():
     assert idh._looks_like_timeout({"steps": [{"step_name": "monitor_aging",
                                                "message": "timeout"}]})
     assert not idh._looks_like_timeout({"error_message": "AGING_FAIL"})
+
+
+def test_upload_interface_log_combines_syslog_and_run(monkeypatch, tmp_path):
+    monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
+    (tmp_path / "syslog_T2.log").write_bytes(b"syslog line\n")
+    (tmp_path / "run_T2.jsonl").write_bytes(b'{"message":"run"}\n\x00')
+    monkeypatch.setattr(idh, "_throttle", lambda: None)
+    monkeypatch.setattr(idh.httpx, "Client", DummyClient)
+
+    task = {"serial_number": "SN2", "test_id": "T2", "wo_no": "WO1",
+            "test_code": "ABCD1234", "params": {}}
+    url = idh.upload_test_log(task, "interface", "completed", cfg=_cfg())
+
+    assert url == "/uploads/production_logs/ABCD1234/SN1/x.txt"
+    call = DummyClient.last
+    assert call["url"] == "http://idh.local/public/test/WO1/ABCD1234/log"
+    assert call["data"]["test_type"] == "interface"
+    assert call["data"]["reason"] == "completed"
+    filename, blob, ctype = call["files"]["file"]
+    assert filename == "SN2_T2_completed.txt"
+    assert ctype == "text/plain"
+    assert b"syslog line" in blob and b'{"message":"run"}' in blob
+    assert b"\x00" not in blob
+
+
+def test_upload_test_log_without_wo_uses_code_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
+    (tmp_path / "syslog_T3.log").write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr(idh, "_throttle", lambda: None)
+    monkeypatch.setattr(idh.httpx, "Client", DummyClient)
+    task = {"serial_number": "SN3", "test_id": "T3", "params": {}}
+    cfg = dict(_cfg(), wo_no="")
+    idh.upload_test_log(task, "interface", "failed", cfg=cfg)
+    assert DummyClient.last["url"] == "http://idh.local/public/test/ABCD1234/log"
+
+
+def test_interface_fill_failure_keeps_log_url_in_outbox(mocker):
+    cfg = {"enabled": True, "base_url": "http://idh.local", "wo_no": "",
+           "test_code": "", "auto_fill": True, "timeout": 15}
+    mocker.patch.object(idh, "_load", return_value=cfg)
+    mocker.patch.object(idh, "upload_test_log", return_value="/uploads/logs/x.txt")
+    mocker.patch.object(idh, "upload_device_identity", return_value=None)
+    mocker.patch.object(idh, "_sn_in_work_order", return_value=True)
+    mocker.patch.object(idh, "fill_results",
+                        side_effect=RuntimeError("timed out"))
+    enq = mocker.patch.object(idh, "_enqueue", return_value=1)
+
+    task = {"test_id": "T9", "status": "completed", "serial_number": "SN9",
+            "product_model": "SE13", "test_type": "se13_interface_test",
+            "params": {"wo_no": "WO1", "test_code": "ABCD1234"}}
+    assert idh.auto_fill_on_complete(task) is None
+    enq.assert_called_once()
+    detail = enq.call_args.kwargs["detail"]
+    assert detail["log_url"] == "/uploads/logs/x.txt"
+    assert detail["test_type"] == "interface"
+    # 日志本体不进入 outbox，只有 URL 随结果补传
+    assert "file" not in enq.call_args.kwargs

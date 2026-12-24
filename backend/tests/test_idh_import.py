@@ -257,6 +257,8 @@ def test_auto_fill_accepts_interface_claim_and_reports_identity(mocker):
     mocker.patch.object(idh_service, "fill_results", side_effect=fake_fill)
     mocker.patch.object(idh_service, "supersede_pending")
     mocker.patch.object(idh_service, "maybe_auto_release")
+    up_log = mocker.patch.object(idh_service, "upload_test_log",
+                                 return_value="/uploads/logs/t1.txt")
 
     task = {
         "test_id": "t1", "status": "failed", "serial_number": "DEV1",
@@ -277,6 +279,9 @@ def test_auto_fill_accepts_interface_claim_and_reports_identity(mocker):
     assert detail["device_sn"] == "DEV1"
     assert detail["mac0"] == "e0a509030e97"
     assert detail["mac1"] == "e0a509030e33"
+    assert detail["log_url"] == "/uploads/logs/t1.txt"
+    up_log.assert_called_once()
+    assert up_log.call_args[0][1] == "interface"
 
 
 def test_sn_in_work_order_accepts_device_only_item(tmp_path, mocker):
