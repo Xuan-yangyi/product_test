@@ -672,6 +672,48 @@ class TestManager:
             if status:
                 task["steps"] = status.get("results", [])
 
+    @staticmethod
+    def _needs_netplan_restore(task: dict) -> bool:
+        """SE13 接口测试 / SM13 生产(接口)测试结束后恢复网络配置。"""
+        tt = str(task.get("test_type") or "").lower()
+        return tt.startswith("se13_interface") or tt.startswith("sm13_interface")
+
+    async def _restore_netplan_backup(self, task: dict, test_id: str,
+                                      ssh_client=None) -> None:
+        """把 /etc/netplan 下最新的 .bak 覆盖回原文件，不执行 netplan apply。
+
+        机器测试后会重启；重启时 netplan 自然读取恢复后的配置。这里只恢复文件，
+        避免 apply 过程中把当前 SSH/产测网络断开。
+        """
+        ip = str(task.get("device_ip") or "").strip()
+        if not ip:
+            return
+        cmd = (
+            "for f in /etc/netplan/*.yaml; do "
+            "  [ -e \"$f\" ] || continue; "
+            "  bak=$(ls -1t \"$f\".bak* 2>/dev/null | head -1); "
+            "  [ -n \"$bak\" ] && cp -a \"$bak\" \"$f\"; "
+            "done; "
+            "ls -l /etc/netplan/*.yaml 2>/dev/null | head -5"
+        )
+        try:
+            ssh = ssh_client
+            if ssh is None:
+                from ..engine.ssh_client import SSHClient
+                ssh = SSHClient()
+                if not ssh.connect(ip, user="linaro", password="linaro", timeout=10):
+                    raise RuntimeError(f"SSH 连接 {ip} 失败")
+            out, err, code = ssh.exec_cmd(
+                cmd, timeout=30, sudo=True, sudo_password="linaro")
+            if code == 0:
+                await self._on_log(test_id, "INFO", "network",
+                                   "已从 /etc/netplan/*.bak 恢复网络配置（未执行 netplan apply，重启后生效）")
+                logger.info(f"[{test_id}] netplan 已从备份恢复: {out.strip()[:200]}")
+            else:
+                logger.warning(f"[{test_id}] netplan 恢复失败: {err or out}")
+        except Exception as e:
+            logger.warning(f"[{test_id}] netplan 恢复异常（忽略）: {e}")
+
     async def _on_status_change(self, test_id, old_status, new_status):
         if test_id in self._tests:
             self._tests[test_id]["status"] = new_status
@@ -708,6 +750,9 @@ class TestManager:
             task = self._tests.get(test_id, {})
             context = task.get("_context", {})
             ssh_client = context.get("ssh_client")
+            # SM13 生产 / SE13 接口测试结束（成功、失败、停止）恢复网络配置
+            if task and self._needs_netplan_restore(task):
+                await self._restore_netplan_backup(task, test_id, ssh_client)
             if ssh_client:
                 # 不再用厂商 .bak 覆盖 netplan：SD 卡 sd-net-config 服务会在启动时
                 # 根据 config.txt 生成 eth0 静态 IP，测试脚本只临时改 eth1 并自行恢复。
