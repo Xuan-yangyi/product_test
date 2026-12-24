@@ -54,6 +54,26 @@ def filter_manual_options(opts) -> dict:
     return out
 
 
+def expand_test_options(test_type: str, opts) -> dict:
+    """把任务的勾选项展开成完整 {case: bool}。
+
+    工单平台/界面只保存 true 的勾选项；配置服务的优先级是
+    profile 默认值 < 任务 test_options。缺失的 key 会被 profile 重新打开
+    （例如 SE13 的 4g_check/wifi_check），所以这里先把本测试类型的用例
+    全部写 false，再叠加任务选择。
+    """
+    base = dict(opts) if isinstance(opts, dict) else {}
+    try:
+        from .config_service import ConfigService
+        cases = ConfigService().get_test_cases(
+            test_type or "se13_interface_test")
+        full = {c["name"]: False for c in cases}
+        full.update({k: bool(v) for k, v in base.items()})
+        return full
+    except Exception:
+        return base
+
+
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -633,6 +653,12 @@ class InterfaceLoopTask:
                 self._log(f"循环任务跳过人工检查项: {', '.join(removed)}")
             else:
                 opts = filter_manual_options(opts)
+            # 工单平台/界面只保存勾选项（true），缺失的 key 会被 profile 默认值
+            # 重新打开（如 SE13 的 4g_check/wifi_check）。循环任务以任务选择为准。
+            opts = expand_test_options(
+                self.cfg.get("test_type") or "se13_interface_test", opts)
+            self._log("测试项按任务选择展开: "
+                      f"{sum(1 for v in opts.values() if v)} 项启用")
         payload = {
             "test_type": self.cfg.get("test_type") or "se13_interface_test",
             "product_model": self.cfg.get("product_model") or "",

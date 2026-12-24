@@ -3,6 +3,7 @@ import time
 
 from backend.services.interface_loop import (
     InterfaceLoopManager, InterfaceLoopTask, decide_device_sn,
+    expand_test_options,
 )
 
 
@@ -145,6 +146,22 @@ def test_collect_device_info_uses_sn_when_batch_has_both(tmp_path, mocker):
     tm._collect_device_info("t1", {"ssh_client": _fake_ssh("DEV0001"),
                                    "params": tm._tests["t1"]["params"]})
     assert tm._tests["t1"]["serial_number"] == "SN0001"
+
+
+def test_expand_test_options_turns_unselected_cases_off(mocker):
+    cases = [{"name": n} for n in
+             ("4g_check", "wifi_check", "audio_check", "phoenix_check")]
+    mocker.patch(
+        "backend.services.config_service.ConfigService.get_test_cases",
+        return_value=cases)
+
+    out = expand_test_options("se13_interface_test",
+                              {"audio_check": True, "phoenix_check": True})
+
+    assert out["4g_check"] is False
+    assert out["wifi_check"] is False
+    assert out["audio_check"] is True
+    assert out["phoenix_check"] is True
 
 
 def test_filter_manual_options_for_unattended_loop():
