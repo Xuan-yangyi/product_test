@@ -100,6 +100,7 @@ def ensure_tables() -> None:
                 test_type TEXT,
                 product_model TEXT,
                 test_options TEXT,
+                oem_config TEXT,
                 max_cycles INTEGER DEFAULT 0,
                 max_consecutive_failures INTEGER DEFAULT 3,
                 sn_same_wait_seconds INTEGER DEFAULT 30,
@@ -125,6 +126,10 @@ def ensure_tables() -> None:
                 finished_at TEXT
             )
         """)
+        cols = [r[1] for r in con.execute(
+            "PRAGMA table_info(interface_loop_tasks)").fetchall()]
+        if "oem_config" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks ADD COLUMN oem_config TEXT")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -229,7 +234,35 @@ class InterfaceLoopTask:
                      message="当前测试完成后暂停" if status == "pausing" else "已暂停")
         return self.manager.get(self.task_id) or {}
 
+    def refresh_work_order(self) -> None:
+        """从工单平台刷新测试项和 OEM 配置（创建/恢复任务时调用）。"""
+        code = str(self.cfg.get("test_code") or "").strip()
+        wo = str(self.cfg.get("wo_no") or "").strip()
+        if not code:
+            return
+        try:
+            from . import idh_service
+            order = idh_service.fetch_work_order(wo, code)
+        except Exception as e:
+            self._log(f"刷新工单测试项/OEM 失败（沿用本地配置）: {e}")
+            return
+        changes = {}
+        opts = order.get("test_options") or {}
+        if opts:
+            self.cfg["test_options"] = opts
+            changes["test_options"] = json.dumps(opts, ensure_ascii=False)
+            self._log("工单测试项已刷新: "
+                      f"{sum(1 for v in opts.values() if v)} 项启用")
+        oem = order.get("oem_config") or {}
+        if oem:
+            self.cfg["oem_config"] = oem
+            changes["oem_config"] = json.dumps(oem, ensure_ascii=False)
+        if changes:
+            self._update(**changes)
+
     def resume(self) -> dict:
+        # 恢复时重新拉工单：平台改过的测试项/OEM 配置立即生效
+        self.refresh_work_order()
         # 上一轮失败后恢复：视为重新开始，先清空失败状态和历史记录
         failed = (str(self.cfg.get("last_result") or "").lower() == "fail"
                   or str(self.cfg.get("current_step") or "") == "failed")
@@ -320,6 +353,19 @@ class InterfaceLoopTask:
         }
         line = self._line()
         out = dict(defaults.get(line, defaults["SM13"]))
+        # 工单平台的 OEM 配置优先于型号默认值和 profile
+        raw_oem = self.cfg.get("oem_config")
+        if isinstance(raw_oem, str):
+            try:
+                raw_oem = json.loads(raw_oem or "{}")
+            except Exception:
+                raw_oem = {}
+        if isinstance(raw_oem, dict):
+            for key in ("product_type", "module_type", "dts_type", "product",
+                        "chip", "hw_version", "vender"):
+                val = str(raw_oem.get(key) or "").strip()
+                if val:
+                    out[key] = val
         profile = str(self.cfg.get("profile") or "").strip()
         if not profile:
             return out
@@ -629,6 +675,11 @@ class InterfaceLoopTask:
                               f"Device={item.get('device_sn', '')} "
                               f"MAC0={item.get('mac0', '')} "
                               f"MAC1={item.get('mac1', '')}")
+                elif res.get("conflict"):
+                    self._log("设备身份回传冲突（已标记 blocked，需平台解绑旧 Device SN）: "
+                              f"Device={item.get('device_sn', '')} "
+                              f"SN={item.get('sn', '')} "
+                              f"MAC0={item.get('mac0', '')}；{res.get('error')}")
                 else:
                     self._log(f"设备身份回传失败（已入待回传队列）: {res.get('error')}")
             except Exception as e:
@@ -882,6 +933,7 @@ class InterfaceLoopManager:
     def __init__(self):
         ensure_tables()
         self._lock = threading.Lock()
+        self._create_lock = threading.Lock()
         self._tasks: dict[str, InterfaceLoopTask] = {}
         self._recover()
 
@@ -925,63 +977,96 @@ class InterfaceLoopManager:
         finally:
             con.close()
 
+    def _replace_station_tasks(self, station_ip: str) -> int:
+        """停止并隐藏该工位已有任务，保证一个工位只有一个循环任务。"""
+        con = _db()
+        try:
+            rows = con.execute(
+                "SELECT id FROM interface_loop_tasks WHERE station_ip=? "
+                "AND COALESCE(hidden,0)=0", (station_ip,)).fetchall()
+        finally:
+            con.close()
+        count = 0
+        for row in rows:
+            tid = row["id"]
+            task = self._task(tid)
+            if task:
+                try:
+                    task.stop()
+                    th = getattr(task, "_thread", None)
+                    if th and th.is_alive():
+                        th.join(timeout=10)
+                except Exception as e:
+                    logger.warning("停止旧工位任务 %s 失败: %s", tid, e)
+            con = _db()
+            try:
+                con.execute("UPDATE interface_loop_tasks SET hidden=1 WHERE id=?",
+                            (tid,))
+                con.commit()
+            finally:
+                con.close()
+            with self._lock:
+                self._tasks.pop(tid, None)
+            count += 1
+        return count
+
     def create(self, cfg: dict) -> dict:
         ip = str(cfg.get("station_ip") or "").strip()
         if not ip:
             raise ValueError("station_ip 不能为空")
-        con = _db()
-        try:
-            exists = con.execute(
-                "SELECT * FROM interface_loop_tasks WHERE station_ip=? "
-                "AND status IN ('running','pausing','paused') AND COALESCE(hidden,0)=0",
-                (ip,)).fetchone()
-            if exists:
-                raise ValueError(f"工位 {ip} 已有循环任务（{exists['id']}）")
-            active = con.execute(
-                "SELECT COUNT(*) FROM interface_loop_tasks WHERE status IN "
-                "('running','pausing','paused') AND COALESCE(hidden,0)=0").fetchone()[0]
-            if active >= MAX_TASKS:
-                raise ValueError(f"最多同时运行 {MAX_TASKS} 个工位循环任务")
-            task_id = uuid.uuid4().hex[:12]
-            now = _now()
-            fields = {
-                "id": task_id,
-                "name": cfg.get("name") or f"工位{cfg.get('station_no') or ''}" or ip,
-                "station_no": str(cfg.get("station_no") or ""),
-                "station_ip": ip,
-                "test_code": str(cfg.get("test_code") or ""),
-                "wo_no": str(cfg.get("wo_no") or ""),
-                "profile": str(cfg.get("profile") or ""),
-                "test_type": str(cfg.get("test_type") or ""),
-                "product_model": str(cfg.get("product_model") or ""),
-                "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
-                "max_cycles": int(cfg.get("max_cycles") or 0),
-                "max_consecutive_failures": max(1, int(cfg.get("max_consecutive_failures") or 3)),
-                "sn_same_wait_seconds": max(1, int(cfg.get("sn_same_wait_seconds") or 30)),
-                "sn_same_retries": max(1, int(cfg.get("sn_same_retries") or 3)),
-                "test_timeout": int(cfg.get("test_timeout") or 3600),
-                "status": "running",
-                "pause_requested": 0,
-                "hidden": 0,
-                "current_cycle": 0,
-                "current_step": "starting",
-                "message": "任务已创建",
-                "total_pass": 0,
-                "total_fail": 0,
-                "consecutive_failures": 0,
-                "created_at": now,
-                "updated_at": now,
-                "started_at": now,
-            }
-            cols = ",".join(fields.keys())
-            marks = ",".join("?" for _ in fields)
-            con.execute(f"INSERT INTO interface_loop_tasks({cols}) VALUES({marks})",
-                        list(fields.values()))
-            con.commit()
-            row = con.execute("SELECT * FROM interface_loop_tasks WHERE id=?",
-                              (task_id,)).fetchone()
-        finally:
-            con.close()
+        # 一个工位只保留一个任务：重复输入产测码/重新创建时覆盖旧任务
+        with self._create_lock:
+            replaced = self._replace_station_tasks(ip)
+            if replaced:
+                logger.info("工位 %s 已有 %s 个循环任务，已停止并覆盖", ip, replaced)
+            con = _db()
+            try:
+                active = con.execute(
+                    "SELECT COUNT(*) FROM interface_loop_tasks WHERE status IN "
+                    "('running','pausing','paused') AND COALESCE(hidden,0)=0").fetchone()[0]
+                if active >= MAX_TASKS:
+                    raise ValueError(f"最多同时运行 {MAX_TASKS} 个工位循环任务")
+                task_id = uuid.uuid4().hex[:12]
+                now = _now()
+                fields = {
+                    "id": task_id,
+                    "name": cfg.get("name") or f"工位{cfg.get('station_no') or ''}" or ip,
+                    "station_no": str(cfg.get("station_no") or ""),
+                    "station_ip": ip,
+                    "test_code": str(cfg.get("test_code") or ""),
+                    "wo_no": str(cfg.get("wo_no") or ""),
+                    "profile": str(cfg.get("profile") or ""),
+                    "test_type": str(cfg.get("test_type") or ""),
+                    "product_model": str(cfg.get("product_model") or ""),
+                    "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
+                    "oem_config": json.dumps(cfg.get("oem_config") or {}, ensure_ascii=False),
+                    "max_cycles": int(cfg.get("max_cycles") or 0),
+                    "max_consecutive_failures": max(1, int(cfg.get("max_consecutive_failures") or 3)),
+                    "sn_same_wait_seconds": max(1, int(cfg.get("sn_same_wait_seconds") or 30)),
+                    "sn_same_retries": max(1, int(cfg.get("sn_same_retries") or 3)),
+                    "test_timeout": int(cfg.get("test_timeout") or 3600),
+                    "status": "running",
+                    "pause_requested": 0,
+                    "hidden": 0,
+                    "current_cycle": 0,
+                    "current_step": "starting",
+                    "message": "任务已创建",
+                    "total_pass": 0,
+                    "total_fail": 0,
+                    "consecutive_failures": 0,
+                    "created_at": now,
+                    "updated_at": now,
+                    "started_at": now,
+                }
+                cols = ",".join(fields.keys())
+                marks = ",".join("?" for _ in fields)
+                con.execute(f"INSERT INTO interface_loop_tasks({cols}) VALUES({marks})",
+                            list(fields.values()))
+                con.commit()
+                row = con.execute("SELECT * FROM interface_loop_tasks WHERE id=?",
+                                  (task_id,)).fetchone()
+            finally:
+                con.close()
         task = InterfaceLoopTask(self, dict(row))
         with self._lock:
             self._tasks[task_id] = task

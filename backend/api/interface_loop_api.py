@@ -92,11 +92,13 @@ def create_batch(req: InterfaceLoopBatchReq):
     # 避免使用上一次缓存的 idh_batches.test_options（平台改过配置后
     # 仍会把已删除的项，例如 drive_check，带进新任务）。
     platform_opts = {}
+    platform_oem = {}
     if req.wo_no or req.test_code:
         try:
             from ..services import idh_service
             order = idh_service.fetch_work_order(req.wo_no, req.test_code)
             platform_opts = order.get("test_options") or {}
+            platform_oem = order.get("oem_config") or {}
             if platform_opts:
                 logger.info(
                     "接口循环任务测试项按工单平台刷新: %s 项启用",
@@ -133,6 +135,7 @@ def create_batch(req: InterfaceLoopBatchReq):
             "test_type": req.test_type,
             "product_model": req.product_model,
             "test_options": opts if isinstance(opts, dict) else {},
+            "oem_config": platform_oem if isinstance(platform_oem, dict) else {},
             "max_cycles": req.max_cycles,
             "max_consecutive_failures": req.max_consecutive_failures,
             "sn_same_wait_seconds": req.sn_same_wait_seconds,

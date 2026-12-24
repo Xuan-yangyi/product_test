@@ -428,3 +428,69 @@ def test_check_device_uses_5s_connect_and_reports_network_failure(mocker):
         task._check_device("DEV1")
 
     svc.read_device_oem.assert_called_with("192.168.66.82", timeout=5)
+
+
+def test_refresh_work_order_updates_options_and_oem(mocker):
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"test_code": "TEST1234", "wo_no": "WO1"}
+    task._log = lambda msg: None
+    updates = {}
+    task._update = lambda **kw: updates.update(kw)
+    mocker.patch("backend.services.idh_service.fetch_work_order",
+                 return_value={"test_options": {"audio_check": True,
+                                                "drive_check": False},
+                               "oem_config": {"product_type": "0x01"}})
+
+    task.refresh_work_order()
+
+    assert task.cfg["test_options"]["audio_check"] is True
+    assert task.cfg["test_options"]["drive_check"] is False
+    assert task.cfg["oem_config"]["product_type"] == "0x01"
+    assert "test_options" in updates and "oem_config" in updates
+
+
+def test_replace_station_tasks_hides_existing(tmp_path, mocker):
+    import threading
+
+    from backend.config import Config
+    from backend.services.interface_loop import _db, ensure_tables
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    ensure_tables()
+    con = _db()
+    try:
+        for tid in ("old1", "old2", "other"):
+            con.execute(
+                "INSERT INTO interface_loop_tasks(id,station_ip,status,hidden) "
+                "VALUES(?,?,?,0)",
+                (tid, "1.2.3.4" if tid != "other" else "5.6.7.8", "stopped"))
+        con.commit()
+    finally:
+        con.close()
+
+    mgr = object.__new__(InterfaceLoopManager)
+    mgr._tasks = {}
+    mgr._lock = threading.Lock()
+    stopped = []
+
+    class _T:
+        def __init__(self, tid):
+            self.tid = tid
+
+        def stop(self):
+            stopped.append(self.tid)
+
+    mgr._task = lambda tid: _T(tid)
+
+    assert mgr._replace_station_tasks("1.2.3.4") == 2
+    assert sorted(stopped) == ["old1", "old2"]
+
+    con = _db()
+    try:
+        hidden = {r["id"]: r["hidden"] for r in con.execute(
+            "SELECT id,hidden FROM interface_loop_tasks")}
+    finally:
+        con.close()
+    assert hidden["old1"] == 1 and hidden["old2"] == 1
+    assert hidden["other"] == 0
