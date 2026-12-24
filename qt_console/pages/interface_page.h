@@ -52,6 +52,8 @@ class InterfacePage : public PageWidget {
   void loopDefective();
   void showLoopTest();
   QString selectedLoopId() const;
+  int loopRowById(const QString &id) const;
+  bool selectLoopTask(const QString &id);
 
   bool isCv84x6() const;
   ProductLine currentLineFromDisk() const;
@@ -121,12 +123,6 @@ class InterfacePage : public PageWidget {
   DataTable *m_loopTable = nullptr;
   QLabel *m_loopHint = nullptr;
   QPushButton *m_loopRefresh = nullptr;
-  QPushButton *m_loopTest = nullptr;
-  QPushButton *m_loopPause = nullptr;
-  QPushButton *m_loopResume = nullptr;
-  QPushButton *m_loopStop = nullptr;
-  QPushButton *m_loopDelete = nullptr;
-  QPushButton *m_loopDefective = nullptr;
   QTimer *m_loopTimer = nullptr;
   QVector<QJsonObject> m_loopTasks;
 

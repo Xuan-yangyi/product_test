@@ -385,22 +385,13 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   head->setContentsMargins(0, 0, 0, 0);
   head->setSpacing(8);
   m_loopHint = mutedLabel(
-      QStringLiteral("输入产测码后按工位创建；选中一行点「任务详情」查看 case 进展。"),
+      QStringLiteral("输入产测码后按工位创建；行尾「操作」列可详情/暂停/恢复/"
+                     "停止/不良品/删除。"),
       headHost);
   head->addWidget(m_loopHint, 1);
   m_loopRefresh = new QPushButton(QStringLiteral("刷新"), headHost);
-  m_loopTest = new QPushButton(QStringLiteral("任务详情"), headHost);
-  m_loopPause = new QPushButton(QStringLiteral("暂停"), headHost);
-  m_loopResume = new QPushButton(QStringLiteral("恢复"), headHost);
-  m_loopStop = new QPushButton(QStringLiteral("停止"), headHost);
-  m_loopDelete = new QPushButton(QStringLiteral("删除"), headHost);
-  m_loopDefective = new QPushButton(QStringLiteral("不良品"), headHost);
-  for (QPushButton *button : {m_loopRefresh, m_loopTest, m_loopPause,
-                              m_loopResume, m_loopStop, m_loopDelete,
-                              m_loopDefective}) {
-    button->setObjectName(QStringLiteral("linkButton"));
-    head->addWidget(button);
-  }
+  m_loopRefresh->setObjectName(QStringLiteral("linkButton"));
+  head->addWidget(m_loopRefresh);
   m_loopCard->addWidget(headHost);
 
   m_loopTable = new DataTable(m_loopCard);
@@ -411,7 +402,8 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
                            QStringLiteral("轮次"),
                            QStringLiteral("当前步骤/说明"),
                            QStringLiteral("最近结果"),
-                           QStringLiteral("任务")});
+                           QStringLiteral("任务"),
+                           QStringLiteral("操作")});
   m_loopTable->setMinimumHeight(150);
   m_loopTable->setSelectionBehavior(QAbstractItemView::SelectRows);
   m_loopTable->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -419,27 +411,16 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
       2, QHeaderView::Stretch);
   m_loopTable->horizontalHeader()->setSectionResizeMode(
       5, QHeaderView::Stretch);
+  m_loopTable->horizontalHeader()->setSectionResizeMode(
+      8, QHeaderView::ResizeToContents);
+  // 第 7 列只存任务 id，用于选中/操作，不显示
+  m_loopTable->setColumnHidden(7, true);
   m_loopCard->addWidget(m_loopTable);
 
   connect(m_loopTable, &QTableWidget::cellDoubleClicked, this,
           [this](int, int) { showLoopTest(); });
   connect(m_loopRefresh, &QPushButton::clicked, this,
           [this]() { loadLoopTasks(); });
-  connect(m_loopTest, &QPushButton::clicked, this,
-          [this]() { showLoopTest(); });
-  connect(m_loopPause, &QPushButton::clicked, this, [this]() {
-    loopAction(QStringLiteral("pause"));
-  });
-  connect(m_loopResume, &QPushButton::clicked, this, [this]() {
-    loopAction(QStringLiteral("resume"));
-  });
-  connect(m_loopStop, &QPushButton::clicked, this, [this]() {
-    loopAction(QStringLiteral("stop"));
-  });
-  connect(m_loopDelete, &QPushButton::clicked, this,
-          [this]() { loopDelete(); });
-  connect(m_loopDefective, &QPushButton::clicked, this,
-          [this]() { loopDefective(); });
 
   m_loopTimer = new QTimer(this);
   m_loopTimer->setInterval(3000);
@@ -454,6 +435,21 @@ QString InterfacePage::selectedLoopId() const {
   if (row < 0) return QString();
   QTableWidgetItem *cell = m_loopTable->item(row, 7);
   return cell ? cell->text() : QString();
+}
+
+int InterfacePage::loopRowById(const QString &id) const {
+  for (int i = 0; i < m_loopTasks.size(); ++i) {
+    if (m_loopTasks.at(i).value(QStringLiteral("id")).toString() == id)
+      return i;
+  }
+  return -1;
+}
+
+bool InterfacePage::selectLoopTask(const QString &id) {
+  const int row = loopRowById(id);
+  if (row < 0 || !m_loopTable) return false;
+  m_loopTable->selectRow(row);
+  return true;
 }
 
 void InterfacePage::loadLoopTasks() {
@@ -538,9 +534,78 @@ void InterfacePage::loadLoopTasks() {
           }
           m_loopTable->setItem(row, 5, mk(stepText.left(220)));
           m_loopTable->setItem(row, 6, mk(result.left(200)));
-          m_loopTable->setItem(
-              row, 7,
-              mk(task.value(QStringLiteral("id")).toString()));
+          const QString taskId =
+              task.value(QStringLiteral("id")).toString();
+          m_loopTable->setItem(row, 7, mk(taskId));
+
+          // 操作列：与 Web 接口测试页一致，操作按钮放在表格最后一列，
+          // 不再放在卡片标题栏（标题栏只保留刷新）。
+          auto *ops = new QWidget(m_loopTable);
+          auto *opsLayout = new QHBoxLayout(ops);
+          opsLayout->setContentsMargins(2, 2, 2, 2);
+          opsLayout->setSpacing(2);
+          auto addOp = [&](const QString &text, const QString &color,
+                           const std::function<void()> &fn) {
+            auto *button = new QPushButton(text, ops);
+            button->setObjectName(QStringLiteral("linkButton"));
+            if (!color.isEmpty())
+              button->setStyleSheet(
+                  QStringLiteral("color:%1;").arg(color));
+            connect(button, &QPushButton::clicked, this, fn);
+            opsLayout->addWidget(button);
+          };
+          auto selectOrToast = [this, taskId]() -> bool {
+            if (selectLoopTask(taskId)) return true;
+            Toast::show(this, QStringLiteral("任务已不存在"), true);
+            loadLoopTasks();
+            return false;
+          };
+          addOp(QStringLiteral("详情"), QString(),
+                [this, selectOrToast]() {
+                  if (selectOrToast()) showLoopTest();
+                });
+          if (status == QStringLiteral("running") ||
+              status == QStringLiteral("pausing")) {
+            addOp(QStringLiteral("暂停"),
+                  QString::fromLatin1(Theme::Warning),
+                  [this, selectOrToast]() {
+                    if (selectOrToast()) loopAction(QStringLiteral("pause"));
+                  });
+          }
+          if (status == QStringLiteral("paused") ||
+              status == QStringLiteral("stopped")) {
+            addOp(QStringLiteral("恢复"), QString(),
+                  [this, selectOrToast]() {
+                    if (selectOrToast()) loopAction(QStringLiteral("resume"));
+                  });
+          }
+          if (status != QStringLiteral("stopped")) {
+            addOp(QStringLiteral("停止"),
+                  QString::fromLatin1(Theme::Danger),
+                  [this, selectOrToast]() {
+                    if (selectOrToast()) loopAction(QStringLiteral("stop"));
+                  });
+          }
+          if (status == QStringLiteral("stopped") &&
+              lastResult == QStringLiteral("fail") &&
+              task.value(QStringLiteral("current_step")).toString() !=
+                  QStringLiteral("oem_failed")) {
+            addOp(QStringLiteral("不良品"),
+                  QString::fromLatin1(Theme::Danger),
+                  [this, selectOrToast]() {
+                    if (selectOrToast()) loopDefective();
+                  });
+          }
+          if (status == QStringLiteral("stopped") ||
+              status == QStringLiteral("paused")) {
+            addOp(QStringLiteral("删除"),
+                  QString::fromLatin1(Theme::Danger),
+                  [this, selectOrToast]() {
+                    if (selectOrToast()) loopDelete();
+                  });
+          }
+          opsLayout->addStretch(1);
+          m_loopTable->setCellWidget(row, 8, ops);
         }
         m_loopTable->setUpdatesEnabled(true);
         if (selected >= 0 && selected < items.size())
