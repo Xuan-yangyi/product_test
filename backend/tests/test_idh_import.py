@@ -213,3 +213,65 @@ def test_interface_claims_follow_work_order_order(tmp_path, mocker):
     idh_service.release_work_order_sn_claim("ABCD1234", "DEV-B", "taskB")
     assert idh_service.claim_next_work_order_sn(
         "ABCD1234", "WO1", "taskC")["device_sn"] == "DEV-B"
+
+
+def test_upload_device_identity_keeps_item_on_platform_reject(mocker):
+    item = {"device_sn": "DEV1", "sn": "SN-REAL",
+            "mac0": "e0a509030e97", "mac1": "e0a509030e33"}
+    mocker.patch.object(idh_service, "_load", return_value={
+        "enabled": True, "base_url": "http://idh", "test_code": "", "wo_no": ""})
+    mocker.patch.object(idh_service, "read_device_identity", return_value=item)
+    mocker.patch.object(idh_service, "record_device_identity")
+    mocker.patch.object(idh_service, "upload_identity",
+                        side_effect=RuntimeError("IDH 返回错误：SN 已存在"))
+    enq = mocker.patch.object(idh_service, "_enqueue_identity")
+
+    res = idh_service.upload_device_identity("1.2.3.4", "WO1", "TEST1234", "SE13")
+
+    assert res["ok"] is False
+    assert res["item"] == item
+    assert "SN 已存在" in res["error"]
+    enq.assert_called_once()
+    assert enq.call_args[0][0] == [item]
+
+
+def test_auto_fill_accepts_interface_claim_and_reports_identity(mocker):
+    ident = {"device_sn": "DEV1", "sn": "SN-REAL",
+             "mac0": "e0a509030e97", "mac1": "e0a509030e33"}
+    mocker.patch.object(idh_service, "_load", return_value={
+        "enabled": True, "base_url": "http://idh", "auto_fill": True,
+        "test_code": "", "wo_no": ""})
+    mocker.patch.object(idh_service, "upload_device_identity",
+                        return_value={"ok": True, "item": ident, "updated": 1})
+    mocker.patch.object(idh_service, "_sn_in_work_order", return_value=False)
+    claims = mocker.patch.object(idh_service, "_sn_in_interface_claims",
+                                 return_value=True)
+    filled = {}
+
+    def fake_fill(results, wo, code, test_type=""):
+        filled["results"] = results
+        return {"updated": 1, "wo_no": wo, "test_code": code}
+
+    mocker.patch.object(idh_service, "fill_results", side_effect=fake_fill)
+    mocker.patch.object(idh_service, "supersede_pending")
+    mocker.patch.object(idh_service, "maybe_auto_release")
+
+    task = {
+        "test_id": "t1", "status": "failed", "serial_number": "DEV1",
+        "product_model": "SE13", "test_type": "se13_interface_test",
+        "total_steps": 3, "passed": 1, "failed": 2,
+        "params": {"test_code": "TEST1234", "wo_no": "WO1",
+                   "source": "interface_loop", "device_ip": "1.2.3.4"},
+    }
+    res = idh_service.auto_fill_on_complete(task)
+
+    assert res["updated"] == 1
+    claims.assert_called_once()
+    item = filled["results"][0]
+    assert item["sn"] == "DEV1"
+    assert item["passed"] is False
+    detail = item["result"]
+    assert detail["sn"] == "SN-REAL"
+    assert detail["device_sn"] == "DEV1"
+    assert detail["mac0"] == "e0a509030e97"
+    assert detail["mac1"] == "e0a509030e33"

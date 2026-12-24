@@ -1079,9 +1079,31 @@ def _identity_required(wo_no: str, test_code: str, line: str = "") -> bool:
     return False
 
 
-def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
-                         line: str = "") -> Optional[dict]:
-    """测试结束后读取设备实际身份并上传 IDH；失败进入待回传队列。"""
+def read_device_identity(device_ip: str) -> dict:
+    """读取设备 OEM 实际 SN/DEVICE_SN/MAC0/MAC1，返回 identity 上传条目。"""
+    from .oem_service import get_oem_service
+
+    if not str(device_ip or "").strip():
+        raise ValueError("device_ip 不能为空")
+    oem = get_oem_service().read_device_oem(str(device_ip))
+    device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+    if not device_sn:
+        raise ValueError("设备 OEM 区没有 DEVICE_SN")
+    item = {"device_sn": device_sn}
+    for k in ("sn0", "mac0", "mac1"):
+        v = str(oem.get(k) or "").strip()
+        if v:
+            item["sn" if k == "sn0" else k] = v
+    return item
+
+
+def upload_device_identity(device_ip: str, wo_no: str = "",
+                           test_code: str = "", line: str = "") -> Optional[dict]:
+    """读取并上传设备身份（SN/Device SN/MAC0/MAC1），失败入待回传队列。
+
+    与 sync_device_identity 的区别：无论平台是否接受都返回结果字典，
+    便于调用方（接口测试回填）把回读字段一并写进测试结果。
+    """
     cfg = _load()
     if not (cfg.get("enabled") and cfg.get("base_url")):
         return None
@@ -1091,42 +1113,38 @@ def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
         return None
     if not _identity_required(wo, code, line):
         return None
+
+    item = None
     try:
-        from .oem_service import get_oem_service
-        oem = get_oem_service().read_device_oem(str(device_ip))
-        device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
-        if not device_sn:
-            raise ValueError("设备 OEM 区没有 DEVICE_SN")
-        item = {"device_sn": device_sn}
-        for k in ("sn0", "mac0", "mac1"):
-            v = str(oem.get(k) or "").strip()
-            if v:
-                item["sn" if k == "sn0" else k] = v
-        record_device_identity(device_sn, item.get("sn", ""), item.get("mac0", ""),
-                               item.get("mac1", ""), source="test")
+        item = read_device_identity(device_ip)
+        record_device_identity(item["device_sn"], item.get("sn", ""),
+                               item.get("mac0", ""), item.get("mac1", ""),
+                               source="test")
         res = upload_identity([item], wo, code)
-        logger.info(f"IDH 身份回传完成: {device_sn} {res.get('updated')}")
-        return res
+        logger.info(f"IDH 身份回传完成: {item['device_sn']} {res.get('updated')}")
+        return {**res, "ok": True, "item": item}
     except Exception as e:
         logger.warning(f"IDH 身份回传失败，转入待回传队列: {e}")
         try:
             # 读不到设备时无法知道 device_sn，只能记日志；能读到但上传失败则入队
-            from .oem_service import get_oem_service
-            oem = get_oem_service().read_device_oem(str(device_ip))
-            device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
-            if device_sn:
-                item = {"device_sn": device_sn}
-                for k in ("sn0", "mac0", "mac1"):
-                    v = str(oem.get(k) or "").strip()
-                    if v:
-                        item["sn" if k == "sn0" else k] = v
-                record_device_identity(device_sn, item.get("sn", ""),
+            if item is None:
+                item = read_device_identity(device_ip)
+                record_device_identity(item["device_sn"], item.get("sn", ""),
                                        item.get("mac0", ""), item.get("mac1", ""),
                                        source="test")
-                _enqueue_identity([item], wo, code, str(e))
+            _enqueue_identity([item], wo, code, str(e))
         except Exception as e2:
             logger.warning(f"身份回传入队失败: {e2}")
+        return {"ok": False, "error": str(e), "item": item}
+
+
+def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
+                         line: str = "") -> Optional[dict]:
+    """测试结束后读取设备实际身份并上传 IDH；失败进入待回传队列。"""
+    res = upload_device_identity(device_ip, wo_no, test_code, line)
+    if not res or not res.get("ok"):
         return None
+    return {k: v for k, v in res.items() if k not in ("ok", "item")}
 
 
 def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
@@ -1553,6 +1571,23 @@ def select_station_slice(sn_list: List[str], part: dict,
     return picked, stats
 
 
+def _sn_in_interface_claims(sn: str, test_code: str) -> bool:
+    """接口循环按工单顺序认领的 SN 也视为本工单有效 SN（无 OEM 绑定记录）。"""
+    code = normalize_test_code(test_code or "")
+    if not code or not sn:
+        return False
+    con = _results_db()
+    try:
+        row = con.execute(
+            "SELECT 1 FROM interface_loop_sn_claims "
+            "WHERE test_code=? AND device_sn=? LIMIT 1", (code, sn)).fetchone()
+        return bool(row)
+    except Exception:
+        return False
+    finally:
+        con.close()
+
+
 def _sn_in_work_order(sn: str, cfg: dict, wo: str = "") -> bool:
     """判断 SN 是否属于当前工单批次且烧录成功（用于自动回填前置校验）。"""
     import sqlite3
@@ -1630,13 +1665,17 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                    or cfg.get("test_code") or "").strip()
         if cfg.get("enabled") and cfg.get("base_url") and code:
             # 设备身份回传与结果回填开关独立：即使 auto_fill 关闭也应补身份
+            identity_item = None
             try:
-                sync_device_identity(
+                identity_res = upload_device_identity(
                     str(task.get("device_ip") or _p.get("device_ip") or ""),
                     wo, code,
                     str(task.get("product_model") or _p.get("line") or _p.get("product") or ""))
+                identity_item = (identity_res or {}).get("item")
             except Exception as _e:
                 logger.warning(f"IDH 身份回传异常（忽略）: {_e}")
+        else:
+            identity_item = None
         if not (cfg.get("enabled") and cfg.get("auto_fill")):
             return None
         if not (cfg.get("base_url") and code):
@@ -1649,7 +1688,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         if not sn:
             logger.info("IDH 自动回填跳过：测试记录中无 SN")
             return None
-        if not _sn_in_work_order(sn, cfg, wo or code):
+        if (not _sn_in_work_order(sn, cfg, wo or code)
+                and not _sn_in_interface_claims(sn, code)):
             logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {wo or code} 的烧录批次")
             return None
         passed = (status == "completed")
@@ -1665,6 +1705,13 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
             "failed": task.get("failed", 0),
             "duration_seconds": task.get("duration_seconds", 0),
         }
+        # SE13 / Device-SN-only 工单：把设备回读的 SN/Device SN/MAC0/MAC1
+        # 一并随测试结果上报，成功和失败都带。
+        if identity_item:
+            for key in ("sn", "device_sn", "mac0", "mac1"):
+                val = str(identity_item.get(key) or "").strip()
+                if val:
+                    detail[key] = val
         if fail_items:
             detail["fail_items"] = fail_items
         res = fill_results([{"sn": sn, "passed": passed, "result": detail,

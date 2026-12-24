@@ -583,6 +583,40 @@ class InterfaceLoopTask:
         return "pause", obs[-1]
 
     # ---------------------------------------------------------------- 测试
+    def _upload_identity_async(self) -> None:
+        """OEM 烧录/SSH 就绪后即回传设备身份，不等测试结果。
+
+        SE13 的 SN/Device SN/MAC0/MAC1 是设备回读值；成功和失败都要
+        上报，失败时进入待回传队列，后续测试完成时还会再尝试一次。
+        """
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        wo = str(self.cfg.get("wo_no") or "").strip()
+        code = str(self.cfg.get("test_code") or "").strip()
+        line = self._line()
+        if not ip or not code:
+            return
+
+        def work():
+            try:
+                from . import idh_service
+                res = idh_service.upload_device_identity(ip, wo, code, line)
+                if not res:
+                    return
+                item = res.get("item") or {}
+                if res.get("ok"):
+                    self._log("设备身份回传完成: "
+                              f"SN={item.get('sn', '')} "
+                              f"Device={item.get('device_sn', '')} "
+                              f"MAC0={item.get('mac0', '')} "
+                              f"MAC1={item.get('mac1', '')}")
+                else:
+                    self._log(f"设备身份回传失败（已入待回传队列）: {res.get('error')}")
+            except Exception as e:
+                self._log(f"设备身份回传异常（不影响测试）: {e}")
+
+        threading.Thread(target=work, daemon=True,
+                         name=f"if-loop-identity-{self.task_id}").start()
+
     def _start_test(self, device_sn: str) -> str:
         self._ensure_tftp()
         opts = self.cfg.get("test_options") or {}
@@ -739,6 +773,8 @@ class InterfaceLoopTask:
                 self._update(current_step="device_ready",
                              message=f"设备 SSH 已就绪，OEM 烧录完成，"
                                      f"开始接口测试 Device SN={ds}（工单顺序）")
+                # OEM 烧录完成后先回传身份，测试成功/失败都不影响这次上报
+                self._upload_identity_async()
                 started = _now()
                 test_id = self._start_test(ds)
                 passed, fails, err = self._wait_test(test_id)

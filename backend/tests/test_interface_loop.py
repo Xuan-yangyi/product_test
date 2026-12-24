@@ -177,6 +177,7 @@ def _bare_task():
                                 "mac0": "", "mac1": ""}
     task._check_device = lambda ds: {}
     task._write_oem_item = lambda item: None
+    task._upload_identity_async = lambda: None
     task._release_tftp = lambda: None
     return task
 

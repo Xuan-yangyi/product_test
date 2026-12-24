@@ -616,6 +616,13 @@ SN**，而是从产测码对应的工单里按顺序原子领取（`interface_lo
 一项就显示哪一项（详情弹窗每 2s 刷新当前测试的 steps）。暂停后恢复（未失败）
 不受影响，不会清空记录。
 
+**SE13 接口测试身份回传**：OEM 烧录完成、SSH 就绪后立即异步读取设备
+`SN / DEVICE_SN / MAC0 / MAC1` 并上传 `POST /public/test/{wo}/{code}/identity`，
+不等测试结果；测试结束（成功或失败）时结果回填的 `result` 里也带上这四个
+回读字段。接口循环按工单顺序认领的 SN 直接视为本工单有效 SN，不再依赖
+`oem_bindings` 才允许回填。若平台以“SN/MAC 已存在（已绑定其它 Device SN）”
+拒绝，身份报文体保留在 `idh_outbox` 待补传，并在日志中记录冲突。
+
 **接口循环保持 TFTP 端口**：创建/恢复接口循环任务、以及每轮启动测试前，都会
 确保内置 TFTP 服务在 69 端口运行，root=`data/Firmware/<LINE>`，extra root=
 固件包目录；这样 U-Boot 自动 TFTP 可直接拉 `oem_<IP>.bin`/`boot.scr`。任务暂停
