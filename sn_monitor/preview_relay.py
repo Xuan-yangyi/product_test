@@ -53,7 +53,8 @@ class Camera:
 
     def _cmd(self):
         height = RES_HEIGHT.get(self.res, 720)
-        scale = f"scale=-2:{height}" if height else "null"
+        # 不要把小码流放大：height 只作为上限
+        scale = f"scale=-2:min({height}\\,ih)" if height else "null"
         return [
             FFMPEG, "-hide_banner", "-loglevel", "error",
             "-rtsp_transport", "tcp", "-i", self.url,

@@ -4,6 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
+Environment=PREVIEW_RTSP_FRONT=rtsp://admin:123456@192.168.150.9:554/stream2
+Environment=PREVIEW_RTSP_BACK=rtsp://admin:123456@192.168.150.8:554/stream2
 ExecStart=/usr/bin/python3 /data/product_test/sn_monitor/preview_relay.py
 Restart=always
 RestartSec=3
