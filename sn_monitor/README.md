@@ -41,3 +41,18 @@ sudo /data/product_test/deploy/install_sn_monitor.sh
 - PP-OCR 运行时优先用随产测部署的 `deploy/ocr_runtime`；
 - 升级上来的设备仍沿用 `/data/soph_SN/sn_results`（不丢历史结果）；
 - 服务单元改名为 `product-test-sn-*`，旧的 `sn-*` 单元由安装脚本禁用。
+
+### 轻量预览中继（无 sail 环境）
+
+板子没有 `sophon.sail` 时，`preview_service.py` 无法启动。可用
+`preview_relay.py`：ffmpeg 拉 RTSP（默认前置 `192.168.150.9/stream1`，
+用户名 `admin/123456`），缩放到 720p、软编码 MJPEG，在 `:8091` 提供
+`/stream`、`/snapshot`、`/status`、`/resolution`，接口与产测前端兼容。
+
+```bash
+sudo systemctl enable --now pt-preview-relay
+curl -s http://127.0.0.1:8091/status
+```
+
+服务单元见 `deploy/pt-preview-relay.service`。默认 8fps/720p；更高帧率或
+4K 预览需要 sophon.sail 或硬件 JPEG 编码。

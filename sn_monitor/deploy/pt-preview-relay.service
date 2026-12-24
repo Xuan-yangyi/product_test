@@ -1,0 +1,13 @@
+[Unit]
+Description=Product Test preview MJPEG relay (:8091)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /data/product_test/sn_monitor/preview_relay.py
+Restart=always
+RestartSec=3
+User=root
+
+[Install]
+WantedBy=multi-user.target

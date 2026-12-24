@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""轻量 MJPEG 调机预览中继（无 sail 依赖）。
+
+板子上没有 sophon.sail 时，sn_monitor/preview_service.py 无法启动。
+这里用 ffmpeg 拉 RTSP、缩放到 720p、软编码 MJPEG，再用 Flask 提供
+产测前端需要的 /stream /status /snapshot /resolution 接口。
+
+接口与 preview_service.py 保持兼容，默认监听 8091。
+"""
+
+import os
+import subprocess
+import threading
+import time
+import logging
+
+from flask import Flask, Response, request, jsonify
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("preview-relay")
+
+PORT = int(os.environ.get("PREVIEW_PORT", "8091"))
+FFMPEG = os.environ.get("PREVIEW_FFMPEG",
+                        "/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg")
+CAMERAS = {
+    "front": os.environ.get("PREVIEW_RTSP_FRONT",
+                            "rtsp://admin:123456@192.168.150.9:554/stream1"),
+    "back": os.environ.get("PREVIEW_RTSP_BACK",
+                           "rtsp://admin:123456@192.168.150.8:554/stream1"),
+}
+RES_HEIGHT = {"4k": 1080, "1080p": 1080, "720p": 720, "360p": 360}
+DEFAULT_RES = os.environ.get("PREVIEW_RES", "720p")
+FPS = int(os.environ.get("PREVIEW_FPS", "8"))
+BOUNDARY = "snframe"
+
+
+class Camera:
+    def __init__(self, name, url):
+        self.name = name
+        self.url = url
+        self.frame = None
+        self.frame_at = 0.0
+        self.error = ""
+        self.proc = None
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.res = DEFAULT_RES
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name=f"cam-{name}")
+        self.thread.start()
+
+    def _cmd(self):
+        height = RES_HEIGHT.get(self.res, 720)
+        scale = f"scale=-2:{height}" if height else "null"
+        return [
+            FFMPEG, "-hide_banner", "-loglevel", "error",
+            "-rtsp_transport", "tcp", "-i", self.url,
+            "-vf", scale, "-r", str(FPS), "-an",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "7", "-",
+        ]
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                self.error = ""
+                self.proc = subprocess.Popen(
+                    self._cmd(), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=0)
+                buf = b""
+                while not self.stop.is_set():
+                    chunk = self.proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while True:
+                        start = buf.find(b"\xff\xd8")
+                        end = buf.find(b"\xff\xd9", start + 2) if start >= 0 else -1
+                        if start < 0 or end < 0:
+                            if start > 0:
+                                buf = buf[start:]
+                            break
+                        jpg = buf[start:end + 2]
+                        buf = buf[end + 2:]
+                        with self.lock:
+                            self.frame = jpg
+                            self.frame_at = time.time()
+            except Exception as e:
+                self.error = str(e)
+            finally:
+                if self.proc and self.proc.poll() is None:
+                    self.proc.kill()
+                self.proc = None
+            if not self.stop.is_set():
+                self.error = self.error or "RTSP 断流，重连中"
+                log.warning("%s: %s, 5s 后重连", self.name, self.error)
+                self.stop.wait(5)
+
+    def status(self):
+        with self.lock:
+            age = time.time() - self.frame_at if self.frame_at else None
+            ok = bool(self.frame and age is not None and age < 10)
+        return {"name": self.name, "source_ok": ok,
+                "err": "" if ok else (self.error or "等待画面"),
+                "age": round(age, 1) if age is not None else None}
+
+    def set_res(self, res):
+        if res in RES_HEIGHT and res != self.res:
+            self.res = res
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+
+    def latest(self):
+        with self.lock:
+            return self.frame
+
+
+cams = {name: Camera(name, url) for name, url in CAMERAS.items()}
+app = Flask(__name__)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/status")
+def status():
+    return {
+        "preview_online": True,
+        "fps_cap": FPS,
+        "cameras": [cams[n].status() for n in ("front", "back")],
+    }
+
+
+@app.get("/snapshot")
+def snapshot():
+    name = request.args.get("cam", "front")
+    cam = cams.get(name)
+    if not cam:
+        return jsonify({"error": "cam 必须是 front/back"}), 400
+    frame = cam.latest()
+    if not frame:
+        return jsonify({"error": "暂无画面"}), 503
+    return Response(frame, mimetype="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/resolution")
+def resolution():
+    res = request.args.get("res", "")
+    if res not in RES_HEIGHT:
+        return jsonify({"error": "非法分辨率", "valid": list(RES_HEIGHT)}), 400
+    for cam in cams.values():
+        cam.set_res(res)
+    return {"ok": True, "res": res}
+
+
+@app.get("/latest_capture")
+def latest_capture():
+    return {"has": False}
+
+
+@app.get("/stream")
+def stream():
+    name = request.args.get("cam", "front")
+    cam = cams.get(name)
+    if not cam:
+        return jsonify({"error": "cam 必须是 front/back"}), 400
+
+    def gen():
+        last = None
+        while True:
+            frame = cam.latest()
+            if frame and frame is not last:
+                last = frame
+                yield (b"--" + BOUNDARY.encode() + b"\r\n"
+                       b"Content-Type: image/jpeg\r\n"
+                       b"Content-Length: " + str(len(frame)).encode() +
+                       b"\r\n\r\n" + frame + b"\r\n")
+            time.sleep(1.0 / max(1, FPS))
+
+    return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=" + BOUNDARY,
+                    headers={"Cache-Control": "no-cache",
+                             "X-Accel-Buffering": "no"})
+
+
+if __name__ == "__main__":
+    log.info("preview relay on :%s, front=%s", PORT, CAMERAS["front"])
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
