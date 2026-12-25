@@ -42,6 +42,21 @@ async def _read_limited(image: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+def _image_complete(data: bytes, content_type: str) -> bool:
+    """上传的图片是否完整。
+
+    _read_limited 只以"读到空为止"判断结束，分不清"正常传完"和"客户端中途断开"。
+    连接一断，缺了尾巴的文件会被当成功入库（实测 85 条里有 5 条这样坏掉：
+    源文件完整 1.4MB，落库只剩 0.5MB）。这里用文件尾标记挡一道，让 uploader 重传。
+    """
+    if not data:
+        return False
+    if content_type == "image/png":
+        return b"IEND" in data[-64:]
+    # JPEG 必须以 EOI(0xFFD9) 结尾；容忍尾部少量 0 填充
+    return data.rstrip(b'\x00')[-2:] == b'\xff\xd9'
+
+
 def get_service() -> SnCaptureService:
     return SnCaptureService()
 
@@ -84,6 +99,11 @@ async def upload_capture(
     data = await _read_limited(image, _MAX_BYTES)
     if len(data) == 0:
         raise HTTPException(status_code=400, detail="空图片")
+    if not _image_complete(data, image.content_type):
+        # 不写盘、不入库：uploader 收到非 2xx 会保留未传状态，下一轮重传
+        raise HTTPException(
+            status_code=400,
+            detail=f"图片不完整(收到 {len(data)} 字节)，上传被中断，请重传")
 
     captured_at = parse_ts(ts)
     stamp = (captured_at or datetime.now()).strftime("%Y%m%d_%H%M%S")
