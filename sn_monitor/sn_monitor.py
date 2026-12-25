@@ -23,7 +23,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sncore.sn_extract import vote, SNConfig
 from sncore.result_gate import ResultGate
-from sncore.qr_decode import decode_qr
+from sncore.qr_decode import decode_qr, decode_qr_ex
 
 # V3.0 调机预览(可选): 与识别同进程, 共享同一路解码 -> 相机源仍只占用一次。
 # 纯加法, 挂不上就返回 None, 识别行为完全不变(等同 V2)。
@@ -376,8 +376,8 @@ def jsonable(o):
     if isinstance(o,(list,tuple)): return [jsonable(x) for x in o]
     return o
 
-def save_debug(frames, frame_texts, tag, keep=40):
-    """留证: 漏检/待确认的原帧 + find_barcode ROI 裁图 + 逐帧候选存盘, 供离线量化调参。
+def save_debug(frames, frame_texts, tag, keep=40, regions=None, qr_bbox=None):
+    """留证: 漏检/待确认的原帧 + 候选存盘; 只有 OCR 兜底时才保存 ROI 裁图。
     只在 miss/pending 时调用(命中不存, 省盘); 限量保留最近 keep 组。"""
     try:
         os.makedirs(DEBUG_DIR, exist_ok=True)
@@ -386,10 +386,20 @@ def save_debug(frames, frame_texts, tag, keep=40):
         os.makedirs(d, exist_ok=True)
         for i, f in enumerate(frames):
             cv2.imwrite(os.path.join(d, f"frame{i}.jpg"), f, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            for j, (x1,y1,x2,y2) in enumerate(find_regions(f)):
-                cv2.imwrite(os.path.join(d, f"frame{i}_roi{j}.jpg"), f[y1:y2, x1:x2])
+            if regions is not None:
+                for j, (x1,y1,x2,y2) in enumerate(regions):
+                    cv2.imwrite(os.path.join(d, f"frame{i}_roi{j}.jpg"), f[y1:y2, x1:x2])
+        if qr_bbox is not None and frames:
+            f0 = frames[0]
+            h, w = f0.shape[:2]
+            x1, y1, x2, y2 = qr_bbox
+            m = int(max(x2 - x1, y2 - y1) * 0.6) + 12
+            crop = f0[max(0, y1-m):min(h, y2+m), max(0, x1-m):min(w, x2+m)]
+            if crop.size:
+                cv2.imwrite(os.path.join(d, "qr_roi.jpg"), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
         with open(os.path.join(d, "cands.json"), "w") as fp:
-            json.dump(jsonable({"ts": ts, "tag": tag, "frame_texts": frame_texts}), fp, ensure_ascii=False, indent=2)
+            json.dump(jsonable({"ts": ts, "tag": tag, "frame_texts": frame_texts,
+                                "qr_bbox": qr_bbox}), fp, ensure_ascii=False, indent=2)
         # 限量: 只留最近 keep 组
         dirs = sorted(g for g in os.listdir(DEBUG_DIR) if os.path.isdir(os.path.join(DEBUG_DIR, g)))
         import shutil
@@ -1216,12 +1226,6 @@ def main():
 
             # 从一段变化中稳定下来 -> 判稳定后的场景
             settle = False
-            regions = find_regions(crop_center(frame, args.crop_w, args.crop_h, args.crop_cy))   # 只在(可上偏)裁剪区探, 省4K全图Sobel
-            if not regions:
-                # 稳定为空场 = 板子被拿走 -> 回空场等下一块(不 OCR, 消除换板过渡帧兜底误触)
-                if state != "empty": print("  ▫ 板子已移开, 回到空场(等下一块)")
-                state = "empty"; gate.feed(None); place_tries = 0   # 修B:板离场重置累积
-                last = frame.copy(); time.sleep(args.poll); continue
 
             # 同板去抖: locked下画面与上次识别帧无实质差异(仅噪声/OSD秒跳的假运动) -> 同板在位, 不重识
             if state == "locked" and recog_ref is not None:
@@ -1230,9 +1234,9 @@ def main():
                     if mon%10==0: print(f"  [{mon}] 同板在位 diff_ref={dref:.4f}, 跳过重识")
                     last = frame.copy(); time.sleep(args.poll); continue
 
-            # 稳定 + 有铭牌 = 一块待识别的板(空场后新板, 或换上的不同板) -> 识别
+            # 稳定画面: 先做 QR 定位识别；只有 QR 未命中才进入 OCR 兜底(那时才裁剪 ROI)
             print("\n" + "="*60)
-            print(f"  📺 稳定铭牌! diff={d:.4f} [铭牌{len(regions)}处] 帧龄{age:.2f}s")
+            print(f"  📺 画面稳定! diff={d:.4f} 帧龄{age:.2f}s")
             print("="*60)
 
             # 渐进式识别(提速): 模型常驻, 命中即停。
@@ -1253,13 +1257,15 @@ def main():
                 bf, bage, _ = reader2.latest(wait=args.rtsp2_grab_wait)
                 if bf is not None and bage < args.wedge_age:
                     back_frame = bf
+            regions = None
+            qr_bbox = None
             try:
                 qr_sn = ""
                 if not args.no_qr:
                     try:
-                        qr_sn, _qr_how = decode_qr(frame)
+                        qr_sn, _qr_how, qr_bbox = decode_qr_ex(frame)
                         if qr_sn:
-                            print(f"  [QR] 解出 {qr_sn} ({_qr_how})")
+                            print(f"  [QR] 解出 {qr_sn} ({_qr_how}) bbox={qr_bbox}")
                     except Exception as _qe:
                         print(f"  [QR] 解码异常(忽略): {_qe}")
                 if qr_sn:
@@ -1267,6 +1273,20 @@ def main():
                              "total_frames": 1, "merged": 0}
                     frame_texts = [[(qr_sn, 1.0)]]
                 else:
+                    # QR 未命中 -> 才做 OCR 兜底: 探铭牌区域(裁剪区坐标映射回全帧)
+                    crop = crop_center(frame, args.crop_w, args.crop_h, args.crop_cy)
+                    _h, _w = frame.shape[:2]
+                    _cw, _ch = int(_w * args.crop_w), int(_h * args.crop_h)
+                    _x0 = (_w - _cw) // 2
+                    _y0 = max(0, min(int(_h * args.crop_cy - _ch / 2), _h - _ch))
+                    regions = [(x1 + _x0, y1 + _y0, x2 + _x0, y2 + _y0)
+                               for (x1, y1, x2, y2) in find_regions(crop)]
+                    if not regions:
+                        # 稳定为空场 = 板子被拿走 -> 回空场等下一块(不 OCR, 消除换板过渡帧兜底误触)
+                        if state != "empty": print("  ▫ 板子已移开, 回到空场(等下一块)")
+                        state = "empty"; gate.feed(None); place_tries = 0
+                        last = frame.copy(); time.sleep(args.poll); continue
+                    print(f"  [OCR兜底] 铭牌{len(regions)}处")
                     eng.load()   # 懒加载: 闲时已释放则此处重加载(常驻时秒回空操作)
                     t0 = time.time()
                     frame_texts = [eng.ocr(frame, regions, rots=(0,), do_tiles=True, crop_w=args.crop_w, crop_h=args.crop_h, tile_grid=args.tile_grid, tile_up=args.tile_up, roi_path=args.roi_path, crop_cy=args.crop_cy)]
@@ -1338,11 +1358,11 @@ def main():
                     else:  # pending
                         print(f"\n  ⏳ 候选 SN={voted['sn']} score={voted['score']:.3f} "
                               f"待确认({cnt}/{args.confirm})")
-                        if args.save_miss: save_debug(frames, frame_texts, "pending", args.miss_keep)
+                        if args.save_miss: save_debug(frames, frame_texts, "pending", args.miss_keep, regions=regions, qr_bbox=qr_bbox)
                 else:
                     # 修B: 在位期间偶发miss不喂gate(不重置pending), 由空场/换板重置
                     print("\n  ❌ 未找到SN")
-                    if args.save_miss: save_debug(frames, frame_texts, "miss", args.miss_keep)
+                    if args.save_miss: save_debug(frames, frame_texts, "miss", args.miss_keep, regions=regions, qr_bbox=qr_bbox)
             except Exception as e:
                 print(f"  ⚠ 本次识别异常({type(e).__name__}: {e}), 跳过, 连接保持(模型常驻不释放)")
                 time.sleep(args.mi); continue
