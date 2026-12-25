@@ -11,6 +11,7 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
+#include <QFileDialog>
 #include <QFont>
 #include <QFrame>
 #include <QGridLayout>
@@ -31,9 +32,11 @@
 #include <QTableWidgetItem>
 #include <QTextBrowser>
 #include <QTimer>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <memory>
 
 namespace {
 
@@ -231,6 +234,8 @@ void AgingPage::buildUi() {
   m_startButton = new QPushButton(QStringLiteral("开始老化测试"), paramsHost);
   m_startButton->setObjectName(QStringLiteral("primary"));
   paramsRow->addWidget(m_startButton);
+  m_historyButton = new QPushButton(QStringLiteral("老化历史"), paramsHost);
+  paramsRow->addWidget(m_historyButton);
   paramsRow->addStretch(1);
   paramsCard->addWidget(paramsHost);
   m_paramsHint = mutedLabel(QString(), paramsCard);
@@ -322,6 +327,8 @@ void AgingPage::attachActions() {
           &AgingPage::toggleSelectAll);
   connect(m_startButton, &QPushButton::clicked, this,
           &AgingPage::startCluster);
+  connect(m_historyButton, &QPushButton::clicked, this,
+          &AgingPage::openHistoryDialog);
 }
 
 void AgingPage::activate() {
@@ -1212,6 +1219,233 @@ void AgingPage::openAgingAiDialog(const QString &testId, const QString &ip) {
           out += QStringLiteral("\n\n---\n\n## AI 解读\n\n") + aiReport;
         textGuard->setMarkdown(out);
       });
+  dialog->show();
+}
+
+void AgingPage::openHistoryDialog() {
+  auto *dialog = new QDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QStringLiteral("老化历史"));
+  dialog->resize(1220, 720);
+
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setContentsMargins(14, 12, 14, 12);
+  layout->setSpacing(8);
+
+  auto *filters = new QHBoxLayout();
+  auto *codeEdit = new QLineEdit(dialog);
+  codeEdit->setPlaceholderText(QStringLiteral("产测码"));
+  codeEdit->setFixedWidth(140);
+  filters->addWidget(codeEdit);
+  auto *woEdit = new QLineEdit(dialog);
+  woEdit->setPlaceholderText(QStringLiteral("工单号"));
+  woEdit->setFixedWidth(200);
+  filters->addWidget(woEdit);
+  auto *snEdit = new QLineEdit(dialog);
+  snEdit->setPlaceholderText(QStringLiteral("Device SN"));
+  snEdit->setFixedWidth(220);
+  filters->addWidget(snEdit);
+  auto *queryButton = new QPushButton(QStringLiteral("查询"), dialog);
+  queryButton->setObjectName(QStringLiteral("primary"));
+  filters->addWidget(queryButton);
+  filters->addStretch(1);
+  auto *closeButton = new QPushButton(QStringLiteral("关闭"), dialog);
+  filters->addWidget(closeButton);
+  layout->addLayout(filters);
+
+  auto *hint = mutedLabel(
+      QStringLiteral("按产测码 / 工单号 / Device SN 查询；双击行查看 AI 分析。"),
+      dialog);
+  layout->addWidget(hint);
+
+  auto *table = new DataTable(dialog);
+  table->setHeaders({QStringLiteral("时间"), QStringLiteral("产测码"),
+                     QStringLiteral("工单号"), QStringLiteral("Device SN"),
+                     QStringLiteral("状态"), QStringLiteral("最高温度"),
+                     QStringLiteral("AI 等级"), QStringLiteral("归档")});
+  table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+  table->setColumnWidth(0, 150);
+  table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+  table->setColumnWidth(1, 100);
+  table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+  table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
+  table->setColumnWidth(3, 180);
+  table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
+  table->setColumnWidth(4, 90);
+  table->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Fixed);
+  table->setColumnWidth(5, 100);
+  table->horizontalHeader()->setSectionResizeMode(6, QHeaderView::Fixed);
+  table->setColumnWidth(6, 110);
+  table->horizontalHeader()->setSectionResizeMode(7, QHeaderView::Fixed);
+  table->setColumnWidth(7, 110);
+  layout->addWidget(table, 1);
+
+  auto *pager = new QHBoxLayout();
+  auto *prev = new QPushButton(QStringLiteral("上一页"), dialog);
+  auto *next = new QPushButton(QStringLiteral("下一页"), dialog);
+  prev->setEnabled(false);
+  next->setEnabled(false);
+  auto *pageLabel = mutedLabel(QString(), dialog);
+  pager->addWidget(prev);
+  pager->addWidget(next);
+  pager->addWidget(pageLabel);
+  pager->addStretch(1);
+  layout->addLayout(pager);
+
+  connect(closeButton, &QPushButton::clicked, dialog, &QDialog::close);
+
+  QPointer<QDialog> guard(dialog);
+  auto pageState = std::make_shared<int>(1);
+  auto loader = std::make_shared<std::function<void(int)>>();
+
+  *loader = [this, guard, codeEdit, woEdit, snEdit, table, hint, pageLabel,
+             prev, next, pageState](int page) {
+    if (!guard) return;
+    const int pageSize = 50;
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("page"), QString::number(page));
+    query.addQueryItem(QStringLiteral("page_size"), QString::number(pageSize));
+    const QString code = codeEdit->text().trimmed();
+    const QString wo = woEdit->text().trimmed();
+    const QString sn = snEdit->text().trimmed();
+    if (!code.isEmpty())
+      query.addQueryItem(QStringLiteral("test_code"), code);
+    if (!wo.isEmpty()) query.addQueryItem(QStringLiteral("wo_no"), wo);
+    if (!sn.isEmpty())
+      query.addQueryItem(QStringLiteral("device_sn"), sn);
+    const QString path = QStringLiteral("aging/history?") +
+                         query.toString(QUrl::FullyEncoded);
+    hint->setText(QStringLiteral("加载中…"));
+    api()->get(path, [=](const QJsonDocument &doc, bool ok,
+                         const QString &error) {
+      if (!guard) return;
+      if (!ok) {
+        hint->setText(QStringLiteral("查询失败：%1").arg(error.left(300)));
+        return;
+      }
+      const QJsonObject obj = doc.object();
+      const QJsonArray items = obj.value(QStringLiteral("items")).toArray();
+      const int total = obj.value(QStringLiteral("total")).toInt();
+      *pageState = page;
+      table->setRowCount(items.size());
+      for (int row = 0; row < items.size(); ++row) {
+        const QJsonObject item = items.at(row).toObject();
+        const QString testId = item.value(QStringLiteral("test_id")).toString();
+        const QString deviceSn =
+            item.value(QStringLiteral("device_sn")).toString();
+        const QString snValue =
+            item.value(QStringLiteral("serial_number")).toString();
+        QString time = item.value(QStringLiteral("created_at")).toString();
+        time.replace(QLatin1Char('T'), QLatin1Char(' '));
+        if (time.size() > 19) time = time.left(19);
+
+        auto *first = new QTableWidgetItem(time);
+        first->setData(Qt::UserRole, testId);
+        first->setData(Qt::UserRole + 1,
+                       deviceSn.isEmpty() ? snValue : deviceSn);
+        table->setItem(row, 0, first);
+        table->setItem(row, 1,
+                       new QTableWidgetItem(
+                           item.value(QStringLiteral("test_code")).toString()));
+        table->setItem(row, 2,
+                       new QTableWidgetItem(
+                           item.value(QStringLiteral("wo_no")).toString()));
+        table->setItem(row, 3,
+                       new QTableWidgetItem(deviceSn.isEmpty() ? snValue
+                                                               : deviceSn));
+
+        const QString status =
+            item.value(QStringLiteral("status")).toString();
+        table->setCellWidget(
+            row, 4, new StatusTag(kindFor(status), statusText(status), table));
+
+        const QJsonValue maxTemp = item.value(QStringLiteral("max_temp"));
+        table->setItem(
+            row, 5,
+            new QTableWidgetItem(
+                maxTemp.isDouble()
+                    ? QStringLiteral("%1°C").arg(QString::number(
+                          maxTemp.toDouble(), 'f', 1))
+                    : QStringLiteral("—")));
+        const QString aiLevel =
+            item.value(QStringLiteral("ai_level")).toString();
+        table->setItem(row, 6,
+                       new QTableWidgetItem(
+                           aiLevel.isEmpty() ? QStringLiteral("—") : aiLevel));
+
+        const QString state =
+            item.value(QStringLiteral("archive_state")).toString();
+        if (state.isEmpty()) {
+          table->setItem(row, 7, new QTableWidgetItem(QStringLiteral("—")));
+        } else if (state == QStringLiteral("disabled")) {
+          table->setItem(row, 7,
+                         new QTableWidgetItem(QStringLiteral("未启用")));
+        } else {
+          auto *download = new QPushButton(
+              state == QStringLiteral("complete")
+                  ? QStringLiteral("下载")
+                  : QStringLiteral("下载(部分)"),
+              table);
+          download->setToolTip(QStringLiteral("归档状态：%1").arg(state));
+          const QString saveName =
+              (deviceSn.isEmpty() ? testId : deviceSn) +
+              QStringLiteral("_aging.zip");
+          connect(download, &QPushButton::clicked, guard.data(),
+                  [this, guard, testId, saveName]() {
+                    if (!guard || testId.isEmpty()) return;
+                    const QString path = QFileDialog::getSaveFileName(
+                        guard, QStringLiteral("保存老化归档"), saveName,
+                        QStringLiteral("ZIP 文件 (*.zip)"));
+                    if (path.isEmpty()) return;
+                    Toast::show(guard, QStringLiteral("正在下载归档…"));
+                    api()->download(
+                        QStringLiteral("aging/history/%1/archive.zip")
+                            .arg(testId),
+                        path, [guard, path](bool ok, const QString &error) {
+                          if (!guard) return;
+                          if (ok)
+                            Toast::show(
+                                guard,
+                                QStringLiteral("已保存：%1").arg(path), false,
+                                3000);
+                          else
+                            Toast::show(
+                                guard,
+                                QStringLiteral("下载失败：%1").arg(error), true,
+                                4000);
+                        });
+                  });
+          table->setCellWidget(row, 7, download);
+        }
+      }
+      prev->setEnabled(page > 1);
+      next->setEnabled(qint64(page) * pageSize < total);
+      pageLabel->setText(
+          QStringLiteral("第 %1 页 / 共 %2 条").arg(page).arg(total));
+      hint->setText(total == 0
+                        ? QStringLiteral("没有匹配的老化历史")
+                        : QStringLiteral("双击行查看 AI 分析。"));
+    });
+  };
+
+  connect(queryButton, &QPushButton::clicked, dialog,
+          [loader]() { (*loader)(1); });
+  connect(prev, &QPushButton::clicked, dialog, [loader, pageState]() {
+    (*loader)(std::max(1, *pageState - 1));
+  });
+  connect(next, &QPushButton::clicked, dialog,
+          [loader, pageState]() { (*loader)(*pageState + 1); });
+  connect(table, &QTableWidget::cellDoubleClicked, dialog,
+          [this, table](int row, int) {
+            auto *item = table->item(row, 0);
+            if (!item) return;
+            const QString testId = item->data(Qt::UserRole).toString();
+            const QString sn = item->data(Qt::UserRole + 1).toString();
+            if (!testId.isEmpty())
+              openAgingAiDialog(testId, sn.isEmpty() ? testId : sn);
+          });
+
+  (*loader)(1);
   dialog->show();
 }
 

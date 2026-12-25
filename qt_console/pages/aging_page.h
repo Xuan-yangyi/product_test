@@ -113,6 +113,7 @@ class AgingPage : public PageWidget {
   void openShellDialog(const QString &ip, const QString &model,
                        const QString &deviceSn);
   void openAgingAiDialog(const QString &testId, const QString &ip);
+  void openHistoryDialog();
   void dismissCluster(const QString &clusterId);
   void nodeStart(const QString &testId);
   void nodeStop(const QString &testId);
@@ -143,6 +144,7 @@ class AgingPage : public PageWidget {
   QSpinBox *m_reboot = nullptr;
   QCheckBox *m_writeOem = nullptr;
   QPushButton *m_startButton = nullptr;
+  QPushButton *m_historyButton = nullptr;
   QLabel *m_paramsHint = nullptr;
 
   Card *m_clusterCard = nullptr;
