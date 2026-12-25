@@ -247,7 +247,7 @@
       <div class="ssh-head">
         <span>IP：{{ ssh.ip }}</span>
         <span>账号：linaro</span>
-        <span v-if="ssh.model">型号：{{ ssh.model }}</span>
+        <span v-if="ssh.model">产品：{{ ssh.model }}</span>
         <span v-if="ssh.deviceSn">DEVICE_SN：{{ ssh.deviceSn }}</span>
         <span v-if="ssh.statusText" class="text-muted">{{ ssh.statusText }}</span>
       </div>
@@ -830,7 +830,7 @@ function openSsh(node: any) {
   ssh.command = ''
   ssh.timeout = 30
   ssh.outputs = []
-  ssh.model = node?.params?.chip_model || ''
+  ssh.model = node?.product_model || node?.params?.product || node?.params?.chip_model || ''
   ssh.deviceSn = node?.params?.device_sn || ''
   ssh.statusText = ''
   // 尝试从节点详情日志里拿设备型号/DEVICE_SN（失败不影响）

@@ -4,6 +4,8 @@
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
+#include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCloseEvent>
 #include <QDialogButtonBox>
@@ -11,6 +13,8 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QJsonDocument>
+#include <QKeyEvent>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -21,6 +25,8 @@
 #include <QTextCursor>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#include <functional>
 
 OemPickerDialog::OemPickerDialog(ApiClient *api, const QString &kind,
                                  QWidget *parent)
@@ -362,7 +368,7 @@ SshExecDialog::SshExecDialog(ApiClient *api, const QString &ip,
   head->addWidget(new QLabel(
       QStringLiteral("IP：%1    账号：linaro").arg(ip), this));
   if (!model.isEmpty())
-    head->addWidget(new QLabel(QStringLiteral("型号：%1").arg(model), this));
+    head->addWidget(new QLabel(QStringLiteral("产品：%1").arg(model), this));
   if (!deviceSn.isEmpty())
     head->addWidget(new QLabel(QStringLiteral("DEVICE_SN：%1").arg(deviceSn), this));
   head->addStretch(1);
@@ -468,6 +474,73 @@ void SshExecDialog::appendResult(const QString &command,
 // ---------------------------------------------------------------------------
 // SshShellDialog：通过本机 sshpass + ssh -tt 打开真实交互式 shell
 // ---------------------------------------------------------------------------
+namespace {
+// 最小终端：大框直接接收键盘输入，原始字节转发给 SSH PTY。
+// 远端 ssh -tt 会回显，所以本地保持只读，避免双回显。
+class ShellTerminal : public QPlainTextEdit {
+ public:
+  explicit ShellTerminal(QWidget *parent = nullptr) : QPlainTextEdit(parent) {
+    setReadOnly(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setUndoRedoEnabled(false);
+  }
+  std::function<void(const QByteArray &)> onInput;
+
+ protected:
+  void keyPressEvent(QKeyEvent *event) override {
+    if (!onInput) {
+      QPlainTextEdit::keyPressEvent(event);
+      return;
+    }
+    QByteArray data;
+    const int key = event->key();
+    const Qt::KeyboardModifiers mods = event->modifiers();
+    if (event->matches(QKeySequence::Paste)) {
+      data = QApplication::clipboard()->text().toUtf8();
+    } else if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+      data = "\r";
+    } else if (key == Qt::Key_Backspace) {
+      data = "\x7f";
+    } else if (key == Qt::Key_Tab) {
+      data = "\t";
+    } else if (key == Qt::Key_Escape) {
+      data = "\x1b";
+    } else if (key == Qt::Key_Up) {
+      data = "\x1b[A";
+    } else if (key == Qt::Key_Down) {
+      data = "\x1b[B";
+    } else if (key == Qt::Key_Right) {
+      data = "\x1b[C";
+    } else if (key == Qt::Key_Left) {
+      data = "\x1b[D";
+    } else if (key == Qt::Key_Home) {
+      data = "\x1b[H";
+    } else if (key == Qt::Key_End) {
+      data = "\x1b[F";
+    } else if (key == Qt::Key_Delete) {
+      data = "\x1b[3~";
+    } else if (key == Qt::Key_PageUp) {
+      data = "\x1b[5~";
+    } else if (key == Qt::Key_PageDown) {
+      data = "\x1b[6~";
+    } else if (mods & Qt::ControlModifier) {
+      if (key >= Qt::Key_A && key <= Qt::Key_Z)
+        data = QByteArray(1, char(key - Qt::Key_A + 1));
+    } else {
+      const QString text = event->text();
+      if (!text.isEmpty())
+        data = text.toUtf8();
+    }
+    if (!data.isEmpty()) {
+      onInput(data);
+      event->accept();
+    } else {
+      event->ignore();
+    }
+  }
+};
+}  // namespace
+
 SshShellDialog::SshShellDialog(const QString &ip, const QString &model,
                                const QString &deviceSn, QWidget *parent)
     : QDialog(parent), m_ip(ip) {
@@ -482,38 +555,36 @@ SshShellDialog::SshShellDialog(const QString &ip, const QString &model,
   head->addWidget(new QLabel(
       QStringLiteral("IP：%1    账号：linaro").arg(ip), this));
   if (!model.isEmpty())
-    head->addWidget(new QLabel(QStringLiteral("型号：%1").arg(model), this));
+    head->addWidget(new QLabel(QStringLiteral("产品：%1").arg(model), this));
   if (!deviceSn.isEmpty())
     head->addWidget(new QLabel(QStringLiteral("DEVICE_SN：%1").arg(deviceSn), this));
   head->addStretch(1);
   layout->addLayout(head);
 
-  m_output = new QPlainTextEdit(this);
-  m_output->setReadOnly(true);
+  auto *term = new ShellTerminal(this);
+  m_output = term;
   m_output->setMaximumBlockCount(5000);
   m_output->setStyleSheet(QStringLiteral(
       "background:#000000;color:#d8d8d8;font-family:monospace;font-size:12px;"));
+  term->onInput = [this](const QByteArray &data) {
+    if (m_process && m_process->state() == QProcess::Running)
+      m_process->write(data);
+  };
   layout->addWidget(m_output, 1);
 
-  auto *row = new QHBoxLayout();
-  m_input = new QLineEdit(this);
-  m_input->setPlaceholderText(
-      QStringLiteral("输入命令回车执行；exit 退出（需要本机有 sshpass）"));
-  row->addWidget(m_input, 1);
+  auto *bottom = new QHBoxLayout();
+  auto *hint = mutedLabel(
+      QStringLiteral("点击终端直接输入；Ctrl-C 中断；Ctrl+Shift+V 粘贴"), this);
+  bottom->addWidget(hint);
+  bottom->addStretch(1);
   auto *close = new QPushButton(QStringLiteral("断开并关闭"), this);
-  row->addWidget(close);
-  layout->addLayout(row);
+  bottom->addWidget(close);
+  layout->addLayout(bottom);
 
   connect(close, &QPushButton::clicked, this, [this]() { QDialog::close(); });
-  connect(m_input, &QLineEdit::returnPressed, this, [this]() {
-    if (!m_process || m_process->state() != QProcess::Running) return;
-    const QString cmd = m_input->text();
-    m_input->clear();
-    m_process->write(cmd.toUtf8() + "\n");
-  });
 
   startShell();
-  QTimer::singleShot(0, m_input, [this]() { m_input->setFocus(); });
+  QTimer::singleShot(0, m_output, [this]() { m_output->setFocus(); });
 }
 
 SshShellDialog::~SshShellDialog() { stopShell(); }
@@ -545,6 +616,7 @@ void SshShellDialog::startShell() {
   connect(m_process, &QProcess::started, this, [this]() {
     appendData(QStringLiteral("[connected: linaro@%1]\n").arg(m_ip).toUtf8());
     m_process->write("\n");
+    if (m_output) m_output->setFocus();
   });
 
   QStringList args;

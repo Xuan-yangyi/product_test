@@ -475,26 +475,39 @@ class TestManager:
         serial_client = context.get("serial_client")
         ssh_client = context.get("ssh_client")
 
-        # 通过 SSH 运行 show_ddr 检测芯片型号，用于老化测试 --chip_type 参数
+        # 芯片型号：优先 bm_version（权威），show_ddr 只作兜底。
+        # SE13 的 show_ddr 会误报 CHIP:bm1688（实测），不能再让它覆盖 cv84x6。
         if ssh_client:
+            detected_chip = ""
             try:
-                stdout, _, _ = ssh_client.exec_cmd(
-                    "show_ddr 2>/dev/null", timeout=10, sudo=True, sudo_password="linaro"
-                )
-                out_lower = stdout.strip().lower()
-                detected_chip = ""
-                if "cv186ah" in out_lower:
-                    detected_chip = "cv186ah"
-                elif "bm1688" in out_lower:
-                    detected_chip = "bm1688"
-                elif "cv84x6" in out_lower:
+                sdk_out, _, _ = ssh_client.exec_cmd("bm_version 2>/dev/null", timeout=10)
+                sdk_lower = sdk_out.strip().lower()
+                if "cv84x6" in sdk_lower:
                     detected_chip = "cv84x6"
-                if detected_chip:
-                    context.setdefault("params", {})["chip_model"] = detected_chip
-                    task.setdefault("extra_info", {})["chip_model"] = detected_chip
-                    logger.info(f"[{test_id}] 检测到芯片型号: {detected_chip}")
+                elif "cv186ah" in sdk_lower:
+                    detected_chip = "cv186ah"
+                elif "bm1688" in sdk_lower:
+                    detected_chip = "bm1688"
             except Exception as e:
-                logger.warning(f"[{test_id}] 芯片型号检测失败: {e}")
+                logger.warning(f"[{test_id}] bm_version 检测芯片失败: {e}")
+            if not detected_chip:
+                try:
+                    stdout, _, _ = ssh_client.exec_cmd(
+                        "show_ddr 2>/dev/null", timeout=10, sudo=True, sudo_password="linaro"
+                    )
+                    out_lower = stdout.strip().lower()
+                    if "cv84x6" in out_lower:
+                        detected_chip = "cv84x6"
+                    elif "cv186ah" in out_lower:
+                        detected_chip = "cv186ah"
+                    elif "bm1688" in out_lower:
+                        detected_chip = "bm1688"
+                except Exception as e:
+                    logger.warning(f"[{test_id}] show_ddr 检测芯片失败: {e}")
+            if detected_chip:
+                context.setdefault("params", {})["chip_model"] = detected_chip
+                task.setdefault("extra_info", {})["chip_model"] = detected_chip
+                logger.info(f"[{test_id}] 检测到芯片型号: {detected_chip}")
 
         if serial_client:
             try:

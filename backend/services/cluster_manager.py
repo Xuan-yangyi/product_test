@@ -235,6 +235,8 @@ class ClusterManager:
                                   or (sub.get("params") or {}).get("sn") or ""),
                 "device_sn": ((sub.get("params") or {}).get("device_sn")
                               or task.get("device_sn") or ""),
+                "product_model": (task.get("product_model")
+                                  or cluster.get("product_model") or ""),
                 "status": status,
                 "error_message": sub.get("error_message", "") or task.get("error_message", ""),
                 "current_step": task.get("current_step", 0),

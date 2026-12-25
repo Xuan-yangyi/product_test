@@ -128,7 +128,6 @@ class SshShellDialog : public QDialog {
 
   QString m_ip;
   QPlainTextEdit *m_output = nullptr;
-  QLineEdit *m_input = nullptr;
   QProcess *m_process = nullptr;
 };
 

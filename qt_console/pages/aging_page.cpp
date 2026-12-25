@@ -283,6 +283,20 @@ void AgingPage::buildUi() {
   m_chartCard->addWidget(m_loopStack);
 
   chartDialogLayout->addWidget(m_chartCard);
+
+  auto *chartButtons = new QHBoxLayout();
+  chartButtons->addStretch(1);
+  auto *refreshChart = new QPushButton(QStringLiteral("刷新"), m_chartDialog);
+  refreshChart->setObjectName(QStringLiteral("small"));
+  connect(refreshChart, &QPushButton::clicked, this,
+          [this]() { refreshCharts(); });
+  chartButtons->addWidget(refreshChart);
+  auto *closeChart = new QPushButton(QStringLiteral("关闭"), m_chartDialog);
+  closeChart->setObjectName(QStringLiteral("primary"));
+  connect(closeChart, &QPushButton::clicked, m_chartDialog, &QDialog::reject);
+  chartButtons->addWidget(closeChart);
+  chartDialogLayout->addLayout(chartButtons);
+
   m_chartDialog->hide();
   connect(m_chartDialog, &QDialog::finished, this, [this]() {
     if (m_chartTimer) m_chartTimer->stop();
@@ -919,7 +933,9 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       const QJsonObject nodeParams =
           node.value(QStringLiteral("params")).toObject();
       const QString nodeModel =
-          nodeParams.value(QStringLiteral("chip_model")).toString();
+          node.value(QStringLiteral("product_model")).toString().isEmpty()
+              ? nodeParams.value(QStringLiteral("chip_model")).toString()
+              : node.value(QStringLiteral("product_model")).toString();
       const QString nodeDeviceSn =
           nodeParams.value(QStringLiteral("device_sn")).toString();
       connect(nodeUi.start, &QPushButton::clicked, this,
