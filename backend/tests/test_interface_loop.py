@@ -753,3 +753,50 @@ def test_resume_after_fail_clears_stop_flag_before_start(mocker):
     task.resume()
 
     assert seen == [False]
+
+
+def test_refresh_station_config_updates_ip_from_station_config(mocker):
+    task = _bare_task()
+    task.cfg.update(station_no="1", station_ip="10.80.40.51",
+                    name="工位1")
+    updates = []
+    task._update = lambda **kw: updates.append(kw)
+    from backend.services.production import station_config
+    mocker.patch.object(station_config, "load", return_value={"stations": [
+        {"no": 1, "name": "工位1", "ip": "10.80.40.55", "enabled": True},
+    ]})
+
+    changed = task.refresh_station_config()
+
+    assert changed is True
+    assert task.cfg["station_ip"] == "10.80.40.55"
+    assert updates and updates[0]["station_ip"] == "10.80.40.55"
+
+
+def test_resume_after_stop_regenerates_oem_with_new_station_ip(mocker):
+    task = _bare_task()
+    task.cfg.update(status="stopped", last_result="pass",
+                    current_step="stopped", current_device_sn="DEV1",
+                    test_code="ABCD1234", wo_no="WO1",
+                    station_no="1", station_ip="10.80.40.51")
+    task._thread = None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._ensure_tftp = lambda: None
+    task._update = lambda **kw: None
+    wrote = []
+    task._write_oem_item = lambda item: wrote.append(item)
+    task.start = lambda **kw: None
+    from backend.services.production import station_config
+    mocker.patch.object(station_config, "load", return_value={"stations": [
+        {"no": 1, "name": "工位1", "ip": "10.80.40.55", "enabled": True},
+    ]})
+    import backend.services.idh_service as idh
+    mocker.patch.object(idh, "_work_order_claim_items",
+                        return_value=[{"device_sn": "DEV1", "sn": "SN1",
+                                       "mac0": "", "mac1": ""}])
+
+    task.resume()
+
+    assert task.cfg["station_ip"] == "10.80.40.55"
+    assert len(wrote) == 1

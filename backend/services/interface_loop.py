@@ -265,6 +265,45 @@ class InterfaceLoopTask:
         if changes:
             self._update(**changes)
 
+    def refresh_station_config(self) -> bool:
+        """恢复时重新读取工位配置（配置管理里的工位号/IP），IP 变了立刻生效。
+
+        任务创建后现场可能改了「配置管理 → 工位 IP」；恢复时按 station_no
+        取最新 IP，更新任务并返回 True，让后续检查/生成 OEM 落到新工位。
+        """
+        try:
+            from .production import station_config
+        except Exception:
+            return False
+        cfg = self.cfg
+        no = str(cfg.get("station_no") or "").strip()
+        st = station_config.get_station(no) if no else None
+        if st is None:
+            # 没有 station_no（旧任务）时按旧 IP 反查工位号
+            old_ip = str(cfg.get("station_ip") or "").strip()
+            for item in station_config.load().get("stations") or []:
+                if str(item.get("ip") or "").strip() == old_ip:
+                    st = item
+                    break
+        if not st:
+            return False
+        new_ip = str(st.get("ip") or "").strip()
+        old_ip = str(cfg.get("station_ip") or "").strip()
+        changed = bool(new_ip and new_ip != old_ip)
+        updates = {}
+        if new_ip and new_ip != old_ip:
+            updates["station_ip"] = new_ip
+        if str(st.get("no") or "").strip() and str(st.get("no")) != str(cfg.get("station_no") or ""):
+            updates["station_no"] = str(st.get("no"))
+        if st.get("name") and st.get("name") != cfg.get("name"):
+            updates["name"] = st.get("name")
+        if updates:
+            self._update(**updates)
+            cfg.update(updates)
+        if changed:
+            self._log(f"恢复时刷新工位配置：IP {old_ip} → {new_ip}")
+        return changed
+
     def _regenerate_oem_on_resume(self) -> None:
         """失败停止/手动停止后恢复：按最新工单与产品配置重新生成 oem_<IP>.bin。
 
@@ -297,8 +336,9 @@ class InterfaceLoopTask:
             self._log(f"恢复时重新生成 OEM 失败: {e}")
 
     def resume(self) -> dict:
-        # 恢复时重新拉工单：平台改过的测试项/OEM 配置立即生效
+        # 恢复时重新拉工单和工位配置：平台改过的测试项/OEM 配置、工位 IP 立即生效
         self.refresh_work_order()
+        ip_changed = self.refresh_station_config()
         # 上一轮失败后恢复：视为重新开始，先清空失败状态和历史记录
         failed = (str(self.cfg.get("last_result") or "").lower() == "fail"
                   or str(self.cfg.get("current_step") or "") == "failed")
@@ -309,10 +349,10 @@ class InterfaceLoopTask:
             self._ensure_tftp()
         except Exception as e:
             self._log(f"恢复时打开 TFTP 失败: {e}")
-        # 失败停止或人工停止后恢复：重新生成 oem_<IP>.bin（工单/产品配置可能已变）
+        # 失败停止、人工停止或工位 IP 变更后恢复：重新生成 oem_<IP>.bin
         stopped = (str(self.cfg.get("status") or "") == "stopped"
                    or self._stop.is_set())
-        if failed or stopped:
+        if failed or stopped or ip_changed:
             self._regenerate_oem_on_resume()
         self._pause.clear()
         self._resume.set()
@@ -948,6 +988,11 @@ class InterfaceLoopTask:
             while not self._stop.is_set():
                 if not self._wait_if_paused():
                     break
+                # 每轮开始前刷新工位 IP：配置管理改过工位地址后下一轮即生效
+                try:
+                    self.refresh_station_config()
+                except Exception as e:
+                    self._log(f"刷新工位配置失败（忽略）: {e}")
                 cycle = int(self.cfg.get("current_cycle") or 0) + 1
                 self._update(current_cycle=cycle, current_step="claiming_sn",
                              message="从工单按顺序领取 Device SN")
