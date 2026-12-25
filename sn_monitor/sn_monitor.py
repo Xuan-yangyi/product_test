@@ -1264,6 +1264,15 @@ def main():
                 if not args.no_qr:
                     try:
                         qr_sn, _qr_how, qr_bbox = decode_qr_ex(frame)
+                        if not qr_sn:
+                            # 单帧失败再抽一帧重试（抗轻微运动/失焦）
+                            f2, _, _ = reader.latest(wait=2.0)
+                            if f2 is not None:
+                                qr_sn, _qr_how, qr_bbox = decode_qr_ex(f2)
+                                if qr_sn:
+                                    frame = f2
+                                    frames = [f2]
+                                    recog_ref = f2.copy()
                         if qr_sn:
                             print(f"  [QR] 解出 {qr_sn} ({_qr_how}) bbox={qr_bbox}")
                     except Exception as _qe:

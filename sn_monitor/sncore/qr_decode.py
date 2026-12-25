@@ -35,15 +35,21 @@ def normalize_sn(text: str) -> str:
     return s
 
 
-# (中心裁剪比例, 放大倍数)；按命中概率/耗时排序，命中即停
+# (中心裁剪比例, 放大倍数, 预处理)；按命中概率/耗时排序，命中即停
+# raw: 原图；clahe: 灰度 CLAHE；inv: 灰度反色（轻微失焦/低对比时更容易解出）
 _SCAN_PLAN = (
-    (0.50, 1.0),
-    (0.25, 1.0),
-    (0.25, 2.0),
-    (0.25, 3.0),
-    (0.25, 4.0),
-    (0.50, 2.0),
-    (0.50, 3.0),
+    (0.50, 1.0, "raw"),
+    (0.25, 1.0, "raw"),
+    (0.25, 2.0, "raw"),
+    (0.25, 3.0, "raw"),
+    (0.25, 2.0, "clahe"),
+    (0.25, 2.0, "inv"),
+    (0.25, 4.0, "raw"),
+    (0.50, 2.0, "clahe"),
+    (0.50, 2.0, "inv"),
+    (0.50, 2.0, "raw"),
+    (0.50, 3.0, "clahe"),
+    (0.50, 3.0, "raw"),
 )
 
 
@@ -73,10 +79,16 @@ def decode_qr_ex(img, budget: float = 1.8):
     if img is None or getattr(img, "size", 0) == 0:
         return "", "", None
     t0 = time.time()
-    for frac, scale in _SCAN_PLAN:
+    for frac, scale, mode in _SCAN_PLAN:
         if budget and time.time() - t0 > budget:
             break
         roi, x0, y0 = _center_crop(img, frac)
+        if mode != "raw":
+            roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            if mode == "clahe":
+                roi = cv2.createCLAHE(3.0, (8, 8)).apply(roi)
+            elif mode == "inv":
+                roi = cv2.bitwise_not(roi)
         if scale != 1.0:
             roi = cv2.resize(roi, None, fx=scale, fy=scale,
                              interpolation=cv2.INTER_CUBIC)
@@ -89,7 +101,7 @@ def decode_qr_ex(img, budget: float = 1.8):
             if not sn:
                 continue
             bbox = _bbox_from_position(getattr(r, "position", None), x0, y0, scale)
-            return sn, f"zxing:r{frac:g}@{scale:g}x", bbox
+            return sn, f"zxing:r{frac:g}@{scale:g}x:{mode}", bbox
     return "", "", None
 
 
