@@ -116,6 +116,10 @@ class TestExecutor:
                         end += 1
                     failed = await self._run_parallel_group(test_id, steps, i, end, context, n)
                     if failed:
+                        # required 失败：后续测试项跳过，但 set_interface_flag 记 SKIP，
+                        # cleanup 仍然执行，不能把设备测试文件留在板上。
+                        await self._finalize_after_abort(
+                            test_id, steps, end, context, n)
                         self._status[test_id]["status"] = "failed"
                         await self._notify("on_status_change", test_id, "running", "failed")
                         return
@@ -129,6 +133,8 @@ class TestExecutor:
                 self._status[test_id]["results"].append(
                     self._make_result_entry(i, steps[i], result, duration, detail))
                 if steps[i].required and not result:
+                    await self._finalize_after_abort(
+                        test_id, steps, i + 1, context, n)
                     self._status[test_id]["status"] = "failed"
                     await self._notify("on_status_change", test_id, "running", "failed")
                     return
@@ -220,6 +226,49 @@ class TestExecutor:
         await self._notify("on_log", test_id, "INFO" if result else "ERROR", step.name,
                            f"[{i+1}/{total}] {entry['message']} (耗时 {duration}ms)")
         return result, duration
+
+    # 清理步骤：required 失败后仍然必须执行
+    _CLEANUP_STEPS = {"remove_test_files", "remove_aging_files"}
+
+    async def _finalize_after_abort(self, test_id: str, steps: list, start: int,
+                                    context: dict, total: int) -> None:
+        """required 失败后的收尾：后续测试记 SKIP，cleanup 照常执行。
+
+        这样 total_steps 和 results 数量一致，set_interface_flag 有明确的 skip
+        记录，也不会因为 DDR/上传等 required 失败把测试文件留在设备上。
+        """
+        for i in range(start, len(steps)):
+            step = steps[i]
+            cur = self._status[test_id].get("current_step", 0)
+            self._status[test_id]["current_step"] = max(cur, i + 1)
+
+            if step.name in self._CLEANUP_STEPS:
+                result, duration = await self._run_step_report(
+                    test_id, i, step, context, total)
+                detail = ""
+                if not result:
+                    detail = (context.get("_step_details") or {}).get(step.name, "")
+                self._status[test_id]["results"].append(
+                    self._make_result_entry(i, step, result, duration, detail))
+                continue
+
+            await self._notify("on_step_start", test_id, i, step.name)
+            if step.name == "set_interface_flag":
+                msg = "存在失败测试项，跳过设置接口标志"
+            else:
+                msg = "前序必测项失败，跳过"
+            entry = {
+                "step_index": i,
+                "step_name": step.name,
+                "step_label": step.label,
+                "result": StepResultEnum.skip.value,
+                "duration_ms": 0,
+                "message": msg,
+            }
+            self._status[test_id]["results"].append(entry)
+            await self._notify("on_step_complete", test_id, i,
+                               StepResultEnum.skip.value, msg, 0)
+            await self._notify("on_log", test_id, "WARNING", step.name, msg)
 
     async def _run_parallel_group(self, test_id: str, steps: list, start: int, end: int,
                                   context: dict, total: int) -> bool:
