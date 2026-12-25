@@ -327,7 +327,7 @@ def _audit_manual_release(client: str, task: dict, task_id: str,
         f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
         f"client={client or '-'} task={task_id} "
         f"station={task.get('station_no') or '-'}/{task.get('station_ip') or '-'} "
-        f"snn={device_sn} previous={previous or '-'} "
+        f"sn={device_sn} previous={previous or '-'} "
         f"operator={operator or '-'} reason={reason[:200]!r}\n")
     try:
         Config.LOG_DIR.mkdir(parents=True, exist_ok=True)
