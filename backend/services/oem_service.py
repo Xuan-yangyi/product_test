@@ -737,10 +737,34 @@ class OemService:
                 raise RuntimeError(f"SSH 连接 {device_ip} 失败")
             script = self._ensure_burn_script(ssh, line)
 
+            # SE13 不写 MAC，必须保留板端出厂 MAC；MAC0 为空/全零属于异常板，
+            # 不能继续烧录（否则会把没有 MAC 的板放行到接口测试）。
+            existing = None
+            if is_se13 or not req.get("force"):
+                existing, read_ok = self._read_oem_fields_ex(ssh)
+            if is_se13:
+                if not read_ok:
+                    self._release_claim(sn_rows, mac_rows, burn_token, keep_status="unused")
+                    return {
+                        "success": False,
+                        "code": "oem_read_failed",
+                        "message": "读取 SE13 板端 OEM 失败，无法确认出厂 MAC，已取消烧录",
+                    }
+                mac0 = self._normalize_mac(existing.get("MAC0", ""))
+                if len(mac0) != 12 or mac0 == "000000000000":
+                    self._release_claim(sn_rows, mac_rows, burn_token, keep_status="unused")
+                    return {
+                        "success": False,
+                        "code": "mac_missing",
+                        "existing_mac0": existing.get("MAC0", ""),
+                        "message": (
+                            f"SE13 板端 MAC0 无效（{existing.get('MAC0') or '空'}）："
+                            "本流程不写 MAC，请先修复/恢复出厂 MAC 后再烧录"),
+                    }
+
             # 防重复烧录：板上已有 SN 时默认拦截，需前端显式 force。
             # SE13 不写 SN/MAC0/MAC1，已有 SN 不算冲突，只检查 DEVICE_SN。
-            if not req.get("force"):
-                existing = self._read_oem_fields(ssh)
+            if not req.get("force") and existing is not None:
                 existing_sn = (existing.get("SN") or "").strip()
                 existing_sn1 = (existing.get("DEVICE_SN") or "").strip()
                 conflict = existing_sn1 if is_se13 else (existing_sn or existing_sn1)

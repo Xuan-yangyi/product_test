@@ -46,8 +46,16 @@
           </el-form-item>
         </el-form>
         <el-alert v-if="line === 'SE13'" type="info" :closable="false" show-icon
-                  title="SE13 只写 Device SN 和产品信息，不写 SN/MAC0/MAC1；MAC 可不选"
+                  title="SE13 只写 Device SN 和产品信息，不写 SN/MAC0/MAC1；必须保留板端出厂 MAC0"
                   style="margin-bottom: 8px" />
+        <el-alert v-if="line === 'SE13' && !boardMacValid" type="error" :closable="false" show-icon
+                  title="SE13 板端 MAC0 为空或全零，不能烧录"
+                  style="margin-bottom: 8px">
+          <div>
+            当前 MAC0：{{ existingOem?.mac0 || '未读到' }}。
+            本流程不写 MAC，请先修复/恢复出厂 MAC 后再烧录。
+          </div>
+        </el-alert>
         <div class="fixed-line">
           固定值：VENDER <b>{{ rules.fixed?.vender || 'SOPHGO' }}</b> ·
           HW_VERSION <b>{{ currentProduct?.hw_version || 'V1.0' }}</b> ·
@@ -248,6 +256,10 @@ const result = ref<any>(null)
 const existingOem = ref<any>(null)
 const allowReburn = ref(false)
 const hasExistingSn = computed(() => !!(existingOem.value?.sn0 || existingOem.value?.sn1))
+// SE13 不写 MAC，必须保留板端出厂 MAC；空/全零视为异常板，不允许烧录
+const boardMac0 = computed(() => String(existingOem.value?.mac0 || '').trim().toLowerCase())
+const boardMacValid = computed(() =>
+  /^[0-9a-f]{12}$/.test(boardMac0.value) && boardMac0.value !== '000000000000')
 // 板上已有 SN 就允许跳过烧录；能在号池绑定记录里查到则额外给绿色提示（结果可关联批次/IDH）
 const existingBound = ref<any>(null)
 const canSkipBurn = computed(() => hasExistingSn.value)
@@ -295,6 +307,10 @@ async function skipBurn() {
     ElMessage.error('没有读到板上的 SN/DEVICE_SN，无法跳过烧录')
     return
   }
+  if (line.value === 'SE13' && !boardMacValid.value) {
+    ElMessage.error(`SE13 板端 MAC0 无效（${existingOem.value?.mac0 || '未读到'}），不能跳过烧录`)
+    return
+  }
   emit('done', {
     skipped: true,
     success: true,
@@ -308,7 +324,7 @@ async function skipBurn() {
 
 const canBurn = computed(() =>
   !!props.deviceIp && !!selectedSn.value &&
-  (line.value === 'SE13' || !!selectedMac.value) &&
+  (line.value === 'SE13' ? boardMacValid.value : !!selectedMac.value) &&
   !!form.module_type && !!form.dts_type && !burning.value &&
   (!hasExistingSn.value || allowReburn.value))
 
