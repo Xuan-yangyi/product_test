@@ -1507,6 +1507,7 @@ class ConfigService:
                             # 历史 root 文件不会被改属主，解压就会 Permission denied。
                             import shlex as _shlex_up
                             _prep = (
+                                f"rm -rf {_remote_dir} && "
                                 f"mkdir -p {_remote_dir} && "
                                 f"chown -R linaro:linaro {_remote_dir} && "
                                 f"chmod -R u+rwX {_remote_dir}")

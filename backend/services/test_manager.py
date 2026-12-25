@@ -39,6 +39,13 @@ def pick_serial_number(sn: str, device_sn: str, batch_sn0: str = "",
 class TestManager:
     """测试任务管理器"""
 
+    _INTERFACE_TEST_DIRS = {
+        "se13_interface_test": "/data/SE13_test_files",
+        "sm13_interface_test": "/data/SM13_test_files",
+        "se9_interface_test": "/data/SE9_test_files",
+        "evb_interface_test": "/data/EVB_test_files",
+    }
+
     def __init__(self, resource_pool: ResourcePool, config_service: ConfigService,
                  result_service: ResultService):
         self.executor = TestExecutor()
@@ -874,6 +881,28 @@ class TestManager:
         except Exception as e:
             logger.warning(f"[{test_id}] netplan 恢复异常（忽略）: {e}")
 
+    def _cleanup_stopped_interface_files(self, task: dict, test_id: str,
+                                         ssh_client) -> None:
+        """手动停止/异常停止后的兜底清理：删 DUT 上传目录，防止下一轮用旧脚本。
+
+        只删接口测试上传目录，不碰 /data/product_test（平台自身安装目录）。
+        """
+        tt = str(task.get("test_type") or "").lower()
+        remote_dir = self._INTERFACE_TEST_DIRS.get(tt)
+        if not remote_dir or ssh_client is None:
+            return
+        try:
+            out, err, code = ssh_client.exec_cmd(
+                f"rm -rf {remote_dir} && rm -f /tmp/pt_test_files_*.tar.gz",
+                timeout=15, sudo=True, sudo_password="linaro")
+            if code == 0:
+                logger.info(f"[{test_id}] 停止后已清理 DUT 测试目录 {remote_dir}")
+            else:
+                logger.warning(
+                    f"[{test_id}] 停止后清理 DUT 测试目录失败: {err or out}")
+        except Exception as e:
+            logger.warning(f"[{test_id}] 停止后清理 DUT 测试目录异常: {e}")
+
     async def _on_status_change(self, test_id, old_status, new_status):
         if test_id in self._tests:
             self._tests[test_id]["status"] = new_status
@@ -916,6 +945,10 @@ class TestManager:
             # SM13 生产 / SE13 接口测试结束（成功、失败、停止）恢复网络配置
             if task and self._needs_netplan_restore(task):
                 await self._restore_netplan_backup(task, test_id, ssh_client)
+            if new_status == "stopped":
+                await asyncio.to_thread(
+                    self._cleanup_stopped_interface_files,
+                    task, test_id, ssh_client)
             if ssh_client:
                 # 不再用厂商 .bak 覆盖 netplan：SD 卡 sd-net-config 服务会在启动时
                 # 根据 config.txt 生成 eth0 静态 IP，测试脚本只临时改 eth1 并自行恢复。

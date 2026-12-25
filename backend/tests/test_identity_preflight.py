@@ -108,3 +108,14 @@ def test_identity_rejects_already_passed_claim(monkeypatch, mocker):
     t = _task(test_code="ABCD1234", wo_no="WO1")
     with pytest.raises(ValueError, match="已有通过记录"):
         TestManager._validate_device_identity(None, t, {})
+
+
+def test_stop_cleanup_only_removes_test_dir(mocker):
+    tm = object.__new__(TestManager)
+    ssh = mocker.Mock()
+    ssh.exec_cmd.return_value = ("", "", 0)
+    tm._cleanup_stopped_interface_files(
+        {"test_type": "se13_interface_test"}, "t1", ssh)
+    cmd = ssh.exec_cmd.call_args[0][0]
+    assert "rm -rf /data/SE13_test_files" in cmd
+    assert "/data/product_test" not in cmd
