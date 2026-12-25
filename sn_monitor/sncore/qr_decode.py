@@ -10,7 +10,18 @@ import re
 import time
 
 import cv2
-import zxingcpp
+
+try:
+    import zxingcpp
+except ImportError:
+    # 仓库自带 aarch64/cp310 预编译包（sn_monitor/third_party/zxingcpp），
+    # 部署时无需再在盒子上 pip 安装
+    import os
+    import sys
+    _tp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party")
+    if _tp not in sys.path:
+        sys.path.insert(0, _tp)
+    import zxingcpp
 
 _SN_RE = re.compile(r"^[A-Z0-9]{12,20}$")
 

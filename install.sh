@@ -390,6 +390,12 @@ if [ "$WITH_SN_MONITOR" -eq 1 ]; then
     if ! /usr/bin/python3 -c "import flask" 2>/dev/null; then
         /usr/bin/python3 -m pip install flask || warn "flask 安装失败，调机预览将不可用（识别不受影响）"
     fi
+    if ! /usr/bin/python3 -c "import zxingcpp" 2>/dev/null; then
+        ZX_SITE="$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+        mkdir -p "$ZX_SITE"
+        cp -r "$ROOT/sn_monitor/third_party/zxingcpp" "$ZX_SITE/" || warn "zxing-cpp 复制失败（QR 识别可能不可用）"
+        info "zxing-cpp 已从仓库 third_party 安装到 $ZX_SITE"
+    fi
     mkdir -p "$ROOT/sn_monitor/data/sn_results" "$ROOT/sn_monitor/data/debug"
     for u in sn-monitor sn-monitor-big sn-uploader sn-preview-ffmpeg; do
         systemctl disable --now "$u.service" 2>/dev/null || true
