@@ -404,9 +404,45 @@ def test_tftp_oem_event_updates_task_progress(mocker):
                          "sent": 512, "ok": True})
 
     assert "正在拉取 OEM" in updates[0]["message"]
-    assert updates[0].get("oem_transfer_seen") == 1
+    assert updates[0].get("oem_transfer_seen") is None
     assert updates[1]["current_step"] == "oem_fetched"
+    assert updates[1].get("oem_transfer_seen") == 1
     assert "OEM 已拉取完成" in updates[1]["message"]
+
+
+def test_tftp_error_without_data_does_not_mark_seen(mocker):
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82"}
+    task._log = lambda msg: None
+    task._oem_transfer_seen = False
+    task._oem_transfer_active = False
+    updates = []
+    task._update = lambda **kw: updates.append(kw)
+
+    task._on_tftp_event({"type": "transfer_start",
+                         "file": "oem_192_168_66_82.bin", "size": 512})
+    assert task._oem_transfer_active is True
+    task._on_tftp_event({"type": "transfer_error",
+                         "file": "oem_192_168_66_82.bin",
+                         "error": "OACK 无应答", "data_sent": 0})
+    assert task._oem_transfer_active is False
+    assert task._oem_transfer_seen is False
+    assert all("oem_transfer_seen" not in kw for kw in updates)
+
+
+def test_tftp_error_after_data_marks_seen(mocker):
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82"}
+    task._log = lambda msg: None
+    task._oem_transfer_seen = False
+    task._oem_transfer_active = False
+    task._update = lambda **kw: None
+
+    task._on_tftp_event({"type": "transfer_error",
+                         "file": "oem_192_168_66_82.bin",
+                         "error": "块 1 无 ACK", "data_sent": 512})
+
+    assert task._oem_transfer_seen is True
 
 
 def test_task_loads_persisted_oem_transfer_seen():
@@ -518,13 +554,31 @@ def test_is_sn_burned_keeps_on_claim_status_or_transfer(mocker):
     task._oem_transfer_seen = True
     assert task._is_sn_burned("DEV1") is True
 
+    task = _burn_probe_task()
+    mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
+                 return_value="")
+    task._oem_transfer_active = True
+    assert task._is_sn_burned("DEV1") is True
+
 
 def test_is_sn_burned_only_releases_when_device_has_other_sn(mocker):
     task = _burn_probe_task()
     mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
                  return_value="")
     svc = mocker.Mock()
-    svc.read_device_oem.return_value = {"sn1": "OTHER_DEV"}
+    svc.read_device_oem.return_value = {"sn1": "OTHER_DEV", "read_ok": True}
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+
+    assert task._is_sn_burned("DEV1") is False
+
+
+def test_is_sn_burned_releases_when_readable_but_no_device_sn(mocker):
+    task = _burn_probe_task()
+    mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
+                 return_value="")
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = {"sn1": "", "read_ok": True}
     mocker.patch("backend.services.interface_loop.get_oem_service",
                  return_value=svc)
 
@@ -536,7 +590,7 @@ def test_is_sn_burned_keeps_when_readback_matches_or_fails(mocker):
     mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
                  return_value="")
     svc = mocker.Mock()
-    svc.read_device_oem.return_value = {"sn1": "DEV1"}
+    svc.read_device_oem.return_value = {"sn1": "DEV1", "read_ok": True}
     mocker.patch("backend.services.interface_loop.get_oem_service",
                  return_value=svc)
     mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
@@ -770,6 +824,34 @@ def test_delete_keeps_claims_after_test_failure(tmp_path, mocker):
     try:
         assert con.execute("SELECT COUNT(*) FROM interface_loop_sn_claims"
                            ).fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_force_release_claim_removes_burned(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services import idh_service
+    from backend.services.interface_loop import _db, ensure_tables
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    ensure_tables()
+    con = _db()
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS interface_loop_sn_claims("
+                    "test_code TEXT, device_sn TEXT, task_id TEXT, "
+                    "status TEXT, seq INTEGER)")
+        con.execute("INSERT INTO interface_loop_sn_claims VALUES"
+                    "('TEST1234','DEV1','t1','burned',0)")
+        con.commit()
+    finally:
+        con.close()
+
+    prev = idh_service.force_release_work_order_sn_claim("TEST1234", "DEV1", "t1")
+    assert prev == "burned"
+    con = _db()
+    try:
+        assert con.execute("SELECT COUNT(*) FROM interface_loop_sn_claims"
+                           ).fetchone()[0] == 0
     finally:
         con.close()
 

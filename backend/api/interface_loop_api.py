@@ -5,15 +5,19 @@
 from __future__ import annotations
 
 import logging
+import threading
+from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from ..config import Config
 from ..services.interface_loop import get_interface_loop_manager
 from ..services.production import station_config
 
 logger = logging.getLogger(__name__)
+_release_audit_lock = threading.Lock()
 
 router = APIRouter(prefix="/api/v1/interface/loop", tags=["interface-loop"])
 
@@ -259,6 +263,75 @@ def loop_failure_action(task_id: str, req: FailureActionReq):
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"code": 0, "data": new_task}
+
+
+class ReleaseClaimReq(BaseModel):
+    device_sn: str = ""
+    reason: str = ""
+    operator: str = ""
+    confirm: bool = False
+
+
+@router.post("/tasks/{task_id}/release-claim")
+def release_claim(task_id: str, req: ReleaseClaimReq, request: Request):
+    """人工确认后强制释放当前 SN 的 claim。
+
+    仅在任务已停止/暂停时允许；必须 confirm=true 并填写原因。用于设备损坏/
+    确认空白板等无法自动证明“未烧录”的场景，避免 SN 永久占用。
+    """
+    mgr = get_interface_loop_manager()
+    task = mgr.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    status = str(task.get("status") or "")
+    if status not in ("stopped", "paused"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"只有已停止/暂停的任务才能强制释放 SN（当前 {status or '-'}）")
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="必须确认 confirm=true")
+    reason = str(req.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="必须填写释放原因")
+    ds = str(req.device_sn or task.get("current_device_sn") or "").strip()
+    if not ds:
+        raise HTTPException(status_code=400, detail="任务没有当前 Device SN")
+    code = str(task.get("test_code") or "").strip()
+
+    from ..services import idh_service
+    prev = idh_service.get_work_order_sn_claim_status(code, ds, task_id)
+    if not prev:
+        raise HTTPException(status_code=404,
+                            detail=f"SN {ds} 不属于任务 {task_id} 或 claim 不存在")
+    released = idh_service.force_release_work_order_sn_claim(code, ds, task_id)
+
+    client = request.client.host if request.client else ""
+    _audit_manual_release(client, task, task_id, ds, prev,
+                          req.operator, reason)
+    return {"code": 0, "data": {
+        "task_id": task_id, "device_sn": ds,
+        "previous_status": prev, "released": bool(released),
+        "reason": reason, "operator": req.operator,
+    }}
+
+
+def _audit_manual_release(client: str, task: dict, task_id: str,
+                          device_sn: str, previous: str,
+                          operator: str, reason: str) -> None:
+    line = (
+        f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
+        f"client={client or '-'} task={task_id} "
+        f"station={task.get('station_no') or '-'}/{task.get('station_ip') or '-'} "
+        f"snn={device_sn} previous={previous or '-'} "
+        f"operator={operator or '-'} reason={reason[:200]!r}\n")
+    try:
+        Config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with _release_audit_lock:
+            with open(Config.LOG_DIR / "manual_release.log", "a",
+                      encoding="utf-8") as f:
+                f.write(line)
+    except Exception as e:
+        logger.warning(f"写人工释放审计日志失败: {e}")
 
 
 @router.delete("/tasks/{task_id}")

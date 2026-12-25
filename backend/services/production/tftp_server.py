@@ -326,8 +326,8 @@ class TFTPServer:
             self._xfer_seq += 1
             xfer_id = self._xfer_seq
             xfer = {"id": xfer_id, "active": True, "file": filename, "size": size,
-                    "sent": 0, "started": time.time(), "done": False,
-                    "peer": f"{addr[0]}:{addr[1]}", "error": ""}
+                    "sent": 0, "data_sent": 0, "started": time.time(),
+                    "done": False, "peer": f"{addr[0]}:{addr[1]}", "error": ""}
             self._transfers[xfer_id] = xfer
             self._transfer = xfer
         self._emit({"type": "transfer_start", "file": filename, "size": size,
@@ -342,7 +342,11 @@ class TFTPServer:
         except Exception as e:
             with self._lock:
                 xfer.update({"active": False, "error": str(e)})
-            self._emit({"type": "transfer_error", "file": filename, "error": str(e)})
+                _data_sent = int(xfer.get("data_sent") or 0)
+            self._emit({"type": "transfer_error", "file": filename,
+                        "error": str(e), "size": size,
+                        "sent": int(xfer.get("sent") or 0),
+                        "data_sent": _data_sent})
         finally:
             try:
                 f.close()
@@ -391,8 +395,8 @@ class TFTPServer:
                 if finished:
                     break
             last_block = window[-1][0]
-            if not self._send_window(sock, addr, window, last_block):
-                raise RuntimeError(f"块 {last_block} 无 ACK（已发送 {sent_total} 字节）")
+            if not self._send_window(sock, addr, window, last_block, xfer=xfer):
+                raise RuntimeError(f"块 {last_block} 无 ACK（已确认 {sent_total} 字节）")
             sent_total += sum(len(c) for _, c in window)
             with self._lock:
                 xfer["sent"] = sent_total
@@ -406,9 +410,11 @@ class TFTPServer:
                 self._completed.setdefault(addr[0], set()).add(Path(filename).name)
         self._emit({"type": "transfer_done", "file": filename, "size": size,
                     "sent": sent_total, "ok": sent_total == size,
+                    "data_sent": int(xfer.get("data_sent") or 0),
                     "seconds": round(time.time() - xfer.get("started", time.time()), 1)})
 
-    def _send_window(self, sock, addr, window, last_block: int) -> bool:
+    def _send_window(self, sock, addr, window, last_block: int,
+                     xfer: Optional[dict] = None) -> bool:
         """连发一个窗口的 DATA 块，只等窗口末尾块的 ACK（RFC 7440）。
 
         超时就把整个窗口重发一遍：客户端会把重复块丢掉、仍然 ACK 末块，
@@ -417,6 +423,11 @@ class TFTPServer:
         for _ in range(MAX_RETRY):
             for blk, chunk in window:
                 sock.sendto(struct.pack(">HH", OP_DATA, blk) + chunk, addr)
+                if xfer is not None:
+                    # 真实发出的 DATA 字节数：sendto 成功即计数，
+                    # 与“已 ACK 的 sent”区分，供停止时判断是否可能已烧录。
+                    with self._lock:
+                        xfer["data_sent"] = int(xfer.get("data_sent") or 0) + len(chunk)
             deadline = time.time() + ACK_TIMEOUT
             while time.time() < deadline:
                 try:

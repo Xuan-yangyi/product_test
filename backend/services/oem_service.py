@@ -883,18 +883,27 @@ class OemService:
                 "product_type": ptype, "module_type": module_type, "dts_type": dts_type,
                 "fields": results}
 
-    def _read_oem_fields(self, ssh: SSHClient) -> dict:
-        """读取板上 OEMconfig.ini，返回 {KEY: value}"""
+    def _read_oem_fields_ex(self, ssh: SSHClient) -> tuple[dict, bool]:
+        """读取 OEMconfig.ini，返回 ({KEY: value}, read_ok)。
+
+        read_ok=True 要求命令退出 0 且至少解析到一个 OEM 字段；
+        文件缺失/为空/命令失败返回 read_ok=False，用于区分“读到空白”和“读取失败”。
+        """
         import re as _re
-        out, _, _ = ssh.exec_cmd(
-            "/usr/sbin/read_oem.sh >/dev/null 2>&1; cat /factory/OEMconfig.ini",
+        out, _, code = ssh.exec_cmd(
+            "/usr/sbin/read_oem.sh >/dev/null 2>&1; "
+            "test -s /factory/OEMconfig.ini && cat /factory/OEMconfig.ini",
             timeout=20, sudo=True, sudo_password="linaro")
         fields = {}
         for line in (out or "").splitlines():
             m = _re.match(r"^\s*(\w+)\s*=\s*(.*)$", line)
             if m:
                 fields[m.group(1)] = m.group(2).strip()
-        return fields
+        return fields, bool(code == 0 and fields)
+
+    def _read_oem_fields(self, ssh: SSHClient) -> dict:
+        """读取板上 OEMconfig.ini，返回 {KEY: value}"""
+        return self._read_oem_fields_ex(ssh)[0]
 
     def read_device_oem(self, device_ip: str, timeout: int = 10,
                         require_fields: bool = False) -> dict:
@@ -903,6 +912,7 @@ class OemService:
         timeout 只控制 SSH 建连超时；接口循环用 5 秒做探测。
         require_fields=True 时，OEM 文件为空/完全不可解析会抛 OemReadError，
         让调用方把「读取失败」和「内容不一致」分开处理。
+        返回里的 read_ok 表示“确实读到了可解析的 OEM 内容”。
         """
         if not device_ip:
             raise ValueError("device_ip 不能为空")
@@ -911,12 +921,13 @@ class OemService:
             if not ssh.connect(device_ip, user="linaro", password="linaro",
                                timeout=max(1, int(timeout or 10))):
                 raise OemReadError(f"SSH 连接 {device_ip} 失败")
-            f = self._read_oem_fields(ssh)
-            if require_fields and not f:
+            f, read_ok = self._read_oem_fields_ex(ssh)
+            if require_fields and not read_ok:
                 raise OemReadError(
                     f"读取 {device_ip} OEM 失败：/factory/OEMconfig.ini 为空或不可解析")
             return {
                 "device_ip": device_ip,
+                "read_ok": read_ok,
                 "sn0": f.get("SN", ""), "sn1": f.get("DEVICE_SN", ""),
                 "mac0": f.get("MAC0", ""), "mac1": f.get("MAC1", ""),
                 "product_type": f.get("PRODUCT_TYPE", ""),

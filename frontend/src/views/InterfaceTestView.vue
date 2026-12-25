@@ -54,7 +54,7 @@
           </template>
         </el-table-column>
         <el-table-column prop="message" label="说明" min-width="220" show-overflow-tooltip />
-        <el-table-column label="操作" width="370" fixed="right">
+        <el-table-column label="操作" width="440" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary"
                        @click="openLoopDetail(row)">详情</el-button>
@@ -69,6 +69,9 @@
             <el-button v-if="row.status === 'stopped' && row.last_result === 'fail'
                               && row.current_step !== 'oem_failed'"
                        link type="danger" @click="loopDefective(row)">不良品</el-button>
+            <el-button v-if="(row.status === 'stopped' || row.status === 'paused')
+                              && row.current_device_sn"
+                       link type="warning" @click="loopForceRelease(row)">释放SN</el-button>
             <el-button v-if="row.status === 'stopped' || row.status === 'paused'"
                        link type="danger" @click="loopDelete(row)">删除</el-button>
           </template>
@@ -716,6 +719,34 @@ async function loopDefective(row: any) {
     await loadLoopTasks()
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || e?.message || '标记失败')
+  }
+}
+
+async function loopForceRelease(row: any) {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      `强制释放工位 ${row.name || row.station_no}（${row.station_ip}）的 SN？\n` +
+      `当前 SN：${row.current_device_sn}\n` +
+      '只用于设备损坏/已确认空白板等无法自动证明“未烧录”的场景；释放后该 SN 可再次烧录。',
+      '强制释放 SN',
+      {
+        type: 'warning',
+        confirmButtonText: '确认释放',
+        cancelButtonText: '取消',
+        inputPlaceholder: '释放原因（必填）',
+        inputValidator: (v: string) => !!(v && v.trim()) || '请填写释放原因',
+      },
+    )
+    const r: any = await http.post(
+      `/interface/loop/tasks/${row.id}/release-claim`,
+      { confirm: true, reason: value, operator: 'web', device_sn: row.current_device_sn },
+    )
+    const d = r?.data || r || {}
+    ElMessage.success(`已释放 ${d.device_sn || row.current_device_sn}（原状态 ${d.previous_status || '-'}）`)
+    await loadLoopTasks()
+  } catch (e: any) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(e?.response?.data?.detail || e?.message || '释放失败')
   }
 }
 
