@@ -6,18 +6,36 @@ if [ "$(id -u)" -ne 0 ]; then
     exit $?
 fi
 # SE13 eMMC 分区检查
-# TODO: 确认 SE13 eMMC 分区表（p5/p6 编号和最小容量）
+# 依据 data/SE13_test_files/README.md：p5(root-rw) >= 6GB，p6(data) >= 15GB。
+# 缺分区、容量读不到、容量不足都必须 FAIL，不能 WARN 后继续 PASS。
 date
 
-size5=$(df -h 2>/dev/null | grep "/dev/mmcblk0p5" | awk '{print $2}')
-if [ -n "$size5" ]; then
-    size5_num=${size5%G}
-    if [ "$(echo "$size5_num < 6" | bc 2>/dev/null || echo 1)" = "1" ]; then
-        echo "/dev/mmcblk0p5 partition size error (size=$size5)"
-        echo "QA_FAIL_EMMC"; exit 1
-    fi
-else
-    echo "WARN: /dev/mmcblk0p5 not found, skipping partition check"
-fi
+fail() {
+    echo "FAIL: $*"
+    echo "QA_FAIL_EMMC"
+    exit 1
+}
 
-date; echo "QA_PASS_EMMC"
+check_part() {
+    label="$1"
+    part="$2"
+    min_mb="$3"
+    dev="/dev/$part"
+    sys="/sys/class/block/$part"
+
+    [ -b "$dev" ] || fail "$dev 不存在（$label）"
+    sectors=$(cat "$sys/size" 2>/dev/null)
+    case "$sectors" in
+        ''|*[!0-9]*) fail "无法读取 $part 容量（$sys/size）" ;;
+    esac
+    size_mb=$((sectors / 2048))
+    echo "$part($label): ${size_mb}MB，要求 >= ${min_mb}MB"
+    [ "$size_mb" -ge "$min_mb" ] || \
+        fail "$part($label) 容量不足：${size_mb}MB < ${min_mb}MB"
+}
+
+check_part "root-rw" "mmcblk0p5" 6144
+check_part "data" "mmcblk0p6" 15360
+
+date
+echo "QA_PASS_EMMC"
