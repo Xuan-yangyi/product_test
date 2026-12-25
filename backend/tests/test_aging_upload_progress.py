@@ -59,7 +59,7 @@ def test_progress_and_phase_reported_per_attempt(tmp_path):
     )
 
     assert ok is True
-    assert ssh.pipe_calls == 2 == AGING_UPLOAD_MAX_ATTEMPTS - 1
+    assert ssh.pipe_calls == 2  # 第 1 次 MD5 不一致，第 2 次成功
 
     # 第 1 次传输：attempt=1，含 50% 与 100% 两个采样点
     assert [p[2] for p in progress[:2]] == [1, 1]
@@ -78,7 +78,7 @@ def test_progress_and_phase_reported_per_attempt(tmp_path):
 
 def test_progress_not_required_when_all_attempts_fail(tmp_path):
     local_tgz, local_md5 = _local_package(tmp_path)
-    ssh = FakeSSH(["bad1", "bad2", "bad3"])
+    ssh = FakeSSH(["bad1", "bad2", "bad3", "bad4", "bad5"])
     progress = []
     phases = []
 
@@ -90,7 +90,7 @@ def test_progress_not_required_when_all_attempts_fail(tmp_path):
     )
 
     assert ok is False
-    assert progress == [1, 1, 2, 2, 3, 3]
+    assert progress == [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
     # 失败流程不会进入解压/完成阶段
     assert "extract" not in phases
     assert "done" not in phases

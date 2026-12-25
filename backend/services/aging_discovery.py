@@ -69,6 +69,27 @@ def enumerate_hosts(base: str, own_ip: str = "") -> list[str]:
     return [f"{base}.{i}" for i in range(1, 255) if f"{base}.{i}" != own_ip]
 
 
+def enumerate_range(start_ip: str, end_ip: str,
+                    own_ip: str = "") -> tuple[list[str], str]:
+    """手动 IP 范围枚举，返回 (ips, 显示用 subnet 文本)。"""
+    import ipaddress
+    try:
+        start = ipaddress.ip_address(str(start_ip or "").strip())
+        end = ipaddress.ip_address(str(end_ip or "").strip())
+    except ValueError:
+        raise ValueError("起始/结束 IP 格式非法")
+    if start.version != 4 or end.version != 4 or int(end) < int(start):
+        raise ValueError("IP 范围非法（需要 IPv4 且结束 IP 不小于起始 IP）")
+    count = int(end) - int(start) + 1
+    if count > 1024:
+        raise ValueError(f"单次最多扫描 1024 个地址，当前 {count} 个")
+    ips = [str(ipaddress.ip_address(int(start) + i))
+           for i in range(count)]
+    if own_ip:
+        ips = [ip for ip in ips if ip != own_ip]
+    return ips, f"{start_ip}-{end_ip}"
+
+
 def _own_ip(interface: str) -> str:
     try:
         out = subprocess.run(
@@ -103,14 +124,69 @@ def match_device(oem: dict, expected: set[str]) -> tuple[str, str]:
     return ds, (ds if ds in expected else "")
 
 
+def find_by_device_sn(device_sn: str, interface: str = "eth0",
+                      start_ip: str = "", end_ip: str = "",
+                      timeout: int = 2) -> str:
+    """按 Device SN 扫描当前网段，返回设备现在的 IP；找不到返回空串。
+
+    老化包重传前如果发现设备不可达，用它确认是不是 IP 变了。
+    """
+    ds = str(device_sn or "").strip()
+    if not ds:
+        return ""
+    own_ip = _own_ip(interface)
+    if start_ip and end_ip:
+        ips, _ = enumerate_range(start_ip, end_ip, own_ip)
+    else:
+        net = interface_subnet(interface)
+        ips = enumerate_hosts(net["base"], own_ip)
+    if not ips:
+        return ""
+
+    from .device_manager import DeviceManager
+    from .oem_service import get_oem_service
+
+    alive = [d["ip"] for d in
+             DeviceManager().batch_scan_ips(ips, timeout=timeout, light=True)]
+    if not alive:
+        return ""
+
+    def probe(ip: str) -> str:
+        try:
+            oem = get_oem_service().read_device_oem(ip, timeout=5)
+            got = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+            return ip if got == ds else ""
+        except Exception:
+            return ""
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        futures = [pool.submit(probe, ip) for ip in alive]
+        for future in as_completed(futures):
+            ip = future.result()
+            if ip:
+                return ip
+    return ""
+
+
 def discover(test_code: str, wo_no: str = "", interface: str = "eth0",
-             timeout: int = 2, device_sns: list[str] | None = None) -> dict:
-    """扫描网段并在线上设备里匹配工单 Device SN。"""
+             timeout: int = 2, device_sns: list[str] | None = None,
+             start_ip: str = "", end_ip: str = "") -> dict:
+    """扫描网段并在线上设备里匹配工单 Device SN。
+
+    start_ip/end_ip 都给定时扫描该范围（例如 10.80.40.1 ~ 10.80.40.254），
+    否则扫描 interface（默认 eth0）所在 /24。
+    """
     t0 = time.time()
     expected = expected_device_sns(test_code, wo_no, device_sns)
     expected_set = set(expected)
-    net = interface_subnet(interface)
-    ips = enumerate_hosts(net["base"], _own_ip(interface))
+    own_ip = _own_ip(interface)
+    if start_ip and end_ip:
+        ips, subnet_text = enumerate_range(start_ip, end_ip, own_ip)
+        net = {"subnet": subnet_text, "base": "", "prefix": 0,
+               "source": "manual"}
+    else:
+        net = interface_subnet(interface)
+        ips = enumerate_hosts(net["base"], own_ip)
 
     from .device_manager import DeviceManager
     from .oem_service import get_oem_service

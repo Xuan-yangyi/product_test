@@ -504,7 +504,7 @@ SshShellDialog::SshShellDialog(const QString &ip, const QString &model,
   row->addWidget(close);
   layout->addLayout(row);
 
-  connect(close, &QPushButton::clicked, this, [this]() { close(); });
+  connect(close, &QPushButton::clicked, this, [this]() { QDialog::close(); });
   connect(m_input, &QLineEdit::returnPressed, this, [this]() {
     if (!m_process || m_process->state() != QProcess::Running) return;
     const QString cmd = m_input->text();

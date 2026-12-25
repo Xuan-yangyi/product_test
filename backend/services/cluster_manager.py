@@ -231,6 +231,10 @@ class ClusterManager:
             nodes.append({
                 "test_id": sub["test_id"],
                 "device_ip": sub["device_ip"],
+                "serial_number": (task.get("serial_number")
+                                  or (sub.get("params") or {}).get("sn") or ""),
+                "device_sn": ((sub.get("params") or {}).get("device_sn")
+                              or task.get("device_sn") or ""),
                 "status": status,
                 "error_message": sub.get("error_message", "") or task.get("error_message", ""),
                 "current_step": task.get("current_step", 0),

@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 _SHELL_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _CHIP_TYPE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
-# 老化包上传：每次传输后都校验远端 md5，不一致则重传
-AGING_UPLOAD_MAX_ATTEMPTS = 3
+# 老化包上传：每次传输后都校验远端 md5，不一致则重传（最多 5 次）
+AGING_UPLOAD_MAX_ATTEMPTS = 5
 
 
 def _file_md5(path: str) -> str:
@@ -48,11 +48,14 @@ def _remote_file_md5(ssh, remote_path: str, timeout: int = 120) -> str:
 
 def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
                          remote_tgz: str, push_log, on_progress=None,
-                         timeout: int = 900, on_phase=None) -> bool:
-    """上传老化包并校验远端 MD5，不一致时重传（最多 3 次）。
+                         timeout: int = 900, on_phase=None,
+                         reconnect=None) -> bool:
+    """上传老化包并校验远端 MD5，不一致时重传（最多 5 次）。
 
     on_progress(sent, total, attempt)：本次传输已发送/总字节数，attempt 为当前第几次。
     on_phase(phase, attempt)：阶段切换，phase ∈ transfer/verify/extract/done。
+    reconnect(attempt)：每次重传前调用，可检查网络/按 SN 重新定位设备；
+    返回新的 ssh 对象则用新连接继续，返回 None 表示沿用原连接。
     只有远端 md5 与本地一致才解压并写 .deploy_md5；任何失败都会删除
     远端临时 tgz，避免占用设备空间。
     """
@@ -66,6 +69,14 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
     attempts = AGING_UPLOAD_MAX_ATTEMPTS
     uploaded = False
     for attempt in range(1, attempts + 1):
+        # 重传前先检查网络；设备 IP 变了就按 SN 重新扫描并重连
+        if attempt > 1 and reconnect is not None:
+            try:
+                new_ssh = reconnect(attempt)
+                if new_ssh is not None:
+                    ssh = new_ssh
+            except Exception as e:
+                push_log(f"第 {attempt} 次上传前网络检查/重连异常: {e}")
         push_log(f"上传老化包 (第 {attempt}/{attempts} 次)...")
         # 每次（重）传都从 0% 重新计算进度
         _phase("transfer", attempt)
@@ -633,6 +644,13 @@ class ConfigService:
                         ssh = context.get("ssh_client")
                         if not ssh:
                             return False
+                        _params = context.get("params") or {}
+                        _device_sn = str(_params.get("device_sn")
+                                         or _params.get("sn")
+                                         or context.get("serial_number")
+                                         or "").strip()
+                        _scan_start = str(_params.get("scan_start_ip") or "").strip()
+                        _scan_end = str(_params.get("scan_end_ip") or "").strip()
                         # 实时执行 bm_version 检测芯片型号（比 params 更可靠）
                         chip_model = ""
                         try:
@@ -780,9 +798,61 @@ class ConfigService:
                                 _set_upload_progress(100, _pkg_total, _pkg_total,
                                                      attempt, phase)
 
+                        def _reconnect(attempt):
+                            """重传前检查网络；设备 IP 变了就按 Device SN 重新扫描并重连。"""
+                            from ..engine.ssh_client import SSHClient as _SSH
+                            from . import aging_discovery as _ad
+                            ip = str(context.get("device_ip") or "")
+                            if ip and _SSH.is_ip_alive(ip, timeout=3) \
+                                    and _SSH.is_ssh_alive(ip, timeout=3):
+                                return None
+                            _push_log(f"第 {attempt} 次重传前检查：{ip or '当前 IP'} "
+                                      f"不可达，确认是否 IP 变化…")
+                            if not _device_sn:
+                                _push_log("缺少 device_sn，无法按 SN 重新定位设备")
+                                return None
+                            new_ip = _ad.find_by_device_sn(
+                                _device_sn, interface="eth0",
+                                start_ip=_scan_start, end_ip=_scan_end,
+                                timeout=2)
+                            if not new_ip:
+                                _push_log(f"重新扫描未找到 Device SN={_device_sn} 的设备")
+                                return None
+                            _push_log(f"按 Device SN 找到设备新 IP：{ip or '-'} → {new_ip}")
+                            old = context.get("ssh_client")
+                            if old:
+                                try:
+                                    old.close()
+                                except Exception:
+                                    pass
+                            new_ssh = _SSH()
+                            try:
+                                if not new_ssh.connect(new_ip, user="linaro",
+                                                       password="linaro", timeout=10):
+                                    _push_log(f"连接新 IP {new_ip} 失败")
+                                    try:
+                                        new_ssh.close()
+                                    except Exception:
+                                        pass
+                                    return None
+                            except Exception as e:
+                                _push_log(f"重连 {new_ip} 异常: {e}")
+                                return None
+                            context["device_ip"] = new_ip
+                            context["ssh_client"] = new_ssh
+                            updater = context.get("_update_device_ip")
+                            if updater:
+                                try:
+                                    updater(new_ip)
+                                except Exception as e:
+                                    _push_log(f"更新任务 IP 失败（忽略）: {e}")
+                            _push_log(f"已重连新 IP {new_ip}，继续上传")
+                            return new_ssh
+
                         if not upload_aging_package(
                             ssh, local_tgz, _local_md5, _aging_dir, remote_tgz,
                             _push_log, on_progress, on_phase=on_phase,
+                            reconnect=_reconnect,
                         ):
                             return False
 
@@ -938,6 +1008,13 @@ class ConfigService:
                         ssh = context.get("ssh_client")
                         device_ip = context.get("device_ip", "")
                         test_id = context.get("test_id", "unknown")
+                        _params = context.get("params") or {}
+                        _device_sn = str(_params.get("device_sn")
+                                         or _params.get("sn")
+                                         or context.get("serial_number")
+                                         or "").strip()
+                        _scan_start = str(_params.get("scan_start_ip") or "").strip()
+                        _scan_end = str(_params.get("scan_end_ip") or "").strip()
 
                         on_log = context.get("_on_log_callback")
                         if on_log:
@@ -1049,7 +1126,43 @@ class ConfigService:
                                 return False
 
                         def reconnect_ssh():
-                            """尝试重新连接 SSH"""
+                            """尝试重新连接 SSH；设备 IP 变了就按 Device SN 重新定位。"""
+                            nonlocal ssh, device_ip
+                            if not SSHClient.is_ip_alive(device_ip, timeout=3) \
+                                    and _device_sn:
+                                from . import aging_discovery as _ad
+                                new_ip = _ad.find_by_device_sn(
+                                    _device_sn, interface="eth0",
+                                    start_ip=_scan_start, end_ip=_scan_end,
+                                    timeout=2)
+                                if new_ip and new_ip != device_ip:
+                                    if on_log:
+                                        on_log(test_id, "INFO", "aging",
+                                               f"按 Device SN {_device_sn} 找到新 IP："
+                                               f"{device_ip or '-'} → {new_ip}")
+                                    try:
+                                        ssh.close()
+                                    except Exception:
+                                        pass
+                                    device_ip = new_ip
+                                    context["device_ip"] = new_ip
+                                    if ssh.connect(device_ip, user="linaro",
+                                                   password="linaro", timeout=10):
+                                        context["ssh_client"] = ssh
+                                        updater = context.get("_update_device_ip")
+                                        if updater:
+                                            try:
+                                                updater(new_ip)
+                                            except Exception as e:
+                                                logger.warning(
+                                                    f"更新监控任务 IP 失败（忽略）: {e}")
+                                        if on_log:
+                                            on_log(test_id, "INFO", "aging",
+                                                   "已按 SN 重定位并恢复 SSH 连接")
+                                        return True
+                                    if on_log:
+                                        on_log(test_id, "WARN", "aging",
+                                               f"重定位到 {new_ip} 但 SSH 连接失败")
                             if not SSHClient.is_ip_alive(device_ip, timeout=3):
                                 if on_log:
                                     on_log(test_id, "INFO", "aging", f"设备 {device_ip} 离线，等待恢复...")

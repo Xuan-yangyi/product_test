@@ -10,6 +10,7 @@
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
+#include <QDialog>
 #include <QFont>
 #include <QFrame>
 #include <QGridLayout>
@@ -246,14 +247,21 @@ void AgingPage::buildUi() {
   m_clusterCard->addWidget(m_clusterHost);
   layout->addWidget(m_clusterCard);
 
-  // ---- 图表 ----
-  m_chartCard = new Card(QStringLiteral("设备曲线"), content);
+  // ---- 图表弹窗（点击节点「查看曲线」时弹出，不再占用页面底部）----
+  m_chartDialog = new QDialog(this);
+  m_chartDialog->setWindowTitle(QStringLiteral("设备曲线"));
+  m_chartDialog->resize(940, 700);
+  auto *chartDialogLayout = new QVBoxLayout(m_chartDialog);
+  chartDialogLayout->setContentsMargins(12, 12, 12, 12);
+  chartDialogLayout->setSpacing(8);
+
+  m_chartCard = new Card(QStringLiteral("设备曲线"), m_chartDialog);
   m_chartTitle = mutedLabel(QStringLiteral("未选择设备节点"), m_chartCard);
   m_chartCard->addWidget(m_chartTitle);
   m_tempSummary = mutedLabel(QString(), m_chartCard);
   m_chartCard->addWidget(m_tempSummary);
   m_tempStack = new QStackedWidget(m_chartCard);
-  m_tempStack->setMinimumHeight(280);
+  m_tempStack->setMinimumHeight(240);
   m_tempEmpty = new EmptyState(
       QStringLiteral("请选择设备节点查看温度曲线"), m_tempStack);
   m_tempChart = new TemperatureChart(m_tempStack);
@@ -265,7 +273,7 @@ void AgingPage::buildUi() {
   m_loopSummary = mutedLabel(QString(), m_chartCard);
   m_chartCard->addWidget(m_loopSummary);
   m_loopStack = new QStackedWidget(m_chartCard);
-  m_loopStack->setMinimumHeight(280);
+  m_loopStack->setMinimumHeight(240);
   m_loopEmpty = new EmptyState(
       QStringLiteral("请选择设备节点查看每轮耗时"), m_loopStack);
   m_loopChart = new LoopTimingChart(m_loopStack);
@@ -273,7 +281,12 @@ void AgingPage::buildUi() {
   m_loopStack->addWidget(m_loopChart);
   m_loopStack->setCurrentWidget(m_loopEmpty);
   m_chartCard->addWidget(m_loopStack);
-  layout->addWidget(m_chartCard);
+
+  chartDialogLayout->addWidget(m_chartCard);
+  m_chartDialog->hide();
+  connect(m_chartDialog, &QDialog::finished, this, [this]() {
+    if (m_chartTimer) m_chartTimer->stop();
+  });
 
   layout->addStretch(1);
 
@@ -850,6 +863,8 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       nodeUi.testId = testId;
       nodeUi.ip = ip;
       nodeUi.status = tag;
+      nodeUi.identity = mutedLabel(QString(), frame);
+      nodeUi.identity->setWordWrap(true);
       nodeUi.round = mutedLabel(QString(), frame);
       nodeUi.result = mutedLabel(QString(), frame);
       nodeUi.temperature = mutedLabel(QString(), frame);
@@ -865,6 +880,8 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       nodeUi.uploadText->hide();
       nodeUi.error = mutedLabel(QString(), frame);
       nodeUi.error->setWordWrap(true);
+      nodeUi.identity->setWordWrap(true);
+      nodeLayout->addWidget(nodeUi.identity);
       nodeUi.round->setWordWrap(true);
       nodeUi.result->setWordWrap(true);
       nodeUi.step->setWordWrap(true);
@@ -945,6 +962,12 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
 
     const QJsonObject params =
         node.value(QStringLiteral("params")).toObject();
+    const QString snText = node.value(QStringLiteral("serial_number")).toString();
+    const QString deviceSnText = node.value(QStringLiteral("device_sn")).toString();
+    widgets.identity->setText(
+        QStringLiteral("SN：%1    DEVICE_SN：%2")
+            .arg(snText.isEmpty() ? QStringLiteral("-") : snText,
+                 deviceSnText.isEmpty() ? QStringLiteral("-") : deviceSnText));
     const int totalLoop = params.value(QStringLiteral("loop")).toInt();
     const int completedLoop =
         node.value(QStringLiteral("loop_completed")).toInt();
@@ -1052,6 +1075,7 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
     widgets.error->setToolTip(errorMessage);
     widgets.error->setVisible(!errorMessage.isEmpty());
 
+    widgets.shell->setVisible(!widgets.ip.isEmpty());
     widgets.ssh->setVisible(!widgets.ip.isEmpty());
     widgets.reage->setVisible(nodeStatus == QStringLiteral("completed") ||
                               nodeStatus == QStringLiteral("failed") ||
@@ -1282,6 +1306,12 @@ void AgingPage::selectChartNode(const QString &testId, const QString &ip) {
   }
   refreshCharts();
   if (m_active && !m_chartTimer->isActive()) m_chartTimer->start(5000);
+  if (m_chartDialog) {
+    m_chartDialog->setWindowTitle(QStringLiteral("设备曲线 · %1").arg(ip));
+    m_chartDialog->show();
+    m_chartDialog->raise();
+    m_chartDialog->activateWindow();
+  }
 }
 
 void AgingPage::refreshCharts() {

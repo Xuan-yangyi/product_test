@@ -15,6 +15,7 @@ class EmptyState;
 class LoopTimingChart;
 class QCheckBox;
 class QComboBox;
+class QDialog;
 class QGridLayout;
 class QJsonDocument;
 class QLabel;
@@ -47,6 +48,7 @@ class AgingPage : public PageWidget {
     QString testId;
     QString ip;
     StatusTag *status = nullptr;
+    QLabel *identity = nullptr;
     QLabel *round = nullptr;
     QLabel *result = nullptr;
     QLabel *temperature = nullptr;
@@ -147,6 +149,7 @@ class AgingPage : public PageWidget {
   EmptyState *m_clusterEmpty = nullptr;
 
   Card *m_chartCard = nullptr;
+  QDialog *m_chartDialog = nullptr;
   QLabel *m_chartTitle = nullptr;
   QStackedWidget *m_tempStack = nullptr;
   TemperatureChart *m_tempChart = nullptr;

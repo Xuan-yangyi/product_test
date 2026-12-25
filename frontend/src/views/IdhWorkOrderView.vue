@@ -267,9 +267,19 @@
           <el-input-number v-model="agingReboot" :min="0" :max="9999" />
         </el-form-item>
       </el-form>
+      <el-form :inline="true" size="small" style="margin-top: 8px">
+        <el-form-item label="扫描范围">
+          <el-input v-model="agingRangeStart" placeholder="起始 IP，如 10.80.40.1"
+                    style="width: 170px" />
+          <span style="margin: 0 6px">~</span>
+          <el-input v-model="agingRangeEnd" placeholder="结束 IP，如 10.80.40.254"
+                    style="width: 170px" />
+          <span class="hint" style="margin-left: 8px">留空则扫描 eth0 所在网段</span>
+        </el-form-item>
+      </el-form>
       <div class="station-actions">
         <el-button type="primary" :loading="agingDiscovering" @click="scanAgingDevices">
-          扫描 eth0 网段
+          扫描网段
         </el-button>
         <span class="hint" v-if="agingScan">
           网段 {{ agingScan.subnet || '-' }} · 扫描 {{ agingScan.scanned }} ·
@@ -350,6 +360,8 @@ const agingDiscoverVisible = ref(false)
 const agingDiscovering = ref(false)
 const agingCreating = ref(false)
 const agingScan = ref<any>(null)
+const agingRangeStart = ref('10.80.40.1')
+const agingRangeEnd = ref('10.80.40.254')
 const agingSelected = ref<string[]>([])
 const testKind = ref<TestKind>('production')
 const stations = ref<any[]>([])
@@ -579,6 +591,8 @@ async function scanAgingDevices() {
       wo_no: order.value?.wo_no || '',
       interface: 'eth0',
       timeout: 2,
+      start_ip: agingRangeStart.value.trim(),
+      end_ip: agingRangeEnd.value.trim(),
     }, { timeout: 120000 } as any)
     agingScan.value = r?.data || r
     agingSelected.value = (agingScan.value?.matched || []).map((x: any) => x.ip)
@@ -607,12 +621,18 @@ async function createAgingTasks() {
     switchTo(line)
     const devices = rows.map((r: any) => ({
       ip: r.ip,
-      params: isCv84Aging.value
-        ? { aging_time: agingValue.value * 3600, chip_model: 'cv84x6',
-            wo_no: order.value?.wo_no || '', test_code: code }
-        : { loop: agingValue.value, reboot: agingReboot.value,
-            chip_model: 'bm1688', wo_no: order.value?.wo_no || '',
-            test_code: code },
+      params: {
+        ...(isCv84Aging.value
+          ? { aging_time: agingValue.value * 3600, chip_model: 'cv84x6' }
+          : { loop: agingValue.value, reboot: agingReboot.value, chip_model: 'bm1688' }),
+        wo_no: order.value?.wo_no || '',
+        test_code: code,
+        // 老化列表显示 + 重传时按 SN 重新定位 IP
+        sn: r.sn || '',
+        device_sn: r.device_sn || '',
+        scan_start_ip: agingRangeStart.value.trim(),
+        scan_end_ip: agingRangeEnd.value.trim(),
+      },
     }))
     const res: any = await http.post('/tests/cluster', {
       test_type: testTypeFor('aging'),

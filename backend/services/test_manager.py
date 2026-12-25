@@ -142,6 +142,7 @@ class TestManager:
             "_on_log_callback": self._on_log_sync_helper,
             "_on_progress_callback": self._set_progress,
             "_start_syslog_monitor": self._start_syslog_monitor,
+            "_update_device_ip": lambda ip: self._update_task_device_ip(test_id, ip),
         }
 
         # 设置 SSH 连接（网络测试，如老化测试）
@@ -289,6 +290,35 @@ class TestManager:
             })
         except Exception as e:
             logger.warning(f"广播测试失败状态异常 [{test_id}]: {e}")
+
+    def _update_task_device_ip(self, test_id: str, new_ip: str) -> None:
+        """设备 DHCP 换了 IP 后，同步任务、集群节点和数据库里的 device_ip。"""
+        task = self._tests.get(test_id)
+        if not task:
+            return
+        new_ip = str(new_ip or "").strip()
+        old = str(task.get("device_ip") or "").strip()
+        if not new_ip or new_ip == old:
+            return
+        task["device_ip"] = new_ip
+        cluster_id = str(task.get("cluster_id") or "")
+        if cluster_id:
+            try:
+                from ..api.cluster_api import get_cluster_manager
+                cm = get_cluster_manager()
+                cluster = getattr(cm, "_clusters", {}).get(cluster_id)
+                for sub in (cluster or {}).get("sub_tests") or []:
+                    if str(sub.get("device_ip") or "") == old:
+                        sub["device_ip"] = new_ip
+                if cluster:
+                    cm._save_to_disk()
+            except Exception as e:
+                logger.warning(f"[{test_id}] 更新集群节点 IP 失败: {e}")
+        try:
+            self.result_service.save_test_result(task)
+        except Exception as e:
+            logger.warning(f"[{test_id}] 保存更新后的 device_ip 失败: {e}")
+        logger.info(f"[{test_id}] 设备 IP 已更新: {old} -> {new_ip}")
 
     def _start_syslog_monitor(self, test_id: str, ssh_client, device_ip: str):
         """SSH 连接建立后立即启动 syslog 后台监控线程

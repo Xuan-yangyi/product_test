@@ -159,6 +159,10 @@
             <span class="node-ip">{{ node.device_ip }}</span>
             <el-tag :type="nodeTagType(node.status)" size="small">{{ nodeStatusText(node.status) }}</el-tag>
           </div>
+          <div class="node-sns">
+            <div>SN：{{ node.serial_number || node.params?.sn || '-' }}</div>
+            <div>DEVICE_SN：{{ node.device_sn || node.params?.device_sn || '-' }}</div>
+          </div>
           <div class="node-body">
             <div class="node-error" v-if="node.error_message">
               <el-tooltip :content="node.error_message" placement="top">
@@ -1084,6 +1088,14 @@ function closeShell() {
   font-weight: bold;
   font-family: var(--font-mono);
   font-size: 14px;
+}
+.node-sns {
+  margin: 4px 0 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  word-break: break-all;
 }
 .node-body {
   font-size: 12px;

@@ -74,6 +74,9 @@ class AgingDiscoverReq(BaseModel):
     interface: str = "eth0"
     timeout: int = 2
     device_sns: List[str] = []
+    # 手动网段（例如 10.80.40.1 ~ 10.80.40.254）；留空则扫描 interface 所在 /24
+    start_ip: str = ""
+    end_ip: str = ""
 
 
 @router.post("/aging/discover")
@@ -83,7 +86,7 @@ def aging_discover(req: AgingDiscoverReq):
     try:
         return {"code": 0, "data": aging_discovery.discover(
             req.test_code, req.wo_no, req.interface, req.timeout,
-            req.device_sns)}
+            req.device_sns, req.start_ip, req.end_ip)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

@@ -70,9 +70,9 @@ def test_md5_mismatch_then_success_retries_and_extracts(tmp_path):
     assert any("MD5 不一致" in line for line in ssh.logs)
 
 
-def test_three_md5_mismatches_fail_and_cleanup_temp_file(tmp_path):
+def test_five_md5_mismatches_fail_and_cleanup_temp_file(tmp_path):
     local_tgz, local_md5 = _local_package(tmp_path)
-    ssh = FakeSSH(["bad1", "bad2", "bad3"])
+    ssh = FakeSSH(["bad1", "bad2", "bad3", "bad4", "bad5"])
 
     ok = upload_aging_package(
         ssh, local_tgz, local_md5, "soc_aging",
@@ -80,10 +80,10 @@ def test_three_md5_mismatches_fail_and_cleanup_temp_file(tmp_path):
     )
 
     assert ok is False
-    assert ssh.pipe_calls == AGING_UPLOAD_MAX_ATTEMPTS == 3
+    assert ssh.pipe_calls == AGING_UPLOAD_MAX_ATTEMPTS == 5
     assert not any(e.startswith("tar -xzf ") for e in ssh.events)
     assert not any(".deploy_md5" in e for e in ssh.events)
     # 每次失败都清理，且最终再次清理，不留临时 tgz
     cleanups = [e for e in ssh.events if e == "rm -f /data/athena2_soc_aging_v1_2_5.tgz"]
-    assert len(cleanups) >= 3
+    assert len(cleanups) >= 5
     assert ssh.events[-1] == "rm -f /data/athena2_soc_aging_v1_2_5.tgz"
