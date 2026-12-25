@@ -120,6 +120,7 @@ def ensure_tables() -> None:
                 current_test_id TEXT,
                 current_step TEXT,
                 message TEXT,
+                oem_transfer_seen INTEGER DEFAULT 0,
                 total_pass INTEGER DEFAULT 0,
                 total_fail INTEGER DEFAULT 0,
                 consecutive_failures INTEGER DEFAULT 0,
@@ -135,6 +136,9 @@ def ensure_tables() -> None:
             "PRAGMA table_info(interface_loop_tasks)").fetchall()]
         if "oem_config" not in cols:
             con.execute("ALTER TABLE interface_loop_tasks ADD COLUMN oem_config TEXT")
+        if "oem_transfer_seen" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN oem_transfer_seen INTEGER DEFAULT 0")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,7 +192,7 @@ class InterfaceLoopTask:
         self._tftp_listener_added = False
         # 当前 SN 是否已确认烧录；以及本轮是否看到过该 OEM 文件被 TFTP 拉取
         self._burned_sn = ""
-        self._oem_transfer_seen = False
+        self._oem_transfer_seen = bool(row.get("oem_transfer_seen") or 0)
 
     # ---------------------------------------------------------------- 状态
     def _update(self, **kw) -> None:
@@ -713,23 +717,38 @@ class InterfaceLoopTask:
             if Path(fname).name != want:
                 return
             typ = str(event.get("type") or "")
+            seen_now = False
             if typ in ("transfer_start", "transfer_done", "transfer_error"):
-                # 设备已经/尝试拉取 OEM：停止时无法再宣称“未烧录”，claim 保留
+                # 设备已经/尝试拉取 OEM：停止时无法再宣称“未烧录”，claim 保留。
+                # 持久化，服务重启后 stop() 仍能按保守策略处理。
+                seen_now = not getattr(self, "_oem_transfer_seen", False)
                 self._oem_transfer_seen = True
             if typ == "transfer_start":
                 size = int(event.get("size") or 0)
-                self._update(current_step="oem_fetch",
-                             message=f"设备正在拉取 OEM {want}（{size}B）")
+                kw = {"current_step": "oem_fetch",
+                      "message": f"设备正在拉取 OEM {want}（{size}B）"}
+                if seen_now:
+                    kw["oem_transfer_seen"] = 1
+                self._update(**kw)
             elif typ == "transfer_done":
                 if event.get("ok"):
                     sent = int(event.get("sent") or 0)
-                    self._update(current_step="oem_fetched",
-                                 message=f"OEM 已拉取完成（{sent}B），U-Boot 烧录中")
+                    kw = {"current_step": "oem_fetched",
+                          "message": f"OEM 已拉取完成（{sent}B），U-Boot 烧录中"}
+                    if seen_now:
+                        kw["oem_transfer_seen"] = 1
+                    self._update(**kw)
                     self._log(f"设备已拉取 OEM {want}（{sent}B）")
                 else:
-                    self._update(message=f"OEM 拉取失败 {want}")
+                    kw = {"message": f"OEM 拉取失败 {want}"}
+                    if seen_now:
+                        kw["oem_transfer_seen"] = 1
+                    self._update(**kw)
             elif typ == "transfer_error":
-                self._update(message=f"OEM 拉取异常 {want}: {event.get('error')}")
+                kw = {"message": f"OEM 拉取异常 {want}: {event.get('error')}"}
+                if seen_now:
+                    kw["oem_transfer_seen"] = 1
+                self._update(**kw)
         except Exception:
             pass
 
@@ -1102,6 +1121,7 @@ class InterfaceLoopTask:
                 # OEM 只依赖工单 SN/MAC，不依赖设备当前状态；先写文件再检查设备
                 self._oem_transfer_seen = False
                 self._update(current_device_sn=ds, current_step="writing_oem",
+                             oem_transfer_seen=0,
                              message=f"工单 Device SN={ds}，生成 OEM")
                 self._write_oem_item(item)
                 self._update(current_step="checking_device",

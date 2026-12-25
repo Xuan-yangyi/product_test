@@ -404,8 +404,14 @@ def test_tftp_oem_event_updates_task_progress(mocker):
                          "sent": 512, "ok": True})
 
     assert "正在拉取 OEM" in updates[0]["message"]
+    assert updates[0].get("oem_transfer_seen") == 1
     assert updates[1]["current_step"] == "oem_fetched"
     assert "OEM 已拉取完成" in updates[1]["message"]
+
+
+def test_task_loads_persisted_oem_transfer_seen():
+    task = InterfaceLoopTask(None, {"id": "t1", "oem_transfer_seen": 1})
+    assert task._oem_transfer_seen is True
 
 
 def test_check_device_uses_5s_connect_and_reports_network_failure(mocker):
