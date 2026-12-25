@@ -226,6 +226,11 @@ class TestManager:
         try:
             # 集群/手动接口测试没有 claim：启动前校验设备 OEM 身份，避免测错板/回填错 SN
             await _asyncio.to_thread(self._validate_device_identity, task, context)
+            # 本次会执行 set_interface_flag 时，启动前先把旧标志清 0；失败/停止
+            # 后保持 0，避免复测失败但板上仍残留上一次的 INTERFACE_FLAG=0x01。
+            if any(getattr(s, "name", "") == "set_interface_flag" for s in steps):
+                await _asyncio.to_thread(
+                    self._clear_interface_flag, task, context)
             await _asyncio.to_thread(self._collect_device_info, test_id, context)
 
             # 注册回调
@@ -482,6 +487,39 @@ class TestManager:
         thread.start()
         if test_id in self._tests:
             self._tests[test_id].setdefault("_monitor_threads", []).append(thread)
+
+    def _clear_interface_flag(self, task: dict, context: dict) -> None:
+        """启动前把 boot1 的 INTERFACE_FLAG 清 0。
+
+        直接写 boot1 offset 0x80（128）一个 0 字节，然后 read_oem.sh 刷新
+        /factory/OEMconfig.ini 并回读校验。写失败会重新上锁 force_ro。
+        """
+        tt = str(task.get("test_type") or "").lower()
+        if not (tt.startswith("se13_interface") or tt.startswith("sm13_interface")):
+            return
+        ssh = context.get("ssh_client")
+        if ssh is None:
+            raise ValueError("无法清除 INTERFACE_FLAG：没有 SSH 连接")
+        cmd = (
+            "bash -c 'echo 0 > /sys/block/mmcblk0boot1/force_ro || exit 1; "
+            "dd if=/dev/zero of=/dev/mmcblk0boot1 bs=1 count=1 seek=128; rc=$?; "
+            "echo 1 > /sys/block/mmcblk0boot1/force_ro; "
+            "[ $rc -eq 0 ] || exit $rc; "
+            "/usr/sbin/read_oem.sh >/dev/null 2>&1; "
+            "grep -w INTERFACE_FLAG /factory/OEMconfig.ini'"
+        )
+        try:
+            out, err, code = ssh.exec_cmd(
+                cmd, timeout=20, sudo=True, sudo_password="linaro")
+        except Exception as e:
+            raise ValueError(f"无法清除 INTERFACE_FLAG，拒绝启动测试: {e}")
+        # 兼容 read_oem.sh 的空格格式：INTERFACE_FLAG = 0x00
+        if code != 0 or "0x00" not in (out or "").lower():
+            raise ValueError(
+                "无法清除 INTERFACE_FLAG，拒绝启动测试: "
+                f"{(err or out or '回读不是 0x00')[:200]}")
+        task["_interface_flag_cleared"] = True
+        logger.info(f"[{task.get('test_id')}] 启动前 INTERFACE_FLAG 已清 0")
 
     def _validate_device_identity(self, task: dict, context: dict) -> None:
         """集群/手动 SE13/SM13 接口测试启动前校验 OEM 身份。

@@ -28,6 +28,7 @@ def test_se13_writes_device_sn_and_product_fields_only():
     assert values["DTS_TYPE"] == "cv84x6_se13v1_32G"
     assert values["PRODUCT"] == "SE13"
     assert values["PRODUCT_TYPE"] == "0x01"
+    assert values["INTERFACE_FLAG"] == "0x00"
 
 
 def test_other_lines_still_write_sn_and_mac():

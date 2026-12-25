@@ -64,6 +64,8 @@ def build_burn_fields(line: str, sn_row, mac_row, pdef: dict, rules: dict,
     if str(line).upper() == "SE13":
         # DEVICE_SN 在 OEM 区 offset 32，burn_oem.sh 的字段名是 SN1
         fields.append(("SN1", sn_row["sn1"]))
+        # 新烧录的板子接口标志从 0 开始，避免沿用旧板的 0x01
+        fields.append(("INTERFACE_FLAG", "0x00"))
     else:
         fields += [("SN0", sn_row["sn0"]), ("SN1", sn_row["sn1"]),
                    ("MAC0", mac_row["mac0"]), ("MAC1", mac_row["mac1"])]

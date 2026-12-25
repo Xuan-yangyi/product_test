@@ -119,3 +119,22 @@ def test_stop_cleanup_only_removes_test_dir(mocker):
     cmd = ssh.exec_cmd.call_args[0][0]
     assert "rm -rf /data/SE13_test_files" in cmd
     assert "/data/product_test" not in cmd
+
+
+def test_clear_interface_flag_writes_zero(mocker):
+    ssh = mocker.Mock()
+    ssh.exec_cmd.return_value = ("INTERFACE_FLAG = 0x00\n", "", 0)
+    t = _task()
+    TestManager._clear_interface_flag(None, t, {"ssh_client": ssh})
+    cmd = ssh.exec_cmd.call_args[0][0]
+    assert "seek=128" in cmd
+    assert "/sys/block/mmcblk0boot1/force_ro" in cmd
+    assert t["_interface_flag_cleared"] is True
+
+
+def test_clear_interface_flag_refuses_when_readback_is_one(mocker):
+    ssh = mocker.Mock()
+    ssh.exec_cmd.return_value = ("INTERFACE_FLAG = 0x01\n", "", 0)
+    t = _task()
+    with pytest.raises(ValueError, match="无法清除 INTERFACE_FLAG"):
+        TestManager._clear_interface_flag(None, t, {"ssh_client": ssh})
