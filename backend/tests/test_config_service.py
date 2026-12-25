@@ -93,6 +93,18 @@ class TestConfigService:
         assert "5g_check" not in step_names
         assert "bluetooth_check" not in step_names
 
+    def test_se13_task_test_options_override_profile(self, cs):
+        """手动集群/Qt 下发的 test_options 必须覆盖 profile。"""
+        steps = cs.build_test_steps("se13_interface_test", "SE13", {
+            "params": {
+                "profile": "SE13 S64-A0-A3-10",
+                "test_options": {"usb_check": False, "4g_check": True},
+            },
+        })
+        names = {s.name for s in steps}
+        assert "usb_check" not in names       # profile 默认 true，被任务 false 覆盖
+        assert "4g_check" in names            # profile 默认 false，被任务 true 覆盖
+
     def test_get_templates(self, cs):
         """模板数据"""
         templates = cs.get_product_templates()

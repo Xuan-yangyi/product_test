@@ -574,6 +574,12 @@ const currentProductModel = ref(productModelOf(currentLine.value))
 const testCases = ref<any[]>([])
 const enabledCount = computed(() => testCases.value.filter((c: any) => c.enabled).length)
 
+function currentTestOptions(): Record<string, boolean> {
+  const out: Record<string, boolean> = {}
+  for (const c of testCases.value) out[c.name] = !!c.enabled
+  return out
+}
+
 // 测试用例分组定义
 const caseGroupDefs: { label: string; names: string[] }[] = [
   { label: '烧录', names: ['burn_emmc', 'burn_oem', 'burn_board_sn', 'burn_device_sn', 'set_interface_flag'] },
@@ -1095,6 +1101,10 @@ async function autoRunDevice(dev: any, session: number) {
     stopAutoMode('未选择配置模板，自动模式停止')
     return
   }
+  if (testCases.value.length && enabledCount.value === 0) {
+    stopAutoMode('请至少选择一个测试项，自动模式停止')
+    return
+  }
 
   const failAndWait = async (stepMsg: string) => {
     if (!autoActive(session)) return
@@ -1603,6 +1613,10 @@ async function startCluster() {
     ElMessage.warning('请先选择设备')
     return
   }
+  if (testCases.value.length && enabledCount.value === 0) {
+    ElMessage.warning('请至少选择一个测试项')
+    return
+  }
   if (autoMode.value) {
     ElMessage.warning('自动模式运行中，请先关闭「自动模式」再手动开始测试')
     return
@@ -1666,9 +1680,10 @@ async function doStartCluster() {
         }
       }
     }
+    const testOptions = currentTestOptions()
     const devices = selectedDevices.value.map((d: any) => ({
       ip: d.ip,
-      params: {},
+      params: Object.keys(testOptions).length ? { test_options: testOptions } : {},
     }))
     const res: any = await http.post('/tests/cluster', {
       test_type: currentTestType.value,

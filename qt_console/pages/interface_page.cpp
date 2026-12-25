@@ -1540,6 +1540,23 @@ void InterfacePage::updateCaseTitle() {
                             .arg(m_cases.size()));
 }
 
+QJsonObject InterfacePage::selectedTestOptions() const {
+  QJsonObject out;
+  for (const QJsonObject &item : m_cases) {
+    const QString name = item.value(QStringLiteral("name")).toString();
+    if (name.isEmpty()) continue;
+    out.insert(name, item.value(QStringLiteral("enabled")).toBool());
+  }
+  return out;
+}
+
+bool InterfacePage::hasEnabledTestCases() const {
+  for (const QJsonObject &item : m_cases) {
+    if (item.value(QStringLiteral("enabled")).toBool()) return true;
+  }
+  return false;
+}
+
 QStringList InterfacePage::checkedIps() const {
   QStringList ips;
   if (!m_deviceTable) return ips;
@@ -1588,6 +1605,10 @@ void InterfacePage::startManualTests() {
     Toast::show(this, QStringLiteral("请先勾选设备"), true);
     return;
   }
+  if (!m_cases.isEmpty() && !hasEnabledTestCases()) {
+    Toast::show(this, QStringLiteral("请至少选择一个测试项"), true);
+    return;
+  }
   m_queue = ips;
   m_stopRequested = false;
   m_running = true;
@@ -1605,6 +1626,10 @@ void InterfacePage::startAutoTests() {
   }
   if (m_scanning) {
     Toast::show(this, QStringLiteral("扫描进行中，请稍后再开始自动测试"), true);
+    return;
+  }
+  if (!m_cases.isEmpty() && !hasEnabledTestCases()) {
+    Toast::show(this, QStringLiteral("请至少选择一个测试项"), true);
     return;
   }
   m_autoMode = true;
@@ -1676,6 +1701,11 @@ void InterfacePage::beginTest(const QString &ip) {
   updateButtons();
 
   QJsonObject params;
+  const QJsonObject testOptions = selectedTestOptions();
+  if (!testOptions.isEmpty()) {
+    // 页面勾选优先于 profile/ini；后端 build_test_steps 会用 test_options 覆盖
+    params.insert(QStringLiteral("test_options"), testOptions);
+  }
   if (m_writeOem && m_writeOem->isChecked()) {
     params.insert(QStringLiteral("write_oem"), true);
   }

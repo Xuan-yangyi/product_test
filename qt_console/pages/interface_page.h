@@ -79,6 +79,8 @@ class InterfacePage : public PageWidget {
   void rebuildCaseChecks();
   void updateCaseCardVisibility();
   void updateCaseTitle();
+  QJsonObject selectedTestOptions() const;
+  bool hasEnabledTestCases() const;
   QStringList checkedIps() const;
   void toggleSelectAll();
   void setAllCases(bool enabled);
