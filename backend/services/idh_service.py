@@ -686,6 +686,82 @@ def device_sn_in_work_order(test_code: str, wo_no: str,
     return any(str(x.get("device_sn") or "").strip() == ds for x in items)
 
 
+def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
+                              task_id: str) -> tuple[bool, str]:
+    """按设备实际 DEVICE_SN 认领工单 SN（集群/手动测试用）。
+
+    与顺序 claim 不同：这里必须认领板上已经存在的 SN，不能随意换号。
+    返回 (ok, reason)；reason=not_in_work_order/also_passed/in_use/defective 等。
+    """
+    code = normalize_test_code(test_code)
+    ds = str(device_sn or "").strip()
+    if not code or not ds or not task_id:
+        return False, "missing_args"
+    items = _work_order_claim_items(code, wo_no)
+    if not any(str(x.get("device_sn") or "").strip() == ds for x in items):
+        return False, "not_in_work_order"
+
+    now = datetime.now().isoformat(timespec="seconds")
+    con = _results_db()
+    try:
+        _ensure_claim_table(con)
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute(
+            "SELECT * FROM interface_loop_sn_claims "
+            "WHERE test_code=? AND device_sn=?", (code, ds)).fetchone()
+        if row is None:
+            con.execute(
+                "INSERT INTO interface_loop_sn_claims"
+                "(test_code,device_sn,task_id,status,seq,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (code, ds, task_id, "in_progress", 0, now))
+            con.commit()
+            return True, "claimed"
+        if row["task_id"] == task_id and row["status"] in (
+                "in_progress", "failed"):
+            con.execute(
+                "UPDATE interface_loop_sn_claims SET status='in_progress', "
+                "updated_at=? WHERE test_code=? AND device_sn=?",
+                (now, code, ds))
+            con.commit()
+            return True, "reused"
+        status = str(row["status"] or "")
+        if status == "passed":
+            con.commit()
+            return False, "already_passed"
+        if status in ("in_progress", "burned"):
+            con.commit()
+            return False, "in_use"
+        if status == "defective":
+            con.commit()
+            return False, "defective"
+        if status == "failed":
+            # 失败 SN 允许复测，但旧任务仍在跑时不能抢
+            try:
+                old = con.execute(
+                    "SELECT status FROM interface_loop_tasks WHERE id=?",
+                    (row["task_id"],)).fetchone()
+            except Exception:
+                old = None
+            if old and str(old["status"] or "") in (
+                    "running", "pausing", "paused"):
+                con.commit()
+                return False, "in_use"
+            con.execute(
+                "UPDATE interface_loop_sn_claims SET task_id=?, status='in_progress', "
+                "updated_at=? WHERE test_code=? AND device_sn=?",
+                (task_id, now, code, ds))
+            con.commit()
+            return True, "retry"
+        con.commit()
+        return False, "bad_status"
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
 def _ensure_claim_table(con) -> None:
     con.execute("""
         CREATE TABLE IF NOT EXISTS interface_loop_sn_claims(

@@ -80,3 +80,31 @@ def test_identity_check_rejects_unreadable_oem(monkeypatch):
     t = _task()
     with pytest.raises(ValueError, match="无法读取设备"):
         TestManager._validate_device_identity(None, t, {})
+
+
+def test_identity_claims_work_order_sn(monkeypatch, mocker):
+    _oem(monkeypatch, "DEV1")
+    monkeypatch.setattr(
+        "backend.services.idh_service.device_sn_in_work_order",
+        lambda code, wo, ds: True)
+    claim = mocker.patch(
+        "backend.services.idh_service.claim_work_order_sn_value",
+        return_value=(True, "claimed"))
+    t = _task(test_code="ABCD1234", wo_no="WO1")
+    TestManager._validate_device_identity(None, t, {})
+    claim.assert_called_once_with("ABCD1234", "WO1", "DEV1", "t1")
+    assert t["_identity_claimed"] is True
+    assert t["claimed_sn"] == "DEV1"
+
+
+def test_identity_rejects_already_passed_claim(monkeypatch, mocker):
+    _oem(monkeypatch, "DEV1")
+    monkeypatch.setattr(
+        "backend.services.idh_service.device_sn_in_work_order",
+        lambda code, wo, ds: True)
+    mocker.patch(
+        "backend.services.idh_service.claim_work_order_sn_value",
+        return_value=(False, "already_passed"))
+    t = _task(test_code="ABCD1234", wo_no="WO1")
+    with pytest.raises(ValueError, match="已有通过记录"):
+        TestManager._validate_device_identity(None, t, {})

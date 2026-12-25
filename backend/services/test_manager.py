@@ -246,6 +246,14 @@ class TestManager:
             current = self._tests.get(test_id) or {}
             if current.get("serial_port"):
                 self.resource_pool.release_serial(current["serial_port"])
+            if current.get("_identity_claimed"):
+                try:
+                    from . import idh_service
+                    idh_service.release_work_order_sn_claim(
+                        str(current.get("_claim_code") or ""),
+                        str(current.get("claimed_sn") or ""), test_id)
+                except Exception as e:
+                    logger.warning(f"[{test_id}] 启动失败释放 SN claim 异常: {e}")
             ssh_client = context.get("ssh_client")
             if ssh_client:
                 try:
@@ -517,6 +525,23 @@ class TestManager:
                 logger.warning(
                     f"[{task.get('test_id')}] 工单 {wo or code} 无快照，"
                     f"跳过 DEVICE_SN={ds} 的归属校验")
+            elif code:
+                # 集群/手动路径补 claim：按板上实际 DEVICE_SN 认领，防止同一
+                # SN 被两个任务重复测试；passed/使用中的 SN 直接拒绝。
+                ok, reason = idh_service.claim_work_order_sn_value(
+                    code, wo, ds, str(task.get("test_id") or ""))
+                if not ok:
+                    reason_text = {
+                        "already_passed": "该 Device SN 已有通过记录",
+                        "in_use": "该 Device SN 正在其他任务中使用",
+                        "defective": "该 Device SN 已标记不良",
+                        "not_in_work_order": "该 Device SN 不属于工单",
+                        "bad_status": "该 Device SN 状态异常",
+                    }.get(reason, f"无法认领（{reason}）")
+                    raise ValueError(f"{reason_text}: {ds}")
+                task["_identity_claimed"] = True
+                task["_claim_code"] = code
+                task["claimed_sn"] = ds
 
         task["device_sn"] = ds
         task.setdefault("extra_info", {})["device_sn"] = ds
@@ -656,12 +681,27 @@ class TestManager:
             except Exception as e:
                 logger.warning(f"[{test_id}] SSH 采集设备信息失败: {e}")
 
+    def _settle_identity_claim(self, test_id: str, status: str) -> None:
+        """集群/手动路径的 SN claim 随测试终态收敛。"""
+        task = self._tests.get(test_id) or {}
+        if not task.get("_identity_claimed") or not task.get("claimed_sn"):
+            return
+        try:
+            from . import idh_service
+            idh_service.set_work_order_sn_claim(
+                str(task.get("_claim_code") or ""),
+                str(task.get("claimed_sn")), test_id, status)
+            task["_identity_claimed"] = False
+        except Exception as e:
+            logger.warning(f"[{test_id}] 更新 SN claim 状态失败: {e}")
+
     async def stop_test(self, test_id: str):
         """停止测试"""
         self.executor.stop(test_id)
         if test_id in self._tests:
             self._tests[test_id]["status"] = "stopped"
             self._tests[test_id]["finished_at"] = datetime.now()
+            self._settle_identity_claim(test_id, "failed")
             try:
                 self.result_service.save_test_result(self._tests[test_id])
             except Exception as e:
@@ -673,6 +713,7 @@ class TestManager:
             self._tests[test_id]["status"] = "failed"
             self._tests[test_id]["error_message"] = error_message
             self._tests[test_id]["finished_at"] = datetime.now()
+            self._settle_identity_claim(test_id, "failed")
             # 持久化到 SQLite，使测试结果页面可以看到
             self.result_service.save_test_result(self._tests[test_id])
             logger.info(f"测试标记为失败: {test_id}, 原因: {error_message}")
@@ -858,6 +899,9 @@ class TestManager:
                 # 记录 log 文件路径
                 task.setdefault("extra_info", {})["aging_log"] = f"log/aging_{test_id}.log"
                 task.setdefault("extra_info", {})["syslog_log"] = f"log/syslog_{test_id}.log"
+                # 集群/手动路径的 SN claim 随测试结果收敛
+                self._settle_identity_claim(
+                    test_id, "passed" if new_status == "completed" else "failed")
             self.result_service.save_test_result(task)
             # 额外落一份结果文件到「数据保存位置」（换机/清库后仍可带走）
             try:
