@@ -371,6 +371,7 @@ struct CameraPage::Impl {
   void pollCapture();
   void onLatestCapture(const QJsonDocument &doc, bool ok,
                        const QString &error);
+  void showSnPopup(const QString &sn);
   void fetchCaptureImage();
   void onCaptureImage(QNetworkReply *reply);
 
@@ -437,6 +438,8 @@ struct CameraPage::Impl {
   QLabel *captureMeta = nullptr;
   QLabel *captureNote = nullptr;
   QString captureKey;
+  bool captureInit = false;          // 首次轮询只回显不弹窗
+  QPointer<QDialog> snPopup;         // 识别成功弹窗
 
   QTimer *statusTimer = nullptr;
   QTimer *captureTimer = nullptr;
@@ -1462,6 +1465,8 @@ void CameraPage::Impl::onLatestCapture(const QJsonDocument &doc, bool ok,
   }
   const QJsonObject object = doc.object();
   const bool has = object.value(QStringLiteral("has")).toBool(false);
+  const bool firstPoll = !captureInit;
+  captureInit = true;
   if (!has) {
     captureKey.clear();
     captureThumb->setPixmap(QPixmap());
@@ -1469,8 +1474,8 @@ void CameraPage::Impl::onLatestCapture(const QJsonDocument &doc, bool ok,
     captureSn->setText(QStringLiteral("暂无抓拍"));
     captureMeta->clear();
     captureNote->setText(
-        QStringLiteral("板子上还没有已配对的抓拍图 · "
-                       "镜头调好后识别到 SN 会自动出现在这里"));
+        QStringLiteral("等待识别设备… · "
+                       "镜头调好后识别到 SN 会弹窗提示"));
     return;
   }
 
@@ -1484,7 +1489,7 @@ void CameraPage::Impl::onLatestCapture(const QJsonDocument &doc, bool ok,
   captureSn->setText(sn.isEmpty() ? QStringLiteral("SN 未知")
                                    : QStringLiteral("SN: %1").arg(sn));
   captureMeta->setText(meta);
-  captureNote->setText(QStringLiteral("已存板子，待上传产测系统"));
+  captureNote->setText(QStringLiteral("已识别设备 · 可以切换下一个设备"));
 
   const QString key =
       sn + QLatin1Char('|') + ts + QLatin1Char('|') +
@@ -1492,7 +1497,52 @@ void CameraPage::Impl::onLatestCapture(const QJsonDocument &doc, bool ok,
   if (key != captureKey) {
     captureKey = key;
     fetchCaptureImage();
+    if (!firstPoll) showSnPopup(sn);
   }
+}
+
+void CameraPage::Impl::showSnPopup(const QString &sn) {
+  if (snPopup) {
+    snPopup->close();
+    snPopup->deleteLater();
+  }
+  auto *dialog = new QDialog(owner);
+  dialog->setWindowTitle(QStringLiteral("设备识别成功"));
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setModal(false);
+  dialog->setMinimumWidth(520);
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setSpacing(12);
+
+  auto *line = new QLabel(QStringLiteral("现在这个设备识别到了"), dialog);
+  line->setObjectName(QStringLiteral("cardTitle"));
+  layout->addWidget(line);
+
+  auto *snLabel = new QLabel(
+      QStringLiteral("SN号是：<span style='color:#67c23a; font-family:monospace; "
+                     "font-size:24px; font-weight:bold;'>%1</span>")
+          .arg(sn.toHtmlEscaped()),
+      dialog);
+  snLabel->setTextFormat(Qt::RichText);
+  snLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  layout->addWidget(snLabel);
+
+  auto *hint = new QLabel(QStringLiteral("可以切换下一个设备"), dialog);
+  hint->setObjectName(QStringLiteral("subtle"));
+  layout->addWidget(hint);
+
+  auto *buttons = new QWidget(dialog);
+  auto *buttonLayout = new QHBoxLayout(buttons);
+  buttonLayout->setContentsMargins(0, 0, 0, 0);
+  buttonLayout->addStretch(1);
+  auto *ok = new QPushButton(QStringLiteral("知道了"), buttons);
+  ok->setObjectName(QStringLiteral("primary"));
+  buttonLayout->addWidget(ok);
+  layout->addWidget(buttons);
+
+  connect(ok, &QPushButton::clicked, dialog, &QDialog::accept);
+  snPopup = dialog;
+  dialog->open();
 }
 
 void CameraPage::Impl::fetchCaptureImage() {

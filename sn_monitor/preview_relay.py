@@ -9,7 +9,9 @@
 接口与 preview_service.py 保持兼容，默认监听 8091。
 """
 
+import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -34,6 +36,50 @@ RES_HEIGHT = {"4k": 1080, "1080p": 1080, "720p": 720, "360p": 360}
 DEFAULT_RES = os.environ.get("PREVIEW_RES", "720p")
 FPS = int(os.environ.get("PREVIEW_FPS", "8"))
 BOUNDARY = "snframe"
+# sn_monitor 落盘的正面命中结果（只读，用于调机页回显/弹窗）
+RESULTS_DIR = os.environ.get("PREVIEW_RESULTS_DIR",
+                             "/data/product_test/sn_monitor/data/sn_results")
+_CAP_RE = re.compile(r"^sn_([A-Z0-9]+)_(\d{8}_\d{6})\.jpg$")
+
+
+def find_latest_capture(results_dir=None):
+    """找 sn_results/ 里最新的正面命中图（只读，不写库、不改文件）。"""
+    results_dir = results_dir or RESULTS_DIR
+    if not results_dir or not os.path.isdir(results_dir):
+        return None
+    best = None
+    try:
+        names = os.listdir(results_dir)
+    except OSError:
+        return None
+    for fn in names:
+        m = _CAP_RE.match(fn)
+        if not m:
+            continue
+        jpg = os.path.join(results_dir, fn)
+        meta = jpg[:-4] + ".json"
+        if not os.path.isfile(meta):
+            continue
+        try:
+            mtime = os.path.getmtime(jpg)
+        except OSError:
+            continue
+        if best is None or mtime > best["mtime"]:
+            best = {"mtime": mtime, "path": jpg, "meta": meta,
+                    "sn": m.group(1), "ts": m.group(2), "name": fn}
+    if best is None:
+        return None
+    info = {"sn": best["sn"], "ts": best["ts"], "name": best["name"],
+            "mtime": best["mtime"], "score": None, "side": "front"}
+    try:
+        with open(best["meta"], "r") as f:
+            meta = json.load(f)
+        info["score"] = meta.get("score")
+        info["side"] = meta.get("side", "front")
+    except Exception:
+        pass
+    info["path"] = best["path"]
+    return info
 
 
 class Camera:
@@ -160,7 +206,35 @@ def resolution():
 
 @app.get("/latest_capture")
 def latest_capture():
-    return {"has": False}
+    info = find_latest_capture()
+    if info is None:
+        return jsonify({"ok": True, "has": False, "reason": "板上暂无已配对的抓拍图"})
+    return jsonify({
+        "ok": True,
+        "has": True,
+        "sn": info["sn"],
+        "ts": info["ts"],
+        "score": info["score"],
+        "side": info["side"],
+        "mtime": info["mtime"],
+        "image": "/latest_capture/image",
+    })
+
+
+@app.get("/latest_capture/image")
+def latest_capture_image():
+    info = find_latest_capture()
+    if info is None:
+        return jsonify({"error": "no capture yet"}), 404
+    try:
+        with open(info["path"], "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return jsonify({"error": f"read failed: {e}"}), 500
+    resp = Response(data, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-SN"] = info["sn"]
+    return resp
 
 
 @app.get("/stream")

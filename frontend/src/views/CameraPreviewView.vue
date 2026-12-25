@@ -50,6 +50,12 @@
     <el-card shadow="never" class="capture-bar">
       <div class="cap-body">
         <span class="cap-label">最近抓拍</span>
+        <el-tag v-if="cap.has" type="success" effect="dark" size="small" class="sn-status-tag">
+          已识别设备 · 可以切换下一个设备
+        </el-tag>
+        <el-tag v-else type="info" effect="plain" size="small" class="sn-status-tag">
+          等待识别设备…
+        </el-tag>
 
         <!-- 点击放大：el-image 自带 preview，调机时用来核对 SN 小字 -->
         <el-image
@@ -118,6 +124,18 @@
         </div>
       </el-card>
     </div>
+
+    <!-- 识别成功弹窗：提示可以切换下一个设备 -->
+    <el-dialog v-model="snDialog" title="设备识别成功" width="460px" align-center>
+      <div class="sn-popup">
+        <p class="sn-popup-line">现在这个设备识别到了</p>
+        <p class="sn-popup-sn">SN号是：<span>{{ snDialogSn }}</span></p>
+        <p class="sn-popup-hint">可以切换下一个设备</p>
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="snDialog = false">知道了</el-button>
+      </template>
+    </el-dialog>
 
     <!-- ④ 调节帮助（V3.0：不再需要停预览/重启推流） -->
     <el-dialog v-model="finishDialog" title="调节帮助" width="620px">
@@ -255,6 +273,9 @@ const finishDialog = ref(false)
 const cap = ref<LatestCapture>({ ok: true, has: false })
 const capTick = ref(0)                 // 每次发现新抓拍就换值，逼 <img> 重取
 let lastCapKey = ''                    // 去重用：SN+时间戳，避免每 2s 白刷一张图
+let capInit = false                    // 首次轮询只回显不弹窗
+const snDialog = ref(false)            // 识别成功弹窗
+const snDialogSn = ref('')
 
 const curResHint = computed(
   () => RES_OPTIONS.find((o) => o.value === res.value)?.hint ?? '',
@@ -413,12 +434,20 @@ async function pollCapture() {
   try {
     const r = await cameraApi.latestCapture()
     cap.value = r
+    const first = !capInit
+    capInit = true
     if (r.has) {
       const key = `${r.sn}_${r.ts}`     // 只在真的换了新抓拍时才重取图
       if (key !== lastCapKey) {
         lastCapKey = key
         capTick.value++
+        if (!first) {                   // 首次进页只回显，后续新识别弹窗
+          snDialogSn.value = r.sn || ''
+          snDialog.value = true
+        }
       }
+    } else {
+      lastCapKey = ''
     }
   } catch {
     // 静默：空态由卡片自行显示；是否离线由 poll 统一判定
@@ -576,6 +605,35 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 2px;
   min-width: 260px;
+}
+.sn-status-tag {
+  flex-shrink: 0;
+}
+.sn-popup {
+  text-align: center;
+  padding: 8px 0 4px;
+}
+.sn-popup-line {
+  margin: 0 0 10px;
+  font-size: 16px;
+  color: var(--text-secondary, #888);
+}
+.sn-popup-sn {
+  margin: 0 0 12px;
+  font-size: 18px;
+  font-weight: 600;
+  color: #fff;
+}
+.sn-popup-sn span {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 24px;
+  letter-spacing: 1px;
+  color: #67c23a;
+}
+.sn-popup-hint {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-secondary, #888);
 }
 .cap-sn {
   font-size: 15px;
