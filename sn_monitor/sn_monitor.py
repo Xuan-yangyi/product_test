@@ -260,6 +260,13 @@ def find_regions(img):
         keep.append(bx)
     return keep
 
+def center_sharpness(f):
+    """中心裁剪区锐度（Laplacian 方差），用于识别前判断是否瞬时模糊。"""
+    h, w = f.shape[:2]
+    c = f[int(h*0.3):int(h*0.7), int(w*0.35):int(w*0.65)]
+    g = cv2.cvtColor(c, cv2.COLOR_BGR2GRAY) if c.ndim == 3 else c
+    return float(cv2.Laplacian(g, cv2.CV_64F).var())
+
 def quality(f):
     g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
     m, s = float(np.mean(g)), float(np.std(g))
@@ -1254,7 +1261,9 @@ def main():
             #   对已垂死的单客户端源再补一刀, 且源不回就永久阻塞 —— 正是现场 3h43m 卡死的成因。
             back_frame = None
             if reader2:
-                bf, bage, _ = reader2.latest(wait=args.rtsp2_grab_wait)
+                # 背面离线时不再白等 rtsp2_grab_wait（0.5s/次）
+                _bwait = args.rtsp2_grab_wait if (not back_offline and reader2.last_age() is not None) else 0.0
+                bf, bage, _ = reader2.latest(wait=_bwait)
                 if bf is not None and bage < args.wedge_age:
                     back_frame = bf
             regions = None
@@ -1263,12 +1272,23 @@ def main():
                 qr_sn = ""
                 if not args.no_qr:
                     try:
-                        qr_sn, _qr_how, qr_bbox = decode_qr_ex(frame)
+                        # 当前帧中心明显模糊（瞬时抖动/失焦）时，先换下一帧再识别
+                        if center_sharpness(frame) < 150:
+                            time.sleep(0.1)
+                            f2, _, _ = reader.latest(wait=0.5)
+                            if f2 is not None and center_sharpness(f2) > center_sharpness(frame):
+                                frame = f2
+                                frames = [f2]
+                                recog_ref = f2.copy()
+                        t_qr0 = time.time()
+                        qr_sn, _qr_how, qr_bbox = decode_qr_ex(frame, budget=1.5)
                         if not qr_sn:
-                            # 单帧失败再抽一帧重试（抗轻微运动/失焦）
+                            # 单帧失败再抽一帧重试（抗轻微运动/失焦）；两次共用 ~2.4s 总预算
+                            time.sleep(0.12)
                             f2, _, _ = reader.latest(wait=2.0)
                             if f2 is not None:
-                                qr_sn, _qr_how, qr_bbox = decode_qr_ex(f2)
+                                _rem = max(0.5, 2.4 - (time.time() - t_qr0))
+                                qr_sn, _qr_how, qr_bbox = decode_qr_ex(f2, budget=_rem)
                                 if qr_sn:
                                     frame = f2
                                     frames = [f2]
