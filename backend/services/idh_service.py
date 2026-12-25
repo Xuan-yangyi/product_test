@@ -774,6 +774,34 @@ def get_work_order_sn_claim_status(test_code: str, device_sn: str,
         con.close()
 
 
+def force_release_work_order_sn_claim(test_code: str, device_sn: str,
+                                      task_id: str) -> str:
+    """人工确认后强制释放 claim（含 passed/burned），返回释放前状态。
+
+    只允许在任务已停止/暂停时由 API 调用；审计在 API 层记录。
+    """
+    code = normalize_test_code(test_code)
+    ds = str(device_sn or "").strip()
+    if not code or not ds:
+        return ""
+    con = _results_db()
+    try:
+        _ensure_claim_table(con)
+        row = con.execute(
+            "SELECT status FROM interface_loop_sn_claims "
+            "WHERE test_code=? AND device_sn=? AND task_id=?",
+            (code, ds, task_id)).fetchone()
+        prev = str(row["status"] or "") if row else ""
+        con.execute(
+            "DELETE FROM interface_loop_sn_claims "
+            "WHERE test_code=? AND device_sn=? AND task_id=?",
+            (code, ds, task_id))
+        con.commit()
+        return prev
+    finally:
+        con.close()
+
+
 def release_work_order_sn_claim(test_code: str, device_sn: str,
                                 task_id: str) -> None:
     """取消任务时释放未通过的 claim；已 passed/burned 的保留。"""
