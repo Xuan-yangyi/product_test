@@ -53,3 +53,22 @@ def test_se13_sdcard_generic_ok_does_not_pass():
 
     assert res["result"] == "fail"
     assert "QA_PASS_SDCARD" not in ssh.output
+
+
+def test_se13_chip_uses_0x27102090_zero_check():
+    """SE13 CV84X6 判据：0x27102090 == 0，且必须使用唯一 PASS/FAIL 标志。"""
+    case = ScriptRunner("se13_interface_test").get_test_cases()["chip_type_check"]
+    assert "0x27102090" in case["cmd"]
+    assert "0x27102014" not in case["cmd"]
+    assert case["pass_flag"] == "QA_PASS_CHIP"
+    assert case["fail_flag"] == "QA_FAIL_CHIP"
+
+
+def test_se13_chip_pass_and_fail_outputs():
+    runner = ScriptRunner("se13_interface_test")
+    ok = runner.run_ssh(_FakeSSH(output="CHIP_ID=0x00000000\nCV84X6\nQA_PASS_CHIP\n"),
+                        "chip_type_check")
+    bad = runner.run_ssh(_FakeSSH(output="CHIP_ID=0x00000001\nQA_FAIL_CHIP\n"),
+                         "chip_type_check")
+    assert ok["result"] == "pass"
+    assert bad["result"] == "fail"
