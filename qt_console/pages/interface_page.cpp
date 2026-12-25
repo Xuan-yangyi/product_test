@@ -202,7 +202,11 @@ void InterfacePage::buildUi() {
   header->setTitlePixelSize(24);
   m_dtsLabel = mutedLabel(QString(), this);
   m_dtsButton = new QPushButton(QStringLiteral("DTS 配置"), this);
+  m_oemButton = new QPushButton(QStringLiteral("烧录 OEM"), this);
+  m_oemButton->setObjectName(QStringLiteral("primary"));
+  m_oemButton->setVisible(m_line == ProductLine::X2);
   header->addAction(m_dtsLabel);
+  header->addAction(m_oemButton);
   header->addAction(m_dtsButton);
   root->addWidget(header);
 
@@ -353,9 +357,6 @@ void InterfacePage::buildUi() {
   QWidget *startHost = makeRow(m_casesCard, &startRow);
   m_writeOem = new QCheckBox(QStringLiteral("写入 OEM"), startHost);
   startRow->addWidget(m_writeOem);
-  m_oemButton = new QPushButton(QStringLiteral("烧录 OEM"), startHost);
-  m_oemButton->setVisible(m_line == ProductLine::X2);
-  startRow->addWidget(m_oemButton);
   startRow->addStretch(1);
   m_startButton = new QPushButton(QStringLiteral("开始接口测试"), startHost);
   m_startButton->setObjectName(QStringLiteral("primary"));
@@ -2327,8 +2328,7 @@ void InterfacePage::updateButtons() {
   m_scanButton->setEnabled(!m_scanning && !m_autoMode);
   if (m_oemButton) {
     m_oemButton->setVisible(m_line == ProductLine::X2);
-    m_oemButton->setEnabled(!m_running && !m_autoMode &&
-                            !checkedIps().isEmpty());
+    m_oemButton->setEnabled(!m_running && !m_autoMode);
   }
 }
 
