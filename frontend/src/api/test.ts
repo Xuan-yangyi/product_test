@@ -26,6 +26,7 @@ export const testApi = {
 
   getTest: (id: string) => http.get(`/tests/${id}`),
   listTests: () => http.get('/tests'),
+  listPendingInteractions: () => http.get('/tests/interactions/pending'),
   getRunLogs: (id: string, afterSeq = 0, limit = 500) =>
     http.get(`/tests/${id}/logs`, { params: { after_seq: afterSeq, limit } }),
 

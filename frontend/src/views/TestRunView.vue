@@ -76,13 +76,20 @@ const interactionRequest = ref<any>(null)
 
 const { connected, messages, connect, disconnect } = useWebSocket(testId)
 
-// Track how many messages we've already processed to avoid duplicates
-let processedCount = 0
+// 按单调 seq 消费 WS 消息，不能用数组下标：旧消息会被裁剪
+let lastSeq = 0
 // 实时日志：WebSocket 只覆盖在线期间的推送，页面晚打开/刷新会丢日志。
 // 通过 /tests/{id}/logs?after_seq= 增量补拉内存缓冲与落盘历史。
 const logSeq = ref(0)
 let logTimer: any = null
+let statusTimer: any = null
+let statusFailures = 0
+const LOG_MAX = 3000
 const logKeys = new Set<string>()
+
+function logKey(item: { timestamp: string; source: string; message: string }): string {
+  return `${item.timestamp}|${item.source}|${item.message}`
+}
 
 function appendLog(raw: any) {
   const item = {
@@ -91,10 +98,14 @@ function appendLog(raw: any) {
     source: raw?.source || '',
     message: raw?.message || '',
   }
-  const key = `${item.timestamp}|${item.source}|${item.message}`
+  const key = logKey(item)
   if (logKeys.has(key)) return
   logKeys.add(key)
   logs.push(item)
+  if (logs.length > LOG_MAX) {
+    const removed = logs.splice(0, logs.length - LOG_MAX)
+    for (const r of removed) logKeys.delete(logKey(r))
+  }
 }
 
 async function fetchLogs() {
@@ -114,14 +125,55 @@ async function fetchLogs() {
   }
 }
 
-onMounted(async () => {
-  connect()
-  await fetchLogs()
-  logTimer = setInterval(fetchLogs, 1500)
+async function pollInteraction() {
+  if (interactionRequest.value) return
+  try {
+    const res: any = await testApi.listPendingInteractions()
+    const mine = (res?.interactions || []).find((i: any) => i.test_id === testId)
+    if (mine) interactionRequest.value = mine
+  } catch (e) {}
+}
+
+async function refreshTestInfo() {
   try {
     const res: any = await testApi.getTest(testId)
-    testInfo.value = res
-  } catch (e) {}
+    statusFailures = 0
+    testInfo.value = { ...(testInfo.value || {}), ...(res || {}) }
+    const status = String(res?.status || '')
+    if (['completed', 'failed', 'stopped'].includes(status)) {
+      interactionRequest.value = null
+      if (statusTimer) {
+        clearInterval(statusTimer)
+        statusTimer = null
+      }
+      if (logTimer) {
+        clearInterval(logTimer)
+        logTimer = null
+      }
+    } else {
+      await pollInteraction()
+    }
+  } catch (e) {
+    // 服务重启/测试被清理时保留上一帧；连续失败则停止轮询，避免无限刷请求
+    statusFailures += 1
+    if (statusFailures >= 10) {
+      if (statusTimer) {
+        clearInterval(statusTimer)
+        statusTimer = null
+      }
+      if (logTimer) {
+        clearInterval(logTimer)
+        logTimer = null
+      }
+    }
+  }
+}
+
+onMounted(async () => {
+  connect()
+  logTimer = setInterval(fetchLogs, 1500)
+  statusTimer = setInterval(refreshTestInfo, 3000)
+  await Promise.all([fetchLogs(), refreshTestInfo()])
 })
 
 onUnmounted(() => {
@@ -129,13 +181,24 @@ onUnmounted(() => {
     clearInterval(logTimer)
     logTimer = null
   }
+  if (statusTimer) {
+    clearInterval(statusTimer)
+    statusTimer = null
+  }
   disconnect()
 })
 
+// WS 断线重连成功后补拉状态和日志，避免断线期间的 step/status/interaction 丢失
+watch(connected, async (ok) => {
+  if (ok) {
+    await Promise.all([fetchLogs(), refreshTestInfo()])
+  }
+})
+
 watch(messages, (msgs) => {
-  // Only process new messages
-  for (let i = processedCount; i < msgs.length; i++) {
-    const msg = msgs[i]
+  for (const msg of msgs) {
+    if (!msg || msg.seq <= lastSeq) continue
+    lastSeq = msg.seq
     switch (msg.type) {
       case 'log':
         appendLog(msg.data)
@@ -173,8 +236,7 @@ watch(messages, (msgs) => {
         break
     }
   }
-  processedCount = msgs.length
-}, { deep: true })
+})
 
 async function handlePause() {
   await testApi.pauseTest(testId)
