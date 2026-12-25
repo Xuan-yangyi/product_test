@@ -35,7 +35,8 @@ DEFAULTS: Dict = {
         "roi": [0.30, 0.25, 0.70, 0.75],   # 左, 上, 右, 下（归一化）
         "max_value_min": 200,              # ROI 内最大灰度需达到该值
         "bright_ratio_min": 0.005,         # 亮像素(>200) 占比下限
-        "timeout_seconds": 60,
+        "timeout_seconds": 60,     # 绝对上限（兜底，防止单次抓帧卡死）
+        "max_attempts": 10,        # 连续检测次数上限：到这个数还没有画面就判失败
         "poll_seconds": 2,
         # OCR 判定：识别到关键字才算通过（避免黑屏+人影被亮度误判成 PASS）
         "ocr": {
@@ -140,6 +141,11 @@ def _validate_screen(patch: Dict) -> Dict:
         if not 0.5 <= v <= 30:
             raise ValueError("poll_seconds 需在 0.5~30")
         out["poll_seconds"] = v
+    if "max_attempts" in patch:
+        v = int(patch["max_attempts"])
+        if not 1 <= v <= 200:
+            raise ValueError("max_attempts 需在 1~200")
+        out["max_attempts"] = v
     return out
 
 
@@ -505,8 +511,15 @@ def last_result() -> Dict:
 
 
 def wait_for_screen(timeout_s: Optional[float] = None, poll_s: Optional[float] = None,
-                    log: Optional[Callable[[str], None]] = None) -> Dict:
-    """轮询直到屏幕出现画面，或超时。
+                    log: Optional[Callable[[str], None]] = None,
+                    max_attempts: Optional[int] = None) -> Dict:
+    """轮询直到屏幕出现画面，或判定失败。
+
+    判定失败有两条路，先到先算：
+      · 连续检测次数达到 max_attempts（默认 10 次，约 30 秒）—— 现场主要走这条；
+      · 累计耗时到 timeout_seconds（默认 60s）—— 兜底，防止单次抓帧卡死。
+    HDMI 没接/没画面时，按次数判比死等固定时长更符合现场节奏：
+    实测每次检测约 3 秒（2s 轮询 + ~1s OCR），原来等满 60 秒要跑 21 次才收尾。
 
     返回最后一次统计（含 pass）。每轮通过 log 输出 max/ratio，便于现场排障。
     """
@@ -514,6 +527,9 @@ def wait_for_screen(timeout_s: Optional[float] = None, poll_s: Optional[float] =
     cfg = cfg_all["screen"]
     timeout_s = float(timeout_s if timeout_s is not None else cfg.get("timeout_seconds", 60))
     poll_s = float(poll_s if poll_s is not None else cfg.get("poll_seconds", 2))
+    max_attempts = int(max_attempts if max_attempts is not None
+                       else cfg.get("max_attempts", 10))
+    max_attempts = max(1, max_attempts)
     deadline = time.time() + timeout_s
     last: Dict = {}
     attempt = 0
@@ -533,8 +549,14 @@ def wait_for_screen(timeout_s: Optional[float] = None, poll_s: Optional[float] =
             log(msg)
         if last.get("pass"):
             return last
+        last["attempts"] = attempt
+        if attempt >= max_attempts:
+            last["timeout"] = True
+            last["reason"] = "max_attempts"
+            return last
         now = time.time()
         if now >= deadline:
             last["timeout"] = True
+            last["reason"] = "deadline"
             return last
         time.sleep(min(poll_s, max(0.1, deadline - now)))

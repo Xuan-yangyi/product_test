@@ -1408,7 +1408,11 @@ class ConfigService:
                             return True
                         if "error" in res:
                             return _fail(f"抓帧失败({res['error']})")
-                        _push_log(f"HDMI自动识别超时: 屏幕未出现画面，最后 max={res.get('max')} "
+                        _tries = res.get("attempts", 0)
+                        _why = ("连续检测次数已达上限" if res.get("reason") == "max_attempts"
+                                else "累计等待已达上限")
+                        _push_log(f"HDMI自动识别失败: {_why}（{_tries} 次未检测到画面），"
+                                  f"最后 max={res.get('max')} "
                                   f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
                         return False
                     return execute
