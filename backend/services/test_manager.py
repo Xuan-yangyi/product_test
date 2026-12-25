@@ -741,9 +741,24 @@ class TestManager:
             logger.warning(f"[{test_id}] 更新 SN claim 状态失败: {e}")
 
     async def stop_test(self, test_id: str):
-        """停止测试"""
+        """停止测试：立即中止当前 SSH/串口长脚本，再等 executor 收尾。"""
         self.executor.stop(test_id)
         if test_id in self._tests:
+            context = self._tests[test_id].get("_context") or {}
+            ssh = context.get("ssh_client")
+            if ssh is not None:
+                try:
+                    # 关闭当前 channel，让正在跑的远端脚本/上传立即失败退出；
+                    # abort 同时禁止 exec_cmd 自动重连继续脚本。
+                    ssh.abort()
+                except Exception as e:
+                    logger.warning(f"[{test_id}] 停止时中止 SSH 失败: {e}")
+            serial = context.get("serial_client")
+            if serial is not None:
+                try:
+                    serial.close()
+                except Exception:
+                    pass
             self._tests[test_id]["status"] = "stopped"
             self._tests[test_id]["finished_at"] = datetime.now()
             self._settle_identity_claim(test_id, "failed")
@@ -927,10 +942,22 @@ class TestManager:
         """
         tt = str(task.get("test_type") or "").lower()
         remote_dir = self._INTERFACE_TEST_DIRS.get(tt)
-        if not remote_dir or ssh_client is None:
+        if not remote_dir:
             return
+        ssh = ssh_client
+        own_ssh = False
         try:
-            out, err, code = ssh_client.exec_cmd(
+            if ssh is None or getattr(ssh, "is_aborted", False):
+                from ..engine.ssh_client import SSHClient
+                ip = str(task.get("device_ip") or "").strip()
+                if not ip:
+                    return
+                ssh = SSHClient()
+                if not ssh.connect(ip, user="linaro", password="linaro", timeout=5):
+                    logger.warning(f"[{test_id}] 停止后清理 {remote_dir} 失败: SSH 不通")
+                    return
+                own_ssh = True
+            out, err, code = ssh.exec_cmd(
                 f"rm -rf {remote_dir} && rm -f /tmp/pt_test_files_*.tar.gz",
                 timeout=15, sudo=True, sudo_password="linaro")
             if code == 0:
@@ -940,6 +967,12 @@ class TestManager:
                     f"[{test_id}] 停止后清理 DUT 测试目录失败: {err or out}")
         except Exception as e:
             logger.warning(f"[{test_id}] 停止后清理 DUT 测试目录异常: {e}")
+        finally:
+            if own_ssh:
+                try:
+                    ssh.close()
+                except Exception:
+                    pass
 
     async def _on_status_change(self, test_id, old_status, new_status):
         if test_id in self._tests:
@@ -982,7 +1015,10 @@ class TestManager:
             ssh_client = context.get("ssh_client")
             # SM13 生产 / SE13 接口测试结束（成功、失败、停止）恢复网络配置
             if task and self._needs_netplan_restore(task):
-                await self._restore_netplan_backup(task, test_id, ssh_client)
+                netplan_ssh = ssh_client
+                if netplan_ssh is not None and getattr(netplan_ssh, "is_aborted", False):
+                    netplan_ssh = None
+                await self._restore_netplan_backup(task, test_id, netplan_ssh)
             if new_status == "stopped":
                 await asyncio.to_thread(
                     self._cleanup_stopped_interface_files,

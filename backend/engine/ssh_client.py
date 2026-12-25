@@ -26,6 +26,20 @@ class SSHClient:
         self._user: str = ""
         self._password: str = ""
         self._port: int = 22
+        # stop 时置位：禁止 exec_cmd 自动重连/继续执行远端脚本
+        self._aborted: bool = False
+
+    @property
+    def is_aborted(self) -> bool:
+        return self._aborted
+
+    def abort(self) -> None:
+        """立即中止本次连接：关闭通道，并禁止之后的自动重连。"""
+        self._aborted = True
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @property
     def is_connected(self) -> bool:
@@ -35,6 +49,8 @@ class SSHClient:
     def connect(self, ip: str, user: str = "root", password: str = "", port: int = 22,
                 timeout: int = 10, quiet: bool = False) -> bool:
         """建立 SSH 连接（如果已有连接则先关闭，支持 reconnect）"""
+        # 显式 connect 视为重新开始，清除 abort 标记
+        self._aborted = False
         # 先关闭旧连接（支持 reconnect 场景）
         if self._client:
             try:
@@ -83,6 +99,8 @@ class SSHClient:
 
     def _try_reconnect(self) -> bool:
         """断线后尝试用最近一次连接参数重连（静默）"""
+        if self._aborted:
+            return False
         if not self.ip or not self._user:
             return False
         try:
@@ -100,6 +118,8 @@ class SSHClient:
         Returns:
             (stdout: str, stderr: str, exit_code: int)
         """
+        if self._aborted:
+            raise RuntimeError(f"SSH 连接 {self.ip} 已中止（测试已停止）")
         if not self.is_connected and not self._try_reconnect():
             raise RuntimeError(f"SSH 未连接到 {self.ip}")
 
