@@ -186,6 +186,9 @@ class InterfaceLoopTask:
         self._thread: Optional[threading.Thread] = None
         self._current_test_id = ""
         self._tftp_listener_added = False
+        # 当前 SN 是否已确认烧录；以及本轮是否看到过该 OEM 文件被 TFTP 拉取
+        self._burned_sn = ""
+        self._oem_transfer_seen = False
 
     # ---------------------------------------------------------------- 状态
     def _update(self, **kw) -> None:
@@ -335,6 +338,81 @@ class InterfaceLoopTask:
         except Exception as e:
             self._log(f"恢复时重新生成 OEM 失败: {e}")
 
+    def _claim_status(self, device_sn: str) -> str:
+        ds = str(device_sn or "").strip()
+        code = str(self.cfg.get("test_code") or "").strip()
+        if not ds or not code:
+            return ""
+        try:
+            from . import idh_service
+            return idh_service.get_work_order_sn_claim_status(
+                code, ds, self.task_id)
+        except Exception:
+            return ""
+
+    def _mark_sn_burned(self, device_sn: str) -> None:
+        """OEM 回读确认写入后，把 claim 置 burned，防止停止/删除时被释放。"""
+        ds = str(device_sn or "").strip()
+        if not ds:
+            return
+        self._burned_sn = ds
+        code = str(self.cfg.get("test_code") or "").strip()
+        if not code:
+            return
+        try:
+            from . import idh_service
+            idh_service.set_work_order_sn_claim(
+                code, ds, self.task_id, "burned")
+        except Exception as e:
+            self._log(f"标记 SN {ds} 已烧录失败（停止时将按保守策略保留）: {e}")
+
+    def _is_sn_burned(self, device_sn: str) -> bool:
+        """确认当前 SN 是否可能已经烧进设备。
+
+        只有能明确证明“这块板当前的 DEVICE_SN 不是该 SN，且本轮没有看到
+        OEM 被 TFTP 拉取”时才返回 False；其余情况一律按已烧录/不确定保留。
+        """
+        ds = str(device_sn or "").strip()
+        if not ds:
+            return False
+        if getattr(self, "_burned_sn", "") == ds:
+            return True
+
+        status = self._claim_status(ds)
+        if status in ("burned", "passed"):
+            return True
+        step = str(self.cfg.get("current_step") or "")
+        last = str(self.cfg.get("last_result") or "").lower()
+        if status == "failed" and last in ("pass", "fail") and step != "oem_failed":
+            # 已经跑到测试阶段，说明 OEM 检查已通过
+            return True
+        if (not status and last == "pass"
+                and str(self.cfg.get("last_passed_sn") or "") == ds):
+            return True
+
+        if getattr(self, "_oem_transfer_seen", False):
+            self._log("本轮已看到 OEM 被 TFTP 拉取，无法确认未烧录，保留 SN claim")
+            return True
+
+        # 最后的确认手段：读设备当前 DEVICE_SN
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        try:
+            oem = get_oem_service().read_device_oem(
+                ip, timeout=SSH_PROBE_TIMEOUT, require_fields=False)
+        except Exception as e:
+            self._log(f"确认 SN 是否已烧录失败（按已烧录保留 claim）: {e}")
+            return True
+        actual = str(oem.get("sn1") or "").strip()
+        if actual and actual == ds:
+            self._mark_sn_burned(ds)
+            return True
+        if actual and actual != ds:
+            self._log(f"设备当前 DEVICE_SN={actual}，与 {ds} 不同，"
+                      "确认本 SN 未烧录")
+            return False
+        self._log("设备 OEM 为空，无法确认未烧录，按已烧录保留 claim")
+        return True
+
     def resume(self) -> dict:
         # 恢复时重新拉工单和工位配置：平台改过的测试项/OEM 配置、工位 IP 立即生效
         self.refresh_work_order()
@@ -379,22 +457,20 @@ class InterfaceLoopTask:
             except Exception:
                 pass
         if release_claim:
-            # 已停止且已经测出 pass/fail 的任务保留 claim（OEM 可能已写入）；
-            # 运行中停止、或 OEM 检查失败、或从未出结果的才释放。
-            _status = str(self.cfg.get("status") or "")
-            _tested = (
-                str(self.cfg.get("last_result") or "").lower() in ("pass", "fail")
-                and _status not in ("running", "pausing")
-                and str(self.cfg.get("current_step") or "") != "oem_failed")
-            if not _tested:
-                try:
-                    from . import idh_service
-                    ds = str(self.cfg.get("current_device_sn") or "").strip()
-                    if ds:
+            ds = str(self.cfg.get("current_device_sn") or "").strip()
+            if ds:
+                # 只有能明确确认“未烧录”才释放；已烧录/不确定一律保留。
+                keep = self._is_sn_burned(ds)
+                if keep:
+                    self._log(f"停止时保留 SN {ds} 的 claim（已烧录或无法确认未烧录）")
+                else:
+                    self._log(f"停止时确认 SN {ds} 未烧录，释放 claim")
+                    try:
+                        from . import idh_service
                         idh_service.release_work_order_sn_claim(
                             str(self.cfg.get("test_code") or ""), ds, self.task_id)
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
         try:
@@ -410,20 +486,19 @@ class InterfaceLoopTask:
         try:
             con.execute("DELETE FROM interface_loop_runs WHERE task_id=?",
                         (self.task_id,))
-            # 已经测试过（pass/fail）说明 OEM 可能已写入 boot 分区，
-            # 删除任务也不能把 SN 放回去复用。
-            # 例外：SSH 连上后 OEM 检查就失败（current_step=oem_failed），
-            # 说明没有正确的 OEM 可用，删除时释放 SN。
+            # 已经测试过（pass/fail）或 OEM 已确认烧录（burned）的 claim 必须保留，
+            # 删除任务也不能把 SN 放回去复用。oem_failed 只释放未烧录的 claim。
             keep_claims = (
                 str(self.cfg.get("last_result") or "").lower() in ("pass", "fail")
                 and str(self.cfg.get("current_step") or "") != "oem_failed")
-            if not keep_claims:
-                try:
-                    con.execute(
-                        "DELETE FROM interface_loop_sn_claims WHERE task_id=?",
-                        (self.task_id,))
-                except Exception:
-                    pass  # 老库可能还没有 claim 表
+            allowed = ("passed", "burned", "failed") if keep_claims else ("passed", "burned")
+            try:
+                con.execute(
+                    "DELETE FROM interface_loop_sn_claims WHERE task_id=? "
+                    f"AND status NOT IN ({','.join('?' for _ in allowed)})",
+                    (self.task_id, *allowed))
+            except Exception:
+                pass  # 老库可能还没有 claim 表
             con.execute("DELETE FROM interface_loop_tasks WHERE id=?",
                         (self.task_id,))
             con.commit()
@@ -638,6 +713,9 @@ class InterfaceLoopTask:
             if Path(fname).name != want:
                 return
             typ = str(event.get("type") or "")
+            if typ in ("transfer_start", "transfer_done", "transfer_error"):
+                # 设备已经/尝试拉取 OEM：停止时无法再宣称“未烧录”，claim 保留
+                self._oem_transfer_seen = True
             if typ == "transfer_start":
                 size = int(event.get("size") or 0)
                 self._update(current_step="oem_fetch",
@@ -715,6 +793,8 @@ class InterfaceLoopTask:
                     raise
                 except Exception as e:
                     raise OemCheckError(f"OEM 校验异常: {e}")
+                # 回读匹配 = OEM 已确认烧入设备；停止/换任务时不能释放该 SN
+                self._mark_sn_burned(assigned_sn)
                 return oem
             for _ in range(SSH_PROBE_INTERVAL):
                 if self._stop.is_set():
@@ -1020,6 +1100,7 @@ class InterfaceLoopTask:
                     return
                 ds = str(item["device_sn"])
                 # OEM 只依赖工单 SN/MAC，不依赖设备当前状态；先写文件再检查设备
+                self._oem_transfer_seen = False
                 self._update(current_device_sn=ds, current_step="writing_oem",
                              message=f"工单 Device SN={ds}，生成 OEM")
                 self._write_oem_item(item)
@@ -1198,10 +1279,9 @@ class InterfaceLoopManager:
             task = self._task(tid)
             if task:
                 try:
-                    # 已测试过的 SN 不释放（OEM 可能已落盘）；未测试的才释放
-                    _release = (not str(task.cfg.get("last_result") or "")
-                                or str(task.cfg.get("current_step") or "") == "oem_failed")
-                    task.stop(release_claim=_release)
+                    # 是否释放由 stop() 按“能否确认未烧录”决定；
+                    # 已烧录/不确定的 claim 会保留。
+                    task.stop(release_claim=True)
                     th = getattr(task, "_thread", None)
                     if th and th.is_alive():
                         th.join(timeout=10)

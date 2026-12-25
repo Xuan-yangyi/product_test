@@ -485,6 +485,105 @@ def test_check_device_missing_device_sn_is_content_error(mocker):
     assert svc.read_device_oem.call_count == 1
 
 
+def _burn_probe_task():
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"station_ip": "192.168.66.82", "test_code": "TEST1234",
+                "current_device_sn": "DEV1", "current_step": "checking_device"}
+    task._stop = __import__("threading").Event()
+    task._pause = __import__("threading").Event()
+    task._resume = __import__("threading").Event()
+    task._burned_sn = ""
+    task._oem_transfer_seen = False
+    task._log = lambda msg: None
+    task._update = lambda **kw: None
+    return task
+
+
+def test_is_sn_burned_keeps_on_claim_status_or_transfer(mocker):
+    task = _burn_probe_task()
+    mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
+                 return_value="burned")
+    assert task._is_sn_burned("DEV1") is True
+
+    task = _burn_probe_task()
+    mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
+                 return_value="")
+    task._oem_transfer_seen = True
+    assert task._is_sn_burned("DEV1") is True
+
+
+def test_is_sn_burned_only_releases_when_device_has_other_sn(mocker):
+    task = _burn_probe_task()
+    mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
+                 return_value="")
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = {"sn1": "OTHER_DEV"}
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+
+    assert task._is_sn_burned("DEV1") is False
+
+
+def test_is_sn_burned_keeps_when_readback_matches_or_fails(mocker):
+    task = _burn_probe_task()
+    mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
+                 return_value="")
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = {"sn1": "DEV1"}
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
+    assert task._is_sn_burned("DEV1") is True
+    assert task._burned_sn == "DEV1"
+
+    task = _burn_probe_task()
+    mocker.patch("backend.services.idh_service.get_work_order_sn_claim_status",
+                 return_value="")
+    svc = mocker.Mock()
+    svc.read_device_oem.side_effect = RuntimeError("timed out")
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+    assert task._is_sn_burned("DEV1") is True
+
+
+def test_check_device_marks_sn_burned_after_oem_match(mocker):
+    task = _burn_probe_task()
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = {"sn0": "SN1", "sn1": "DEV1"}
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+    task._mark_sn_burned = mocker.Mock()
+
+    task._check_device("DEV1", {"device_sn": "DEV1"})
+
+    task._mark_sn_burned.assert_called_once_with("DEV1")
+
+
+def test_stop_releases_only_when_confirmed_not_burned(mocker):
+    task = _burn_probe_task()
+    task._current_test_id = ""
+    task._release_tftp = lambda: None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._is_sn_burned = mocker.Mock(return_value=False)
+    release = mocker.patch(
+        "backend.services.idh_service.release_work_order_sn_claim")
+    task.stop()
+    release.assert_called_once_with("TEST1234", "DEV1", "t1")
+
+    task = _burn_probe_task()
+    task._current_test_id = ""
+    task._release_tftp = lambda: None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._is_sn_burned = mocker.Mock(return_value=True)
+    release = mocker.patch(
+        "backend.services.idh_service.release_work_order_sn_claim")
+    task.stop()
+    release.assert_not_called()
+
+
 def test_refresh_work_order_updates_options_and_oem(mocker):
     task = object.__new__(InterfaceLoopTask)
     task.task_id = "t1"
@@ -591,7 +690,8 @@ def test_delete_task_clears_task_and_run_data(tmp_path, mocker):
         rows = con.execute("SELECT device_sn,status FROM interface_loop_sn_claims").fetchall()
     finally:
         con.close()
-    assert rows == []  # 删除任务后 SN claim 全部释放
+    assert [(r["device_sn"], r["status"]) for r in rows] == [("DEV2", "passed")]
+    # 未确认烧录的 DEV1 释放；已 passed 的 DEV2 必须保留，不能再次烧录
 
 
 def test_verify_oem_stops_on_device_sn_mismatch():

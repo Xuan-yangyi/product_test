@@ -710,12 +710,15 @@ def claim_next_work_order_sn(test_code: str, wo_no: str, task_id: str):
                     (code, ds, task_id, "in_progress", seq, now))
                 con.commit()
                 return item
-            if row["task_id"] == task_id and row["status"] in ("in_progress", "failed"):
-                con.execute(
-                    "UPDATE interface_loop_sn_claims SET status='in_progress', "
-                    "updated_at=? WHERE test_code=? AND device_sn=?",
-                    (now, code, ds))
-                con.commit()
+            if row["task_id"] == task_id and row["status"] in (
+                    "in_progress", "failed", "burned"):
+                # burned：OEM 已确认写入设备，恢复时继续测同一块板，不能换成下一个 SN。
+                if row["status"] != "burned":
+                    con.execute(
+                        "UPDATE interface_loop_sn_claims SET status='in_progress', "
+                        "updated_at=? WHERE test_code=? AND device_sn=?",
+                        (now, code, ds))
+                    con.commit()
                 return item
         con.commit()
         return None
@@ -744,9 +747,36 @@ def set_work_order_sn_claim(test_code: str, device_sn: str, task_id: str,
         con.close()
 
 
+def get_work_order_sn_claim_status(test_code: str, device_sn: str,
+                                   task_id: str = "") -> str:
+    """返回 claim 状态；没有 claim 返回空串。"""
+    code = normalize_test_code(test_code)
+    ds = str(device_sn or "").strip()
+    if not code or not ds:
+        return ""
+    con = _results_db()
+    try:
+        _ensure_claim_table(con)
+        if task_id:
+            row = con.execute(
+                "SELECT status FROM interface_loop_sn_claims "
+                "WHERE test_code=? AND device_sn=? AND task_id=?",
+                (code, ds, task_id)).fetchone()
+        else:
+            row = con.execute(
+                "SELECT status FROM interface_loop_sn_claims "
+                "WHERE test_code=? AND device_sn=?",
+                (code, ds)).fetchone()
+        return str(row["status"] or "") if row else ""
+    except Exception:
+        return ""
+    finally:
+        con.close()
+
+
 def release_work_order_sn_claim(test_code: str, device_sn: str,
                                 task_id: str) -> None:
-    """取消任务时释放未通过的 claim；已 passed 的保留。"""
+    """取消任务时释放未通过的 claim；已 passed/burned 的保留。"""
     code = normalize_test_code(test_code)
     if not code or not device_sn:
         return
@@ -755,7 +785,7 @@ def release_work_order_sn_claim(test_code: str, device_sn: str,
         _ensure_claim_table(con)
         con.execute(
             "DELETE FROM interface_loop_sn_claims WHERE test_code=? "
-            "AND device_sn=? AND task_id=? AND status<>'passed'",
+            "AND device_sn=? AND task_id=? AND status NOT IN ('passed','burned')",
             (code, str(device_sn), task_id))
         con.commit()
     finally:
