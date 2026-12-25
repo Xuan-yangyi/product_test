@@ -50,6 +50,7 @@ class InterfacePage : public PageWidget {
   void loopAction(const QString &action);
   void loopDelete();
   void loopDefective();
+  void loopForceRelease();
   void showLoopTest();
   QString selectedLoopId() const;
   int loopRowById(const QString &id) const;

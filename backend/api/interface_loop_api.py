@@ -288,6 +288,11 @@ def release_claim(task_id: str, req: ReleaseClaimReq, request: Request):
         raise HTTPException(
             status_code=400,
             detail=f"只有已停止/暂停的任务才能强制释放 SN（当前 {status or '-'}）")
+    t = mgr._task(task_id)
+    if t is not None and getattr(t, "_thread", None) is not None \
+            and t._thread.is_alive():
+        raise HTTPException(status_code=400,
+                            detail="任务线程仍在运行，请先停止并等待退出")
     if not req.confirm:
         raise HTTPException(status_code=400, detail="必须确认 confirm=true")
     reason = str(req.reason or "").strip()

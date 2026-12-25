@@ -19,6 +19,7 @@
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLineEdit>
+#include <QInputDialog>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -596,6 +597,17 @@ void InterfacePage::loadLoopTasks() {
                     if (selectOrToast()) loopDefective();
                   });
           }
+          const QString currentSn =
+              task.value(QStringLiteral("current_device_sn")).toString();
+          if ((status == QStringLiteral("stopped") ||
+               status == QStringLiteral("paused")) &&
+              !currentSn.isEmpty()) {
+            addOp(QStringLiteral("释放SN"),
+                  QString::fromLatin1(Theme::Warning),
+                  [this, selectOrToast]() {
+                    if (selectOrToast()) loopForceRelease();
+                  });
+          }
           if (status == QStringLiteral("stopped") ||
               status == QStringLiteral("paused")) {
             addOp(QStringLiteral("删除"),
@@ -686,6 +698,56 @@ void InterfacePage::loopDefective() {
                   return;
                 }
                 Toast::show(this, QStringLiteral("已标记不良品，已创建下一个 SN 的任务"),
+                            false);
+                loadLoopTasks();
+              });
+}
+
+void InterfacePage::loopForceRelease() {
+  const int row = m_loopTable ? m_loopTable->currentRow() : -1;
+  if (row < 0 || row >= m_loopTasks.size()) {
+    Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
+    return;
+  }
+  const QJsonObject task = m_loopTasks.at(row);
+  const QString id = task.value(QStringLiteral("id")).toString();
+  const QString status = task.value(QStringLiteral("status")).toString();
+  const QString ds =
+      task.value(QStringLiteral("current_device_sn")).toString().trimmed();
+  if ((status != QStringLiteral("stopped") &&
+       status != QStringLiteral("paused")) || ds.isEmpty()) {
+    Toast::show(this, QStringLiteral("当前任务不能强制释放 SN"), true);
+    return;
+  }
+  bool ok = false;
+  const QString reason = QInputDialog::getText(
+      this, QStringLiteral("强制释放 SN"),
+      QStringLiteral("工位 %1（%2）\n当前 SN：%3\n\n"
+                     "只用于设备损坏/已确认空白板等无法自动证明"
+                     "“未烧录”的场景。释放后该 SN 可再次烧录。\n\n"
+                     "释放原因（必填）：")
+          .arg(task.value(QStringLiteral("name")).toString(),
+               task.value(QStringLiteral("station_ip")).toString(), ds),
+      QLineEdit::Normal, QString(), &ok);
+  if (!ok || reason.trimmed().isEmpty()) return;
+
+  QJsonObject body;
+  body.insert(QStringLiteral("confirm"), true);
+  body.insert(QStringLiteral("reason"), reason.trimmed());
+  body.insert(QStringLiteral("operator"), QStringLiteral("qt"));
+  body.insert(QStringLiteral("device_sn"), ds);
+  api()->post(QStringLiteral("interface/loop/tasks/") + id +
+                  QStringLiteral("/release-claim"),
+              body,
+              [this](const QJsonDocument &, bool ok2, const QString &error) {
+                if (!ok2) {
+                  Toast::show(this,
+                              QStringLiteral("释放 SN 失败：%1")
+                                  .arg(error.left(200)),
+                              true);
+                  return;
+                }
+                Toast::show(this, QStringLiteral("已强制释放 SN，并记录审计日志"),
                             false);
                 loadLoopTasks();
               });
