@@ -179,6 +179,9 @@ class VideoWidget : public QWidget {
   void clearSource();
   void setPlaceholder(const QString &text, bool error = false);
   void setAdjustments(qreal brightness, qreal contrast);
+  // 正面才画：框出中心 25% 区域，操作员把二维码对进框内即可。
+  // 实测同一块 85px 的码在画面中心锐度 4772（可解），画面边缘只有 2613~3509（解不出）。
+  void setQrGuide(bool on) { m_qrGuide = on; update(); }
   bool hasFrame() const { return !m_source.isNull(); }
 
   std::function<void()> onClicked;
@@ -197,6 +200,7 @@ class VideoWidget : public QWidget {
  private:
   void rebuild();
 
+  bool m_qrGuide = false;
   QImage m_source;
   QImage m_display;
   QString m_placeholder = QStringLiteral("等待画面…");
@@ -286,6 +290,21 @@ void VideoWidget::paintEvent(QPaintEvent *) {
     // software rasterizer.
     painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.drawImage(destination, m_display);
+
+    if (m_qrGuide) {
+      // 中心 25%：与识别流程优先扫描的区域一致
+      const int gw = destination.width() / 4;
+      const int gh = destination.height() / 4;
+      const QRect guide(destination.x() + (destination.width() - gw) / 2,
+                        destination.y() + (destination.height() - gh) / 2,
+                        gw, gh);
+      painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+      // 先描一圈暗线，浅色背景上红框才看得清
+      painter.setPen(QPen(QColor(0, 0, 0, 150), 4));
+      painter.drawRect(guide);
+      painter.setPen(QPen(QColor(255, 77, 79), 2));
+      painter.drawRect(guide);
+    }
     return;
   }
 
@@ -591,11 +610,18 @@ void CameraPage::Impl::buildUi() {
     hint->setObjectName(QStringLiteral("subtle"));
     titleLayout->addWidget(title);
     titleLayout->addWidget(cam.tag);
+    if (index == Front) {
+      // 与画面里的红框配套：告诉操作员该把二维码放哪儿
+      auto *qrTip = new QLabel(QStringLiteral("请将二维码放在红色框中的区域"), card);
+      qrTip->setStyleSheet(QStringLiteral("color:#ff4d4f;"));
+      titleLayout->addWidget(qrTip);
+    }
     titleLayout->addStretch(1);
     titleLayout->addWidget(hint);
     card->addWidget(titleRow);
 
     cam.view = new VideoWidget(card);
+    cam.view->setQrGuide(index == Front);   // 只有正面识别二维码，背面不画
     cam.view->onClicked = [this, index]() {
       openFullscreen(index, index == Front ? QStringLiteral("正面")
                                            : QStringLiteral("背面"));
@@ -1933,6 +1959,7 @@ void CameraPage::Impl::openFullscreen(int index, const QString &title) {
   layout->setSpacing(0);
 
   auto *view = new VideoWidget(dialog);
+  view->setQrGuide(index == Front);   // 全屏看正面时同样显示对位框
   view->setAdjustments(brightness, contrast);
   if (!lastFrames[index].isNull())
     view->setSource(lastFrames[index]);

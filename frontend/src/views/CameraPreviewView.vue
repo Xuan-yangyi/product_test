@@ -25,6 +25,7 @@
           <div class="card-head">
             <span class="title">{{ sideLabel(s) }}
               <el-tag size="small" :type="s==='front' ? (frontOnline ? 'success' : 'info') : 'info'" effect="plain">{{ s==='front' ? (frontOnline ? '识别中' : '未就绪') : '仅预览' }}</el-tag>
+              <span v-if="s==='front'" class="qr-tip">请将二维码放在红色框中的区域</span>
             </span>
           </div>
         </template>
@@ -41,7 +42,10 @@
               </template>
             </div>
           </div>
-          <video :ref="el=>setVideoRef(s,el)" autoplay playsinline muted class="frame" @click="toggleFullscreen(s)" style="cursor:pointer" :style="filterStyle" title="点击全屏" />
+          <video :ref="el=>setVideoRef(s,el)" autoplay playsinline muted class="frame" @click="toggleFullscreen(s)" @loadedmetadata="updateQrGuide" style="cursor:pointer" :style="filterStyle" title="点击全屏" />
+          <!-- 中心 25% 对位框：二维码落在这块区域里解码最稳（镜头中心成像最锐）。
+               框按视频实际显示区域计算，兼容 16:9 / 4:3 与黑边。 -->
+          <div v-if="s==='front' && guideStyle" class="qr-guide" :style="guideStyle" />
         </div>
       </el-card>
     </div>
@@ -198,6 +202,30 @@ const boardOffline = ref(false) // 真 => 页面显示离线条，所有轮询/�
 let whepFails = 0               // WebRTC 建流连续失败次数（两路合计）
 
 function setVideoRef(c, el) { if (el) videoRefs.set(c, el) }
+
+/** 正面预览的中心 25% 对位框。
+ *  为什么是中心 25%：镜头中心成像最锐，实测同一块 85px 的码在画面中心锐度 4772（可解），
+ *  在画面边缘只有 2613~3509（解不出）；且识别流程本来就优先扫中心 25%。
+ *  为什么用 JS 算：预览是 object-fit:contain，子码流 4:3 放进 16:9 容器会左右留黑边，
+ *  直接写 25% 的 CSS 会落在黑边上，必须按实际显示区域换算。 */
+const guideStyle = ref(null)
+function updateQrGuide() {
+  const v = videoRefs.get('front')
+  const wrap = v && v.parentElement
+  if (!v || !wrap || !v.videoWidth || !v.videoHeight) return
+  const cw = wrap.clientWidth, ch = wrap.clientHeight
+  if (!cw || !ch) return
+  const ar = v.videoWidth / v.videoHeight
+  let dw = cw, dh = cw / ar
+  if (dh > ch) { dh = ch; dw = ch * ar }
+  const ox = (cw - dw) / 2, oy = (ch - dh) / 2
+  guideStyle.value = {
+    left: `${(ox + dw * 0.375) / cw * 100}%`,
+    top: `${(oy + dh * 0.375) / ch * 100}%`,
+    width: `${(dw * 0.25) / cw * 100}%`,
+    height: `${(dh * 0.25) / ch * 100}%`,
+  }
+}
 function stopWebRTC(c) { const p=pcMap.get(c); if(p){p.close();pcMap.delete(c)} const v=videoRefs.get(c); if(v)v.srcObject=null }
 async function startWebRTC(c, u, delay) {
  if(delay>0) await new Promise(r=>setTimeout(r,delay))
@@ -453,6 +481,7 @@ async function pollCapture() {
     // 静默：空态由卡片自行显示；是否离线由 poll 统一判定
     cap.value = { ok: false, has: false }
   }
+  updateQrGuide()
   if (!boardOffline.value) capTimer = window.setTimeout(pollCapture, 2000)
 }
 
@@ -535,6 +564,22 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
 }
+.qr-tip {
+  margin-left: 10px;
+  font-size: 13px;
+  color: #ff4d4f;
+}
+
+.qr-guide {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid #ff4d4f;
+  /* 内外各描一条暗线：浅色背景下红框才看得清 */
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  z-index: 2;
+}
+
 .frame {
   width: 100%;
   height: 100%;
