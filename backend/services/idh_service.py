@@ -671,6 +671,21 @@ def _work_order_claim_items(test_code: str, wo_no: str = "") -> list[dict]:
     return out
 
 
+def device_sn_in_work_order(test_code: str, wo_no: str,
+                            device_sn: str) -> Optional[bool]:
+    """Device SN 是否属于工单快照。
+
+    返回 None 表示没有工单快照可校验；True/False 表示明确在/不在。
+    """
+    ds = str(device_sn or "").strip()
+    if not ds:
+        return False
+    items = _work_order_claim_items(test_code, wo_no)
+    if not items:
+        return None
+    return any(str(x.get("device_sn") or "").strip() == ds for x in items)
+
+
 def _ensure_claim_table(con) -> None:
     con.execute("""
         CREATE TABLE IF NOT EXISTS interface_loop_sn_claims(

@@ -1,0 +1,82 @@
+"""集群/手动接口测试启动前的 OEM 身份校验。"""
+import pytest
+
+from backend.services.test_manager import TestManager
+
+
+def _task(**params):
+    return {
+        "test_id": "t1",
+        "test_type": "se13_interface_test",
+        "device_ip": "10.80.40.55",
+        "params": params,
+    }
+
+
+def _oem(monkeypatch, sn1="DEV1"):
+    svc = type("Svc", (), {})()
+    svc.read_device_oem = lambda *a, **kw: {
+        "read_ok": True, "sn0": "", "sn1": sn1,
+    }
+    monkeypatch.setattr(
+        "backend.services.oem_service.get_oem_service", lambda: svc)
+    return svc
+
+
+def test_identity_check_skips_interface_loop(monkeypatch):
+    called = []
+    svc = type("Svc", (), {})()
+    svc.read_device_oem = lambda *a, **kw: called.append(1) or {"sn1": "X"}
+    monkeypatch.setattr(
+        "backend.services.oem_service.get_oem_service", lambda: svc)
+
+    t = _task(source="interface_loop")
+    TestManager._validate_device_identity(None, t, {})
+    assert called == []
+    assert "device_sn" not in t
+
+
+def test_identity_check_records_device_sn(monkeypatch):
+    _oem(monkeypatch, "DEV1")
+    t = _task()
+    TestManager._validate_device_identity(None, t, {})
+    assert t["device_sn"] == "DEV1"
+    assert t["extra_info"]["device_sn"] == "DEV1"
+
+
+def test_identity_check_rejects_expected_mismatch(monkeypatch):
+    _oem(monkeypatch, "DEV1")
+    t = _task(device_sn="DEV2")
+    with pytest.raises(ValueError, match="不一致"):
+        TestManager._validate_device_identity(None, t, {})
+
+
+def test_identity_check_rejects_sn_not_in_work_order(monkeypatch):
+    _oem(monkeypatch, "DEV1")
+    monkeypatch.setattr(
+        "backend.services.idh_service.device_sn_in_work_order",
+        lambda code, wo, ds: False)
+    t = _task(test_code="ABCD1234", wo_no="WO1")
+    with pytest.raises(ValueError, match="不属于工单"):
+        TestManager._validate_device_identity(None, t, {})
+
+
+def test_identity_check_allows_unknown_work_order_snapshot(monkeypatch):
+    _oem(monkeypatch, "DEV1")
+    monkeypatch.setattr(
+        "backend.services.idh_service.device_sn_in_work_order",
+        lambda code, wo, ds: None)
+    t = _task(test_code="ABCD1234", wo_no="WO1")
+    TestManager._validate_device_identity(None, t, {})
+    assert t["device_sn"] == "DEV1"
+
+
+def test_identity_check_rejects_unreadable_oem(monkeypatch):
+    svc = type("Svc", (), {})()
+    svc.read_device_oem = lambda *a, **kw: (_ for _ in ()).throw(
+        RuntimeError("SSH 连接失败"))
+    monkeypatch.setattr(
+        "backend.services.oem_service.get_oem_service", lambda: svc)
+    t = _task()
+    with pytest.raises(ValueError, match="无法读取设备"):
+        TestManager._validate_device_identity(None, t, {})

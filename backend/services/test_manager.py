@@ -217,6 +217,8 @@ class TestManager:
         # 采集设备信息（SN、主板SN、芯片类型）；串行 SSH 命令，移入线程池
         import asyncio as _asyncio
         try:
+            # 集群/手动接口测试没有 claim：启动前校验设备 OEM 身份，避免测错板/回填错 SN
+            await _asyncio.to_thread(self._validate_device_identity, task, context)
             await _asyncio.to_thread(self._collect_device_info, test_id, context)
 
             # 注册回调
@@ -465,6 +467,60 @@ class TestManager:
         thread.start()
         if test_id in self._tests:
             self._tests[test_id].setdefault("_monitor_threads", []).append(thread)
+
+    def _validate_device_identity(self, task: dict, context: dict) -> None:
+        """集群/手动 SE13/SM13 接口测试启动前校验 OEM 身份。
+
+        接口循环和生产 flow 已经各自做过 SN/OEM 校验（source 明确），这里
+        只兜住集群/手动/IDH 非循环路径：设备必须能读到 DEVICE_SN；如果
+        任务/工单声明了期望 SN，则必须一致，且 SN 必须在工单快照里。
+        """
+        tt = str(task.get("test_type") or "").lower()
+        if not (tt.startswith("se13_interface") or tt.startswith("sm13_interface")):
+            return
+        params = task.get("params") or {}
+        source = str(params.get("source") or "").lower()
+        if source in ("interface_loop", "production"):
+            return
+        ip = str(task.get("device_ip") or "").strip()
+        if not ip:
+            return
+
+        from .oem_service import get_oem_service
+        try:
+            oem = get_oem_service().read_device_oem(
+                ip, timeout=5, require_fields=True)
+        except Exception as e:
+            raise ValueError(f"无法读取设备 {ip} 的 OEM 身份，拒绝启动测试: {e}")
+        ds = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+        if not ds:
+            raise ValueError(f"设备 {ip} 没有 DEVICE_SN，拒绝启动测试")
+
+        expected = str(params.get("device_sn")
+                       or params.get("serial_number")
+                       or params.get("sn1")
+                       or params.get("sn0")
+                       or params.get("sn") or "").strip()
+        if expected and expected != ds:
+            raise ValueError(
+                f"设备 DEVICE_SN 不一致：设备={ds} 任务期望={expected}")
+
+        code = str(params.get("test_code") or "").strip()
+        wo = str(params.get("wo_no") or "").strip()
+        if code or wo:
+            from . import idh_service
+            belongs = idh_service.device_sn_in_work_order(code, wo, ds)
+            if belongs is False:
+                raise ValueError(
+                    f"设备 DEVICE_SN={ds} 不属于工单 {wo or code}，拒绝启动测试")
+            if belongs is None:
+                logger.warning(
+                    f"[{task.get('test_id')}] 工单 {wo or code} 无快照，"
+                    f"跳过 DEVICE_SN={ds} 的归属校验")
+
+        task["device_sn"] = ds
+        task.setdefault("extra_info", {})["device_sn"] = ds
+        logger.info(f"[{task.get('test_id')}] 启动前身份校验通过: DEVICE_SN={ds}")
 
     def _collect_device_info(self, test_id: str, context: dict):
         """采集设备信息（SN、主板SN、芯片类型），写入 task 字典"""
