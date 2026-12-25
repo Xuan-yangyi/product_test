@@ -107,7 +107,11 @@
             <el-input v-model="form.module_type" style="width: 150px" />
           </el-form-item>
           <el-form-item label="DTS_TYPE">
-            <el-input v-model="form.dts_type" style="width: 200px" />
+            <el-select v-model="form.dts_type" filterable allow-create
+                       style="width: 240px" placeholder="按 DTS 自动判断产品线"
+                       @change="onDtsChange">
+              <el-option v-for="d in allDtsOptions" :key="d" :label="d" :value="d" />
+            </el-select>
             <span class="tip">测试后恢复</span>
             <el-select v-model="form.restore_dts" filterable allow-create clearable
                        style="width: 220px" placeholder="选择正式 DTS（sm13v1 内存型号）">
@@ -352,7 +356,10 @@
           <el-input v-model="taskForm.profile" placeholder="可选" />
         </el-form-item>
         <el-form-item label="DTS_TYPE">
-          <el-input v-model="taskForm.dts_type" />
+          <el-select v-model="taskForm.dts_type" filterable allow-create style="width: 100%"
+                     @change="onTaskDtsChange">
+            <el-option v-for="d in allDtsOptions" :key="d" :label="d" :value="d" />
+          </el-select>
         </el-form-item>
         <el-form-item label="恢复 DTS">
           <el-select v-model="taskForm.restore_dts" filterable allow-create clearable style="width: 100%">
@@ -500,6 +507,9 @@ const snOptions = ref<any[]>([])
 const macOptions = ref<any[]>([])
 const otherLineHint = ref('')
 const restoreDtsOptions = ref<string[]>([])
+const allDtsOptions = ref<string[]>([])
+const dtsGroups = ref<Record<string, string[]>>({})
+const DTS_LINE_GROUPS: Record<string, string[]> = { SE13: ['se13v1'], SM13: ['sm13v1', 'sm13v2'] }
 const profileOptions = ref<string[]>([])
 const oemPickVisible = ref(false)
 const pickedSn = ref<any>(null)
@@ -666,6 +676,37 @@ function stepDesc(name: string) {
   return st ? (st.status === 'done' ? '完成' : st.status === 'failed' ? '失败' : '进行中') : ''
 }
 
+// 单次/循环生产：按选择的 DTS_TYPE 判断产品线（SE13/SM13），并切换号池/默认模板
+function lineFromDts(dts: string): 'SE13' | 'SM13' | '' {
+  const t = String(dts || '').toLowerCase()
+  if (t.includes('se13')) return 'SE13'
+  if (t.includes('sm13')) return 'SM13'
+  return ''
+}
+
+function onDtsChange(dts: string) {
+  const line = lineFromDts(dts)
+  if (!line || line === form.line) return
+  const keepDts = form.dts_type
+  Object.assign(form, LINE_DEFAULTS[line] || {})
+  form.dts_type = keepDts
+  form.sn_id = null
+  form.mac_id = null
+  pickedSn.value = null
+  pickedMac.value = null
+  loadPool()
+  ElMessage.info(`已按 DTS 切换到 ${line} 产品线`)
+}
+
+function onTaskDtsChange(dts: string) {
+  const line = lineFromDts(dts)
+  if (!line || line === taskForm.line) return
+  const keepDts = taskForm.dts_type
+  onTaskLineChange(line)
+  taskForm.line = line
+  taskForm.dts_type = keepDts
+}
+
 function onLineChange(line: string) {
   Object.assign(form, LINE_DEFAULTS[line] || {})
   // 换产品线必须清掉已选号，否则会拿别的线的号去跑
@@ -691,6 +732,11 @@ async function loadAll() {
     // 恢复 DTS 的可选项：sm13v1 是正式设备 dts（16/24/32/64G）
     const rules: any = await http.get('/oem/rules', { silent: true } as any)
     const groups = rules?.dts_groups || {}
+    dtsGroups.value = groups
+    allDtsOptions.value = [
+      ...(groups.se13v1 || []), ...(groups.sm13v1 || []),
+      ...(groups.sm13v2 || []),
+    ]
     restoreDtsOptions.value = [...(groups.sm13v1 || []), ...(groups.sm13v2 || [])]
   } catch (e: any) { /* 忽略 */ }
   try {
@@ -731,7 +777,23 @@ async function loadPool() {
 
 async function startFlow() {
   if (!form.device_ip) { ElMessage.warning('请填写工位设备 IP'); return }
-  if (!form.sn_id || !form.mac_id) { ElMessage.warning('请选择 SN 与 MAC'); return }
+  // 按 DTS_TYPE 兜底推导产品线（用户手工输入 DTS 未触发 change 时）
+  const dtsLine = lineFromDts(form.dts_type)
+  if (dtsLine && dtsLine !== form.line) {
+    const keepDts = form.dts_type
+    Object.assign(form, LINE_DEFAULTS[dtsLine] || {})
+    form.dts_type = keepDts
+    form.sn_id = null
+    form.mac_id = null
+    pickedSn.value = null
+    pickedMac.value = null
+    await loadPool()
+  }
+  const needMac = form.line !== 'SE13'
+  if (!form.sn_id || (needMac && !form.mac_id)) {
+    ElMessage.warning(needMac ? '请选择 SN 与 MAC' : '请选择 Device SN')
+    return
+  }
   starting.value = true
   try {
     const res: any = await http.post('/production/flow', { ...form, server_ip: '' }, { timeout: 30000 } as any)
@@ -835,6 +897,13 @@ function onTaskLineChange(line: string) {
 async function createTask() {
   if (!taskForm.device_ip) { ElMessage.warning('请填写工位设备 IP'); return }
   if (!taskForm.firmware) { ElMessage.warning('请选择固件'); return }
+  const dtsLine = lineFromDts(taskForm.dts_type)
+  if (dtsLine && dtsLine !== taskForm.line) {
+    const keepDts = taskForm.dts_type
+    onTaskLineChange(dtsLine)
+    taskForm.line = dtsLine
+    taskForm.dts_type = keepDts
+  }
   taskCreating.value = true
   try {
     await http.post('/production/loop/tasks', { ...taskForm, server_ip: '' },

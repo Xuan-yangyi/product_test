@@ -93,6 +93,70 @@ def station_oem_name(device_ip: str) -> str:
     return f"oem_{sid}.bin"
 
 
+def line_from_dts(dts_type: str) -> str:
+    """按 DTS_TYPE 判断产品线：cv84x6_se13v1_* → SE13，cv84x6_sm13v1_* → SM13。"""
+    text = str(dts_type or "").strip().lower()
+    if not text:
+        return ""
+    if "se13" in text:
+        return "SE13"
+    if "sm13" in text:
+        return "SM13"
+    return ""
+
+
+_LINE_PRODUCT_DEFAULTS = {
+    "SE13": {"product": "SE13", "product_type": "0x01",
+             "module_type": "S64-A0-A3-10",
+             "test_type": "se13_interface_test"},
+    "SM13": {"product": "SM13", "product_type": "0x16",
+             "module_type": "S64-N3-83-10",
+             "test_type": "sm13_interface_test"},
+}
+
+
+def auto_product_tftp_root(line: str, fw_path) -> Path | None:
+    """单次生产：未指定 tftp_root 时按产品线默认用 data/Firmware/<LINE>。
+
+    只在固件包是目录（auto TFTP 会拉 boot.scr/分片）时启用；后续
+    sync_tftp_root 会把固件硬链接进该目录，OEM 也会写进去。
+    """
+    if str(line or "").upper() not in ("SE13", "SM13"):
+        return None
+    try:
+        if not Path(fw_path).is_dir():
+            return None
+    except Exception:
+        return None
+    return product_tftp_dir(line)
+
+
+def apply_dts_line_inference(params: dict) -> dict:
+    """单次生产：按选择的 DTS_TYPE 推断产品线，并同步 product/test_type。
+
+    SE13 / SM13 的 DTS 命名不同（cv84x6_se13v1_32G / cv84x6_sm13v1_32G），
+    现场只选 DTS 时也能自动落到对应产品线，后续 TFTP 会切到
+    data/Firmware/<LINE> 产品目录。
+    """
+    if not isinstance(params, dict):
+        return params
+    line = line_from_dts(params.get("dts_type", ""))
+    if line not in ("SE13", "SM13"):
+        return params
+    old_line = str(params.get("line") or "").strip().upper()
+    params["line"] = line
+    if line != old_line:
+        defaults = _LINE_PRODUCT_DEFAULTS[line]
+        params["product"] = defaults["product"]
+        params["product_type"] = defaults["product_type"]
+        params["module_type"] = defaults["module_type"]
+        test_type = str(params.get("test_type") or "").strip()
+        if not test_type or any(
+                str(ln).lower() in test_type.lower() for ln in ("sm13", "se13")):
+            params["test_type"] = defaults["test_type"]
+    return params
+
+
 def expected_tftp_files(root: str | Path) -> list[str]:
     """从固件包的 u-boot .cmd 脚本解析本轮 TFTP 会拉取的文件列表。"""
     root = Path(root)
@@ -362,6 +426,7 @@ class FlowManager:
     # ------------------------------------------------------------------ 控制
     def start(self, params: dict) -> dict:
         cfg = load_config()
+        params = apply_dts_line_inference(dict(params or {}))
         station_id = str(params.get("station_id") or params.get("device_ip") or "default")
         with self._lock:
             # 同一工位只允许一条流程；TFTP 根目录是全局的，但 OEM 文件按工位命名，
@@ -681,6 +746,19 @@ class FlowManager:
             if task_tftp_root:
                 flow["tftp_root"] = str(task_tftp_root)
                 self._log(flow, f"任务指定 TFTP root: {task_tftp_root}")
+            else:
+                # 单次生产（非循环）也按产品线切到 data/Firmware/<LINE>：
+                # 该目录自包含 OEM + 固件（下面 sync_tftp_root 硬链接同步）。
+                try:
+                    _auto_root = auto_product_tftp_root(line, fw_path)
+                except Exception as e:
+                    self._log(flow, f"创建产品 TFTP 目录失败（继续使用默认 root）: {e}")
+                    _auto_root = None
+                if _auto_root:
+                    task_tftp_root = _auto_root
+                    params["tftp_root"] = str(task_tftp_root)
+                    flow["tftp_root"] = str(task_tftp_root)
+                    self._log(flow, f"按产品线切换 TFTP 目录: {task_tftp_root}")
 
             # 4.6) 额外落一份到产线 TFTP 共享目录 /data/tftp；
             # 同时再落一份到配置的固件包目录（.../Firmware/cv84x6/tftp）
@@ -737,6 +815,25 @@ class FlowManager:
                     if not _root_path.is_dir():
                         raise RuntimeError(f"TFTP root 不存在: {_root_path}")
                     self._log(flow, f"TFTP 使用系统服务（dnsmasq），root={_root_path}")
+                    # 外部 TFTP 也保持产品目录自包含：DTS/产品线切到 SE13/SM13
+                    # 时把固件同步进该 root，否则只有 OEM 没有 boot_fip.scr 等。
+                    try:
+                        from .tftp_server import sync_tftp_root
+                        if fw_path.is_dir():
+                            _n = sync_tftp_root(_root_path, fw_path)
+                            self._log(flow, f"外部 TFTP 目录已同步固件: "
+                                            f"{_root_path} ({_n} 个)")
+                    except Exception as _se:
+                        self._log(flow, f"同步外部 TFTP 目录失败（忽略）: {_se}")
+                    # OEM 也放到外部 root（外部 TFTP 只认固定 root）
+                    _oem_name = flow.get("oem_file") or "oem.bin"
+                    try:
+                        _tmp = _root_path / f".{_oem_name}.tmp"
+                        _tmp.write_bytes(blob)
+                        os.replace(_tmp, _root_path / _oem_name)
+                        self._log(flow, f"{_oem_name} 已放到 {_root_path / _oem_name} (外部 TFTP root)")
+                    except Exception as _oe:
+                        self._log(flow, f"写入外部 TFTP root OEM 失败: {_oe}")
                 else:
                     self._log(flow, "TFTP 使用系统服务（dnsmasq），跳过内置 TFTP 启动")
                 if flow.get("tftp_root"):

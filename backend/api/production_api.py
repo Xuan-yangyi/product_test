@@ -11,7 +11,8 @@ from pydantic import BaseModel
 
 from ..services.production import firmware_service, station_config
 from ..services.production.flow_manager import (
-    expected_tftp_files, get_flow_manager, load_config, save_config,
+    apply_dts_line_inference, expected_tftp_files, get_flow_manager,
+    load_config, save_config,
 )
 from ..services.production.station_loop import get_station_task_manager
 
@@ -128,7 +129,7 @@ def download_firmware_file(filename: str):
 
 @router.post("/flow")
 def start_flow(req: FlowRequest):
-    params = req.model_dump()
+    params = apply_dts_line_inference(req.model_dump())
     # 生产测试流支持 SM13 / SE13；其它产品线仍拒绝
     if (params.get("line") or "SM13") not in ("SM13", "SE13"):
         raise HTTPException(status_code=400, detail="生产测试流程仅支持 SM13 / SE13")
@@ -180,7 +181,7 @@ def abort_flow(flow_id: str):
 # 多工位循环产测任务
 # --------------------------------------------------------------------------
 def _loop_params(req: LoopRequest) -> dict:
-    params = req.model_dump()
+    params = apply_dts_line_inference(req.model_dump())
     if (params.get("line") or "SM13") not in ("SM13", "SE13"):
         raise HTTPException(status_code=400, detail="生产测试流程仅支持 SM13 / SE13")
     if not params.get("server_ip"):
@@ -602,8 +603,12 @@ def create_loop_tasks_batch(req: BatchTasksRequest):
         raise HTTPException(status_code=400, detail="请选择至少一个有效工位（1~10）")
 
     cfg = load_config()
+    inferred = apply_dts_line_inference({
+        "line": req.line or "SM13", "dts_type": req.dts_type,
+        "product": req.product, "test_type": req.test_type,
+    })
     base = {
-        "line": req.line or "SM13",
+        "line": inferred.get("line") or req.line or "SM13",
         "product_type": req.product_type,
         "module_type": req.module_type,
         "dts_type": req.dts_type,
@@ -613,7 +618,7 @@ def create_loop_tasks_batch(req: BatchTasksRequest):
         "hw_version": req.hw_version,
         "firmware": req.firmware or (cfg.get("firmware") or {}).get("file", ""),
         "tftp_root": req.tftp_root,
-        "test_type": req.test_type or (cfg.get("test") or {}).get("test_type", ""),
+        "test_type": inferred.get("test_type") or req.test_type or (cfg.get("test") or {}).get("test_type", ""),
         "profile": req.profile or (cfg.get("test") or {}).get("profile", ""),
         "test_timeout": int(req.test_timeout or 3600),
         "max_cycles": int(req.max_cycles or 0),

@@ -26,8 +26,8 @@ from ...config import Config
 from .. import storage_service
 from . import firmware_service, oem_bin, oem_text
 from .flow_manager import (
-    OEM_TFTP_DIR, get_flow_manager, load_config, product_tftp_dir,
-    station_oem_name,
+    OEM_TFTP_DIR, apply_dts_line_inference, get_flow_manager, line_from_dts,
+    load_config, product_tftp_dir, station_oem_name,
 )
 from .tftp_server import get_tftp_server
 
@@ -1270,7 +1270,19 @@ class StationTaskManager:
         line = str(cfg.get("line") or "SM13").upper()
         if line not in ("SM13", "SE13"):
             raise ValueError("生产测试任务仅支持 SM13 / SE13")
-        # 按工单产品创建/切换到对应 TFTP root（/data/tftp/<LINE>）
+        # 老化/兼容旧前端：line 默认 SM13 时按 DTS_TYPE 再确认一次产品线
+        dts_line = line_from_dts(cfg.get("dts_type", ""))
+        if dts_line and dts_line != line:
+            _d = apply_dts_line_inference({
+                "line": line, "dts_type": cfg.get("dts_type", ""),
+                "product": cfg.get("product", ""),
+                "test_type": cfg.get("test_type", ""),
+            })
+            line = _d.get("line") or line
+            for _k in ("product", "product_type", "module_type", "test_type"):
+                if _d.get(_k):
+                    cfg[_k] = _d[_k]
+        # 按工单产品创建/切换到对应 TFTP root（/data/Firmware/<LINE>）
         tftp_root = task_tftp_root(line, cfg.get("tftp_root", ""))
         if not cfg.get("firmware"):
             raise ValueError("固件不能为空")

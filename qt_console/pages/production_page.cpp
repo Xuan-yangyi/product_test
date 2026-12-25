@@ -113,6 +113,14 @@ QString productForLine(ProductLine line) {
   return lineDefaults(line).product;
 }
 
+// 单次生产：按 DTS_TYPE 判断产品线（cv84x6_se13v1_* / cv84x6_sm13v1_*）
+ProductLine lineFromDts(const QString &dts) {
+  const QString t = dts.trimmed().toLower();
+  if (t.contains(QStringLiteral("se13"))) return ProductLine::X2;
+  if (t.contains(QStringLiteral("sm13"))) return ProductLine::SM13;
+  return ProductLine::Athena2;
+}
+
 QString chipForLine(ProductLine line) { return lineDefaults(line).chip; }
 
 QString preferredProfile(ProductLine line) {
@@ -652,6 +660,21 @@ QWidget *ProductionPage::buildPrepareCard() {
 
   m_dtsTypeEdit = new QLineEdit(card);
   form->addRow(QStringLiteral("DTS_TYPE"), m_dtsTypeEdit);
+  connect(m_dtsTypeEdit, &QLineEdit::editingFinished, this, [this]() {
+    const QString dts = m_dtsTypeEdit->text().trimmed();
+    const ProductLine inferred = lineFromDts(dts);
+    if (inferred == ProductLine::Athena2 || inferred == m_line) return;
+    applyLineDefaults(inferred, true);
+    m_dtsTypeEdit->setText(dts);   // applyLineDefaults 会重写默认 DTS，保留用户选择
+    if (m_active) {
+      loadProfiles();
+      loadPools();
+    }
+    emit statusMessage(
+        QStringLiteral("已按 DTS_TYPE 切换到 %1 产品线（TFTP 目录 %1）")
+            .arg(oemLineKey(inferred)),
+        false);
+  });
 
   m_restoreDtsCombo = new QComboBox(card);
   m_restoreDtsCombo->setEditable(true);
@@ -1377,7 +1400,11 @@ QString ProductionPage::currentProfile() const {
 
 QJsonObject ProductionPage::buildFlowBody() const {
   QJsonObject body;
-  body.insert(QStringLiteral("line"), lineKey());
+  const QString dts = m_dtsTypeEdit->text().trimmed();
+  const ProductLine dtsLine = lineFromDts(dts);
+  const ProductLine effectiveLine =
+      dtsLine == ProductLine::Athena2 ? m_line : dtsLine;
+  body.insert(QStringLiteral("line"), oemLineKey(effectiveLine));
   body.insert(QStringLiteral("test_type"), m_testTypeEdit->text().trimmed());
   body.insert(QStringLiteral("product_type"),
               m_productTypeEdit->text().trimmed());
@@ -1386,8 +1413,8 @@ QJsonObject ProductionPage::buildFlowBody() const {
   body.insert(QStringLiteral("dts_type"), m_dtsTypeEdit->text().trimmed());
   body.insert(QStringLiteral("restore_dts"),
               m_restoreDtsCombo->currentText().trimmed());
-  body.insert(QStringLiteral("product"), productForLine(m_line));
-  body.insert(QStringLiteral("chip"), chipForLine(m_line));
+  body.insert(QStringLiteral("product"), productForLine(effectiveLine));
+  body.insert(QStringLiteral("chip"), chipForLine(effectiveLine));
   body.insert(QStringLiteral("hw_version"), QStringLiteral("V1"));
   body.insert(QStringLiteral("uboot_ip"), m_ubootIpEdit->text().trimmed());
   body.insert(QStringLiteral("device_ip"), m_deviceIpEdit->text().trimmed());
@@ -2068,8 +2095,14 @@ void ProductionPage::startFlow() {
     emit statusMessage(QStringLiteral("请填写工位设备 IP"), true);
     return;
   }
-  if (selectedSn().isEmpty() || selectedMac().isEmpty()) {
-    emit statusMessage(QStringLiteral("请选择 SN 与 MAC"), true);
+  const ProductLine dtsLine = lineFromDts(m_dtsTypeEdit->text());
+  const ProductLine effectiveLine =
+      dtsLine == ProductLine::Athena2 ? m_line : dtsLine;
+  const bool needsMac = effectiveLine != ProductLine::X2;
+  if (selectedSn().isEmpty() || (needsMac && selectedMac().isEmpty())) {
+    emit statusMessage(needsMac ? QStringLiteral("请选择 SN 与 MAC")
+                                : QStringLiteral("请选择 Device SN"),
+                       true);
     return;
   }
 
