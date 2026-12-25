@@ -266,6 +266,8 @@ void SnCapturePage::load() {
                      object.value(QStringLiteral("uploaded_at")).toString();
                  item.imageUrl =
                      object.value(QStringLiteral("image_url")).toString();
+                 item.thumbUrl =
+                     object.value(QStringLiteral("thumb_url")).toString();
 
                  const QString key =
                      item.sn + QLatin1Char('|') + item.capturedAt;
@@ -382,7 +384,7 @@ void SnCapturePage::requestImage(const CaptureItem &item, QLabel *label,
     const QPixmap pixmap = cached.value();
     image->setPixmap(pixmap.scaled(image->size(), Qt::KeepAspectRatio,
                                    Qt::SmoothTransformation));
-    image->onClick = [this, pixmap, sn]() { showImageDialog(pixmap, sn); };
+    image->onClick = [this, id, sn]() { requestFullImage(id, sn); };
     return;
   }
 
@@ -390,8 +392,11 @@ void SnCapturePage::requestImage(const CaptureItem &item, QLabel *label,
   if (m_pending.contains(id)) return;
   m_pending.insert(id);
 
-  const QNetworkRequest request(
-      api()->resolve(imagePath(item.imageUrl, id)));
+  // 网格只取缩略图：原图解成 QPixmap 是 ~14.7MB/张，100 条 x2 = 200 张 ≈ 2.5GB，
+  // 2GB 的盒子直接 OOM —— 这就是点"外观检测"整页崩掉的原因。
+  // 缩略图 360px 宽 ≈ 285KB/张，200 张 ≈ 57MB。
+  const QString url = item.thumbUrl.isEmpty() ? item.imageUrl : item.thumbUrl;
+  const QNetworkRequest request(api()->resolve(imagePath(url, id)));
   QNetworkReply *reply = m_images->get(request);
   connect(reply, &QNetworkReply::finished, this, [this, reply, id, sn]() {
     m_pending.remove(id);
@@ -411,9 +416,35 @@ void SnCapturePage::requestImage(const CaptureItem &item, QLabel *label,
       }
       image->setPixmap(pixmap.scaled(image->size(), Qt::KeepAspectRatio,
                                      Qt::SmoothTransformation));
-      image->onClick = [this, pixmap, sn]() { showImageDialog(pixmap, sn); };
+      image->onClick = [this, id, sn]() { requestFullImage(id, sn); };
     }
     reply->deleteLater();
+  });
+}
+
+void SnCapturePage::requestFullImage(int id, const QString &sn) {
+  // 点开才拉原图：网格里只有缩略图，看清 SN 小字需要原分辨率。
+  // 只保留最近一张（~14.7MB），避免翻几张就把内存攒起来。
+  const auto cached = m_fullCache.constFind(id);
+  if (cached != m_fullCache.constEnd()) {
+    showImageDialog(cached.value(), sn);
+    return;
+  }
+  if (m_fullPending.contains(id)) return;
+  m_fullPending.insert(id);
+  const QNetworkRequest request(
+      api()->resolve(QStringLiteral("captures/%1/image").arg(id)));
+  QNetworkReply *reply = m_images->get(request);
+  connect(reply, &QNetworkReply::finished, this, [this, reply, id, sn]() {
+    m_fullPending.remove(id);
+    const bool ok = reply->error() == QNetworkReply::NoError;
+    QPixmap pixmap = QPixmap::fromImage(
+        decodeImageBytes(ok ? reply->readAll() : QByteArray()));
+    reply->deleteLater();
+    if (pixmap.isNull()) return;
+    m_fullCache.clear();
+    m_fullCache.insert(id, pixmap);
+    showImageDialog(pixmap, sn);
   });
 }
 

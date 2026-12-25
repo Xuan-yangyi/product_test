@@ -38,6 +38,7 @@ class SnCapturePage : public PageWidget {
     QString capturedAt;
     QString uploadedAt;
     QString imageUrl;
+    QString thumbUrl;      // 网格用缩略图；点开大图时才拉原图
   };
 
   struct CapturePair {
@@ -55,6 +56,7 @@ class SnCapturePage : public PageWidget {
   void load();
   void rebuildGrid(const QVector<CapturePair> &pairs);
   void requestImage(const CaptureItem &item, QLabel *label, const QString &sn);
+  void requestFullImage(int id, const QString &sn);
   void showImageDialog(const QPixmap &pixmap, const QString &sn);
   void setPlaceholder(const QString &text);
 
@@ -69,8 +71,10 @@ class SnCapturePage : public PageWidget {
   QGridLayout *m_grid = nullptr;
 
   QNetworkAccessManager *m_images = nullptr;
-  QHash<int, QPixmap> m_cache;
+  QHash<int, QPixmap> m_cache;      // 缩略图缓存（小）
   QSet<int> m_pending;
+  QHash<int, QPixmap> m_fullCache;  // 原图缓存，只留最近一张
+  QSet<int> m_fullPending;
   QHash<int, QVector<QPointer<QLabel>>> m_waiters;
   int m_generation = 0;
 };
