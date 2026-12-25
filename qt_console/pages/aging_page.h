@@ -60,6 +60,7 @@ class AgingPage : public PageWidget {
     QPushButton *stop = nullptr;
     QPushButton *resume = nullptr;
     QPushButton *chart = nullptr;
+    QPushButton *ai = nullptr;
     QPushButton *shell = nullptr;
     QPushButton *ssh = nullptr;
     QPushButton *reage = nullptr;
@@ -111,6 +112,7 @@ class AgingPage : public PageWidget {
                      const QString &deviceSn);
   void openShellDialog(const QString &ip, const QString &model,
                        const QString &deviceSn);
+  void openAgingAiDialog(const QString &testId, const QString &ip);
   void dismissCluster(const QString &clusterId);
   void nodeStart(const QString &testId);
   void nodeStop(const QString &testId);

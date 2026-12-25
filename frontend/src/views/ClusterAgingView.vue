@@ -190,6 +190,9 @@
             </div>
           </div>
           <div class="node-actions">
+            <el-button size="small" text type="success" @click.stop="openAgingAi(node)">
+              AI分析
+            </el-button>
             <el-button size="small" text type="primary" @click.stop="openShell(node)">
               Shell
             </el-button>
@@ -290,6 +293,26 @@
         <el-button size="small" text @click="closeShell">断开</el-button>
       </div>
       <div ref="shellHost" class="shell-host"></div>
+    </el-dialog>
+
+    <!-- 老化 AI 分析 -->
+    <el-dialog v-model="agingAi.visible" :title="'AI 老化分析: ' + (agingAi.ip || '')"
+               width="82%" top="6vh" destroy-on-close>
+      <div class="ai-head">
+        <el-tag v-if="agingAi.level" size="small" :type="agingAiTagType">{{ agingAi.level }}</el-tag>
+        <span v-if="agingAi.aiUsed" class="text-muted">规则分析 + AI 解读</span>
+        <span v-else-if="agingAi.aiError" class="text-muted">{{ agingAi.aiError }}</span>
+        <span v-if="agingAi.loading" class="text-muted">正在分析…</span>
+      </div>
+      <el-alert v-if="agingAi.error" :title="agingAi.error" type="error" :closable="false" />
+      <pre v-if="agingAi.report" class="ai-report">{{ agingAi.report }}</pre>
+      <template v-if="agingAi.aiReport">
+        <h4 class="ai-subtitle">AI 解读</h4>
+        <pre class="ai-report">{{ agingAi.aiReport }}</pre>
+      </template>
+      <template #footer>
+        <el-button @click="agingAi.visible = false">关闭</el-button>
+      </template>
     </el-dialog>
   </div>
 </template>
@@ -1025,6 +1048,55 @@ function closeShell() {
   }
   shellFit = null
 }
+
+// ---------- 老化 AI 分析 ----------
+const agingAi = reactive({
+  visible: false,
+  ip: '',
+  testId: '',
+  loading: false,
+  level: '',
+  report: '',
+  aiReport: '',
+  aiUsed: false,
+  aiError: '',
+  error: '',
+})
+const agingAiTagType = computed(() => {
+  const l = agingAi.level
+  return l === 'PASS' ? 'success'
+    : l === 'PASS_WITH_RISK' ? 'warning'
+    : l === 'FAIL' ? 'danger' : 'info'
+})
+
+async function openAgingAi(node: any) {
+  const testId = node?.test_id
+  if (!testId) { ElMessage.warning('节点没有 test_id'); return }
+  agingAi.visible = true
+  agingAi.ip = node?.device_ip || ''
+  agingAi.testId = testId
+  agingAi.loading = true
+  agingAi.level = ''
+  agingAi.report = ''
+  agingAi.aiReport = ''
+  agingAi.aiUsed = false
+  agingAi.aiError = ''
+  agingAi.error = ''
+  try {
+    const r: any = await http.post(`/ai/analyze/aging/${testId}`, {},
+      { timeout: 180000, silent: true } as any)
+    agingAi.level = r?.level || ''
+    agingAi.report = r?.report || ''
+    agingAi.aiReport = r?.ai_report || ''
+    agingAi.aiUsed = !!r?.ai_used
+    agingAi.aiError = r?.ai_error || ''
+    if (!r?.report && !r?.ai_report) agingAi.error = '分析没有返回内容'
+  } catch (e: any) {
+    agingAi.error = e?.response?.data?.detail || e?.message || 'AI 分析失败'
+  } finally {
+    agingAi.loading = false
+  }
+}
 </script>
 
 <style scoped>
@@ -1187,6 +1259,29 @@ function closeShell() {
   border-radius: 4px;
   padding: 6px;
   overflow: hidden;
+}
+.ai-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.ai-subtitle {
+  margin: 12px 0 6px;
+}
+.ai-report {
+  max-height: 55vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--bg-page);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 10px;
+  margin: 0;
 }
 .summary-text {
   margin-left: 12px;

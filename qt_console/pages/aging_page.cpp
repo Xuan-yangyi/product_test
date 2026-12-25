@@ -21,7 +21,9 @@
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QProgressBar>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -913,6 +915,7 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       nodeUi.stop = new QPushButton(QStringLiteral("停止"), frame);
       nodeUi.resume = new QPushButton(QStringLiteral("恢复"), frame);
       nodeUi.chart = new QPushButton(QStringLiteral("查看曲线"), frame);
+      nodeUi.ai = new QPushButton(QStringLiteral("AI分析"), frame);
       nodeUi.shell = new QPushButton(QStringLiteral("Shell"), frame);
       nodeUi.ssh = new QPushButton(QStringLiteral("命令"), frame);
       nodeUi.reage = new QPushButton(QStringLiteral("重新老化"), frame);
@@ -921,6 +924,7 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       buttons->addWidget(nodeUi.stop);
       buttons->addWidget(nodeUi.resume);
       buttons->addWidget(nodeUi.chart);
+      buttons->addWidget(nodeUi.ai);
       buttons->addWidget(nodeUi.shell);
       buttons->addWidget(nodeUi.ssh);
       buttons->addWidget(nodeUi.reage);
@@ -947,6 +951,10 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       connect(nodeUi.chart, &QPushButton::clicked, this,
               [this, testIdCopy, ipCopy]() {
                 selectChartNode(testIdCopy, ipCopy);
+              });
+      connect(nodeUi.ai, &QPushButton::clicked, this,
+              [this, testIdCopy, ipCopy]() {
+                openAgingAiDialog(testIdCopy, ipCopy);
               });
       connect(nodeUi.ssh, &QPushButton::clicked, this,
               [this, ipCopy, nodeModel, nodeDeviceSn]() {
@@ -1141,6 +1149,69 @@ void AgingPage::openShellDialog(const QString &ip, const QString &model,
   if (ip.isEmpty()) return;
   SshShellDialog dialog(ip, model, deviceSn, this);
   dialog.exec();
+}
+
+void AgingPage::openAgingAiDialog(const QString &testId, const QString &ip) {
+  if (testId.isEmpty()) return;
+  auto *dialog = new QDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QStringLiteral("AI 老化分析: %1").arg(ip));
+  dialog->resize(920, 640);
+
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setContentsMargins(14, 12, 14, 12);
+  layout->setSpacing(8);
+
+  auto *head = new QHBoxLayout();
+  auto *status = mutedLabel(QStringLiteral("正在分析…"), dialog);
+  head->addWidget(status);
+  head->addStretch(1);
+  layout->addLayout(head);
+
+  auto *text = new QPlainTextEdit(dialog);
+  text->setReadOnly(true);
+  text->setMaximumBlockCount(8000);
+  text->setStyleSheet(QStringLiteral(
+      "background:#1b1b1b;color:#e0e0e0;font-family:monospace;font-size:12px;"));
+  text->setPlainText(QStringLiteral("正在分析老化日志、温度和模块结果…"));
+  layout->addWidget(text, 1);
+
+  auto *buttons = new QHBoxLayout();
+  buttons->addStretch(1);
+  auto *close = new QPushButton(QStringLiteral("关闭"), dialog);
+  buttons->addWidget(close);
+  layout->addLayout(buttons);
+  connect(close, &QPushButton::clicked, dialog, &QDialog::close);
+
+  QPointer<QDialog> dlgGuard(dialog);
+  QPointer<QPlainTextEdit> textGuard(text);
+  QPointer<QLabel> statusGuard(status);
+  api()->post(
+      QStringLiteral("ai/analyze/aging/") + testId, QJsonObject(),
+      [dlgGuard, textGuard, statusGuard](const QJsonDocument &doc, bool ok,
+                                         const QString &error) {
+        if (!dlgGuard || !textGuard || !statusGuard) return;
+        if (!ok) {
+          statusGuard->setText(QStringLiteral("分析失败"));
+          textGuard->setPlainText(error.left(800));
+          return;
+        }
+        const QJsonObject data = doc.object();
+        const QString level = data.value(QStringLiteral("level")).toString();
+        const QString aiError =
+            data.value(QStringLiteral("ai_error")).toString();
+        statusGuard->setText(
+            aiError.isEmpty()
+                ? QStringLiteral("结论：%1").arg(level)
+                : QStringLiteral("结论：%1 · %2").arg(level, aiError));
+        QString out = data.value(QStringLiteral("report")).toString();
+        const QString aiReport =
+            data.value(QStringLiteral("ai_report")).toString();
+        if (!aiReport.isEmpty())
+          out += QStringLiteral("\n\n===== AI 解读 =====\n\n") + aiReport;
+        textGuard->setPlainText(out);
+      });
+  dialog->show();
 }
 
 void AgingPage::reageCluster(const QString &clusterId,
