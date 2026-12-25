@@ -9,7 +9,7 @@ User=root
 Environment=PYTHONUNBUFFERED=1
 Environment=SN_UPLOAD_URL=http://127.0.0.1:8099/api/v1/captures
 WorkingDirectory=@ROOT@/sn_monitor
-ExecStart=/usr/bin/python3 @ROOT@/sn_monitor/tools/sn_uploader.py --url ${SN_UPLOAD_URL} --interval 3
+ExecStart=/usr/bin/python3 @ROOT@/sn_monitor/tools/sn_uploader.py --url ${SN_UPLOAD_URL} --interval 0.5
 Restart=always
 RestartSec=5
 

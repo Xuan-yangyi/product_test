@@ -962,6 +962,8 @@ def main():
     p.add_argument("--confirm", type=int, default=2, help="连续同一SN达此次数即确认落库")
     p.add_argument("--confirm-score", type=float, default=0.95, dest="confirm_score",
                    help="单次达此分且满帧命中即确认")
+    p.add_argument("--idle-retry", type=float, default=5.0, dest="idle_retry",
+                   help="暂锁后画面静止仍每隔N秒补试一次(0=关闭); 避免操作员以为程序卡死")
     p.add_argument("--place-retries", type=int, default=6, dest="place_retries",
                    help="同一在位板未确认时最大重识次数(修B:不稳板在位持续重试攒确认,满数暂锁防空耗NPU)")
     p.add_argument("--profile", choices=["big","small"], default="small",
@@ -1042,6 +1044,7 @@ def main():
     last_event = time.time()   # 上次识别事件时刻(驱动模型闲时释放)
     recog_ref = None           # 上次识别的画面帧(同板去抖: 与之无实质差异则不重识)
     state = "empty"; settle = False; place_tries = 0   # 状态机: empty=空场; settle=待稳定判场景; place_tries=同一在位板已重识次数
+    last_try_ts = 0.0          # 上次识别尝试时刻(驱动"暂锁后定时补试")
     mark_reconnect()
 
     # ★ 顺序很关键: 先把 FrameReader 建出来并**挂上预览**, 再去开流。
@@ -1226,13 +1229,22 @@ def main():
                 last = frame.copy(); time.sleep(args.poll); continue
 
             # 画面已稳定(diff<dt)
-            retrying = (state != "locked" and 0 < place_tries < args.place_retries)   # 修B:在位重试中不跳过
-            if not settle and not retrying:
+            retrying = (state not in ("locked", "stuck") and 0 < place_tries < args.place_retries)   # 修B:在位重试中不跳过
+            # 暂锁(stuck)后画面长时间静止也别彻底放弃: 板子/光照稍一变就可能好转。
+            # 与 locked(已确认落库)区分开 —— 确认过的板子不重复解码, 免得一直打"已上报过"。
+            idle_retry = (state == "stuck" and args.idle_retry > 0
+                          and time.time() - last_try_ts >= args.idle_retry)
+            if not settle and not retrying and not idle_retry:
                 if mon%10==0: print(f"  [{mon}] 稳定无变化 diff={d:.4f} 帧龄{age:.2f}s")
                 last = frame.copy(); time.sleep(args.poll); continue
+            if idle_retry:
+                place_tries = args.place_retries - 1   # 本轮失败后仍回到暂锁, 不无限累加
+                print(f"  ⏱ 静置{args.idle_retry:.0f}s, 轻量补试一次")
+            light_try = bool(idle_retry)   # 轻量补试: 只验二维码, 不跑 OCR/不留证, 省 CPU 与磁盘
 
             # 从一段变化中稳定下来 -> 判稳定后的场景
             settle = False
+            last_try_ts = time.time()
 
             # 同板去抖: locked下画面与上次识别帧无实质差异(仅噪声/OSD秒跳的假运动) -> 同板在位, 不重识
             if state == "locked" and recog_ref is not None:
@@ -1282,7 +1294,7 @@ def main():
                                 recog_ref = f2.copy()
                         t_qr0 = time.time()
                         qr_sn, _qr_how, qr_bbox = decode_qr_ex(frame, budget=2.2)
-                        if not qr_sn:
+                        if not qr_sn and not light_try:
                             # 单帧失败再抽一帧重试（抗轻微运动/失焦）；至少给 1.8s 覆盖靠边码
                             time.sleep(0.12)
                             f2, _, _ = reader.latest(wait=2.0)
@@ -1301,6 +1313,12 @@ def main():
                     voted = {"sn": qr_sn, "score": 1.0, "frames_hit": 1,
                              "total_frames": 1, "merged": 0}
                     frame_texts = [[(qr_sn, 1.0)]]
+                elif light_try:
+                    # 轻量补试只验二维码: 不再跑 OCR 兜底、不存留证。
+                    # 整机 CPU 已近饱和(sn_monitor+qt-console+ffmpeg ≈ 394%/400%),
+                    # 全量重试 2.2s/次; 轻量只有 ~0.7s, 5s 间隔的占空比比原来 12s 全量还低。
+                    print("  ❌ 未找到SN(轻量补试, 不做OCR)")
+                    last = frame.copy(); time.sleep(args.poll); continue
                 else:
                     # QR 未命中 -> 才做 OCR 兜底: 探铭牌区域(裁剪区坐标映射回全帧)
                     crop = crop_center(frame, args.crop_w, args.crop_h, args.crop_cy)
@@ -1401,8 +1419,9 @@ def main():
             else:
                 place_tries += 1               # 修B: pending/miss累计重试, 在位期间继续攒确认
                 if place_tries >= args.place_retries:
-                    state = "locked"     # 重试到顶暂锁, 防空耗NPU(移开/换板经空场重置)
-                    print(f"  ⚠ 在位板重试{place_tries}次仍未确认, 暂锁(移开或换板后重试)")
+                    state = "stuck"      # 重试到顶暂锁(与"已确认locked"区分: 还会定时补试)
+                    print(f"  ⚠ 在位板重试{place_tries}次仍未确认, 暂锁(移开/换板后重试, "
+                          f"静置{args.idle_retry:.0f}s补试一次)")
                 else:
                     state = "trying"        # 未锁: 下个稳定周期继续重识
             last = frames[-1].copy()
