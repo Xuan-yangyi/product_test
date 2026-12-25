@@ -13,3 +13,14 @@ add_executable(test_api_client
 target_include_directories(test_api_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(test_api_client PRIVATE Qt5::Network Qt5::Test)
 add_test(NAME test_api_client COMMAND test_api_client)
+
+add_executable(test_nav_menu
+    test_nav_menu.cpp
+    ../ui/nav_menu.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_nav_menu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_nav_menu PRIVATE Qt5::Widgets Qt5::Test)
+add_test(NAME test_nav_menu COMMAND test_nav_menu)
+set_tests_properties(test_nav_menu PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

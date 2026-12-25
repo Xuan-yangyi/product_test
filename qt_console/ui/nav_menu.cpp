@@ -309,8 +309,7 @@ void NavMenu::clearItems() {
   }
   while (QLayoutItem *item = m_itemsLayout->takeAt(0)) {
     if (QWidget *widget = item->widget()) {
-      widget->hide();
-      widget->deleteLater();
+      delete widget;
     }
     delete item;
   }
