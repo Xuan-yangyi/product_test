@@ -149,6 +149,19 @@
               <template #default="{ row }">{{ formatDuration(row.duration_seconds) }}</template>
             </el-table-column>
             <el-table-column prop="created_at" label="创建时间" width="170" />
+            <el-table-column label="归档" width="140">
+              <template #default="{ row }">
+                <el-tag v-if="row.archive_state" size="small"
+                        :type="row.archive_state === 'complete' ? 'success'
+                               : row.archive_state === 'partial' ? 'warning'
+                               : row.archive_state === 'pending' ? 'danger' : 'info'">
+                  {{ row.archive_state }}
+                </el-tag>
+                <el-button v-if="['complete', 'partial'].includes(row.archive_state)"
+                           link type="primary" size="small"
+                           @click.stop="downloadArchive(row.test_id)">下载</el-button>
+              </template>
+            </el-table-column>
             <el-table-column label="操作" width="100">
               <template #default="{ row }">
                 <el-button type="primary" link size="small" @click="viewDetail(row.test_id)">查看</el-button>
@@ -495,6 +508,20 @@ async function handleExport() {
   } catch (e) {
   } finally {
     exporting.value = false
+  }
+}
+
+async function downloadArchive(testId: string) {
+  try {
+    const blob: any = await testApi.downloadAgingArchive(testId)
+    const url = window.URL.createObjectURL(new Blob([blob]))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `aging_${testId}.zip`
+    link.click()
+    window.URL.revokeObjectURL(url)
+  } catch (e) {
+    ElMessage.error('下载归档失败')
   }
 }
 

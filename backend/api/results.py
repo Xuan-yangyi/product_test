@@ -150,6 +150,75 @@ def backfill_aging_history(
         raise HTTPException(status_code=500, detail=f"回填失败: {e}")
 
 
+@router.post("/aging/history/{test_id}/archive")
+def archive_aging_test(test_id: str, full: Optional[bool] = Query(None),
+                       rs: ResultService = Depends(get_result_service)):
+    """手动归档一次老化记录（按 test 参数决定 summary/full；用于补归档/重试）。"""
+    from ..services import aging_archive
+    detail = rs.get_test_detail(test_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="测试记录不存在")
+    task = dict(detail)
+    task["params"] = detail.get("params") or {}
+    res = aging_archive.archive_test(
+        test_id, task=task, device_ip=str(detail.get("device_ip") or ""),
+        full=full)
+    return res
+
+
+@router.get("/aging/history/{test_id}/artifacts")
+def list_aging_artifacts(test_id: str):
+    """列出该老化记录的归档文件（归档后才会有）。"""
+    from ..services import aging_archive
+    return {"items": aging_archive.list_artifacts(test_id)}
+
+
+@router.get("/aging/history/{test_id}/artifacts/{artifact_id}")
+def download_aging_artifact(test_id: str, artifact_id: int):
+    """下载单个归档文件（只允许归档根目录下的文件）。"""
+    from pathlib import Path
+    from fastapi.responses import FileResponse
+    from ..services import aging_archive
+
+    row = aging_archive.artifact_by_id(test_id, artifact_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="归档文件不存在")
+    path = Path(row["path"])
+    root = aging_archive._root().resolve()
+    try:
+        path.resolve().relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="归档路径非法")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="归档文件已删除")
+    return FileResponse(str(path), filename=path.name)
+
+
+@router.get("/aging/history/{test_id}/archive.zip")
+def download_aging_archive_zip(test_id: str):
+    """把该 test 的归档目录打包成 zip 下载。"""
+    import os
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
+    from ..services import aging_archive
+
+    path = aging_archive.zip_archive(test_id)
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail="没有可下载的归档")
+    return FileResponse(str(path), filename=path.name,
+                        background=BackgroundTask(lambda: os.path.exists(path) and os.remove(path)))
+
+
+@router.post("/aging/history/cleanup")
+def cleanup_aging_archive(dry_run: bool = Query(True)):
+    """按保留策略清理过期归档文件（默认 dry-run）。"""
+    from ..services import aging_archive
+    try:
+        return aging_archive.cleanup_expired(dry_run=dry_run)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清理失败: {e}")
+
+
 @router.get("/results/{test_id}/logs")
 def get_test_logs(test_id: str):
     """获取测试日志（老化日志）"""

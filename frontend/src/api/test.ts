@@ -42,4 +42,7 @@ export const testApi = {
     params,
     responseType: 'blob',
   }),
+  downloadAgingArchive: (id: string) => http.get(`/aging/history/${id}/archive.zip`, {
+    responseType: 'blob',
+  }),
 }

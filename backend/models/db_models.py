@@ -114,3 +114,17 @@ def create_session_factory():
     engine = create_db_engine()
     Base.metadata.create_all(engine)
     return sessionmaker(bind=engine)
+
+class AgingArtifact(Base):
+    """老化归档文件索引。"""
+    __tablename__ = "aging_artifacts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    test_id = Column(String(64), nullable=False, index=True)
+    kind = Column(String(32), nullable=False, default="")
+    module = Column(String(128), default="")
+    path = Column(String(1024), nullable=False, default="")
+    size_bytes = Column(Integer, default=0)
+    sha256 = Column(String(64), default="")
+    created_at = Column(DateTime, default=datetime.now)
+    retention_until = Column(DateTime, nullable=True)

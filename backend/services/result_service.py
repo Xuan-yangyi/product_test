@@ -62,6 +62,16 @@ class ResultService:
         try:
             self._session_factory = create_session_factory()
             self._ensure_history_schema()
+            try:
+                from .aging_archive import ensure_cleanup_scheduler
+                ensure_cleanup_scheduler()
+            except Exception as e:
+                logger.warning(f"老化归档清理调度启动失败（忽略）: {e}")
+            try:
+                from .idh_service import ensure_aging_outbox_scheduler
+                ensure_aging_outbox_scheduler()
+            except Exception as e:
+                logger.warning(f"老化历史 IDH 补传调度启动失败（忽略）: {e}")
             logger.info("SQLite 数据库连接成功")
         except Exception as e:
             logger.warning(f"SQLite 数据库初始化失败: {e}")

@@ -124,6 +124,12 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
 
     # 校验通过后才解压
     push_log("校验通过，开始解压老化包...")
+    # 旧目录可能是 root 属主（上轮异常/清理失败），先删掉再解压，避免 tar 权限拒绝
+    try:
+        ssh.exec_cmd(f"rm -rf /data/{aging_dir}", timeout=60, sudo=True,
+                     sudo_password="linaro")
+    except Exception as e:
+        push_log(f"清理旧老化目录失败（继续尝试解压）: {e}")
     _phase("extract", attempt)
     _, stderr, code = ssh.exec_cmd(
         f"tar -xzf {shlex.quote(remote_tgz)} -C /data --no-same-owner",
@@ -1186,11 +1192,41 @@ class ConfigService:
                                     on_log(test_id, "WARN", "aging", "SSH 重新连接失败")
                                 return False
 
+                        def _archive(full, reason):
+                            """老化结束/失败/超时：先归档结果，再进入清理步骤。"""
+                            try:
+                                from .aging_archive import archive_test
+                                task = {
+                                    "test_id": test_id,
+                                    "status": "failed" if full else "completed",
+                                    "product_model": context.get("product_model", ""),
+                                    "serial_number": context.get("serial_number", ""),
+                                    "device_ip": device_ip,
+                                    "params": context.get("params") or {},
+                                }
+                                res = archive_test(test_id, task=task, ssh=ssh,
+                                                   device_ip=device_ip, full=full)
+                                state = res.get("state")
+                                context["_archive_state"] = state
+                                context["_archive_ok"] = state in ("complete", "partial")
+                                if on_log:
+                                    on_log(test_id, "INFO", "syslog",
+                                           f"老化归档（{reason}，"
+                                           f"{'full' if full else 'summary'}）："
+                                           f"{state} {res.get('error') or ''}".strip())
+                            except Exception as e:
+                                context["_archive_ok"] = False
+                                logger.warning(f"老化归档失败 [{test_id}]: {e}")
+                                if on_log:
+                                    on_log(test_id, "ERROR", "syslog",
+                                           f"老化归档失败: {e}")
+
                         while True:
                             if time.time() - start_time > max_duration:
                                 logger.error("老化测试监控超时（3天）")
                                 if on_log:
                                     on_log(test_id, "ERROR", "aging", "老化测试监控超时（72小时）")
+                                _archive(True, "timeout")
                                 return False
 
                             try:
@@ -1202,11 +1238,13 @@ class ConfigService:
                                     logger.info("老化测试完成: PASS")
                                     if on_log:
                                         on_log(test_id, "INFO", "aging", "老化测试完成: PASS")
+                                    _archive(False, "pass")
                                     return True
                                 if has_fail:
                                     logger.error("老化测试失败")
                                     if on_log:
                                         on_log(test_id, "ERROR", "aging", "老化测试失败")
+                                    _archive(True, "fail")
                                     return False
 
                                 # 空闲检测
@@ -1254,6 +1292,45 @@ class ConfigService:
                     label="监控老化日志",
                     execute=make_monitor_aging(name),
                     timeout=86400 * 3,  # 最长 3 天
+                    required=True,
+                )
+            elif name == "remove_aging_files":
+                # 归档成功（或归档关闭）后才允许清理设备端目录；否则保留现场
+                def make_remove_aging(context):
+                    try:
+                        from .aging_archive import load_config as _hist_cfg
+                        hcfg = _hist_cfg()
+                    except Exception:
+                        hcfg = {"enabled": False}
+                    state = context.get("_archive_state")
+                    if hcfg.get("enabled", True) and state not in (
+                            "complete", "disabled"):
+                        msg = (f"归档未完成（state={state or 'none'}），"
+                               f"跳过清理设备目录，保留现场")
+                        logger.warning(msg)
+                        cb = context.get("_on_log_callback")
+                        if cb:
+                            cb(context.get("test_id", ""), "WARN", "syslog", msg)
+                        return True
+                    ssh = context.get("ssh_client")
+                    if not ssh:
+                        return False
+                    cmd = ("rm -rf /data/cv84x6_soc_aging /data/soc_aging "
+                           "2>/dev/null; echo PASS")
+                    stdout, stderr, code = ssh.exec_cmd(
+                        cmd, timeout=60, sudo=True, sudo_password="linaro")
+                    ok = code == 0 and "PASS" in (stdout or "")
+                    cb = context.get("_on_log_callback")
+                    if cb:
+                        cb(context.get("test_id", ""), "INFO", "syslog",
+                           "清理老化目录: " + ("完成" if ok
+                                            else f"失败 {stderr[:200]}"))
+                    return ok
+                step = TestStep(
+                    name=name,
+                    label=case["label"],
+                    execute=make_remove_aging,
+                    timeout=90,
                     required=True,
                 )
             elif name == "hdmi_check":

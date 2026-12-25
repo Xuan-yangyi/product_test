@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import List, Optional
 
 import httpx
@@ -2287,3 +2288,228 @@ async def outbox_loop(interval: float = 60.0) -> None:
             logger.warning(f"待回传后台补传异常: {e}")
         await asyncio.sleep(interval)
 
+
+
+def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
+    """把一次老化历史（元数据 + summary/full 归档）上传到 IDH。
+
+    接口约定见 docs/aging-history-idh-api.md：
+      POST /public/test/{wo}/{code}/aging/history        元数据
+      POST /public/test/{code}/aging/history/{id}/file   归档 zip（kind=summary|full）
+    """
+    cfg = _load()
+    if not (cfg.get("enabled") and cfg.get("base_url")):
+        return None
+    try:
+        from .result_service import ResultService
+        from . import aging_archive
+        detail = ResultService().get_test_detail(test_id)
+    except Exception as e:
+        logger.warning(f"读取老化历史失败 [{test_id}]: {e}")
+        return None
+    if not detail:
+        return None
+    code = str(detail.get("test_code") or cfg.get("test_code") or "").strip()
+    if not code:
+        return None
+    try:
+        code = normalize_test_code(code)
+    except ValueError:
+        return None
+    wo = str(detail.get("wo_no") or cfg.get("wo_no") or "").strip()
+    status = str(detail.get("status") or "")
+    result = "pass" if status == "completed" else "fail"
+
+    body = {
+        "test_id": test_id,
+        "sn": detail.get("serial_number") or "",
+        "device_sn": detail.get("device_sn") or "",
+        "wo_no": wo,
+        "product_model": detail.get("product_model") or "",
+        "status": status,
+        "result": result,
+        "aging_time": detail.get("aging_time") or 0,
+        "loop": detail.get("loop") or 0,
+        "reboot": detail.get("reboot") or 0,
+        "max_temp": detail.get("max_temp"),
+        "avg_temp": detail.get("avg_temp"),
+        "module_summary": detail.get("module_summary") or {},
+        "fail_items": detail.get("fail_items") or [],
+        "ai_level": detail.get("ai_level") or "",
+        "started_at": detail.get("created_at") or "",
+        "finished_at": detail.get("finished_at") or "",
+    }
+    path = f"/public/test/{_quote(code)}/aging/history"
+    try:
+        res = _request(cfg, "POST", path, body)
+        data = res.get("data") or {}
+        history_id = str(data.get("history_id") or "")
+        if not history_id:
+            raise RuntimeError(res.get("message") or "IDH 未返回 history_id")
+    except Exception as e:
+        logger.warning(f"老化历史上传失败（元数据）[{test_id}]: {e}")
+        _update_history_sync(test_id, "meta_failed", "")
+        outbox_add(test_id, full, f"元数据: {e}")
+        return {"ok": False, "error": str(e)}
+
+    # 归档 zip（summary/full 由归档目录内容决定）
+    zip_path = None
+    try:
+        zip_path = aging_archive.zip_archive(test_id)
+    except Exception as e:
+        logger.warning(f"打包老化归档失败 [{test_id}]: {e}")
+    if not zip_path or not zip_path.is_file():
+        _update_history_sync(test_id, "file_missing", "")
+        outbox_add(test_id, full, "归档 zip 不存在")
+        return {"ok": False, "history_id": history_id, "error": "archive zip missing"}
+
+    url = (cfg.get("base_url") or "").rstrip("/") + \
+        f"/public/test/{_quote(code)}/aging/history/{_quote(history_id)}/file"
+    try:
+        _throttle()
+        timeout = max(120.0, float(cfg.get("timeout") or 15) * 10)
+        with httpx.Client(timeout=timeout) as client, open(zip_path, "rb") as f:
+            resp = client.post(
+                url,
+                files={"file": (zip_path.name, f, "application/zip")},
+                data={"kind": "full" if full else "summary"},
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        payload = resp.json()
+        file_url = str(((payload.get("data") or {}).get("url")) or "")
+        _update_history_sync(test_id, "ok", file_url)
+        logger.info(f"老化历史已上传 IDH: {test_id} kind={'full' if full else 'summary'} {file_url}")
+        return {"ok": True, "history_id": history_id, "url": file_url}
+    except Exception as e:
+        logger.warning(f"老化历史上传失败（文件）[{test_id}]: {e}")
+        _update_history_sync(test_id, "file_failed", "")
+        outbox_add(test_id, full, f"文件: {e}")
+        return {"ok": False, "history_id": history_id, "error": str(e)}
+    finally:
+        try:
+            if zip_path and zip_path.exists():
+                zip_path.unlink()
+        except Exception:
+            pass
+
+
+def _update_history_sync(test_id: str, status: str, url: str) -> None:
+    import sqlite3
+    try:
+        con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=10)
+        try:
+            con.execute(
+                "UPDATE web_test_records SET idh_sync_status=?, idh_log_url=? "
+                "WHERE test_id=?", (status, url, test_id))
+            con.commit()
+        finally:
+            con.close()
+    except Exception as e:
+        logger.warning(f"保存 IDH 同步状态失败 [{test_id}]: {e}")
+
+
+# ---------------- 老化历史 IDH 上传 outbox ----------------
+_OUTBOX_LOCK = threading.Lock()
+_OUTBOX_STARTED = False
+_OUTBOX_FILE = "aging_idh_outbox.json"
+
+
+def _outbox_path():
+    return Path(Config.DATA_DIR) / _OUTBOX_FILE
+
+
+def _outbox_read() -> list:
+    p = _outbox_path()
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _outbox_write(items: list) -> None:
+    p = _outbox_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def outbox_add(test_id: str, full: bool, error: str = "") -> None:
+    now = time.time()
+    with _OUTBOX_LOCK:
+        items = [i for i in _outbox_read() if i.get("test_id") != test_id]
+        items.append({"test_id": test_id, "full": bool(full),
+                      "attempts": 0, "next_at": now + 300,
+                      "last_error": error[:300]})
+        _outbox_write(items)
+
+
+def _outbox_update(test_id: str, **fields) -> None:
+    with _OUTBOX_LOCK:
+        items = _outbox_read()
+        for it in items:
+            if it.get("test_id") == test_id:
+                it.update(fields)
+        _outbox_write(items)
+
+
+def _outbox_remove(test_id: str) -> None:
+    with _OUTBOX_LOCK:
+        items = [i for i in _outbox_read() if i.get("test_id") != test_id]
+        _outbox_write(items)
+
+
+def retry_aging_outbox(limit: int = 5) -> list:
+    """重试待补传的老化历史；返回本轮结果。"""
+    cfg = _load()
+    if not (cfg.get("enabled") and cfg.get("base_url")):
+        return []
+    now = time.time()
+    due = [i for i in _outbox_read() if float(i.get("next_at") or 0) <= now]
+    results = []
+    for item in due[:limit]:
+        test_id = str(item.get("test_id") or "")
+        if not test_id:
+            _outbox_remove(test_id)
+            continue
+        try:
+            res = upload_aging_history(test_id, bool(item.get("full")))
+        except Exception as e:
+            res = {"ok": False, "error": str(e)}
+        if res and res.get("ok"):
+            _outbox_remove(test_id)
+            results.append({"test_id": test_id, "ok": True})
+        else:
+            attempts = int(item.get("attempts") or 0) + 1
+            delay = min(6 * 3600, 300 * (2 ** min(attempts, 7)))
+            _outbox_update(test_id, attempts=attempts, next_at=time.time() + delay,
+                           last_error=str((res or {}).get("error") or "")[:300])
+            results.append({"test_id": test_id, "ok": False, "attempts": attempts})
+    return results
+
+
+def outbox_status() -> list:
+    return _outbox_read()
+
+
+def _outbox_loop() -> None:
+    while True:
+        try:
+            retry_aging_outbox()
+        except Exception as e:
+            logger.warning(f"老化历史 outbox 重试异常: {e}")
+        time.sleep(600)
+
+
+def ensure_aging_outbox_scheduler() -> None:
+    global _OUTBOX_STARTED
+    with _OUTBOX_LOCK:
+        if _OUTBOX_STARTED:
+            return
+        _OUTBOX_STARTED = True
+    threading.Thread(target=_outbox_loop, name="aging-idh-outbox",
+                     daemon=True).start()
