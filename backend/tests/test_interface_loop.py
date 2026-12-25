@@ -661,3 +661,95 @@ def test_mark_defective_keeps_claim_and_stops_without_release(mocker):
 
     assert called["claim"][3] == "defective"
     assert stops == [False]
+
+
+def test_resume_after_fail_regenerates_oem_with_same_sn(mocker):
+    task = _bare_task()
+    task.cfg.update(status="stopped", last_result="fail",
+                    current_step="failed", current_device_sn="DEV1",
+                    test_code="ABCD1234", wo_no="WO1")
+    task._thread = None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._update = lambda **kw: None
+    task._ensure_tftp = lambda: None
+    wrote = []
+    task._write_oem_item = lambda item: wrote.append(item)
+    task._reset_failed_run = lambda: None
+    task.start = lambda **kw: None
+    import backend.services.idh_service as idh
+    mocker.patch.object(idh, "_work_order_claim_items",
+                        return_value=[{"device_sn": "DEV1", "sn": "SN1",
+                                       "mac0": "M0", "mac1": "M1"}])
+
+    task.resume()
+
+    assert wrote == [{"device_sn": "DEV1", "sn": "SN1",
+                      "mac0": "M0", "mac1": "M1"}]
+
+
+def test_resume_after_stop_regenerates_oem(mocker):
+    task = _bare_task()
+    task.cfg.update(status="stopped", last_result="pass",
+                    current_step="stopped", current_device_sn="DEV1",
+                    test_code="ABCD1234", wo_no="WO1")
+    task._thread = None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._update = lambda **kw: None
+    task._ensure_tftp = lambda: None
+    wrote = []
+    task._write_oem_item = lambda item: wrote.append(item)
+    task.start = lambda **kw: None
+    import backend.services.idh_service as idh
+    mocker.patch.object(idh, "_work_order_claim_items",
+                        return_value=[{"device_sn": "DEV1", "sn": "SN1",
+                                       "mac0": "", "mac1": ""}])
+
+    task.resume()
+
+    assert len(wrote) == 1
+    assert wrote[0]["device_sn"] == "DEV1"
+
+
+def test_resume_paused_does_not_regenerate_oem(mocker):
+    task = _bare_task()
+    task.cfg.update(status="paused", last_result="pass",
+                    current_step="paused", current_device_sn="DEV1",
+                    test_code="ABCD1234", wo_no="WO1")
+    task._thread = None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._ensure_tftp = lambda: None
+    wrote = []
+    task._write_oem_item = lambda item: wrote.append(item)
+    task.start = lambda **kw: None
+
+    task.resume()
+
+    assert wrote == []
+
+
+def test_resume_after_fail_clears_stop_flag_before_start(mocker):
+    task = _bare_task()
+    task.cfg.update(status="stopped", last_result="fail",
+                    current_step="failed", current_device_sn="DEV1")
+    task._thread = None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+    task._update = lambda **kw: None
+    task._ensure_tftp = lambda: None
+    task._write_oem_item = lambda item: None
+    task._reset_failed_run = lambda: None
+    import backend.services.idh_service as idh
+    mocker.patch.object(idh, "_work_order_claim_items", return_value=[])
+    task._claim_item = lambda: {"device_sn": "DEV1", "sn": "SN1",
+                                "mac0": "", "mac1": ""}
+    # 模拟人工停止后 _stop 仍置位：start 前必须清掉，否则新线程立刻退出
+    task._stop.set()
+    seen = []
+    task.start = lambda **kw: seen.append(task._stop.is_set())
+
+    task.resume()
+
+    assert seen == [False]

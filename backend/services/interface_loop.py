@@ -265,6 +265,37 @@ class InterfaceLoopTask:
         if changes:
             self._update(**changes)
 
+    def _regenerate_oem_on_resume(self) -> None:
+        """失败停止/手动停止后恢复：按最新工单与产品配置重新生成 oem_<IP>.bin。
+
+        先按当前 Device SN 去最新工单快照里找对应条目（SN/MAC/设备字段），
+        找不到再按顺序领取；工单平台/配置刷新后的新内容会写进 OEM。
+        """
+        try:
+            item = None
+            cur = str(self.cfg.get("current_device_sn") or "").strip()
+            code = str(self.cfg.get("test_code") or "").strip()
+            wo = str(self.cfg.get("wo_no") or "").strip()
+            if cur and code:
+                try:
+                    from . import idh_service
+                    items = idh_service._work_order_claim_items(code, wo)
+                    item = next((x for x in items
+                                 if str(x.get("device_sn") or "") == cur), None)
+                except Exception as e:
+                    self._log(f"恢复时读取工单条目失败（回退重新领取）: {e}")
+                    item = None
+            if item is None:
+                item = self._claim_item()
+            if not item:
+                self._log("恢复时重新生成 OEM 跳过：工单没有可用 Device SN")
+                return
+            self._update(current_device_sn=item["device_sn"])
+            self._write_oem_item(item)
+            self._log(f"恢复时已重新生成 OEM：Device SN={item['device_sn']}")
+        except Exception as e:
+            self._log(f"恢复时重新生成 OEM 失败: {e}")
+
     def resume(self) -> dict:
         # 恢复时重新拉工单：平台改过的测试项/OEM 配置立即生效
         self.refresh_work_order()
@@ -278,9 +309,21 @@ class InterfaceLoopTask:
             self._ensure_tftp()
         except Exception as e:
             self._log(f"恢复时打开 TFTP 失败: {e}")
+        # 失败停止或人工停止后恢复：重新生成 oem_<IP>.bin（工单/产品配置可能已变）
+        stopped = (str(self.cfg.get("status") or "") == "stopped"
+                   or self._stop.is_set())
+        if failed or stopped:
+            self._regenerate_oem_on_resume()
         self._pause.clear()
         self._resume.set()
-        if not self._thread or not self._thread.is_alive():
+        # 旧线程可能正在退出（stop 后还没走到 finally）：先等它结束再清 _stop
+        # 重新起线程，否则线程看到 _stop 直接退出，任务会卡在 running 且不写 OEM。
+        old = self._thread
+        if self._stop.is_set() and old and old.is_alive() and \
+                old is not threading.current_thread():
+            old.join(timeout=5)
+        if self._stop.is_set() or not self._thread or not self._thread.is_alive():
+            self._stop.clear()
             self.start(message="已恢复，重新开始")
         else:
             self._update(status="running", pause_requested=0, message="已恢复")
