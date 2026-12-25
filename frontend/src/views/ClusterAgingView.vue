@@ -121,6 +121,17 @@
             <el-icon><Refresh /></el-icon> 恢复监控
           </el-button>
           <el-button
+            v-if="cluster.status === 'completed' || cluster.status === 'failed' || cluster.status === 'stopped'"
+            size="small"
+            type="warning"
+            plain
+            :loading="cluster._reaging"
+            @click="reageCluster(cluster)"
+            style="float: right; margin-right: 8px"
+          >
+            <el-icon><RefreshRight /></el-icon> 重新老化
+          </el-button>
+          <el-button
             v-if="cluster.status === 'completed' || cluster.status === 'failed'"
             size="small"
             type="danger"
@@ -174,6 +185,19 @@
               <span class="upload-text">{{ uploadText(node) }}</span>
             </div>
           </div>
+          <div class="node-actions">
+            <el-button size="small" text type="primary" @click.stop="openShell(node)">
+              Shell
+            </el-button>
+            <el-button size="small" text type="primary" @click.stop="openSsh(node)">
+              命令
+            </el-button>
+            <el-button
+              v-if="['completed','failed','stopped'].includes(node.status)"
+              size="small" text type="warning"
+              @click.stop="reageNode(cluster, node)"
+            >重新老化</el-button>
+          </div>
         </el-card>
       </div>
     </el-card>
@@ -212,14 +236,68 @@
         </el-tab-pane>
       </el-tabs>
     </el-dialog>
+
+    <!-- 节点 SSH 命令控制台 -->
+    <el-dialog v-model="ssh.visible" :title="'SSH 控制台: ' + ssh.ip" width="80%"
+               destroy-on-close>
+      <div class="ssh-head">
+        <span>IP：{{ ssh.ip }}</span>
+        <span>账号：linaro</span>
+        <span v-if="ssh.model">型号：{{ ssh.model }}</span>
+        <span v-if="ssh.deviceSn">DEVICE_SN：{{ ssh.deviceSn }}</span>
+        <span v-if="ssh.statusText" class="text-muted">{{ ssh.statusText }}</span>
+      </div>
+      <div class="ssh-quick">
+        <el-button v-for="q in SSH_QUICK" :key="q.label" size="small"
+                   :disabled="ssh.running" @click="runSsh(q.command)">
+          {{ q.label }}
+        </el-button>
+      </div>
+      <div class="ssh-input">
+        <el-input v-model="ssh.command" placeholder="输入命令（如 bm_version，≤512 字符）"
+                  :disabled="ssh.running" @keyup.enter="runSsh()" />
+        <el-input-number v-model="ssh.timeout" :min="1" :max="60" size="small"
+                         style="width: 120px" />
+        <el-button type="primary" :loading="ssh.running" @click="runSsh()">执行</el-button>
+        <el-button size="small" @click="ssh.outputs = []">清空输出</el-button>
+      </div>
+      <div class="ssh-output">
+        <div v-for="(o, i) in ssh.outputs" :key="i" class="ssh-block">
+          <div class="ssh-cmdline">$ {{ o.command }}
+            <span class="text-muted">（{{ o.durationMs }}ms，退出码 {{ o.exitCode }}）</span>
+          </div>
+          <pre v-if="o.stdout" class="ssh-stdout">{{ o.stdout }}</pre>
+          <pre v-if="o.stderr" class="ssh-stderr">[stderr] {{ o.stderr }}</pre>
+          <div v-if="o.error" class="ssh-error">{{ o.error }}</div>
+        </div>
+        <el-empty v-if="!ssh.outputs.length" description="暂无输出" :image-size="60" />
+      </div>
+    </el-dialog>
+
+    <!-- 节点交互式 SSH Shell（WebSocket PTY） -->
+    <el-dialog v-model="shell.visible" :title="'SSH Shell: ' + shell.ip" width="85%"
+               top="5vh" destroy-on-close @closed="closeShell">
+      <div class="shell-head">
+        <span>IP：{{ shell.ip }}</span>
+        <span>账号：linaro</span>
+        <span v-if="shell.deviceSn">DEVICE_SN：{{ shell.deviceSn }}</span>
+        <span class="text-muted">{{ shell.status }}</span>
+        <el-button size="small" text type="primary" @click="clearShell">清屏</el-button>
+        <el-button size="small" text @click="closeShell">断开</el-button>
+      </div>
+      <div ref="shellHost" class="shell-host"></div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 defineOptions({ name: 'ClusterAgingView' })
-import { ref, reactive, computed, watch, onMounted, onActivated, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onActivated, onUnmounted, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Search, Refresh, Delete } from '@element-plus/icons-vue'
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
+import { Search, Refresh, RefreshRight, Delete } from '@element-plus/icons-vue'
 import LogViewer from '@/components/LogViewer.vue'
 import TempChart from '@/components/TempChart.vue'
 import LoopTimingChart from '@/components/LoopTimingChart.vue'
@@ -719,6 +797,230 @@ function statusText(status: string) {
   const map: Record<string, string> = { running: '运行中', completed: '完成', failed: '失败', pending: '等待', stopped: '已停止', interrupted: '已中断', unknown: '未知' }
   return map[status] || status
 }
+// ---------- 节点 SSH 控制台 ----------
+const SSH_QUICK = [
+  { label: '版本', command: 'bm_version' },
+  { label: 'OEM', command: 'cat /factory/OEMconfig.ini' },
+  { label: '老化日志', command: 'tail -n 200 /data/aging.log' },
+  { label: '磁盘', command: 'df -h /data' },
+  { label: '内存', command: 'free -m' },
+  { label: 'TOP', command: 'top -bn1 | head -20' },
+  { label: '老化进程', command: 'ps -ef | grep -i aging' },
+  { label: '温度', command: 'sensors' },
+]
+const ssh = reactive({
+  visible: false,
+  ip: '',
+  model: '',
+  deviceSn: '',
+  statusText: '',
+  command: '',
+  timeout: 30,
+  running: false,
+  outputs: [] as any[],
+})
+
+function openSsh(node: any) {
+  ssh.ip = node?.device_ip || ''
+  ssh.visible = true
+  ssh.command = ''
+  ssh.timeout = 30
+  ssh.outputs = []
+  ssh.model = node?.params?.chip_model || ''
+  ssh.deviceSn = node?.params?.device_sn || ''
+  ssh.statusText = ''
+  // 尝试从节点详情日志里拿设备型号/DEVICE_SN（失败不影响）
+  if (node?.test_id) {
+    http.get(`/tests/${node.test_id}`, { silent: true } as any).then((info: any) => {
+      if (info?.serial_number) ssh.deviceSn = info.serial_number
+      if (info?.product_model) ssh.model = info.product_model
+    }).catch(() => {})
+  }
+}
+
+async function runSsh(command?: string) {
+  const cmd = String(command ?? ssh.command ?? '').trim()
+  if (!cmd) { ElMessage.warning('请输入命令'); return }
+  if (ssh.running) return
+  ssh.running = true
+  ssh.statusText = '执行中…'
+  try {
+    const res: any = await http.post(`/devices/${ssh.ip}/exec`,
+      { command: cmd, timeout: ssh.timeout }, { timeout: (ssh.timeout + 15) * 1000 } as any)
+    ssh.command = cmd
+    ssh.outputs.unshift({
+      command: cmd,
+      stdout: res?.stdout || '',
+      stderr: res?.stderr || '',
+      exitCode: res?.exit_code ?? -1,
+      durationMs: res?.duration_ms ?? 0,
+      error: '',
+    })
+    ssh.statusText = `完成，退出码 ${res?.exit_code ?? -1}`
+  } catch (e: any) {
+    const msg = e?.response?.data?.detail || e?.message || '执行失败'
+    ssh.outputs.unshift({
+      command: cmd, stdout: '', stderr: '', exitCode: -1,
+      durationMs: 0, error: msg,
+    })
+    ssh.statusText = msg
+    ElMessage.error(msg)
+  } finally {
+    ssh.running = false
+    if (ssh.outputs.length > 20) ssh.outputs.length = 20
+  }
+}
+
+// ---------- 重新老化 ----------
+async function reageCluster(cluster: ActiveCluster) {
+  (cluster as any)._reaging = true
+  try {
+    const res: any = await http.post(`/tests/cluster/${cluster.clusterId}/reage`, {})
+    const newId = res?.cluster_id
+    if (!newId) throw new Error('响应缺少 cluster_id')
+    await http.post(`/tests/cluster/${newId}/start`)
+    const detail: any = await http.get(`/tests/cluster/${newId}`)
+    activeClusters.value.push({
+      clusterId: newId,
+      testType: res.test_type,
+      status: 'running',
+      nodes: detail.nodes || [],
+      summary: detail.summary || { total: 0, completed: 0, failed: 0, running: 0 },
+    })
+    void hydrateUploadFallback(detail.nodes || [])
+    ElMessage.success(`已重新开始老化: ${newId}`)
+    if (!refreshTimer) refreshTimer = setInterval(refreshAllClusters, 5000)
+  } catch (e: any) {
+    ElMessage.error('重新老化失败: ' + (e?.response?.data?.detail || e?.message || '未知错误'))
+  } finally {
+    (cluster as any)._reaging = false
+  }
+}
+
+async function reageNode(cluster: ActiveCluster, node: any) {
+  if (!node?.device_ip) return
+  try {
+    const res: any = await http.post(`/tests/cluster/${cluster.clusterId}/reage`,
+      { device_ips: [node.device_ip] })
+    const newId = res?.cluster_id
+    if (!newId) throw new Error('响应缺少 cluster_id')
+    await http.post(`/tests/cluster/${newId}/start`)
+    const detail: any = await http.get(`/tests/cluster/${newId}`)
+    activeClusters.value.push({
+      clusterId: newId,
+      testType: res.test_type,
+      status: 'running',
+      nodes: detail.nodes || [],
+      summary: detail.summary || { total: 0, completed: 0, failed: 0, running: 0 },
+    })
+    void hydrateUploadFallback(detail.nodes || [])
+    ElMessage.success(`已重新开始老化: ${node.device_ip}`)
+    if (!refreshTimer) refreshTimer = setInterval(refreshAllClusters, 5000)
+  } catch (e: any) {
+    ElMessage.error('重新老化失败: ' + (e?.response?.data?.detail || e?.message || '未知错误'))
+  }
+}
+
+// ---------- 节点交互式 SSH Shell ----------
+const shellHost = ref<HTMLElement | null>(null)
+const shell = reactive({
+  visible: false,
+  ip: '',
+  deviceSn: '',
+  status: '',
+})
+let shellTerm: Terminal | null = null
+let shellFit: FitAddon | null = null
+let shellWs: WebSocket | null = null
+
+function openShell(node: any) {
+  shell.ip = node?.device_ip || ''
+  shell.deviceSn = node?.params?.device_sn || ''
+  shell.status = ''
+  shell.visible = true
+  nextTick(() => setTimeout(initShell, 60))
+}
+
+function initShell() {
+  closeShell()
+  if (!shellHost.value || !shell.ip) return
+  const term = new Terminal({
+    cursorBlink: true,
+    fontSize: 14,
+    fontFamily: 'Menlo, Consolas, "DejaVu Sans Mono", monospace',
+    scrollback: 5000,
+    theme: { background: '#000000', foreground: '#d0d0d0' },
+  })
+  const fit = new FitAddon()
+  term.loadAddon(fit)
+  term.open(shellHost.value)
+  fit.fit()
+  shellTerm = term
+  shellFit = fit
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+  const url = `${proto}://${location.host}/ws/v1/devices/${encodeURIComponent(shell.ip)}/shell?cols=${term.cols}&rows=${term.rows}`
+  const ws = new WebSocket(url)
+  shellWs = ws
+  shell.status = '连接中…'
+
+  ws.onopen = () => {
+    shell.status = '已连接'
+    fitShell()
+  }
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data)
+      if (msg.type === 'output') term.write(String(msg.data || ''))
+      else if (msg.type === 'error') {
+        term.write(`\r\n\x1b[31m[error] ${msg.message}\x1b[0m\r\n`)
+        shell.status = '错误'
+      } else if (msg.type === 'exit') {
+        term.write('\r\n\x1b[33m[session closed]\x1b[0m\r\n')
+        shell.status = '已断开'
+      }
+    } catch {
+      term.write(String(ev.data))
+    }
+  }
+  ws.onclose = () => { shell.status = '已断开' }
+  ws.onerror = () => { shell.status = '连接失败' }
+  term.onData((data) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'input', data }))
+    }
+  })
+  term.onResize(() => sendShellResize())
+  term.focus()
+  window.addEventListener('resize', fitShell)
+}
+
+function sendShellResize() {
+  if (!shellWs || shellWs.readyState !== WebSocket.OPEN || !shellTerm) return
+  shellWs.send(JSON.stringify({ type: 'resize', cols: shellTerm.cols, rows: shellTerm.rows }))
+}
+
+function fitShell() {
+  if (!shellFit || !shellTerm) return
+  try { shellFit.fit(); sendShellResize() } catch { /* ignore */ }
+}
+
+function clearShell() {
+  shellTerm?.clear()
+}
+
+function closeShell() {
+  window.removeEventListener('resize', fitShell)
+  if (shellWs) {
+    try { shellWs.close() } catch { /* ignore */ }
+    shellWs = null
+  }
+  if (shellTerm) {
+    try { shellTerm.dispose() } catch { /* ignore */ }
+    shellTerm = null
+  }
+  shellFit = null
+}
 </script>
 
 <style scoped>
@@ -809,6 +1111,70 @@ function statusText(status: string) {
   font-size: 11px;
   color: var(--text-secondary);
   margin-top: 2px;
+}
+.node-actions {
+  display: flex;
+  gap: 4px;
+  margin-top: 4px;
+}
+.ssh-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+.ssh-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.ssh-input {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.ssh-output {
+  max-height: 55vh;
+  overflow-y: auto;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 8px;
+}
+.ssh-block {
+  margin-bottom: 10px;
+}
+.ssh-cmdline {
+  font-family: monospace;
+  font-size: 12px;
+  color: var(--accent);
+}
+.ssh-stdout, .ssh-stderr {
+  margin: 4px 0 0;
+  padding: 6px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--bg-page);
+  border-radius: 3px;
+}
+.ssh-stderr { color: #e6a23c; }
+.ssh-error { color: #f56c6c; font-size: 12px; margin-top: 4px; }
+.shell-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.shell-host {
+  height: 62vh;
+  background: #000;
+  border-radius: 4px;
+  padding: 6px;
+  overflow: hidden;
 }
 .summary-text {
   margin-left: 12px;

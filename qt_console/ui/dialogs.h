@@ -6,10 +6,14 @@
 #include <QStringList>
 
 class ApiClient;
+class QCloseEvent;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QPlainTextEdit;
+class QProcess;
 class QPushButton;
+class QSpinBox;
 class DataTable;
 
 // OEM SN/MAC pool picker shared by production, IDH and OEM pages.
@@ -76,6 +80,56 @@ class UploadDialog : public QDialog {
   QStringList m_suffixes;
   QLineEdit *m_path = nullptr;
   QPushButton *m_ok = nullptr;
+};
+
+// Aging node SSH console: quick commands + free-form command execution.
+// The backend runs the command over SSH (linaro/linaro) and returns
+// stdout/stderr; this dialog only renders the result.
+class SshExecDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  SshExecDialog(ApiClient *api, const QString &ip, const QString &model,
+                const QString &deviceSn, QWidget *parent = nullptr);
+
+ private:
+  void addQuickRow(QWidget *parent);
+  void run(const QString &command);
+  void appendResult(const QString &command, const QJsonObject &doc,
+                    bool ok, const QString &error);
+
+  ApiClient *m_api = nullptr;
+  QString m_ip;
+  QString m_model;
+  QString m_deviceSn;
+  QLineEdit *m_input = nullptr;
+  QSpinBox *m_timeout = nullptr;
+  QPushButton *m_run = nullptr;
+  QPlainTextEdit *m_output = nullptr;
+  QLabel *m_status = nullptr;
+};
+
+// Interactive SSH shell (sshpass + ssh -tt) for aging nodes.
+class SshShellDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  SshShellDialog(const QString &ip, const QString &model,
+                 const QString &deviceSn, QWidget *parent = nullptr);
+  ~SshShellDialog() override;
+
+ protected:
+  void closeEvent(QCloseEvent *event) override;
+
+ private:
+  void startShell();
+  void stopShell();
+  void appendData(const QByteArray &data);
+
+  QString m_ip;
+  QPlainTextEdit *m_output = nullptr;
+  QLineEdit *m_input = nullptr;
+  QProcess *m_process = nullptr;
 };
 
 // Simple styled confirmation dialog.

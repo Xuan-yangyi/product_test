@@ -5,6 +5,7 @@
 #include "ui/widgets.h"
 
 #include <QComboBox>
+#include <QCloseEvent>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -12,7 +13,12 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QSpinBox>
+#include <QTextCursor>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -317,4 +323,263 @@ bool ConfirmDialog::ask(QWidget *parent, const QString &title,
                         const QString &text) {
   ConfirmDialog dialog(title, text, parent);
   return dialog.exec() == QDialog::Accepted;
+}
+
+
+// ---------------------------------------------------------------------------
+// SshExecDialog
+// ---------------------------------------------------------------------------
+namespace {
+struct QuickCmd {
+  const char *label;
+  const char *command;
+};
+const QuickCmd kSshQuick[] = {
+    {"版本", "bm_version"},
+    {"OEM", "cat /factory/OEMconfig.ini"},
+    {"老化日志", "tail -n 200 /data/aging.log"},
+    {"磁盘", "df -h /data"},
+    {"内存", "free -m"},
+    {"TOP", "top -bn1 | head -20"},
+    {"老化进程", "ps -ef | grep -i aging"},
+    {"温度", "sensors"},
+};
+}  // namespace
+
+SshExecDialog::SshExecDialog(ApiClient *api, const QString &ip,
+                             const QString &model, const QString &deviceSn,
+                             QWidget *parent)
+    : QDialog(parent), m_api(api), m_ip(ip), m_model(model),
+      m_deviceSn(deviceSn) {
+  setWindowTitle(QStringLiteral("SSH 控制台: %1").arg(ip));
+  resize(820, 560);
+
+  auto *layout = new QVBoxLayout(this);
+  layout->setContentsMargins(16, 16, 16, 16);
+  layout->setSpacing(10);
+
+  auto *head = new QHBoxLayout();
+  head->addWidget(new QLabel(
+      QStringLiteral("IP：%1    账号：linaro").arg(ip), this));
+  if (!model.isEmpty())
+    head->addWidget(new QLabel(QStringLiteral("型号：%1").arg(model), this));
+  if (!deviceSn.isEmpty())
+    head->addWidget(new QLabel(QStringLiteral("DEVICE_SN：%1").arg(deviceSn), this));
+  head->addStretch(1);
+  m_status = mutedLabel(QString(), this);
+  head->addWidget(m_status);
+  layout->addLayout(head);
+
+  auto *quick = new QHBoxLayout();
+  quick->setSpacing(6);
+  for (const QuickCmd &q : kSshQuick) {
+    auto *b = new QPushButton(QString::fromUtf8(q.label), this);
+    b->setObjectName(QStringLiteral("small"));
+    const QString cmd = QString::fromUtf8(q.command);
+    connect(b, &QPushButton::clicked, this, [this, cmd]() { run(cmd); });
+    quick->addWidget(b);
+  }
+  quick->addStretch(1);
+  layout->addLayout(quick);
+
+  auto *row = new QHBoxLayout();
+  m_input = new QLineEdit(this);
+  m_input->setPlaceholderText(
+      QStringLiteral("输入命令（如 bm_version，≤512 字符）"));
+  m_timeout = new QSpinBox(this);
+  m_timeout->setRange(1, 60);
+  m_timeout->setValue(30);
+  m_timeout->setSuffix(QStringLiteral("s"));
+  m_run = new QPushButton(QStringLiteral("执行"), this);
+  m_run->setObjectName(QStringLiteral("primary"));
+  auto *clear = new QPushButton(QStringLiteral("清空输出"), this);
+  row->addWidget(m_input, 1);
+  row->addWidget(m_timeout);
+  row->addWidget(m_run);
+  row->addWidget(clear);
+  layout->addLayout(row);
+
+  m_output = new QPlainTextEdit(this);
+  m_output->setReadOnly(true);
+  m_output->setObjectName(QStringLiteral("logView"));
+  m_output->setPlaceholderText(QStringLiteral("命令输出会显示在这里"));
+  layout->addWidget(m_output, 1);
+
+  auto *buttons = new QDialogButtonBox(this);
+  buttons->addButton(QStringLiteral("关闭"), QDialogButtonBox::RejectRole);
+  layout->addWidget(buttons);
+
+  connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  connect(m_run, &QPushButton::clicked, this, [this]() { run(QString()); });
+  connect(m_input, &QLineEdit::returnPressed, this,
+          [this]() { run(QString()); });
+  connect(clear, &QPushButton::clicked, m_output, &QPlainTextEdit::clear);
+}
+
+void SshExecDialog::run(const QString &command) {
+  const QString cmd = (command.isEmpty() ? m_input->text() : command).trimmed();
+  if (cmd.isEmpty()) {
+    m_status->setText(QStringLiteral("请输入命令"));
+    return;
+  }
+  m_input->setText(cmd);
+  m_run->setEnabled(false);
+  m_status->setText(QStringLiteral("执行中…"));
+  QJsonObject body;
+  body.insert(QStringLiteral("command"), cmd);
+  body.insert(QStringLiteral("timeout"), m_timeout->value());
+  const QString ip = m_ip;
+  m_api->post(QStringLiteral("devices/%1/exec").arg(ip), body,
+              [this, cmd, ip](const QJsonDocument &doc, bool ok,
+                              const QString &error) {
+                Q_UNUSED(ip);
+                m_run->setEnabled(true);
+                appendResult(cmd, doc.object(), ok, error);
+              });
+}
+
+void SshExecDialog::appendResult(const QString &command,
+                                 const QJsonObject &doc, bool ok,
+                                 const QString &error) {
+  QString text;
+  if (!ok) {
+    const QString msg = error.isEmpty()
+                            ? QStringLiteral("执行失败") : error;
+    text = QStringLiteral("$ %1\n[错误] %2\n\n").arg(command, msg);
+    m_status->setText(msg);
+  } else {
+    const int code = doc.value(QStringLiteral("exit_code")).toInt();
+    const int ms = doc.value(QStringLiteral("duration_ms")).toInt();
+    const QString out = doc.value(QStringLiteral("stdout")).toString();
+    const QString err = doc.value(QStringLiteral("stderr")).toString();
+    text = QStringLiteral("$ %1    （%2ms，退出码 %3）\n")
+               .arg(command).arg(ms).arg(code);
+    if (!out.isEmpty()) text += out;
+    if (!err.isEmpty()) text += QStringLiteral("\n[stderr]\n") + err;
+    if (out.isEmpty() && err.isEmpty()) text += QStringLiteral("(无输出)\n");
+    text += QStringLiteral("\n");
+    m_status->setText(QStringLiteral("完成，退出码 %1").arg(code));
+  }
+  m_output->moveCursor(QTextCursor::End);
+  m_output->insertPlainText(text);
+  m_output->moveCursor(QTextCursor::End);
+}
+
+// ---------------------------------------------------------------------------
+// SshShellDialog：通过本机 sshpass + ssh -tt 打开真实交互式 shell
+// ---------------------------------------------------------------------------
+SshShellDialog::SshShellDialog(const QString &ip, const QString &model,
+                               const QString &deviceSn, QWidget *parent)
+    : QDialog(parent), m_ip(ip) {
+  setWindowTitle(QStringLiteral("SSH Shell: %1").arg(ip));
+  resize(920, 620);
+
+  auto *layout = new QVBoxLayout(this);
+  layout->setContentsMargins(12, 12, 12, 12);
+  layout->setSpacing(8);
+
+  auto *head = new QHBoxLayout();
+  head->addWidget(new QLabel(
+      QStringLiteral("IP：%1    账号：linaro").arg(ip), this));
+  if (!model.isEmpty())
+    head->addWidget(new QLabel(QStringLiteral("型号：%1").arg(model), this));
+  if (!deviceSn.isEmpty())
+    head->addWidget(new QLabel(QStringLiteral("DEVICE_SN：%1").arg(deviceSn), this));
+  head->addStretch(1);
+  layout->addLayout(head);
+
+  m_output = new QPlainTextEdit(this);
+  m_output->setReadOnly(true);
+  m_output->setMaximumBlockCount(5000);
+  m_output->setStyleSheet(QStringLiteral(
+      "background:#000000;color:#d8d8d8;font-family:monospace;font-size:12px;"));
+  layout->addWidget(m_output, 1);
+
+  auto *row = new QHBoxLayout();
+  m_input = new QLineEdit(this);
+  m_input->setPlaceholderText(
+      QStringLiteral("输入命令回车执行；exit 退出（需要本机有 sshpass）"));
+  row->addWidget(m_input, 1);
+  auto *close = new QPushButton(QStringLiteral("断开并关闭"), this);
+  row->addWidget(close);
+  layout->addLayout(row);
+
+  connect(close, &QPushButton::clicked, this, [this]() { close(); });
+  connect(m_input, &QLineEdit::returnPressed, this, [this]() {
+    if (!m_process || m_process->state() != QProcess::Running) return;
+    const QString cmd = m_input->text();
+    m_input->clear();
+    m_process->write(cmd.toUtf8() + "\n");
+  });
+
+  startShell();
+  QTimer::singleShot(0, m_input, [this]() { m_input->setFocus(); });
+}
+
+SshShellDialog::~SshShellDialog() { stopShell(); }
+
+void SshShellDialog::closeEvent(QCloseEvent *event) {
+  stopShell();
+  QDialog::closeEvent(event);
+}
+
+void SshShellDialog::startShell() {
+  m_process = new QProcess(this);
+  m_process->setProcessChannelMode(QProcess::MergedChannels);
+  connect(m_process, &QProcess::readyRead, this,
+          [this]() { appendData(m_process->readAll()); });
+  connect(m_process, &QProcess::errorOccurred, this,
+          [this](QProcess::ProcessError) {
+            appendData(QStringLiteral(
+                           "\n[shell] 启动失败：%1\n"
+                           "（需要本机安装 sshpass：apt install -y sshpass）\n")
+                           .arg(m_process ? m_process->errorString() : QString())
+                           .toUtf8());
+          });
+  connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+          this, [this](int code, QProcess::ExitStatus) {
+            appendData(QStringLiteral("\n[session closed, exit=%1]\n")
+                           .arg(code)
+                           .toUtf8());
+          });
+  connect(m_process, &QProcess::started, this, [this]() {
+    appendData(QStringLiteral("[connected: linaro@%1]\n").arg(m_ip).toUtf8());
+    m_process->write("\n");
+  });
+
+  QStringList args;
+  args << QStringLiteral("-p") << QStringLiteral("linaro")
+       << QStringLiteral("ssh") << QStringLiteral("-tt")
+       << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
+       << QStringLiteral("-o") << QStringLiteral("UserKnownHostsFile=/dev/null")
+       << QStringLiteral("-o") << QStringLiteral("LogLevel=ERROR")
+       << (QStringLiteral("linaro@") + m_ip);
+  m_process->start(QStringLiteral("sshpass"), args);
+}
+
+void SshShellDialog::appendData(const QByteArray &data) {
+  QString text = QString::fromUtf8(data);
+  static const QRegularExpression ansi(
+      QStringLiteral("\\x1B\\[[0-9;?]*[ -/]*[@-~]"));
+  static const QRegularExpression osc(
+      QStringLiteral("\\x1B\\][^\\x07]*(\\x07|\\x1B\\\\)"));
+  text.remove(ansi);
+  text.remove(osc);
+  if (text.isEmpty()) return;
+  QTextCursor cursor(m_output->document());
+  cursor.movePosition(QTextCursor::End);
+  cursor.insertText(text);
+  m_output->setTextCursor(cursor);
+}
+
+void SshShellDialog::stopShell() {
+  if (!m_process) return;
+  if (m_process->state() != QProcess::NotRunning) {
+    m_process->write("exit\n");
+    m_process->waitForFinished(600);
+    if (m_process->state() != QProcess::NotRunning)
+      m_process->kill();
+  }
+  m_process->deleteLater();
+  m_process = nullptr;
 }

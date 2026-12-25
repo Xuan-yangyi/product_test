@@ -727,6 +727,8 @@ void AgingPage::addClusterCard(const QString &clusterId,
   headRow->addWidget(cluster->summary);
   headRow->addStretch(1);
   cluster->refresh = new QPushButton(QStringLiteral("刷新"), head);
+  cluster->reage = new QPushButton(QStringLiteral("重新老化"), head);
+  cluster->reage->setObjectName(QStringLiteral("warning"));
   cluster->resume = new QPushButton(QStringLiteral("恢复监控"), head);
   cluster->resume->setObjectName(QStringLiteral("success"));
   cluster->stop = new QPushButton(QStringLiteral("停止"), head);
@@ -734,6 +736,7 @@ void AgingPage::addClusterCard(const QString &clusterId,
   cluster->dismiss = new QPushButton(QStringLiteral("清除"), head);
   cluster->dismiss->setObjectName(QStringLiteral("danger"));
   headRow->addWidget(cluster->refresh);
+  headRow->addWidget(cluster->reage);
   headRow->addWidget(cluster->resume);
   headRow->addWidget(cluster->stop);
   headRow->addWidget(cluster->dismiss);
@@ -754,6 +757,8 @@ void AgingPage::addClusterCard(const QString &clusterId,
           [this, clusterId]() { stopCluster(clusterId); });
   connect(cluster->resume, &QPushButton::clicked, this,
           [this, clusterId]() { resumeCluster(clusterId); });
+  connect(cluster->reage, &QPushButton::clicked, this,
+          [this, clusterId]() { reageCluster(clusterId, {}); });
   connect(cluster->dismiss, &QPushButton::clicked, this,
           [this, clusterId]() { dismissCluster(clusterId); });
 
@@ -783,6 +788,9 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
   cluster->summary->setText(summaryText);
 
   cluster->refresh->setVisible(true);
+  cluster->reage->setVisible(status == QStringLiteral("completed") ||
+                             status == QStringLiteral("failed") ||
+                             status == QStringLiteral("stopped"));
   cluster->resume->setVisible(status == QStringLiteral("interrupted"));
   cluster->stop->setVisible(status == QStringLiteral("running") ||
                             status == QStringLiteral("pending"));
@@ -874,16 +882,29 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       nodeUi.stop = new QPushButton(QStringLiteral("停止"), frame);
       nodeUi.resume = new QPushButton(QStringLiteral("恢复"), frame);
       nodeUi.chart = new QPushButton(QStringLiteral("查看曲线"), frame);
+      nodeUi.shell = new QPushButton(QStringLiteral("Shell"), frame);
+      nodeUi.ssh = new QPushButton(QStringLiteral("命令"), frame);
+      nodeUi.reage = new QPushButton(QStringLiteral("重新老化"), frame);
+      nodeUi.reage->setObjectName(QStringLiteral("warning"));
       buttons->addWidget(nodeUi.start);
       buttons->addWidget(nodeUi.stop);
       buttons->addWidget(nodeUi.resume);
       buttons->addWidget(nodeUi.chart);
+      buttons->addWidget(nodeUi.shell);
+      buttons->addWidget(nodeUi.ssh);
+      buttons->addWidget(nodeUi.reage);
       buttons->addStretch(1);
       nodeLayout->addLayout(buttons);
 
       const QString testIdCopy = testId;
       const QString ipCopy = ip;
       const QString clusterIdCopy = cluster->clusterId;
+      const QJsonObject nodeParams =
+          node.value(QStringLiteral("params")).toObject();
+      const QString nodeModel =
+          nodeParams.value(QStringLiteral("chip_model")).toString();
+      const QString nodeDeviceSn =
+          nodeParams.value(QStringLiteral("device_sn")).toString();
       connect(nodeUi.start, &QPushButton::clicked, this,
               [this, testIdCopy]() { nodeStart(testIdCopy); });
       connect(nodeUi.stop, &QPushButton::clicked, this,
@@ -893,6 +914,18 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       connect(nodeUi.chart, &QPushButton::clicked, this,
               [this, testIdCopy, ipCopy]() {
                 selectChartNode(testIdCopy, ipCopy);
+              });
+      connect(nodeUi.ssh, &QPushButton::clicked, this,
+              [this, ipCopy, nodeModel, nodeDeviceSn]() {
+                openSshDialog(ipCopy, nodeModel, nodeDeviceSn);
+              });
+      connect(nodeUi.shell, &QPushButton::clicked, this,
+              [this, ipCopy, nodeModel, nodeDeviceSn]() {
+                openShellDialog(ipCopy, nodeModel, nodeDeviceSn);
+              });
+      connect(nodeUi.reage, &QPushButton::clicked, this,
+              [this, clusterIdCopy, ipCopy]() {
+                reageCluster(clusterIdCopy, {ipCopy});
               });
 
       cluster->nodeGrid->addWidget(frame, i / 2, i % 2);
@@ -1019,6 +1052,10 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
     widgets.error->setToolTip(errorMessage);
     widgets.error->setVisible(!errorMessage.isEmpty());
 
+    widgets.ssh->setVisible(!widgets.ip.isEmpty());
+    widgets.reage->setVisible(nodeStatus == QStringLiteral("completed") ||
+                              nodeStatus == QStringLiteral("failed") ||
+                              nodeStatus == QStringLiteral("stopped"));
     widgets.start->setVisible(nodeStatus == QStringLiteral("pending") ||
                               nodeStatus == QStringLiteral("stopped") ||
                               nodeStatus == QStringLiteral("unknown") ||
@@ -1050,6 +1087,87 @@ void AgingPage::removeClusterCard(const QString &clusterId) {
   delete cluster;
   updateClusterEmptyState();
   if (m_clusters.isEmpty()) m_clusterTimer->stop();
+}
+
+void AgingPage::openSshDialog(const QString &ip, const QString &model,
+                              const QString &deviceSn) {
+  if (ip.isEmpty()) return;
+  SshExecDialog dialog(api(), ip, model, deviceSn, this);
+  dialog.exec();
+}
+
+void AgingPage::openShellDialog(const QString &ip, const QString &model,
+                                const QString &deviceSn) {
+  if (ip.isEmpty()) return;
+  SshShellDialog dialog(ip, model, deviceSn, this);
+  dialog.exec();
+}
+
+void AgingPage::reageCluster(const QString &clusterId,
+                             const QStringList &ips) {
+  const QString what =
+      ips.isEmpty() ? QStringLiteral("整个集群 %1").arg(clusterId)
+                    : ips.join(QStringLiteral("、"));
+  if (!ConfirmDialog::ask(
+          this, QStringLiteral("重新老化"),
+          QStringLiteral("按原参数重新开始 %1 的老化测试？").arg(what))) {
+    return;
+  }
+  QJsonObject body;
+  if (!ips.isEmpty()) {
+    QJsonArray arr;
+    for (const QString &ip : ips) arr.append(ip);
+    body.insert(QStringLiteral("device_ips"), arr);
+  }
+  api()->post(QStringLiteral("tests/cluster/%1/reage").arg(clusterId), body,
+              [this, clusterId](const QJsonDocument &doc, bool ok,
+                                const QString &error) {
+                if (!ok) {
+                  Toast::show(
+                      this,
+                      QStringLiteral("重新老化失败：%1").arg(error), true);
+                  return;
+                }
+                const QString newId =
+                    doc.object().value(QStringLiteral("cluster_id")).toString();
+                if (newId.isEmpty()) {
+                  Toast::show(this, QStringLiteral("重新老化失败：缺少 cluster_id"),
+                              true);
+                  return;
+                }
+                api()->post(
+                    QStringLiteral("tests/cluster/%1/start").arg(newId),
+                    QJsonObject(),
+                    [this, newId](const QJsonDocument &, bool started,
+                                  const QString &startError) {
+                      if (!started) {
+                        Toast::show(
+                            this,
+                            QStringLiteral("启动老化任务失败：%1")
+                                .arg(startError),
+                            true);
+                        api()->del(
+                            QStringLiteral("tests/cluster/%1").arg(newId),
+                            nullptr);
+                        return;
+                      }
+                      Toast::show(
+                          this, QStringLiteral("已重新开始老化：%1").arg(newId));
+                      if (!m_clusterTimer->isActive()) {
+                        m_clusterTimer->start(5000);
+                      }
+                      api()->get(
+                          QStringLiteral("tests/cluster/%1").arg(newId),
+                          [this, newId](const QJsonDocument &detail,
+                                        bool detailOk, const QString &) {
+                            if (detailOk) {
+                              addClusterCard(newId, detail.object());
+                            } else {
+                              refreshSingleCluster(newId);
+                            }
+                          });
+                    });
+              });
 }
 
 void AgingPage::stopCluster(const QString &clusterId) {

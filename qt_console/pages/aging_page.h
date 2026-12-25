@@ -58,6 +58,9 @@ class AgingPage : public PageWidget {
     QPushButton *stop = nullptr;
     QPushButton *resume = nullptr;
     QPushButton *chart = nullptr;
+    QPushButton *shell = nullptr;
+    QPushButton *ssh = nullptr;
+    QPushButton *reage = nullptr;
   };
 
   struct ClusterUi {
@@ -67,6 +70,7 @@ class AgingPage : public PageWidget {
     StatusTag *statusTag = nullptr;
     QLabel *summary = nullptr;
     QPushButton *refresh = nullptr;
+    QPushButton *reage = nullptr;
     QPushButton *stop = nullptr;
     QPushButton *resume = nullptr;
     QPushButton *dismiss = nullptr;
@@ -100,6 +104,11 @@ class AgingPage : public PageWidget {
   void removeClusterCard(const QString &clusterId);
   void stopCluster(const QString &clusterId);
   void resumeCluster(const QString &clusterId);
+  void reageCluster(const QString &clusterId, const QStringList &ips);
+  void openSshDialog(const QString &ip, const QString &model,
+                     const QString &deviceSn);
+  void openShellDialog(const QString &ip, const QString &model,
+                       const QString &deviceSn);
   void dismissCluster(const QString &clusterId);
   void nodeStart(const QString &testId);
   void nodeStop(const QString &testId);

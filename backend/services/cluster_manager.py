@@ -281,6 +281,43 @@ class ClusterManager:
             },
         }
 
+    async def reage_cluster(self, cluster_id: str,
+                            device_ips: list[str] | None = None) -> dict:
+        """按原集群参数重新创建老化任务（不重新扫描）。
+
+        只允许在 completed / failed / stopped / interrupted 的集群上重跑；
+        device_ips 为空时整集群重跑，指定时只重跑这些节点。SN/limit 等
+        历史记录保留（IDH aging 记录本来就是追加），这里只负责新建任务。
+        """
+        cluster = self._clusters.get(cluster_id)
+        if not cluster:
+            raise ValueError(f"集群不存在: {cluster_id}")
+        if cluster["status"] in ("running", "pending"):
+            raise ValueError("集群正在运行，请先停止后再重新老化")
+        subs = cluster.get("sub_tests") or []
+        if not subs:
+            raise ValueError("集群没有可重新老化的节点")
+        wanted = {str(x).strip() for x in (device_ips or []) if str(x).strip()}
+        devices = []
+        for sub in subs:
+            ip = str(sub.get("device_ip") or "").strip()
+            if not ip:
+                continue
+            if wanted and ip not in wanted:
+                continue
+            devices.append({"ip": ip, "params": dict(sub.get("params") or {})})
+        if not devices:
+            raise ValueError("没有匹配的节点可重新老化")
+        # 同一设备还有 running 测试时拒绝（跨集群）
+        for dev in devices:
+            ip = dev["ip"]
+            for tid, task in getattr(self._test_manager, "_tests", {}).items():
+                if (task.get("device_ip") == ip
+                        and task.get("status") in ("running", "pending")):
+                    raise ValueError(f"{ip} 仍有进行中的测试，请先停止/删除")
+        return await self.create_cluster(
+            cluster["test_type"], cluster["product_model"], devices)
+
     def get_all_clusters(self) -> list:
         """获取所有集群列表（按创建时间倒序）"""
         clusters = [

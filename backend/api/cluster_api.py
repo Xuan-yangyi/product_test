@@ -1,6 +1,7 @@
 """集群老化 API"""
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from ..models.schemas import ClusterTestRequest, ClusterDevice
 from ..services.cluster_manager import ClusterManager
 from ..config import Config
@@ -92,6 +93,27 @@ async def delete_cluster_test(
         return {"cluster_id": cluster_id, "status": "deleted"}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+class ReageRequest(BaseModel):
+    device_ips: list[str] = []
+
+
+@router.post("/tests/cluster/{cluster_id}/reage")
+async def reage_cluster(
+    cluster_id: str,
+    req: ReageRequest = None,
+    cm: ClusterManager = Depends(get_cluster_manager),
+):
+    """按原集群参数重新创建一个老化任务（completed/failed/stopped）。"""
+    try:
+        cluster = await cm.reage_cluster(
+            cluster_id, (req.device_ips if req else []) or [])
+        return cluster
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/tests/cluster/{cluster_id}")
