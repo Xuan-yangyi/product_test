@@ -123,6 +123,9 @@ def _make_thumb(src: Path, cap_id: int, width: int) -> Path:
     from PIL import Image
     tmp = dst.with_name(dst.name + f".{os.getpid()}.tmp")
     with Image.open(src) as im:
+        # draft() 让 JPEG 解码器直接按目标尺寸的整数倍解，省掉全尺寸解码：
+        # 实测单张生成 161~217ms -> 111ms（盒子 4 核还被 sn_monitor/console 占满）
+        im.draft("RGB", (width * 2, width * 2))
         im = im.convert("RGB")
         im.thumbnail((width, width * 2))      # 等比缩到宽度上限
         im.save(tmp, "JPEG", quality=_THUMB_QUALITY, optimize=True)
