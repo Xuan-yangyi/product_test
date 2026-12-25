@@ -1,0 +1,7 @@
+{
+  "line": "SE13",
+  "sdk": "2.4",
+  "libsophon": "0.4.16",
+  "uboot": "2021.10-00202-gfdef2aaa21",
+  "kernel": "5.10.4-f731ca791-sophon-custom-00646-gf731ca791732"
+}

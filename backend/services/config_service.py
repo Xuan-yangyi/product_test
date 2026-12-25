@@ -1659,6 +1659,71 @@ class ConfigService:
                     timeout=30,
                     required=False,
                 )
+            elif name == "firmware_version_check" and "se13" in str(test_type).lower():
+                # 按固件包内的 fw_version.json 精确比对 bm_version。
+                # U-Boot/Kernel 精确到 commit，BL2/BL31 不判断。
+                def make_firmware_check(case_name):
+                    def execute(context):
+                        import os as _os_fw
+                        from ..config import Config as _Config_fw
+                        from . import firmware_version as _fwv
+
+                        test_id = context.get("test_id", "")
+                        on_log = context.get("_on_log_callback")
+                        _syslog_path = str(_Config_fw.LOG_DIR / f"syslog_{test_id}.log")
+
+                        def _push_log(msg):
+                            ts = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            if on_log:
+                                on_log(test_id, "INFO", "syslog", msg)
+                            try:
+                                _os_fw.makedirs(_os_fw.path.dirname(_syslog_path), exist_ok=True)
+                                with open(_syslog_path, "a") as _lf:
+                                    _lf.write(f"[{ts}] {msg}\n")
+                            except Exception:
+                                pass
+
+                        ssh = context.get("ssh_client")
+                        if not ssh:
+                            _push_log("固件版本检查失败: 无 SSH 连接")
+                            return False
+                        _push_log("固件版本检查: 执行 bm_version")
+                        try:
+                            out, err, _code = ssh.exec_cmd("bm_version", timeout=30)
+                            if not (out or "").strip():
+                                # 兼容需要提权的旧固件
+                                out, err, _code = ssh.exec_cmd(
+                                    "bm_version", timeout=30, sudo=True,
+                                    sudo_password="linaro")
+                        except Exception as e:
+                            _push_log(f"固件版本检查失败: 执行 bm_version 异常: {e}")
+                            return False
+
+                        text = (out or "") + "\n" + (err or "")
+                        _tt = (str(context.get("test_type") or "") + " " +
+                               str(context.get("product_model") or "")).lower()
+                        line = "SE13" if "se13" in _tt else ("SM13" if "sm13" in _tt else "")
+                        try:
+                            manifest = _fwv.find_manifest(line, context.get("params") or {})
+                            ok, detail = _fwv.check_text(text, manifest)
+                        except Exception as e:
+                            ok, detail = False, f"固件版本检查失败: {e}"
+                        for _line in str(detail).splitlines():
+                            if _line.strip():
+                                _push_log(_line)
+                        if not ok:
+                            context.setdefault("_step_details", {})[case_name] = \
+                                str(detail).replace("\n", "; ")[:800]
+                        return ok
+                    return execute
+
+                step = TestStep(
+                    name=name,
+                    label=case["label"],
+                    execute=make_firmware_check(name),
+                    timeout=30,
+                    required=False,
+                )
             elif name == "ddr_size_check":
                 def make_ddr_check_execute(case_name):
                     def execute(context):

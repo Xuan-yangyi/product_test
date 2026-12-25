@@ -1486,13 +1486,27 @@ class FlowManager:
         device_ip = params.get("device_ip", "")
         seen_steps: set = set()
         try:
+            # 固件包内的 fw_version.json 随测试参数下发，接口测试按包内 manifest 精确比对
+            _manifest = str(params.get("fw_manifest") or "").strip()
+            if not _manifest:
+                _fw_raw = str((flow.get("firmware") or {}).get("path") or "").strip()
+                if _fw_raw:
+                    _fw_path = Path(_fw_raw)
+                    _cand = (_fw_path / "fw_version.json"
+                             if _fw_path.is_dir() else
+                             _fw_path.parent / "fw_version.json")
+                    if _cand.is_file():
+                        _manifest = str(_cand)
+            _test_params = {"profile": params.get("profile", ""),
+                            "flow_id": flow["flow_id"], "source": "production"}
+            if _manifest:
+                _test_params["fw_manifest"] = _manifest
             with httpx.Client(timeout=30) as client:
                 r = client.post(f"{API_BASE}/tests", json={
                     "test_type": test_type,
                     "product_model": params.get("product", ""),
                     "device_ip": device_ip,
-                    "params": {"profile": params.get("profile", ""),
-                               "flow_id": flow["flow_id"], "source": "production"},
+                    "params": _test_params,
                 })
                 r.raise_for_status()
                 test_id = r.json()["test_id"]
