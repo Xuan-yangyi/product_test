@@ -21,7 +21,8 @@ class TestTheme : public QObject {
   }
 
   void shellMetricsMatchMain() {
-    QCOMPARE(Theme::NavWidth, 200);
+    QCOMPARE(Theme::NavWidth, 216);
+    QCOMPARE(Theme::NavCollapsedWidth, 80);
     QCOMPARE(Theme::StatusBarHeight, 36);
     QCOMPARE(Theme::ContentPadding, 20);
     QCOMPARE(Theme::CardRadius, 4);

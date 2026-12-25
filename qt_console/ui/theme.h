@@ -24,7 +24,8 @@ constexpr const char *TextSecondary = "#b9c6de";
 constexpr const char *ScrollbarThumb = "#3a3a5a";
 
 // Widths used by the shell.
-constexpr int NavWidth = 200;
+constexpr int NavWidth = 216;
+constexpr int NavCollapsedWidth = 80;
 constexpr int StatusBarHeight = 36;
 constexpr int ContentPadding = 20;
 constexpr int CardRadius = 4;

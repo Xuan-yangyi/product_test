@@ -80,35 +80,89 @@ QWidget#navMenu {
   background-color: #16213e;
   border-right: 1px solid #2a2a4a;
 }
-QWidget#navLogo {
+QWidget#navBrand {
   background-color: #16213e;
-  border-bottom: 1px solid #2a2a4a;
+}
+QLabel#navBrandDot {
+  background-color: #409eff;
+  border-radius: 4px;
+}
+QLabel#navSubtitle {
+  color: #7c8aa5;
+  font-size: 11px;
+  padding-left: 16px;
 }
 QToolButton#navLineButton {
-  color: #409eff;
-  font-size: 16px;
+  color: #e0e0e0;
+  font-size: 15px;
   font-weight: bold;
-  padding: 4px 8px;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+}
+QToolButton#navLineButton:hover {
+  color: #66b1ff;
+}
+QToolButton#navLineButton::menu-indicator {
+  image: none;
+  width: 0px;
+}
+QToolButton#navLineButton[navCollapsed="true"] {
+  color: #409eff;
+  font-size: 11px;
+  padding: 2px 0;
+}
+QLabel#navGroupLabel {
+  color: #7c8aa5;
+  font-size: 11px;
+  padding-left: 10px;
+}
+QFrame#navDivider {
+  background-color: #2a2a4a;
+  border: none;
 }
 QPushButton#navItem {
   background-color: transparent;
   border: none;
   border-left: 3px solid transparent;
-  border-radius: 0;
+  border-radius: 8px;
   color: #b9c6de;
   font-size: 14px;
   text-align: left;
-  padding: 0 0 0 21px;
+  padding-left: 8px;
 }
 QPushButton#navItem:hover {
-  background-color: #1a1a2e;
+  background-color: rgba(255, 255, 255, 0.06);
   color: #ffffff;
 }
 QPushButton#navItem:checked {
-  background-color: #1a1a2e;
+  background-color: rgba(64, 158, 255, 0.16);
   border-left: 3px solid #409eff;
-  color: #409eff;
+  color: #e8f2ff;
   font-weight: bold;
+}
+QPushButton#navItem[navCollapsed="true"] {
+  padding-left: 0;
+  text-align: center;
+}
+QWidget#navFooter {
+  background-color: #16213e;
+  border-top: 1px solid #2a2a4a;
+}
+QLabel#navVersion {
+  color: #7c8aa5;
+  font-size: 11px;
+}
+QPushButton#navCollapse {
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: #7c8aa5;
+  font-size: 15px;
+}
+QPushButton#navCollapse:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: #e0e0e0;
 }
 QWidget#statusBar {
   background-color: #16213e;
