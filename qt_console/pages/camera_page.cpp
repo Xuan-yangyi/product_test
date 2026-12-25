@@ -371,7 +371,7 @@ struct CameraPage::Impl {
   void pollCapture();
   void onLatestCapture(const QJsonDocument &doc, bool ok,
                        const QString &error);
-  void showSnPopup(const QString &sn);
+  void showSnToast(const QString &sn);
   void fetchCaptureImage();
   void onCaptureImage(QNetworkReply *reply);
 
@@ -439,7 +439,7 @@ struct CameraPage::Impl {
   QLabel *captureNote = nullptr;
   QString captureKey;
   bool captureInit = false;          // 首次轮询只回显不弹窗
-  QPointer<QDialog> snPopup;         // 识别成功弹窗
+  QPointer<QDialog> snToast;         // 识别成功浮层提示（无交互）
 
   QTimer *statusTimer = nullptr;
   QTimer *captureTimer = nullptr;
@@ -855,6 +855,7 @@ void CameraPage::Impl::deactivate() {
   screenCheckInFlight = false;
 
   closeFullscreens();
+  if (snToast) snToast->close();
   stopDrmPreview();
   stopScreenLive();
   if (screenLiveRetry) screenLiveRetry->stop();
@@ -1497,52 +1498,53 @@ void CameraPage::Impl::onLatestCapture(const QJsonDocument &doc, bool ok,
   if (key != captureKey) {
     captureKey = key;
     fetchCaptureImage();
-    if (!firstPoll) showSnPopup(sn);
+    if (!firstPoll) showSnToast(sn);
   }
 }
 
-void CameraPage::Impl::showSnPopup(const QString &sn) {
-  if (snPopup) {
-    snPopup->close();
-    snPopup->deleteLater();
+void CameraPage::Impl::showSnToast(const QString &sn) {
+  if (snToast) {
+    snToast->close();
+    snToast->deleteLater();
   }
-  auto *dialog = new QDialog(owner);
-  dialog->setWindowTitle(QStringLiteral("设备识别成功"));
-  dialog->setAttribute(Qt::WA_DeleteOnClose);
-  dialog->setModal(false);
-  dialog->setMinimumWidth(520);
-  auto *layout = new QVBoxLayout(dialog);
-  layout->setSpacing(12);
+  auto *toast = new QDialog(owner, Qt::Tool | Qt::FramelessWindowHint |
+                                       Qt::WindowStaysOnTopHint |
+                                       Qt::WindowDoesNotAcceptFocus);
+  toast->setAttribute(Qt::WA_ShowWithoutActivating);
+  toast->setAttribute(Qt::WA_TransparentForMouseEvents);
+  toast->setAttribute(Qt::WA_DeleteOnClose);
+  toast->setStyleSheet(QStringLiteral(
+      "QDialog{background:rgba(30,120,60,0.95); border-radius:8px;}"));
+  auto *layout = new QVBoxLayout(toast);
+  layout->setContentsMargins(24, 14, 24, 14);
+  layout->setSpacing(4);
 
-  auto *line = new QLabel(QStringLiteral("现在这个设备识别到了"), dialog);
-  line->setObjectName(QStringLiteral("cardTitle"));
+  auto *line = new QLabel(QStringLiteral("现在这个设备识别到了"), toast);
+  line->setStyleSheet(QStringLiteral("color:#ffffff; font-size:14px;"));
+  line->setAlignment(Qt::AlignCenter);
   layout->addWidget(line);
 
   auto *snLabel = new QLabel(
-      QStringLiteral("SN号是：<span style='color:#67c23a; font-family:monospace; "
-                     "font-size:24px; font-weight:bold;'>%1</span>")
+      QStringLiteral("SN号是：<span style='font-family:monospace; font-size:22px; "
+                     "font-weight:bold;'>%1</span>")
           .arg(sn.toHtmlEscaped()),
-      dialog);
+      toast);
+  snLabel->setStyleSheet(QStringLiteral("color:#ffffff; font-size:16px;"));
   snLabel->setTextFormat(Qt::RichText);
-  snLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  snLabel->setAlignment(Qt::AlignCenter);
   layout->addWidget(snLabel);
 
-  auto *hint = new QLabel(QStringLiteral("可以切换下一个设备"), dialog);
-  hint->setObjectName(QStringLiteral("subtle"));
+  auto *hint = new QLabel(QStringLiteral("可以切换下一个设备"), toast);
+  hint->setStyleSheet(QStringLiteral("color:#ffffff; font-size:14px;"));
+  hint->setAlignment(Qt::AlignCenter);
   layout->addWidget(hint);
 
-  auto *buttons = new QWidget(dialog);
-  auto *buttonLayout = new QHBoxLayout(buttons);
-  buttonLayout->setContentsMargins(0, 0, 0, 0);
-  buttonLayout->addStretch(1);
-  auto *ok = new QPushButton(QStringLiteral("知道了"), buttons);
-  ok->setObjectName(QStringLiteral("primary"));
-  buttonLayout->addWidget(ok);
-  layout->addWidget(buttons);
-
-  connect(ok, &QPushButton::clicked, dialog, &QDialog::accept);
-  snPopup = dialog;
-  dialog->open();
+  toast->adjustSize();
+  const QPoint center = owner->mapToGlobal(QPoint(owner->width() / 2, 18));
+  toast->move(center.x() - toast->width() / 2, center.y());
+  snToast = toast;
+  toast->show();
+  QTimer::singleShot(8000, toast, &QDialog::close);
 }
 
 void CameraPage::Impl::fetchCaptureImage() {

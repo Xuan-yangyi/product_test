@@ -125,17 +125,14 @@
       </el-card>
     </div>
 
-    <!-- 识别成功弹窗：提示可以切换下一个设备 -->
-    <el-dialog v-model="snDialog" title="设备识别成功" width="460px" align-center>
-      <div class="sn-popup">
-        <p class="sn-popup-line">现在这个设备识别到了</p>
-        <p class="sn-popup-sn">SN号是：<span>{{ snDialogSn }}</span></p>
-        <p class="sn-popup-hint">可以切换下一个设备</p>
+    <!-- 识别成功提示条（无交互，自动消失） -->
+    <transition name="sn-banner">
+      <div v-if="snBanner" class="sn-banner">
+        <div class="sn-banner-line">现在这个设备识别到了</div>
+        <div class="sn-banner-sn">SN号是：<span>{{ snBannerSn }}</span></div>
+        <div class="sn-banner-hint">可以切换下一个设备</div>
       </div>
-      <template #footer>
-        <el-button type="primary" @click="snDialog = false">知道了</el-button>
-      </template>
-    </el-dialog>
+    </transition>
 
     <!-- ④ 调节帮助（V3.0：不再需要停预览/重启推流） -->
     <el-dialog v-model="finishDialog" title="调节帮助" width="620px">
@@ -274,8 +271,9 @@ const cap = ref<LatestCapture>({ ok: true, has: false })
 const capTick = ref(0)                 // 每次发现新抓拍就换值，逼 <img> 重取
 let lastCapKey = ''                    // 去重用：SN+时间戳，避免每 2s 白刷一张图
 let capInit = false                    // 首次轮询只回显不弹窗
-const snDialog = ref(false)            // 识别成功弹窗
-const snDialogSn = ref('')
+const snBanner = ref(false)            // 识别成功提示条（无交互，自动消失）
+const snBannerSn = ref('')
+let snBannerTimer: number | undefined
 
 const curResHint = computed(
   () => RES_OPTIONS.find((o) => o.value === res.value)?.hint ?? '',
@@ -441,9 +439,11 @@ async function pollCapture() {
       if (key !== lastCapKey) {
         lastCapKey = key
         capTick.value++
-        if (!first) {                   // 首次进页只回显，后续新识别弹窗
-          snDialogSn.value = r.sn || ''
-          snDialog.value = true
+        if (!first) {                   // 首次进页只回显，后续新识别提示
+          snBannerSn.value = r.sn || ''
+          snBanner.value = true
+          if (snBannerTimer) window.clearTimeout(snBannerTimer)
+          snBannerTimer = window.setTimeout(() => { snBanner.value = false }, 8000)
         }
       }
     } else {
@@ -470,6 +470,7 @@ onBeforeUnmount(() => {
   if (capTimer) window.clearTimeout(capTimer)
   if (keepAliveTimer) window.clearInterval(keepAliveTimer)
   if (screenTimer) window.clearInterval(screenTimer)
+  if (snBannerTimer) window.clearTimeout(snBannerTimer)
 })
 </script>
 
@@ -609,31 +610,45 @@ onBeforeUnmount(() => {
 .sn-status-tag {
   flex-shrink: 0;
 }
-.sn-popup {
+.sn-banner {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3000;
+  pointer-events: none;
   text-align: center;
-  padding: 8px 0 4px;
+  padding: 12px 28px;
+  border-radius: 8px;
+  background: rgba(30, 120, 60, 0.95);
+  color: #fff;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
 }
-.sn-popup-line {
-  margin: 0 0 10px;
-  font-size: 16px;
-  color: var(--text-secondary, #888);
+.sn-banner-line {
+  font-size: 14px;
+  opacity: 0.9;
 }
-.sn-popup-sn {
-  margin: 0 0 12px;
+.sn-banner-sn {
   font-size: 18px;
   font-weight: 600;
-  color: #fff;
+  margin: 4px 0;
 }
-.sn-popup-sn span {
+.sn-banner-sn span {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 24px;
   letter-spacing: 1px;
-  color: #67c23a;
 }
-.sn-popup-hint {
-  margin: 0;
+.sn-banner-hint {
   font-size: 14px;
-  color: var(--text-secondary, #888);
+  opacity: 0.9;
+}
+.sn-banner-enter-active,
+.sn-banner-leave-active {
+  transition: opacity 0.25s ease;
+}
+.sn-banner-enter-from,
+.sn-banner-leave-to {
+  opacity: 0;
 }
 .cap-sn {
   font-size: 15px;
