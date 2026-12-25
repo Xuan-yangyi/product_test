@@ -120,7 +120,11 @@ def _make_thumb(src: Path, cap_id: int, width: int) -> Path:
     dst = _thumb_dir() / f"{cap_id}_{width}_{int(src.stat().st_mtime)}.jpg"
     if dst.exists():
         return dst
-    from PIL import Image
+    from PIL import Image, ImageFile
+    # 少数上传被中断，落盘的 JPEG 是截断的（实测 85 条里有 5 条）。
+    # 默认 PIL 会直接抛 OSError，导致列表退回 1MB 原图；这里容忍截断，
+    # 缺的部分渲染成灰块，总比整页卡住好。
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
     tmp = dst.with_name(dst.name + f".{os.getpid()}.tmp")
     with Image.open(src) as im:
         # draft() 让 JPEG 解码器直接按目标尺寸的整数倍解，省掉全尺寸解码：
