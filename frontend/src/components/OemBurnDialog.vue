@@ -255,12 +255,19 @@ const canSkipBurn = computed(() => hasExistingSn.value)
 async function checkExistingBinding() {
   existingBound.value = null
   const sn0 = (existingOem.value?.sn0 || '').trim()
-  if (!sn0) return
+  const sn1 = (existingOem.value?.sn1 || '').trim()
+  const q = sn0 || sn1
+  if (!q) return
   try {
     const res: any = await http.get('/oem/bindings',
-      { params: { q: sn0, line: line.value, page_size: 5 }, silent: true } as any)
-    const hit = (res.items || []).find((b: any) =>
-      (b.sn0 || '').trim() === sn0 && (b.result || '') !== 'fail')
+      { params: { q, line: line.value, page_size: 5 }, silent: true } as any)
+    const hit = (res.items || []).find((b: any) => {
+      const b0 = (b.sn0 || '').trim()
+      const b1 = (b.sn1 || '').trim()
+      // SE13 只有 DEVICE_SN（sn1），不能再用空 sn0 去匹配
+      const matched = sn0 ? b0 === sn0 : (!!sn1 && b1 === sn1)
+      return matched && (b.result || '') !== 'fail'
+    })
     if (hit) existingBound.value = hit
   } catch (e) {
     existingBound.value = null
@@ -274,16 +281,20 @@ async function skipBurn() {
     // 号池查不到绑定时仍允许跳过（复测/返修板常见），但要明确代价
     try {
       await ElMessageBox.confirm(
-        `该 SN（${existingOem.value?.sn0 || '-'}）未在号池找到绑定记录。` +
-        '跳过烧录后接口测试照常进行，但结果不会关联批次与 IDH 回填。确定继续？',
+        `该板已有 SN/DEVICE_SN（${existingOem.value?.sn0 || existingOem.value?.sn1 || '-'}）` +
+        '但未在号池找到绑定记录。跳过烧录后接口测试照常进行，' +
+        '但结果不会关联批次与 IDH 回填。确定继续？',
         '跳过烧录', { type: 'warning', confirmButtonText: '跳过烧录', cancelButtonText: '取消' })
     } catch { return }
   }
   const sn0 = (b?.sn0 || existingOem.value?.sn0 || '').trim()
-  const sn1 = (b?.sn1 || existingOem.value?.sn1 || sn0).trim()
+  const sn1 = (b?.sn1 || existingOem.value?.sn1 || '').trim()
   const mac0 = (b?.mac0 || existingOem.value?.mac0 || '').trim()
   const mac1 = (b?.mac1 || existingOem.value?.mac1 || mac0).trim()
-  if (!sn0) return
+  if (!sn0 && !sn1) {
+    ElMessage.error('没有读到板上的 SN/DEVICE_SN，无法跳过烧录')
+    return
+  }
   emit('done', {
     skipped: true,
     success: true,
@@ -296,9 +307,9 @@ async function skipBurn() {
 }
 
 const canBurn = computed(() =>
-  !!props.deviceIp && !!selectedSn.value && !!selectedMac.value &&
-  !!selectedSn.value && !!form.module_type && !!form.dts_type && !burning.value &&
+  !!props.deviceIp && !!selectedSn.value &&
   (line.value === 'SE13' || !!selectedMac.value) &&
+  !!form.module_type && !!form.dts_type && !burning.value &&
   (!hasExistingSn.value || allowReburn.value))
 
 function statusType(s: string) {
