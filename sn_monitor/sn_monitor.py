@@ -1281,13 +1281,13 @@ def main():
                                 frames = [f2]
                                 recog_ref = f2.copy()
                         t_qr0 = time.time()
-                        qr_sn, _qr_how, qr_bbox = decode_qr_ex(frame, budget=1.5)
+                        qr_sn, _qr_how, qr_bbox = decode_qr_ex(frame, budget=2.2)
                         if not qr_sn:
-                            # 单帧失败再抽一帧重试（抗轻微运动/失焦）；两次共用 ~2.4s 总预算
+                            # 单帧失败再抽一帧重试（抗轻微运动/失焦）；至少给 1.8s 覆盖靠边码
                             time.sleep(0.12)
                             f2, _, _ = reader.latest(wait=2.0)
                             if f2 is not None:
-                                _rem = max(0.5, 2.4 - (time.time() - t_qr0))
+                                _rem = max(1.8, 4.0 - (time.time() - t_qr0))
                                 qr_sn, _qr_how, qr_bbox = decode_qr_ex(f2, budget=_rem)
                                 if qr_sn:
                                     frame = f2
