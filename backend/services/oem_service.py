@@ -32,6 +32,10 @@ _SHELL_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _TYPE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 
+class OemReadError(RuntimeError):
+    """OEM 区读取失败（连接/权限/文件为空等），可重试；与内容不一致区分。"""
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -892,10 +896,13 @@ class OemService:
                 fields[m.group(1)] = m.group(2).strip()
         return fields
 
-    def read_device_oem(self, device_ip: str, timeout: int = 10) -> dict:
+    def read_device_oem(self, device_ip: str, timeout: int = 10,
+                        require_fields: bool = False) -> dict:
         """读取设备当前 OEM 信息（用于烧录前防重复校验）。
 
         timeout 只控制 SSH 建连超时；接口循环用 5 秒做探测。
+        require_fields=True 时，OEM 文件为空/完全不可解析会抛 OemReadError，
+        让调用方把「读取失败」和「内容不一致」分开处理。
         """
         if not device_ip:
             raise ValueError("device_ip 不能为空")
@@ -903,8 +910,11 @@ class OemService:
         try:
             if not ssh.connect(device_ip, user="linaro", password="linaro",
                                timeout=max(1, int(timeout or 10))):
-                raise RuntimeError(f"SSH 连接 {device_ip} 失败")
+                raise OemReadError(f"SSH 连接 {device_ip} 失败")
             f = self._read_oem_fields(ssh)
+            if require_fields and not f:
+                raise OemReadError(
+                    f"读取 {device_ip} OEM 失败：/factory/OEMconfig.ini 为空或不可解析")
             return {
                 "device_ip": device_ip,
                 "sn0": f.get("SN", ""), "sn1": f.get("DEVICE_SN", ""),

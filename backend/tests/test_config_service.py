@@ -81,6 +81,18 @@ class TestConfigService:
         step = next(s for s in steps if s.name == "sdcard_check")
         assert step.timeout == 120
 
+    def test_se13_5g_bluetooth_disabled_until_scripts_exist(self, cs):
+        """SE13 5G/蓝牙暂无脚本，先不在目录/执行中启用；工单 true 也不能带进来。"""
+        names = {c["name"] for c in cs.get_test_cases("se13_interface_test")}
+        assert "5g_check" not in names
+        assert "bluetooth_check" not in names
+        steps = cs.build_test_steps("se13_interface_test", "SE13", {
+            "params": {"test_options": {"5g_check": True, "bluetooth_check": True}},
+        })
+        step_names = {s.name for s in steps}
+        assert "5g_check" not in step_names
+        assert "bluetooth_check" not in step_names
+
     def test_get_templates(self, cs):
         """模板数据"""
         templates = cs.get_product_templates()

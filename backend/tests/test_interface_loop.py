@@ -2,7 +2,7 @@
 import time
 
 from backend.services.interface_loop import (
-    InterfaceLoopManager, InterfaceLoopTask, decide_device_sn,
+    InterfaceLoopManager, InterfaceLoopTask, OemCheckError, decide_device_sn,
     expand_test_options,
 )
 
@@ -424,10 +424,65 @@ def test_check_device_uses_5s_connect_and_reports_network_failure(mocker):
     mocker.patch("backend.services.interface_loop.SSH_PROBE_TOTAL", 0)
 
     import pytest
-    with pytest.raises(RuntimeError, match="网络连接失败"):
+    with pytest.raises(RuntimeError, match="OEM 读取失败"):
         task._check_device("DEV1")
 
-    svc.read_device_oem.assert_called_with("192.168.66.82", timeout=5)
+    svc.read_device_oem.assert_called_with(
+        "192.168.66.82", timeout=5, require_fields=True)
+
+
+def test_check_device_oem_mismatch_stops_immediately(mocker):
+    """OEM 内容不符必须立即 OemCheckError，不能被当成网络问题重试。"""
+    import threading
+
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82",
+                "test_type": "se13_interface_test",
+                "product_model": "SE13"}
+    task._stop = threading.Event()
+    task._pause = threading.Event()
+    task._log = lambda msg: None
+    task._update = lambda **kw: None
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = {
+        "sn0": "SN1", "sn1": "OTHER_DEV", "mac0": "", "mac1": "",
+    }
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+    sleep = mocker.patch("backend.services.interface_loop.time.sleep")
+
+    import pytest
+    with pytest.raises(OemCheckError, match="DEVICE_SN 不一致"):
+        task._check_device("DEV1", {"device_sn": "DEV1"})
+
+    assert svc.read_device_oem.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_check_device_missing_device_sn_is_content_error(mocker):
+    """OEM 文件可解析但 DEVICE_SN 为空：属于内容问题，立即失败。"""
+    import threading
+
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82",
+                "test_type": "se13_interface_test",
+                "product_model": "SE13"}
+    task._stop = threading.Event()
+    task._pause = threading.Event()
+    task._log = lambda msg: None
+    task._update = lambda **kw: None
+    svc = mocker.Mock()
+    svc.read_device_oem.return_value = {
+        "sn0": "SN1", "sn1": "", "mac0": "", "mac1": "",
+    }
+    mocker.patch("backend.services.interface_loop.get_oem_service",
+                 return_value=svc)
+
+    import pytest
+    with pytest.raises(OemCheckError, match="没有 DEVICE_SN"):
+        task._check_device("DEV1", {"device_sn": "DEV1"})
+
+    assert svc.read_device_oem.call_count == 1
 
 
 def test_refresh_work_order_updates_options_and_oem(mocker):

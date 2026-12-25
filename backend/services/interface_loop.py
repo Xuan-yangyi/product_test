@@ -676,10 +676,13 @@ class InterfaceLoopTask:
         self._tftp_listener_added = False
 
     def _check_device(self, assigned_sn: str, item: dict | None = None) -> dict:
-        """SSH 探测设备并先做 OEM 检查；不一致立即停止，不进入后续测试。
+        """SSH 探测设备并先做 OEM 检查。
 
-        网络不可达仍按 5s/5min 重试；OEM 内容不一致属于硬失败，直接抛出
-        OemCheckError 让任务停止。
+        两类错误严格分开：
+        - 读取失败（SSH 不通、OEMconfig 为空/不可解析）：按网络/读取异常重试，
+          5 分钟后抛「OEM 读取失败」，任务暂停；
+        - 内容不一致（DEVICE_SN/MAC 与工单不符）：立即抛 OemCheckError，
+          任务停止并进入 oem_failed，不在这里重试。
         """
         ip = str(self.cfg.get("station_ip") or "").strip()
         deadline = time.time() + SSH_PROBE_TOTAL
@@ -690,17 +693,29 @@ class InterfaceLoopTask:
                 raise RuntimeError("任务已停止")
             attempt += 1
             try:
-                oem = get_oem_service().read_device_oem(ip, timeout=SSH_PROBE_TIMEOUT)
-                self._verify_oem(oem, assigned_sn, item or {})
-                return oem
+                oem = get_oem_service().read_device_oem(
+                    ip, timeout=SSH_PROBE_TIMEOUT, require_fields=True)
+            except OemCheckError:
+                raise
             except Exception as e:
+                # 连接/权限/文件读取失败：可重试，最终报「OEM 读取失败」
                 last_error = str(e)
                 remain = max(0, int(deadline - time.time()))
                 self._update(current_step="waiting_ssh",
-                             message=(f"SSH 连接失败（第 {attempt} 次，{SSH_PROBE_TIMEOUT}s 超时），"
+                             message=(f"OEM 读取失败（第 {attempt} 次，"
+                                      f"{SSH_PROBE_TIMEOUT}s 超时），"
                                       f"{SSH_PROBE_INTERVAL}s 后重试，剩余 {remain}s："
-                                      f"{last_error[:100]}"))
-                self._log(f"SSH 连接失败（第 {attempt} 次），剩余 {remain}s: {last_error}")
+                                      f"{str(e)[:100]}"))
+                self._log(f"OEM 读取失败（第 {attempt} 次），剩余 {remain}s: {e}")
+            else:
+                # 文件读到了：内容不符必须立即停止，不能当成网络问题重试
+                try:
+                    self._verify_oem(oem, assigned_sn, item or {})
+                except OemCheckError:
+                    raise
+                except Exception as e:
+                    raise OemCheckError(f"OEM 校验异常: {e}")
+                return oem
             for _ in range(SSH_PROBE_INTERVAL):
                 if self._stop.is_set():
                     raise RuntimeError("任务已停止")
@@ -711,7 +726,8 @@ class InterfaceLoopTask:
                 time.sleep(1)
             if time.time() >= deadline:
                 raise RuntimeError(
-                    f"网络连接失败：{SSH_PROBE_TOTAL}s 内无法连接 {ip}（最后错误：{last_error}）")
+                    f"OEM 读取失败：{SSH_PROBE_TOTAL}s 内无法读取 {ip}"
+                    f"（最后错误：{last_error or '未知错误'}）")
         raise RuntimeError("任务已停止")
 
     def _verify_oem(self, oem: dict, assigned_sn: str,
