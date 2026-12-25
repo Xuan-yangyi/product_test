@@ -305,10 +305,11 @@
         <span v-if="agingAi.loading" class="text-muted">正在分析…</span>
       </div>
       <el-alert v-if="agingAi.error" :title="agingAi.error" type="error" :closable="false" />
-      <pre v-if="agingAi.report" class="ai-report">{{ agingAi.report }}</pre>
+      <div v-if="agingAi.report" class="ai-report markdown-body"
+           v-html="agingAiReportHtml"></div>
       <template v-if="agingAi.aiReport">
         <h4 class="ai-subtitle">AI 解读</h4>
-        <pre class="ai-report">{{ agingAi.aiReport }}</pre>
+        <div class="ai-report markdown-body" v-html="agingAiNarrativeHtml"></div>
       </template>
       <template #footer>
         <el-button @click="agingAi.visible = false">关闭</el-button>
@@ -329,6 +330,8 @@ import LogViewer from '@/components/LogViewer.vue'
 import TempChart from '@/components/TempChart.vue'
 import LoopTimingChart from '@/components/LoopTimingChart.vue'
 import AiChat from '@/components/AiChat.vue'
+import { marked } from 'marked'
+import DOMPurify from 'dompurify'
 import http from '@/api/http'
 import { useProductLine } from '@/stores/productLine'
 
@@ -1069,6 +1072,21 @@ const agingAiTagType = computed(() => {
     : l === 'FAIL' ? 'danger' : 'info'
 })
 
+function renderMarkdown(text: string): string {
+  if (!text) return ''
+  try {
+    marked.setOptions({ gfm: true, breaks: true })
+    const html = marked.parse(text, { async: false }) as string
+    return DOMPurify.sanitize(html)
+  } catch {
+    const escaped = text.replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    return `<pre>${escaped}</pre>`
+  }
+}
+const agingAiReportHtml = computed(() => renderMarkdown(agingAi.report))
+const agingAiNarrativeHtml = computed(() => renderMarkdown(agingAi.aiReport))
+
 async function openAgingAi(node: any) {
   const testId = node?.test_id
   if (!testId) { ElMessage.warning('节点没有 test_id'); return }
@@ -1273,15 +1291,46 @@ async function openAgingAi(node: any) {
 .ai-report {
   max-height: 55vh;
   overflow: auto;
-  white-space: pre-wrap;
   word-break: break-word;
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.6;
   background: var(--bg-page);
   border: 1px solid var(--border-color);
   border-radius: 4px;
-  padding: 10px;
+  padding: 12px 14px;
   margin: 0;
+}
+.markdown-body h2 { font-size: 18px; margin: 8px 0 8px; }
+.markdown-body h3 { font-size: 15px; margin: 12px 0 6px; }
+.markdown-body h4 { font-size: 14px; margin: 10px 0 4px; }
+.markdown-body p { margin: 6px 0; }
+.markdown-body ul, .markdown-body ol { padding-left: 22px; margin: 4px 0; }
+.markdown-body li { margin: 2px 0; }
+.markdown-body code {
+  background: rgba(0, 0, 0, 0.06);
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.markdown-body pre {
+  background: #1b1b1b;
+  color: #e0e0e0;
+  padding: 8px 10px;
+  border-radius: 4px;
+  overflow: auto;
+}
+.markdown-body pre code { background: none; color: inherit; padding: 0; }
+.markdown-body table { border-collapse: collapse; margin: 6px 0; }
+.markdown-body th, .markdown-body td {
+  border: 1px solid var(--border-color);
+  padding: 4px 8px;
+}
+.markdown-body blockquote {
+  border-left: 3px solid var(--border-color);
+  margin: 6px 0;
+  padding-left: 10px;
+  color: var(--text-secondary);
 }
 .summary-text {
   margin-left: 12px;

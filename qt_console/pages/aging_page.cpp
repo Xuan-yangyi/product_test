@@ -29,6 +29,7 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTableWidgetItem>
+#include <QTextBrowser>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -1168,11 +1169,11 @@ void AgingPage::openAgingAiDialog(const QString &testId, const QString &ip) {
   head->addStretch(1);
   layout->addLayout(head);
 
-  auto *text = new QPlainTextEdit(dialog);
+  auto *text = new QTextBrowser(dialog);
   text->setReadOnly(true);
-  text->setMaximumBlockCount(8000);
+  text->setOpenExternalLinks(false);
   text->setStyleSheet(QStringLiteral(
-      "background:#1b1b1b;color:#e0e0e0;font-family:monospace;font-size:12px;"));
+      "background:#1b1b1b;color:#e0e0e0;font-size:13px;"));
   text->setPlainText(QStringLiteral("正在分析老化日志、温度和模块结果…"));
   layout->addWidget(text, 1);
 
@@ -1184,7 +1185,7 @@ void AgingPage::openAgingAiDialog(const QString &testId, const QString &ip) {
   connect(close, &QPushButton::clicked, dialog, &QDialog::close);
 
   QPointer<QDialog> dlgGuard(dialog);
-  QPointer<QPlainTextEdit> textGuard(text);
+  QPointer<QTextBrowser> textGuard(text);
   QPointer<QLabel> statusGuard(status);
   api()->post(
       QStringLiteral("ai/analyze/aging/") + testId, QJsonObject(),
@@ -1208,8 +1209,8 @@ void AgingPage::openAgingAiDialog(const QString &testId, const QString &ip) {
         const QString aiReport =
             data.value(QStringLiteral("ai_report")).toString();
         if (!aiReport.isEmpty())
-          out += QStringLiteral("\n\n===== AI 解读 =====\n\n") + aiReport;
-        textGuard->setPlainText(out);
+          out += QStringLiteral("\n\n---\n\n## AI 解读\n\n") + aiReport;
+        textGuard->setMarkdown(out);
       });
   dialog->show();
 }
