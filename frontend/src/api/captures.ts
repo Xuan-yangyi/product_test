@@ -8,6 +8,7 @@ export interface CaptureItem {
   uploaded_at: string | null
   image_path: string
   image_url: string
+  thumb_url?: string                 // 列表缩略图；旧后端不返回时回退用 image_url
   side?: 'front' | 'back'          // v2.1 正/反面; 旧后端不返回时为 undefined, 视作 front
 }
 

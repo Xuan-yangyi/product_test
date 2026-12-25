@@ -17,16 +17,16 @@
         <div class="sides">
           <div class="side-col">
             <div class="side-label">正面</div>
-            <el-image v-if="p.front" :src="p.front.image_url" fit="contain" class="cap-img"
-              :preview-src-list="previewList(p)" preview-teleported>
+            <el-image v-if="p.front" :src="p.front.thumb_url || p.front.image_url" fit="contain"
+              class="cap-img" lazy :preview-src-list="previewList(p)" preview-teleported>
               <template #error><div class="img-error">图片加载失败</div></template>
             </el-image>
             <div v-else class="img-error cap-img">（暂无正面）</div>
           </div>
           <div class="side-col">
             <div class="side-label">背面</div>
-            <el-image v-if="p.back" :src="p.back.image_url" fit="contain" class="cap-img"
-              :preview-src-list="previewList(p)" preview-teleported>
+            <el-image v-if="p.back" :src="p.back.thumb_url || p.back.image_url" fit="contain"
+              class="cap-img" lazy :preview-src-list="previewList(p)" preview-teleported>
               <template #error><div class="img-error">图片加载失败</div></template>
             </el-image>
             <div v-else class="img-error cap-img">（暂无背面）</div>
@@ -38,6 +38,10 @@
      <div class="sub">{{ fmtTime((p.front ?? p.back)?.captured_at ?? (p.front ?? p.back)?.uploaded_at ?? null) }}</div>
         </div>
       </el-card>
+    </div>
+
+    <div v-if="hasMore" class="more-bar">
+      <el-button :loading="loadingMore" @click="loadMore">加载更多（已显示 {{ items.length }} / {{ total }}）</el-button>
     </div>
   </div>
 </template>
@@ -82,18 +86,43 @@ function fmtTime(t: string | null): string {
   return t ? t.replace("T", " ").slice(0, 19) : "-"
 }
 
+// 每页条数：抓拍图是 2560x1440 原图，一次拉太多会让浏览器排队等图、页面假死。
+// 配合缩略图 + el-image 的 lazy，首屏只真正加载可视区那几张。
+const PAGE = 24
+const total = ref(0)
+const hasMore = computed(() => items.value.length < total.value)
+const loadingMore = ref(false)
+
+function params(offset: number) {
+  return {
+    sn: sn.value || undefined,
+    start: dateRange.value?.[0] || undefined,
+    end: dateRange.value?.[1] || undefined,
+    limit: PAGE,
+    offset,
+  }
+}
+
 async function load() {
   loading.value = true
   try {
-    const res = await captureApi.list({
-      sn: sn.value || undefined,
-      start: dateRange.value?.[0] || undefined,
-      end: dateRange.value?.[1] || undefined,
-      limit: 100, offset: 0,
-    })
+    const res = await captureApi.list(params(0))
     items.value = res.items
+    total.value = res.total ?? res.items.length
   } finally {
-  loading.value = false
+    loading.value = false
+  }
+}
+
+async function loadMore() {
+  if (loadingMore.value || !hasMore.value) return
+  loadingMore.value = true
+  try {
+    const res = await captureApi.list(params(items.value.length))
+    items.value = items.value.concat(res.items)
+    total.value = res.total ?? items.value.length
+  } finally {
+    loadingMore.value = false
   }
 }
 
@@ -102,6 +131,7 @@ onMounted(load)
 
 <style scoped>
 .toolbar { display: flex; gap: 12px; margin-bottom: 16px; }
+.more-bar { display: flex; justify-content: center; margin: 20px 0 8px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 16px; }
 /* 正/反并排 */
 .sides { display: flex; gap: 8px; }

@@ -1,4 +1,5 @@
 """SN 抓拍 API — 接收 SE9 上传的 SN+图片，入库并提供查询。"""
+import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -98,6 +99,37 @@ async def upload_capture(
                    captured_at=captured_at, source="SE9", side=side)   # v2.1 落 side
 
 
+# ── 缩略图 ────────────────────────────────────────────────────────────────
+# 外观检测页一屏要显示上百张抓拍，原来每张都返回原图（实测 0.9~1.1MB/张）。
+# 85 条记录 = 最多 170 张 ≈ 170MB，浏览器同类连接只有 6 条要排队，页面卡住、
+# 后面的图请求超时（表现为"图像不完整"）；同时把盒子 load 顶到 11.86（4 核）。
+# 缩略图缓存后单张约 30KB，同样的页面只需几 MB。
+_THUMB_QUALITY = 80
+_THUMB_MIN_W, _THUMB_MAX_W = 64, 1280
+_THUMB_DEFAULT_W = 360
+
+
+def _thumb_dir() -> Path:
+    d = storage_service.data_root() / "thumb_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _make_thumb(src: Path, cap_id: int, width: int) -> Path:
+    """生成（或复用）缩略图。抓拍图写入后不再变动，用 mtime 当版本号即可。"""
+    dst = _thumb_dir() / f"{cap_id}_{width}_{int(src.stat().st_mtime)}.jpg"
+    if dst.exists():
+        return dst
+    from PIL import Image
+    tmp = dst.with_name(dst.name + f".{os.getpid()}.tmp")
+    with Image.open(src) as im:
+        im = im.convert("RGB")
+        im.thumbnail((width, width * 2))      # 等比缩到宽度上限
+        im.save(tmp, "JPEG", quality=_THUMB_QUALITY, optimize=True)
+    os.replace(tmp, dst)                      # 原子替换：并发请求不会读到半个文件
+    return dst
+
+
 @router.get("/captures")
 async def list_captures(
     sn: Optional[str] = Query(None),
@@ -115,12 +147,18 @@ async def list_captures(
     ret = svc.list(sn=sn, limit=limit, offset=offset, start=start_dt, end=end_dt)
     for it in ret["items"]:
         it["image_url"] = f"/api/v1/captures/{it['id']}/image"
+        # 列表用缩略图，点开大图时前端仍走 image_url 取原图
+        it["thumb_url"] = f"/api/v1/captures/{it['id']}/image?w={_THUMB_DEFAULT_W}"
     return ret
 
 
 @router.get("/captures/{cap_id}/image")
-async def get_capture_image(cap_id: int):
-    """返回某条抓拍的图片文件。"""
+async def get_capture_image(
+    cap_id: int,
+    w: Optional[int] = Query(None, ge=_THUMB_MIN_W, le=_THUMB_MAX_W,
+                             description="缩略图宽度(px)；不传返回原图"),
+):
+    """返回某条抓拍的图片文件；带 w 参数时返回等比缩略图。"""
     from fastapi.responses import FileResponse
     svc = get_service()
     row = svc.get(cap_id)
@@ -132,4 +170,10 @@ async def get_capture_image(cap_id: int):
         abs_path = storage_service.LEGACY_DATA / row["image_path"]
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="图片文件缺失")
+    if w:
+        try:
+            return FileResponse(str(_make_thumb(abs_path, cap_id, w)),
+                                headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            pass      # 缩略图生成失败就退回原图，不影响功能
     return FileResponse(str(abs_path))
