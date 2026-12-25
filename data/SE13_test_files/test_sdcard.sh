@@ -11,14 +11,14 @@ fi
 # 然后:
 #   1. 读取容量/型号
 #   2. 原始读 1MB（确认块设备可读）
-#   3. 有可挂载分区时，挂载后写 4MB 随机数据 -> sync -> 丢缓存 -> 回读 md5
-#   4. 没有可挂载文件系统时，仅做原始读，标记为 PASS（raw read only）
+#   3. 必须有可挂载分区，挂载后写 4MB 随机数据 -> sync -> 丢缓存 -> 回读 md5
+#   4. 无分区、挂载失败、写失败、回读不一致都必须判 FAIL，不能只做原始读就放行
 #
 # 不格式化卡，不破坏已有数据；测试文件用完即删。
 
 TEST_MODULE=SDCARD
-PASS_FLAG=OK
-FAIL_FLAG=FAIL
+PASS_FLAG=QA_PASS_SDCARD
+FAIL_FLAG=QA_FAIL_SDCARD
 RAW_FILE=/tmp/sd_raw_probe.bin
 WRITE_FILE=/tmp/sd_write_src.bin
 READ_FILE=/tmp/sd_read_back.bin
@@ -50,14 +50,18 @@ done
 
 DEV="/dev/$SD"
 SECTORS=$(cat "/sys/block/$SD/size" 2>/dev/null)
+case "$SECTORS" in
+    ''|*[!0-9]*) fail "无法读取 SD 卡容量（/sys/block/$SD/size=${SECTORS:-空}）" ;;
+esac
 MODEL=$(cat "/sys/block/$SD/device/name" 2>/dev/null)
 SIZE_MB=$((SECTORS / 2048))
 echo "card: $DEV model=${MODEL:-unknown} size=${SIZE_MB}MB"
+[ "$SIZE_MB" -ge 8 ] 2>/dev/null || fail "SD 卡容量过小或无法识别（${SIZE_MB}MB，要求 >= 8MB）"
 
 # raw read
 dd if="$DEV" of="$RAW_FILE" bs=1M count=1 2>/dev/null || fail "SD 卡原始读取失败"
 [ -s "$RAW_FILE" ] || fail "SD 卡原始读取为空"
-echo "raw read 1MB: OK"
+echo "raw read 1MB: done"
 
 PART=
 for p in "${DEV}"p*; do
@@ -65,9 +69,7 @@ for p in "${DEV}"p*; do
 done
 
 if [ -z "$PART" ]; then
-    echo "no partition found, raw read only"
-    echo "OK"
-    exit 0
+    fail "未找到 SD 卡分区（需要 FAT32 分区做 4MB 写入/回读）"
 fi
 
 FSTYPE=$(blkid -o value -s TYPE "$PART" 2>/dev/null)
@@ -80,19 +82,19 @@ if [ -n "$CUR_MNT" ]; then
 else
     mkdir -p "$MNT"
     if ! mount -t "${FSTYPE:-auto}" -o rw,umask=000 "$PART" "$MNT" 2>/dev/null; then
-        echo "WARN: 无法挂载 $PART（fstype=${FSTYPE:-unknown}），仅做原始读"
-        echo "OK"
-        exit 0
+        fail "无法挂载 $PART（fstype=${FSTYPE:-unknown}）"
     fi
     MOUNTED_BY_US=1
     echo "mounted at $MNT"
 fi
 
 # write 4MB
+command -v md5sum >/dev/null 2>&1 || fail "设备缺少 md5sum，无法校验 SD 卡读写"
 dd if=/dev/urandom of="$WRITE_FILE" bs=1M count=4 2>/dev/null || fail "生成测试数据失败"
 cp "$WRITE_FILE" "$MNT/$TEST_FILE" || fail "写入 SD 卡失败（只读/满/挂载选项）"
 sync
 SRC_MD5=$(md5sum "$WRITE_FILE" | awk '{print $1}')
+[ -n "$SRC_MD5" ] || fail "本地测试数据 md5 计算失败"
 
 # drop cache so the readback really comes from the card
 sync
@@ -100,6 +102,7 @@ echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 cp "$MNT/$TEST_FILE" "$READ_FILE" || fail "从 SD 卡回读失败"
 sync
 DST_MD5=$(md5sum "$READ_FILE" | awk '{print $1}')
+[ -n "$DST_MD5" ] || fail "回读数据 md5 计算失败"
 
 echo "write md5:  $SRC_MD5"
 echo "readback md5: $DST_MD5"
@@ -113,5 +116,5 @@ if [ "$MOUNTED_BY_US" = "1" ]; then
 fi
 
 echo "SD write/readback 4MB: OK"
-echo "OK"
+echo "$PASS_FLAG"
 exit 0

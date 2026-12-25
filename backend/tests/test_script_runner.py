@@ -1,14 +1,17 @@
-"""ScriptRunner：测试目录缺失时给出明确失败原因。"""
+"""ScriptRunner：测试目录缺失、SD 卡判定等回归测试。"""
 from backend.engine.script_runner import ScriptRunner
 
 
 class _FakeSSH:
-    def __init__(self):
+    def __init__(self, output="", stderr="", code=0):
         self.cmd = ""
+        self.output = output
+        self.stderr = stderr
+        self.code = code
 
     def exec_cmd(self, cmd, timeout=None, sudo=False, sudo_password=""):
         self.cmd = cmd
-        return "", "QA_FAIL_PHOENIX: 测试目录 /data/SE13_test_files 不存在", 1
+        return self.output, self.stderr, self.code
 
 
 def test_missing_data_dir_has_explicit_error(mocker):
@@ -23,7 +26,7 @@ def test_missing_data_dir_has_explicit_error(mocker):
             "sudo_password": "",
         }
     })
-    ssh = _FakeSSH()
+    ssh = _FakeSSH(stderr="QA_FAIL_PHOENIX: 测试目录 /data/SE13_test_files 不存在", code=1)
 
     res = runner.run_ssh(ssh, "phoenix_check")
 
@@ -32,3 +35,21 @@ def test_missing_data_dir_has_explicit_error(mocker):
     assert "[ ! -d /data/SE13_test_files ]" in ssh.cmd
     assert "upload_test_files 未执行或失败" in ssh.cmd
     assert "cd /data/SE13_test_files && ./test_phoenix.sh" in ssh.cmd
+
+
+def test_se13_sdcard_uses_unique_pass_fail_flags():
+    """SD 卡不能用通用 OK/FAIL，否则任意 OK 输出都会假通过。"""
+    case = ScriptRunner("se13_interface_test").get_test_cases()["SDCARD"]
+    assert case["pass_flag"] == "QA_PASS_SDCARD"
+    assert case["fail_flag"] == "QA_FAIL_SDCARD"
+
+
+def test_se13_sdcard_generic_ok_does_not_pass():
+    """脚本只输出 raw read OK（未做写入/回读）时必须判失败。"""
+    runner = ScriptRunner("se13_interface_test")
+    ssh = _FakeSSH(output="card: /dev/mmcblk1 size=30436MB\nraw read 1MB: OK\n")
+
+    res = runner.run_ssh(ssh, "sdcard_check")
+
+    assert res["result"] == "fail"
+    assert "QA_PASS_SDCARD" not in ssh.output
