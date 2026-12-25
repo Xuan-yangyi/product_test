@@ -194,9 +194,17 @@ class InterfaceLoopTask:
         self._burned_sn = ""
         self._oem_transfer_seen = bool(row.get("oem_transfer_seen") or 0)
         self._oem_transfer_active = False
+        # stop 后 worker 不能再把状态改回 running/paused，也不能重新打开 TFTP
+        self._stop_requested = False
+        self._tftp_op_lock = threading.RLock()
+        self._tftp_allow_ident = None
 
     # ---------------------------------------------------------------- 状态
     def _update(self, **kw) -> None:
+        # stop 已请求后，worker 的迟到回调不能把 stopped 覆盖回 running/paused
+        if (kw.get("status") in ("running", "pausing", "paused")
+                and getattr(self, "_stop_requested", False)):
+            kw.pop("status", None)
         kw["updated_at"] = _now()
         self.cfg.update(kw)
         sets = ",".join(f"{k}=?" for k in kw)
@@ -218,6 +226,8 @@ class InterfaceLoopTask:
         self._stop.clear()
         self._pause.clear()
         self._resume.clear()
+        self._stop_requested = False
+        self._tftp_allow_ident = None
         self._update(status="running", message=message,
                      finished_at=None, last_error="", consecutive_failures=0)
         self._thread = threading.Thread(target=self._run, daemon=True,
@@ -434,16 +444,22 @@ class InterfaceLoopTask:
                   or str(self.cfg.get("current_step") or "") == "failed")
         if failed:
             self._reset_failed_run()
-        # 恢复时先把本产品的 TFTP 端口打开（端口被其它产品占用会记录错误）
+        # 恢复动作由 API 线程执行：允许本线程在 stop 标记仍存在时打开 TFTP/生成 OEM，
+        # 但旧 worker 线程仍然被 _stop_requested 拦住，不能重新打开。
+        self._tftp_allow_ident = threading.get_ident()
         try:
-            self._ensure_tftp()
-        except Exception as e:
-            self._log(f"恢复时打开 TFTP 失败: {e}")
-        # 失败停止、人工停止或工位 IP 变更后恢复：重新生成 oem_<IP>.bin
-        stopped = (str(self.cfg.get("status") or "") == "stopped"
-                   or self._stop.is_set())
-        if failed or stopped or ip_changed:
-            self._regenerate_oem_on_resume()
+            # 恢复时先把本产品的 TFTP 端口打开（端口被其它产品占用会记录错误）
+            try:
+                self._ensure_tftp()
+            except Exception as e:
+                self._log(f"恢复时打开 TFTP 失败: {e}")
+            # 失败停止、人工停止或工位 IP 变更后恢复：重新生成 oem_<IP>.bin
+            stopped = (str(self.cfg.get("status") or "") == "stopped"
+                       or self._stop.is_set())
+            if failed or stopped or ip_changed:
+                self._regenerate_oem_on_resume()
+        finally:
+            self._tftp_allow_ident = None
         self._pause.clear()
         self._resume.set()
         # 旧线程可能正在退出（stop 后还没走到 finally）：先等它结束再清 _stop
@@ -460,6 +476,8 @@ class InterfaceLoopTask:
         return self.manager.get(self.task_id) or {}
 
     def stop(self, release_claim: bool = True) -> dict:
+        # 先标记“人工停止”，worker 后续任何 paused/running 写入都会被忽略
+        self._stop_requested = True
         self._stop.set()
         self._resume.set()
         tid = self._current_test_id
@@ -622,7 +640,19 @@ class InterfaceLoopTask:
         except Exception as e:
             self._log(f"生成 OEM 异常: {e}")
 
+    def _tftp_allowed(self) -> bool:
+        """stop 后只有 resume 的 API 线程可以临时打开/写入 TFTP。"""
+        if not (getattr(self, "_stop_requested", False) or self._stop.is_set()):
+            return True
+        return getattr(self, "_tftp_allow_ident", None) == threading.get_ident()
+
     def _ensure_tftp(self) -> None:
+        with self._tftp_op_lock:
+            if not self._tftp_allowed():
+                raise RuntimeError("任务已停止，拒绝重新打开 TFTP")
+            self._ensure_tftp_locked()
+
+    def _ensure_tftp_locked(self) -> None:
         """接口循环也保持 TFTP 端口打开，root 指向本产品目录。"""
         from .production import firmware_service
         from .production.flow_manager import load_config, product_tftp_dir
@@ -672,6 +702,10 @@ class InterfaceLoopTask:
         self._log(f"接口循环 TFTP 已打开 root={root}")
 
     def _release_tftp(self) -> None:
+        with self._tftp_op_lock:
+            self._release_tftp_locked()
+
+    def _release_tftp_locked(self) -> None:
         """任务停止/失败时，如果同产品线没有其它接口任务或生产流程，关闭端口。"""
         from .production.flow_manager import get_flow_manager, product_tftp_dir
         from .production.tftp_server import get_tftp_server
@@ -887,17 +921,21 @@ class InterfaceLoopTask:
     def _write_oem_item(self, item: dict) -> None:
         """用工单 Device SN（和工单 MAC）生成 oem_<IP>.bin，不依赖设备当前 SN。"""
         try:
-            self._ensure_tftp()
-            from .production.oem_file import write_station_oem
-            written, errors = write_station_oem(
-                self._line(), str(self.cfg.get("station_ip") or ""),
-                str(item.get("sn") or ""), str(item.get("device_sn") or ""),
-                str(item.get("mac0") or ""), str(item.get("mac1") or ""),
-                self._product_fields())
-            if written:
-                self._log("已生成 OEM: " + ", ".join(written))
-            for err in errors:
-                self._log(f"生成 OEM 失败: {err}")
+            with self._tftp_op_lock:
+                if not self._tftp_allowed():
+                    self._log("任务已停止，跳过生成 OEM/打开 TFTP")
+                    return
+                self._ensure_tftp()
+                from .production.oem_file import write_station_oem
+                written, errors = write_station_oem(
+                    self._line(), str(self.cfg.get("station_ip") or ""),
+                    str(item.get("sn") or ""), str(item.get("device_sn") or ""),
+                    str(item.get("mac0") or ""), str(item.get("mac1") or ""),
+                    self._product_fields())
+                if written:
+                    self._log("已生成 OEM: " + ", ".join(written))
+                for err in errors:
+                    self._log(f"生成 OEM 失败: {err}")
         except Exception as e:
             self._log(f"生成 OEM 异常: {e}")
 
@@ -1131,6 +1169,8 @@ class InterfaceLoopTask:
                              message="从工单按顺序领取 Device SN")
                 item = self._claim_item()
                 if not item:
+                    if self._stop.is_set() or getattr(self, "_stop_requested", False):
+                        return
                     self._update(status="paused", current_step="waiting_sn",
                                  message="工单没有可用 Device SN，任务暂停")
                     self._log("工单没有可用 Device SN，任务暂停")
@@ -1143,6 +1183,8 @@ class InterfaceLoopTask:
                              oem_transfer_seen=0,
                              message=f"工单 Device SN={ds}，生成 OEM")
                 self._write_oem_item(item)
+                if self._stop.is_set() or getattr(self, "_stop_requested", False):
+                    return
                 self._update(current_step="checking_device",
                              message=f"工单 Device SN={ds}，检查设备")
                 try:
@@ -1168,10 +1210,15 @@ class InterfaceLoopTask:
                     return
                 except Exception as e:
                     # 设备没上电/SSH 不通：保留 claim，恢复后同一任务继续用这个 SN
+                    if self._stop.is_set() or getattr(self, "_stop_requested", False):
+                        self._log(f"任务已停止，忽略设备检查异常: {e}")
+                        return
                     self._update(status="paused", current_step="paused",
                                  message=f"设备不可用（{ds}）：{e}",
                                  last_error=str(e))
                     self._log(f"设备不可用，任务暂停: {e}")
+                    return
+                if self._stop.is_set() or getattr(self, "_stop_requested", False):
                     return
                 self._update(current_step="device_ready",
                              message=f"设备 SSH 已就绪，OEM 烧录完成，"
@@ -1249,6 +1296,9 @@ class InterfaceLoopTask:
                 self._update(current_step="waiting_next", message="等待下一块板")
         except Exception as e:
             logger.exception("接口循环任务异常")
+            if self._stop.is_set() or getattr(self, "_stop_requested", False):
+                self._log(f"任务已停止，忽略 worker 退出异常: {e}")
+                return
             self._update(status="paused", current_step="error",
                          message=f"任务异常：{e}", last_error=str(e))
         finally:

@@ -344,6 +344,10 @@ def _iface_task_for_tftp():
                 "test_type": "se13_interface_test",
                 "product_model": "SE13", "profile": ""}
     task._log = lambda msg: None
+    task._stop = __import__("threading").Event()
+    task._stop_requested = False
+    task._tftp_op_lock = __import__("threading").RLock()
+    task._tftp_allow_ident = None
     return task
 
 
@@ -448,6 +452,82 @@ def test_tftp_error_after_data_marks_seen(mocker):
 def test_task_loads_persisted_oem_transfer_seen():
     task = InterfaceLoopTask(None, {"id": "t1", "oem_transfer_seen": 1})
     assert task._oem_transfer_seen is True
+
+
+def test_update_does_not_override_stopped_status(mocker):
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"status": "stopped"}
+    con = mocker.MagicMock()
+    mocker.patch("backend.services.interface_loop._db", return_value=con)
+
+    task._stop_requested = True
+    task._update(status="paused", current_step="paused")
+    assert task.cfg.get("status") == "stopped"
+    sql = con.execute.call_args[0][0]
+    assert "status=?" not in sql
+
+
+def test_write_oem_skips_tftp_after_stop(mocker):
+    import threading
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82", "test_type": "se13_interface_test"}
+    task._stop = threading.Event()
+    task._stop.set()
+    task._stop_requested = True
+    task._tftp_op_lock = threading.RLock()
+    task._tftp_allow_ident = None
+    task._log = lambda msg: None
+    ensure = mocker.patch.object(InterfaceLoopTask, "_ensure_tftp")
+
+    task._write_oem_item({"device_sn": "DEV1"})
+
+    ensure.assert_not_called()
+
+
+def test_ensure_tftp_refuses_after_stop():
+    import threading
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"station_ip": "192.168.66.82", "test_type": "se13_interface_test"}
+    task._stop = threading.Event()
+    task._stop.set()
+    task._stop_requested = True
+    task._tftp_op_lock = threading.RLock()
+    task._tftp_allow_ident = None
+
+    import pytest
+    with pytest.raises(RuntimeError, match="拒绝重新打开 TFTP"):
+        task._ensure_tftp()
+
+
+def test_run_does_not_pause_when_stopped_after_write():
+    import threading
+    task = object.__new__(InterfaceLoopTask)
+    task.task_id = "t1"
+    task.cfg = {"status": "running", "test_type": "se13_interface_test",
+                "product_model": "SE13", "current_cycle": 0}
+    task._stop = threading.Event()
+    task._pause = threading.Event()
+    task._resume = threading.Event()
+    task._stop_requested = False
+    task._log = lambda msg: None
+    updates = []
+    task._update = lambda **kw: updates.append(kw)
+    task._wait_if_paused = lambda: True
+    task.refresh_station_config = lambda: False
+    task._claim_item = lambda: {"device_sn": "DEV1", "sn": "SN1"}
+
+    def _write(item):
+        task._stop_requested = True
+        task._stop.set()
+
+    task._write_oem_item = _write
+    task._check_device = lambda ds, item=None: (_ for _ in ()).throw(
+        AssertionError("should not check after stop"))
+
+    task._run()
+
+    assert not any(u.get("status") == "paused" for u in updates)
 
 
 def test_check_device_uses_5s_connect_and_reports_network_failure(mocker):
