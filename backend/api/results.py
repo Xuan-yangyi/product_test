@@ -64,6 +64,13 @@ def query_results(
     status: Optional[str] = Query(None),
     device_ip: Optional[str] = Query(None),
     cluster_id: Optional[str] = Query(None),
+    test_code: Optional[str] = Query(None),
+    wo_no: Optional[str] = Query(None),
+    device_sn: Optional[str] = Query(None),
+    station_no: Optional[str] = Query(None),
+    ai_level: Optional[str] = Query(None),
+    archive_state: Optional[str] = Query(None),
+    history_tag: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     batch: Optional[str] = Query(None),
@@ -71,13 +78,20 @@ def query_results(
     page_size: int = Query(20, ge=1, le=100),
     rs: ResultService = Depends(get_result_service),
 ):
-    """查询测试结果"""
+    """查询测试结果（含老化历史维度）"""
     filters = {
         "serial_number": serial_number,
         "test_type": test_type,
         "status": status,
         "device_ip": device_ip,
         "cluster_id": cluster_id,
+        "test_code": test_code,
+        "wo_no": wo_no,
+        "device_sn": device_sn,
+        "station_no": station_no,
+        "ai_level": ai_level,
+        "archive_state": archive_state,
+        "history_tag": history_tag,
         "start_date": start_date,
         "end_date": end_date,
         "batch": batch,
@@ -85,6 +99,55 @@ def query_results(
         "page_size": page_size,
     }
     return rs.query_results(filters)
+
+
+@router.get("/aging/history")
+def query_aging_history(
+    test_code: Optional[str] = Query(None),
+    wo_no: Optional[str] = Query(None),
+    sn: Optional[str] = Query(None),
+    device_sn: Optional[str] = Query(None),
+    product_model: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    station_no: Optional[str] = Query(None),
+    ai_level: Optional[str] = Query(None),
+    archive_state: Optional[str] = Query(None),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    rs: ResultService = Depends(get_result_service),
+):
+    """老化历史：按产测码/工单/SN/Device SN 查询（只查 aging 类型）。"""
+    filters = {
+        "test_type": "%aging%",
+        "test_code": test_code,
+        "wo_no": wo_no,
+        "serial_number": sn,
+        "device_sn": device_sn,
+        "product_model": product_model,
+        "status": status,
+        "station_no": station_no,
+        "ai_level": ai_level,
+        "archive_state": archive_state,
+        "start_date": start_date,
+        "end_date": end_date,
+        "page": page,
+        "page_size": page_size,
+    }
+    return rs.query_results(filters)
+
+
+@router.post("/aging/history/backfill")
+def backfill_aging_history(
+    dry_run: bool = Query(True),
+    rs: ResultService = Depends(get_result_service),
+):
+    """把旧老化记录 params 中的产测码/工单/Device SN 回填到显式列（幂等）。"""
+    try:
+        return rs.backfill_aging_history(dry_run=dry_run)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"回填失败: {e}")
 
 
 @router.get("/results/{test_id}/logs")
@@ -178,6 +241,10 @@ def export_results_csv(
     status: Optional[str] = Query(None),
     serial_number: Optional[str] = Query(None),
     batch: Optional[str] = Query(None),
+    test_code: Optional[str] = Query(None),
+    wo_no: Optional[str] = Query(None),
+    device_sn: Optional[str] = Query(None),
+    station_no: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     rs: ResultService = Depends(get_result_service),
@@ -188,6 +255,10 @@ def export_results_csv(
         "status": status,
         "serial_number": serial_number,
         "batch": batch,
+        "test_code": test_code,
+        "wo_no": wo_no,
+        "device_sn": device_sn,
+        "station_no": station_no,
         "start_date": start_date,
         "end_date": end_date,
     }

@@ -37,8 +37,21 @@
             <el-form-item label="序列号">
               <el-input v-model="filters.serial_number" placeholder="SN" clearable />
             </el-form-item>
+            <el-form-item label="产测码">
+              <el-input v-model="filters.test_code" placeholder="8 位产测码" clearable
+                        style="width: 150px" @keyup.enter="search" @clear="search" />
+            </el-form-item>
+            <el-form-item label="工单号">
+              <el-input v-model="filters.wo_no" placeholder="工单号" clearable
+                        style="width: 170px" @keyup.enter="search" @clear="search" />
+            </el-form-item>
+            <el-form-item label="Device SN">
+              <el-input v-model="filters.device_sn" placeholder="DEVICE_SN" clearable
+                        style="width: 170px" @keyup.enter="search" @clear="search" />
+            </el-form-item>
             <el-form-item label="测试类型">
               <el-select v-model="filters.test_type" placeholder="全部" clearable>
+                <el-option label="老化（全部）" value="%aging%" />
                 <el-option v-for="t in testTypes" :key="t.type" :label="t.label" :value="t.type" />
               </el-select>
             </el-form-item>
@@ -68,6 +81,7 @@
             </el-form-item>
             <el-form-item>
               <el-button type="primary" @click="search">查询</el-button>
+              <el-button @click="agingHistorySearch">老化历史</el-button>
               <el-button @click="handleExport" :loading="exporting">导出 CSV</el-button>
             </el-form-item>
           </el-form>
@@ -92,6 +106,25 @@
             <el-table-column prop="test_type" label="测试类型" width="140" />
             <el-table-column prop="product_model" label="产品型号" width="100" />
             <el-table-column prop="serial_number" label="序列号" width="160" />
+            <el-table-column prop="test_code" label="产测码" width="110" />
+            <el-table-column prop="wo_no" label="工单号" width="150" show-overflow-tooltip />
+            <el-table-column prop="device_sn" label="Device SN" width="160" />
+            <el-table-column label="最高温度" width="90">
+              <template #default="{ row }">
+                <span>{{ row.max_temp != null ? row.max_temp + '°C' : '-' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="AI等级" width="130">
+              <template #default="{ row }">
+                <el-tag v-if="row.ai_level" size="small"
+                        :type="row.ai_level === 'PASS' ? 'success'
+                               : row.ai_level === 'PASS_WITH_RISK' ? 'warning'
+                               : row.ai_level === 'FAIL' ? 'danger' : 'info'">
+                  {{ row.ai_level }}
+                </el-tag>
+                <span v-else>-</span>
+              </template>
+            </el-table-column>
             <el-table-column label="批次" width="150" show-overflow-tooltip>
               <template #default="{ row }">
                 <el-tag v-if="row.batch && row.batch.startsWith('IDH-')" size="small" type="warning">
@@ -253,6 +286,9 @@ const stats = reactive({ total: 0, completed: 0, failed: 0, pass_rate: 0 })
 
 const filters = reactive({
   serial_number: '',
+  test_code: '',
+  wo_no: '',
+  device_sn: '',
   test_type: '',
   status: '',
   batch: '',
@@ -261,6 +297,11 @@ const filters = reactive({
   page: 1,
   page_size: 20,
 })
+
+function agingHistorySearch() {
+  filters.test_type = '%aging%'
+  search()
+}
 
 // ---------------- 勾选 ----------------
 const selectedIds = ref<string[]>([])
@@ -438,6 +479,9 @@ async function handleExport() {
     if (filters.test_type) params.test_type = filters.test_type
     if (filters.status) params.status = filters.status
     if (filters.serial_number) params.serial_number = filters.serial_number
+    if (filters.test_code) params.test_code = filters.test_code
+    if (filters.wo_no) params.wo_no = filters.wo_no
+    if (filters.device_sn) params.device_sn = filters.device_sn
     if (filters.batch) params.batch = filters.batch
     if (filters.start_date) params.start_date = filters.start_date
     if (filters.end_date) params.end_date = filters.end_date

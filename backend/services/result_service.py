@@ -2,6 +2,7 @@
 
 管理测试结果的 SQLite 数据库读写，支持历史数据查询和统计。
 """
+import json
 import logging
 import traceback
 from datetime import datetime
@@ -10,6 +11,44 @@ from pathlib import Path
 from ..models.db_models import TestRecord, StepResult, create_session_factory
 
 logger = logging.getLogger(__name__)
+
+# 老化历史列（旧库用 ALTER TABLE 补齐）
+_HISTORY_COLUMNS = {
+    "test_code": "TEXT DEFAULT ''",
+    "wo_no": "TEXT DEFAULT ''",
+    "wo_id": "TEXT DEFAULT ''",
+    "idh_task_no": "TEXT DEFAULT ''",
+    "device_sn": "TEXT DEFAULT ''",
+    "mac0": "TEXT DEFAULT ''",
+    "mac1": "TEXT DEFAULT ''",
+    "station_no": "TEXT DEFAULT ''",
+    "aging_time": "INTEGER DEFAULT 0",
+    "loop": "INTEGER DEFAULT 0",
+    "reboot": "INTEGER DEFAULT 0",
+    "package_name": "TEXT DEFAULT ''",
+    "package_version": "TEXT DEFAULT ''",
+    "package_md5": "TEXT DEFAULT ''",
+    "max_temp": "REAL",
+    "avg_temp": "REAL",
+    "temp_samples": "INTEGER DEFAULT 0",
+    "module_summary": "TEXT DEFAULT ''",
+    "fail_items": "TEXT DEFAULT ''",
+    "ai_level": "TEXT DEFAULT ''",
+    "ai_report_path": "TEXT DEFAULT ''",
+    "archive_dir": "TEXT DEFAULT ''",
+    "archive_state": "TEXT DEFAULT 'none'",
+    "idh_sync_status": "TEXT DEFAULT ''",
+    "idh_log_url": "TEXT DEFAULT ''",
+    "history_tag": "TEXT DEFAULT ''",
+}
+_HISTORY_INDEXES = [
+    ("idx_hist_test_code", "web_test_records(test_code)"),
+    ("idx_hist_wo_no", "web_test_records(wo_no)"),
+    ("idx_hist_device_sn", "web_test_records(device_sn)"),
+    ("idx_hist_station", "web_test_records(station_no)"),
+    ("idx_hist_created", "web_test_records(created_at)"),
+    ("idx_hist_status", "web_test_records(status)"),
+]
 
 
 class ResultService:
@@ -22,9 +61,82 @@ class ResultService:
     def _init_db(self):
         try:
             self._session_factory = create_session_factory()
+            self._ensure_history_schema()
             logger.info("SQLite 数据库连接成功")
         except Exception as e:
             logger.warning(f"SQLite 数据库初始化失败: {e}")
+
+    def _ensure_history_schema(self) -> None:
+        """旧库补齐老化历史列和索引（幂等）。"""
+        if not self._session_factory:
+            return
+        from sqlalchemy import text
+        session = self._session_factory()
+        try:
+            cols = {row[1] for row in session.execute(
+                text("PRAGMA table_info(web_test_records)"))}
+            for name, ddl in _HISTORY_COLUMNS.items():
+                if name not in cols:
+                    session.execute(
+                        text(f"ALTER TABLE web_test_records ADD COLUMN {name} {ddl}"))
+            for name, target in _HISTORY_INDEXES:
+                session.execute(
+                    text(f"CREATE INDEX IF NOT EXISTS {name} ON {target}"))
+            session.commit()
+        except Exception as e:
+            session.rollback()
+            logger.warning(f"老化历史表结构升级失败: {e}")
+        finally:
+            session.close()
+
+    @staticmethod
+    def _history_fields(task: dict) -> dict:
+        """从 task/params/extra_info 提取历史维度字段。"""
+        params = task.get("params") or {}
+        extra = task.get("extra_info") or {}
+
+        def pick(*keys):
+            for src in (task, params, extra):
+                for key in keys:
+                    try:
+                        value = src.get(key)
+                    except Exception:
+                        continue
+                    if value not in (None, ""):
+                        return value
+            return ""
+
+        def as_int(*keys):
+            value = pick(*keys)
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return 0
+
+        test_code = str(pick("test_code") or "").strip().upper()
+        wo_no = str(pick("wo_no") or "").strip()
+        device_sn = str(pick("device_sn") or "").strip()
+        serial_number = str(task.get("serial_number") or "").strip()
+        # SE13 Device-SN-only：serial_number 就是设备 DEVICE_SN
+        if not device_sn and str(task.get("product_model") or "").upper() == "SE13":
+            device_sn = serial_number
+        return {
+            "test_code": test_code,
+            "wo_no": wo_no,
+            "wo_id": str(pick("wo_id") or "").strip(),
+            "idh_task_no": str(pick("idh_task_no") or "").strip(),
+            "device_sn": device_sn,
+            "mac0": str(pick("mac0") or "").strip(),
+            "mac1": str(pick("mac1") or "").strip(),
+            "station_no": str(pick("station_no") or "").strip(),
+            "aging_time": as_int("aging_time"),
+            "loop": as_int("loop"),
+            "reboot": as_int("reboot"),
+            "package_name": str(pick("package_name") or "").strip(),
+            "package_version": str(pick("package_version") or "").strip(),
+            "package_md5": str(pick("package_md5") or "").strip(),
+            "history_tag": str(pick("history_tag") or "").strip(),
+        }
 
     def save_test_result(self, task: dict) -> bool:
         """保存/更新测试结果到 SQLite
@@ -76,6 +188,50 @@ class ResultService:
             # 计算耗时
             if record.created_at and record.finished_at:
                 record.duration_seconds = (record.finished_at - record.created_at).total_seconds()
+
+            # 历史维度字段（产测码/工单/Device SN/老化参数）
+            try:
+                for key, value in self._history_fields(task).items():
+                    if key in ("aging_time", "loop", "reboot"):
+                        if value and not getattr(record, key, 0):
+                            setattr(record, key, value)
+                    elif value and not getattr(record, key, ""):
+                        setattr(record, key, value)
+            except Exception as e:
+                logger.warning(f"[{test_id}] 历史字段写入失败（忽略）: {e}")
+
+            # 老化结束：生成温度/模块/结论摘要（只做一次）
+            if (record.status in ("completed", "failed", "stopped")
+                    and "aging" in str(record.test_type or "").lower()
+                    and (record.max_temp is None or not record.module_summary)):
+                try:
+                    from .aging_analysis import analyze_aging
+                    probe = dict(task)
+                    probe.update({
+                        "test_id": record.test_id,
+                        "status": record.status,
+                        "params": record.params or task.get("params") or {},
+                        "product_model": record.product_model,
+                        "serial_number": record.serial_number,
+                        "device_ip": record.device_ip,
+                    })
+                    analysis = analyze_aging(record.test_id, task=probe)
+                    facts = analysis.get("facts") or {}
+                    temp = facts.get("temperature") or {}
+                    if temp.get("max") is not None:
+                        record.max_temp = temp.get("max")
+                        record.avg_temp = temp.get("avg")
+                        record.temp_samples = temp.get("count") or 0
+                    modules = facts.get("module_passes") or {}
+                    if modules:
+                        record.module_summary = json.dumps(modules, ensure_ascii=False)
+                    fails = facts.get("module_fail_markers") or []
+                    if fails:
+                        record.fail_items = json.dumps(fails, ensure_ascii=False)
+                    if analysis.get("level"):
+                        record.ai_level = analysis.get("level")
+                except Exception as e:
+                    logger.warning(f"[{test_id}] 老化历史摘要生成失败（忽略）: {e}")
 
             session.add(record)
             session.commit()
@@ -133,7 +289,28 @@ class ResultService:
             if filters.get("serial_number"):
                 query = query.filter(TestRecord.serial_number.like(f"%{filters['serial_number']}%"))
             if filters.get("test_type"):
-                query = query.filter(TestRecord.test_type == filters["test_type"])
+                test_type = str(filters["test_type"]).strip()
+                if "%" in test_type:
+                    query = query.filter(TestRecord.test_type.like(test_type))
+                else:
+                    query = query.filter(TestRecord.test_type == test_type)
+            if filters.get("test_code"):
+                query = query.filter(
+                    TestRecord.test_code == str(filters["test_code"]).strip().upper())
+            if filters.get("wo_no"):
+                query = query.filter(TestRecord.wo_no.like(f"%{filters['wo_no']}%"))
+            if filters.get("device_sn"):
+                query = query.filter(
+                    TestRecord.device_sn.like(f"%{filters['device_sn']}%"))
+            if filters.get("station_no"):
+                query = query.filter(TestRecord.station_no == filters["station_no"])
+            if filters.get("ai_level"):
+                query = query.filter(TestRecord.ai_level == filters["ai_level"])
+            if filters.get("archive_state"):
+                query = query.filter(TestRecord.archive_state == filters["archive_state"])
+            if filters.get("history_tag"):
+                query = query.filter(
+                    TestRecord.history_tag.like(f"%{filters['history_tag']}%"))
             if filters.get("status"):
                 query = query.filter(TestRecord.status == filters["status"])
             if filters.get("product_model"):
@@ -171,14 +348,19 @@ class ResultService:
                 _map = {}
                 if _db2.exists():
                     _marks = ",".join("?" for _ in rows)
-                    _con2 = _sq2.connect(str(_db2), timeout=10)
                     try:
-                        for r in _con2.execute(
-                                f"SELECT test_id, batch FROM oem_bindings "
-                                f"WHERE test_id IN ({_marks})", [r["test_id"] for r in rows]):
-                            _map[r[0]] = r[1] or ""
-                    finally:
-                        _con2.close()
+                        _con2 = _sq2.connect(str(_db2), timeout=10)
+                        try:
+                            for r in _con2.execute(
+                                    f"SELECT test_id, batch FROM oem_bindings "
+                                    f"WHERE test_id IN ({_marks})",
+                                    [r["test_id"] for r in rows]):
+                                _map[r[0]] = r[1] or ""
+                        finally:
+                            _con2.close()
+                    except Exception:
+                        # 新库/未导入工单时没有 oem_bindings 表，忽略批次列
+                        _map = {}
                 for r in rows:
                     r["batch"] = _map.get(r["test_id"], "")
 
@@ -218,6 +400,78 @@ class ResultService:
                 for s in steps
             ]
             return result
+        finally:
+            session.close()
+
+    def backfill_aging_history(self, dry_run: bool = False) -> dict:
+        """把旧老化记录 params 里的产测码/工单/Device SN 回填到显式列（幂等）。"""
+        if not self._session_factory:
+            return {"scanned": 0, "updated": 0, "dry_run": dry_run}
+        session = self._session_factory()
+        try:
+            rows = session.query(TestRecord).filter(
+                TestRecord.test_type.like("%aging%")).all()
+            updated = 0
+            for record in rows:
+                task = {
+                    "test_id": record.test_id,
+                    "test_type": record.test_type,
+                    "product_model": record.product_model,
+                    "serial_number": record.serial_number,
+                    "device_ip": record.device_ip,
+                    "cluster_id": record.cluster_id,
+                    "params": record.params or {},
+                    "extra_info": record.extra_info or {},
+                    "status": record.status,
+                }
+                changed = False
+                for key, value in self._history_fields(task).items():
+                    if key in ("aging_time", "loop", "reboot"):
+                        if value and not getattr(record, key, 0):
+                            setattr(record, key, value)
+                            changed = True
+                    elif value and not getattr(record, key, ""):
+                        setattr(record, key, value)
+                        changed = True
+                # 旧记录补齐温度/模块/结论摘要（日志还在时）
+                if (record.status in ("completed", "failed", "stopped")
+                        and (record.max_temp is None or not record.module_summary)):
+                    try:
+                        from .aging_analysis import analyze_aging
+                        analysis = analyze_aging(record.test_id, task=task)
+                        facts = analysis.get("facts") or {}
+                        temp = facts.get("temperature") or {}
+                        if temp.get("max") is not None:
+                            record.max_temp = temp.get("max")
+                            record.avg_temp = temp.get("avg")
+                            record.temp_samples = temp.get("count") or 0
+                            changed = True
+                        modules = facts.get("module_passes") or {}
+                        if modules:
+                            record.module_summary = json.dumps(
+                                modules, ensure_ascii=False)
+                            changed = True
+                        fails = facts.get("module_fail_markers") or []
+                        if fails:
+                            record.fail_items = json.dumps(
+                                fails, ensure_ascii=False)
+                            changed = True
+                        if analysis.get("level"):
+                            record.ai_level = analysis.get("level")
+                            changed = True
+                    except Exception as e:
+                        logger.warning(
+                            f"[{record.test_id}] 回填老化摘要失败（忽略）: {e}")
+                if changed:
+                    updated += 1
+            if dry_run:
+                session.rollback()
+            else:
+                session.commit()
+            return {"scanned": len(rows), "updated": updated, "dry_run": dry_run}
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 
@@ -277,8 +531,10 @@ class ResultService:
         # 表头
         writer.writerow([
             "test_id", "test_type", "product_model", "serial_number",
+            "test_code", "wo_no", "device_sn", "station_no",
             "board_sn", "device_ip", "status", "passed", "failed",
             "skipped", "total_steps", "duration_seconds",
+            "aging_time", "max_temp", "avg_temp", "ai_level", "archive_state",
             "created_at", "finished_at",
         ])
 
@@ -288,6 +544,10 @@ class ResultService:
                 item.get("test_type", ""),
                 item.get("product_model", ""),
                 item.get("serial_number", ""),
+                item.get("test_code", ""),
+                item.get("wo_no", ""),
+                item.get("device_sn", ""),
+                item.get("station_no", ""),
                 item.get("board_sn", ""),
                 item.get("device_ip", ""),
                 item.get("status", ""),
@@ -296,6 +556,11 @@ class ResultService:
                 item.get("skipped", 0),
                 item.get("total_steps", 0),
                 item.get("duration_seconds", 0),
+                item.get("aging_time", 0),
+                item.get("max_temp", ""),
+                item.get("avg_temp", ""),
+                item.get("ai_level", ""),
+                item.get("archive_state", ""),
                 item.get("created_at", ""),
                 item.get("finished_at", ""),
             ])
@@ -362,6 +627,12 @@ def _parse_datetime(value) -> Optional[datetime]:
 
 def _record_to_dict(r: TestRecord) -> dict:
     """将 TestRecord ORM 对象转为字典"""
+    def _json(raw, default):
+        try:
+            return json.loads(raw) if raw else default
+        except Exception:
+            return default
+
     return {
         "test_id": r.test_id,
         "test_type": r.test_type,
@@ -382,4 +653,31 @@ def _record_to_dict(r: TestRecord) -> dict:
         "duration_seconds": r.duration_seconds or 0.0,
         "created_at": r.created_at.isoformat() if r.created_at else "",
         "finished_at": r.finished_at.isoformat() if r.finished_at else "",
+        # 历史/工单维度
+        "test_code": r.test_code or "",
+        "wo_no": r.wo_no or "",
+        "wo_id": r.wo_id or "",
+        "idh_task_no": r.idh_task_no or "",
+        "device_sn": r.device_sn or "",
+        "mac0": r.mac0 or "",
+        "mac1": r.mac1 or "",
+        "station_no": r.station_no or "",
+        "aging_time": r.aging_time or 0,
+        "loop": r.loop or 0,
+        "reboot": r.reboot or 0,
+        "package_name": r.package_name or "",
+        "package_version": r.package_version or "",
+        "package_md5": r.package_md5 or "",
+        "max_temp": r.max_temp,
+        "avg_temp": r.avg_temp,
+        "temp_samples": r.temp_samples or 0,
+        "module_summary": _json(r.module_summary, {}),
+        "fail_items": _json(r.fail_items, []),
+        "ai_level": r.ai_level or "",
+        "ai_report_path": r.ai_report_path or "",
+        "archive_dir": r.archive_dir or "",
+        "archive_state": r.archive_state or "none",
+        "idh_sync_status": r.idh_sync_status or "",
+        "idh_log_url": r.idh_log_url or "",
+        "history_tag": r.history_tag or "",
     }

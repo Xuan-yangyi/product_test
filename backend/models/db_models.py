@@ -32,6 +32,34 @@ class TestRecord(Base):
     finished_at = Column(DateTime, nullable=True)
     extra_info = Column(JSON, default=dict)
 
+    # ---- 历史/工单维度（老化历史按产测码/工单/SN 查询） ----
+    test_code = Column(String(32), default="", index=True)
+    wo_no = Column(String(128), default="")
+    wo_id = Column(String(128), default="")
+    idh_task_no = Column(String(128), default="")
+    device_sn = Column(String(100), default="", index=True)
+    mac0 = Column(String(32), default="")
+    mac1 = Column(String(32), default="")
+    station_no = Column(String(32), default="")
+    aging_time = Column(Integer, default=0)
+    loop = Column(Integer, default=0)
+    reboot = Column(Integer, default=0)
+    package_name = Column(String(256), default="")
+    package_version = Column(String(64), default="")
+    package_md5 = Column(String(64), default="")
+    max_temp = Column(Float, nullable=True)
+    avg_temp = Column(Float, nullable=True)
+    temp_samples = Column(Integer, default=0)
+    module_summary = Column(Text, default="")
+    fail_items = Column(Text, default="")
+    ai_level = Column(String(32), default="")
+    ai_report_path = Column(String(512), default="")
+    archive_dir = Column(String(512), default="")
+    archive_state = Column(String(32), default="none")
+    idh_sync_status = Column(String(32), default="")
+    idh_log_url = Column(String(512), default="")
+    history_tag = Column(String(128), default="")
+
 
 class StepResult(Base):
     """测试步骤结果表"""
