@@ -455,17 +455,13 @@ class InterfaceLoopTask:
     def _ensure_tftp(self) -> None:
         """接口循环也保持 TFTP 端口打开，root 指向本产品目录。"""
         from .production import firmware_service
-        from .production.flow_manager import (
-            OEM_TFTP_DIR, apply_tftp_peer_roots, load_config, product_tftp_dir,
-        )
+        from .production.flow_manager import load_config, product_tftp_dir
         from .production.tftp_server import get_tftp_server
 
         line = self._line()
         cfg = load_config()
-        peer_mapping = apply_tftp_peer_roots(cfg)
-        # 有按 IP 映射时用共享 root，peer 由映射选择各自产品目录；
-        # 没有映射时仍用本产品目录。
-        root = (Path(OEM_TFTP_DIR) if peer_mapping else product_tftp_dir(line)).resolve()
+        # 产品专属 TFTP 目录（data/Firmware/<LINE>），按当前任务产品线选择
+        root = product_tftp_dir(line).resolve()
         pkg = None
         try:
             pkg = Path(firmware_service.package_dir(cfg)).resolve()
@@ -474,17 +470,12 @@ class InterfaceLoopTask:
         except Exception:
             pkg = None
 
-        # 映射模式下产品目录必须自包含：把固件包内容同步进去，
-        # 这样严格按 IP root 解析时 boot.scr/fip.bin 也能从本产品目录拿到。
+        # 产品目录必须自包含：把固件包内容同步进去，
+        # boot.scr/fip.bin 等从本产品目录直接可取。
         if pkg:
             try:
                 from .production.tftp_server import sync_tftp_root
-                _target = None
-                if peer_mapping:
-                    _target = peer_mapping.get(
-                        str(self.cfg.get("station_ip") or "").strip())
-                if _target is None:
-                    _target = product_tftp_dir(line)
+                _target = product_tftp_dir(line)
                 _n = sync_tftp_root(_target, pkg)
                 self._log(f"产品 TFTP 目录已同步固件文件: {_target} "
                           f"(新增/更新 {_n} 个)")

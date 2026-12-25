@@ -291,19 +291,12 @@ sudo systemctl restart product-test-console.service
 - **取消任务时的号释放**：本轮未测试通过（还没开始/失败/取消）→ 预取的
   SN/MAC 释放回 `unused`，不会被永久占着；本轮已经通过 → 保持 `used`，
   避免同一 SN 被烧到第二块板。
-- **TFTP 按 IP 映射（界面配置）**：配置管理页新增「TFTP 按 IP 映射」，维护
-  `客户端IP → TFTP Root`（存 `production_config.json` 的 `tftp.peer_roots`）。
-  内置 TFTP 按请求来源 IP（U-Boot ipaddr）选择 root，同一个 69 端口可同时给
-  SE13/SM13 等不同产品供文件。**已配置映射的 IP 只使用自己的产品目录**，不再
-  回退共享 root/固件包；启动时会把固件包内容（boot.scr/fip.bin 等）用硬链接
-  同步进该产品目录（oem_*.bin/config.txt 保留任务生成版本），因此 SE13、SM13
-  可以各自使用不同固件且互不串文件。未配置映射的 IP 仍走共享 `/data/tftp`
-  + 固件包 extra root。配置保存后立即应用到正在运行的服务。
-- **产品专属 TFTP root**：创建工位任务时按产品线自动创建并使用
-  `data/Firmware/<LINE>`（SE13 / SM13，如 `/data/product_test/data/Firmware/SE13`）；
-  页面传空或传全局 `/data/tftp` 都会落到产品目录。产品目录只放本产品的
-  `oem_<IP>.bin`，`boot.scr`/固件分片由 TFTP 服务的固件包 extra root 提供，
-  不需要复制整包固件。
+- **产品专属 TFTP root**：TFTP root 跟着当前产品线走，不再按客户端 IP 固定绑定。
+  创建/启动任务时按产品线（或 DTS_TYPE 推断）切到 `data/Firmware/<LINE>`
+  （SE13 / SM13，如 `/data/product_test/data/Firmware/SE13`），并把固件包内容
+  （boot.scr/fip.bin 等）用硬链接同步进该目录；OEM 文件 `oem_<IP>.bin` 也写在
+  该目录。多个产品同时产测时由当前运行任务的产品线决定 root（同一时间只跑
+  一个产品的 TFTP），页面传空或传全局 `/data/tftp` 都会落到产品目录。
 - **SE13 OEM SN 校验**：设备启动、SSH 就绪后读取 `/factory/OEMconfig.ini`
   的 `DEVICE_SN`，与本轮产测认领的 Device SN 比较。不一致时立即断开本次
   SSH，等 20 秒重连重读，首次不一致后最多重试 3 次（共 4 次读取）；

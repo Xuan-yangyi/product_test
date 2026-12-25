@@ -107,8 +107,6 @@ class TFTPServer:
         # 允许额外放行的目录：会话目录里的 tftp/ 是指向固件包目录的软链，
         # 解析后落在 root 之外，必须显式登记才能提供（只放行固件包这一层）。
         self._extra_roots: list[Path] = []
-        # 按客户端 IP 覆盖主 root：{ip: Path}，用于 SE13/SM13 同时产测
-        self._peer_roots: dict[str, Path] = {}
         self._listeners: list[Callable[[dict], None]] = []
 
     def set_event_handler(self, handler: Optional[Callable[[dict], None]]) -> None:
@@ -126,19 +124,6 @@ class TFTPServer:
 
     def set_extra_root(self, path: str | Path | None) -> None:
         self._extra_roots = [Path(path).resolve()] if path else []
-
-    def set_peer_roots(self, mapping: dict | None) -> None:
-        """设置按客户端 IP 的 root 映射（IP -> 目录）。"""
-        out: dict[str, Path] = {}
-        for ip, root in (mapping or {}).items():
-            ip = str(ip or "").strip()
-            if not ip or not root:
-                continue
-            try:
-                out[ip] = Path(root).resolve()
-            except Exception:
-                continue
-        self._peer_roots = out
 
     # ---------------------------------------------------------------- 生命周期
     def _sock_ok(self) -> bool:
@@ -237,7 +222,6 @@ class TFTPServer:
             "bind": self._bind,
             "port": self._port,
             "root": str(self._root),
-            "peer_roots": {k: str(v) for k, v in self._peer_roots.items()},
             "error": self._error,
             "transfer": last,
             "transfers": active,
@@ -477,25 +461,16 @@ class TFTPServer:
         return False
 
     def _resolve(self, filename: str, peer_ip: str = "") -> Optional[Path]:
-        """把请求的文件名解析到 root 或该客户端 IP 的映射 root 内。
+        """把请求的文件名解析到主 root 或 extra root 内。
 
-        客户端 IP 映射优先（U-Boot ipaddr 就是工位 IP）。已映射的客户端
-        只使用自己的产品目录，不再回退共享 root/固件包；产品目录里的
-        boot.scr/fip.bin 等由 sync_tftp_root 从固件包同步（硬链接）。
-        未映射客户端仍使用主 root + extra root。
+        TFTP 根目录由当前产品线决定（data/Firmware/<LINE>），不按客户端
+        IP 分流；产品目录里的 boot.scr/fip.bin 等由 sync_tftp_root 从
+        固件包同步（硬链接），未命中时再回退 extra root（固件包目录）。
         """
         name = filename.replace("\\", "/").lstrip("/")
         if not name or ".." in name.split("/"):
             return None
-        allowed: list[Path] = []
-        mapped = self._peer_roots.get(str(peer_ip or "").strip())
-        if mapped:
-            # 按 IP 映射的客户端只使用自己的产品 TFTP 目录：
-            # 固件/启动脚本/OEM 都在该目录内，不再回退共享 root。
-            allowed.append(mapped)
-        else:
-            allowed.append(self._root)
-            allowed.extend(self._extra_roots)
+        allowed: list[Path] = [self._root, *self._extra_roots]
         seen = set()
         uniq = []
         for base in allowed:

@@ -70,8 +70,7 @@ DEFAULT_CONFIG = {
     "boot": {"ready_regex": "(login:|Buildroot.*login:)", "timeout": 900, "idle_timeout": 180,
              "ssh_delay_seconds": 20},
     "tftp": {"bind": "0.0.0.0", "port": 69, "blocksize": 1468,
-             "windowsize": 16, "external": False, "root": "",
-             "peer_roots": []},
+             "windowsize": 16, "external": False, "root": ""},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
@@ -268,54 +267,7 @@ def save_config(payload: dict) -> dict:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, CONFIG_PATH)
-    try:
-        apply_tftp_peer_roots(cfg)
-    except Exception:
-        pass
     return cfg
-
-
-def load_peer_roots(cfg: dict | None = None) -> dict[str, Path]:
-    """读取 tftp.peer_roots（界面配置）→ {客户端IP: root Path}。"""
-    import ipaddress
-    raw = ((cfg if cfg is not None else load_config()).get("tftp") or {}).get("peer_roots") or []
-    out: dict[str, Path] = {}
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("enabled", True) is False:
-            continue
-        ip = str(entry.get("ip") or "").strip()
-        root = str(entry.get("root") or "").strip()
-        if not ip or not root:
-            continue
-        try:
-            ipaddress.ip_address(ip)
-        except ValueError:
-            logger.warning("忽略非法 TFTP 映射 IP: %s", ip)
-            continue
-        p = Path(root)
-        if not p.is_absolute():
-            p = Config.ATHENA2_ROOT / p
-        p = p.resolve()
-        try:
-            p.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            logger.warning("TFTP 映射目录不可用: %s", p)
-            continue
-        out[ip] = p
-    return out
-
-
-def apply_tftp_peer_roots(cfg: dict | None = None) -> dict[str, Path]:
-    """把界面配置的按 IP root 映射应用到内置 TFTP 服务。"""
-    mapping = load_peer_roots(cfg)
-    try:
-        from .tftp_server import get_tftp_server
-        get_tftp_server().set_peer_roots(mapping)
-    except Exception as e:
-        logger.warning("应用 TFTP peer_roots 失败: %s", e)
-    return mapping
 
 
 def _db():
@@ -802,10 +754,6 @@ class FlowManager:
             # 6) 启动 TFTP（bind/port 取配置，改配置能生效）
             self._tftp.set_event_handler(lambda e: self._log(flow, f"[tftp] {e}"))
             tftp_cfg = cfg.get("tftp", {})
-            peer_mapping = {} if tftp_cfg.get("external") else apply_tftp_peer_roots(cfg)
-            if peer_mapping:
-                self._log(flow, "TFTP 按 IP 映射: " + ", ".join(
-                    f"{ip}->{p}" for ip, p in peer_mapping.items()))
             if tftp_cfg.get("external"):
                 _root_hint = str(tftp_cfg.get("root") or "").strip()
                 if _root_hint:
@@ -858,12 +806,6 @@ class FlowManager:
                         _root_path = session
                     _root_display = str(_root_path)
 
-                # 有按 IP 映射时默认 root 用共享目录：每个 peer 由映射选择
-                # 自己的产品目录，避免不同产品流程抢 root。OEM 也会写到共享目录。
-                if peer_mapping:
-                    _root_path = OEM_TFTP_DIR
-                    _root_display = str(_root_path)
-
                 _oem_name = flow.get("oem_file") or "oem.bin"
                 if not (_root_path / _oem_name).is_file():
                     raise RuntimeError(f"TFTP root 缺少 {_oem_name}: {_root_path}")
@@ -882,30 +824,16 @@ class FlowManager:
                                 f"不能切换 root 到 {desired_root}")
                         self._tftp.stop()
                         self._tftp.set_extra_root(None)
-                # 按 IP 映射时产品目录必须自包含：把固件包同步到该工位
-                # 对应的 peer root（硬链接，不额外占空间），否则严格解析
-                # 下 boot.scr/fip.bin 会找不到。
-                if peer_mapping or task_tftp_root:
+                # 产品目录必须自包含：把固件包同步到任务 TFTP 目录
+                # （硬链接，不额外占空间），否则 boot.scr/fip.bin 会找不到。
+                if task_tftp_root:
                     try:
                         from .tftp_server import sync_tftp_root
-                        _sync_targets = []
-                        if task_tftp_root:
-                            _sync_targets.append(task_tftp_root)
-                        if peer_mapping:
-                            _pr = (peer_mapping.get(str(tftp_ip))
-                                   or peer_mapping.get(str(params.get("device_ip") or "")))
-                            if _pr:
-                                _sync_targets.append(_pr)
-                        _seen = set()
-                        for _t in _sync_targets:
-                            _tp = Path(_t).resolve()
-                            if _tp in _seen:
-                                continue
-                            _seen.add(_tp)
-                            if fw_path.is_dir():
-                                _n = sync_tftp_root(_tp, fw_path)
-                                self._log(flow, f"产品 TFTP 目录已同步固件: "
-                                                f"{_tp} ({_n} 个)")
+                        _tp = Path(task_tftp_root).resolve()
+                        if fw_path.is_dir():
+                            _n = sync_tftp_root(_tp, fw_path)
+                            self._log(flow, f"产品 TFTP 目录已同步固件: "
+                                            f"{_tp} ({_n} 个)")
                     except Exception as _se:
                         self._log(flow, f"同步产品 TFTP 目录失败（忽略）: {_se}")
                 self._tftp.set_root(_root_path)

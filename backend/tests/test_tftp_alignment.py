@@ -132,50 +132,29 @@ def test_manual_sequence_uses_oem_merge_for_se13():
     assert adapt_oem_write_sequence(seq, "SM13") == seq
 
 
-def test_tftp_peer_root_routing(tmp_path):
+def test_tftp_resolve_root_then_extra_root(tmp_path):
+    """TFTP 只按当前产品 root 解析，未命中回退固件包 extra root；不再按客户端 IP 分流。"""
     from backend.services.production.tftp_server import TFTPServer
 
-    default = tmp_path / "default"
-    se13 = tmp_path / "SE13"
-    sm13 = tmp_path / "SM13"
+    product = tmp_path / "SE13"
     pkg = tmp_path / "pkg"
-    for d in (default, se13, sm13, pkg):
+    for d in (product, pkg):
         d.mkdir()
-    (default / "oem_default.bin").write_bytes(b"d")
-    # 共享目录误放了别的工位 OEM：映射客户端不能通过回退拿到
-    (default / "oem_192_168_66_83.bin").write_bytes(b"x")
-    (se13 / "oem_192_168_66_82.bin").write_bytes(b"s")
-    (sm13 / "oem_192_168_66_83.bin").write_bytes(b"m")
-    (pkg / "boot.scr").write_bytes(b"boot")
+    (product / "oem_192_168_66_82.bin").write_bytes(b"s")
+    (product / "boot.scr").write_bytes(b"boot")
+    (pkg / "fip.bin").write_bytes(b"fip")
+    # 别的产品目录文件不能被这个 root 拿到
+    (tmp_path / "oem_192_168_66_83.bin").write_bytes(b"other")
 
-    srv = TFTPServer(root=default)
+    srv = TFTPServer(root=product)
     srv.set_extra_root(pkg)
-    srv.set_peer_roots({"192.168.66.82": se13, "192.168.66.83": sm13})
 
     assert srv._resolve("oem_192_168_66_82.bin", "192.168.66.82") == \
-        se13 / "oem_192_168_66_82.bin"
-    assert srv._resolve("oem_192_168_66_83.bin", "192.168.66.83") == \
-        sm13 / "oem_192_168_66_83.bin"
-    assert srv._resolve("oem_default.bin", "192.168.66.99") == \
-        default / "oem_default.bin"
-    # 映射客户端只能拿自己的 OEM，不能回退共享目录取别家 OEM
-    assert srv._resolve("oem_192_168_66_83.bin", "192.168.66.82") is None
-    # 严格映射：产品目录没有的 boot 文件也不再回退共享/固件包
-    assert srv._resolve("boot.scr", "192.168.66.82") is None
-    # 未映射客户端仍走共享 root + 固件包
-    assert srv._resolve("boot.scr", "192.168.66.99") == pkg / "boot.scr"
-
-
-def test_load_peer_roots_from_config(tmp_path):
-    from backend.services.production.flow_manager import load_peer_roots
-    cfg = {"tftp": {"peer_roots": [
-        {"ip": "192.168.66.82", "root": str(tmp_path / "SE13"), "enabled": True},
-        {"ip": "192.168.66.83", "root": str(tmp_path / "SM13"), "enabled": False},
-        {"ip": "bad-ip", "root": str(tmp_path / "bad"), "enabled": True},
-    ]}}
-    mapping = load_peer_roots(cfg)
-    assert list(mapping) == ["192.168.66.82"]
-    assert (tmp_path / "SE13").is_dir()
+        product / "oem_192_168_66_82.bin"
+    assert srv._resolve("boot.scr", "192.168.66.99") == product / "boot.scr"
+    assert srv._resolve("fip.bin", "192.168.66.82") == pkg / "fip.bin"
+    assert srv._resolve("oem_192_168_66_83.bin", "192.168.66.83") is None
+    assert srv._resolve("../oem_192_168_66_83.bin", "192.168.66.82") is None
 
 
 def test_sync_tftp_root_links_package_but_keeps_dynamic_files(tmp_path):
