@@ -89,6 +89,7 @@ class InterfacePage : public PageWidget {
 
   void startManualTests();
   void startAutoTests();
+  void openOemBurnDialog();
   void stopAllTests();
   void startNextTest();
   void beginTest(const QString &ip);
@@ -141,6 +142,7 @@ class InterfacePage : public PageWidget {
   QGridLayout *m_casesGrid = nullptr;
   QLabel *m_casesState = nullptr;
   QCheckBox *m_writeOem = nullptr;
+  QPushButton *m_oemButton = nullptr;
   QPushButton *m_startButton = nullptr;
   QPushButton *m_stopButton = nullptr;
 

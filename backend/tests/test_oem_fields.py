@@ -49,3 +49,23 @@ def test_other_lines_still_write_sn_and_mac():
     assert values["SN1"] == "DEV1"
     assert values["MAC0"] == "E0A509030001"
     assert values["MAC1"] == "E0A509030002"
+
+
+def test_manual_device_sn_creates_and_reuses_pool_row(tmp_path, mocker):
+    from backend.config import Config
+    from backend.services.oem_service import OemService
+
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    svc = OemService()
+    rid = svc._ensure_manual_sn_row("SE13", "TESTMANUAL001")
+    assert rid > 0
+    assert svc._ensure_manual_sn_row("SE13", "TESTMANUAL001") == rid
+
+    con = svc._db()
+    try:
+        row = con.execute("SELECT sn0,sn1,status,batch FROM oem_sn_pool WHERE id=?",
+                          (rid,)).fetchone()
+    finally:
+        con.close()
+    assert dict(row) == {"sn0": "TESTMANUAL001", "sn1": "TESTMANUAL001",
+                         "status": "unused", "batch": "MANUAL"}

@@ -11,6 +11,7 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
+#include <QFormLayout>
 #include <QGridLayout>
 #include <QHash>
 #include <QHBoxLayout>
@@ -26,13 +27,16 @@
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSharedPointer>
 #include <QSignalBlocker>
 #include <QTableWidgetItem>
 #include <QTextDocument>
 #include <QTime>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QtMath>
 
@@ -349,6 +353,9 @@ void InterfacePage::buildUi() {
   QWidget *startHost = makeRow(m_casesCard, &startRow);
   m_writeOem = new QCheckBox(QStringLiteral("写入 OEM"), startHost);
   startRow->addWidget(m_writeOem);
+  m_oemButton = new QPushButton(QStringLiteral("烧录 OEM"), startHost);
+  m_oemButton->setVisible(m_line == ProductLine::X2);
+  startRow->addWidget(m_oemButton);
   startRow->addStretch(1);
   m_startButton = new QPushButton(QStringLiteral("开始接口测试"), startHost);
   m_startButton->setObjectName(QStringLiteral("primary"));
@@ -932,6 +939,8 @@ void InterfacePage::attachActions() {
           &InterfacePage::toggleSelectAll);
   connect(m_startButton, &QPushButton::clicked, this,
           &InterfacePage::startManualTests);
+  connect(m_oemButton, &QPushButton::clicked, this,
+          &InterfacePage::openOemBurnDialog);
   connect(m_stopButton, &QPushButton::clicked, this,
           &InterfacePage::stopAllTests);
   connect(m_profileCombo, &QComboBox::currentTextChanged, this,
@@ -1617,6 +1626,180 @@ void InterfacePage::setAllCases(bool enabled) {
   }
 }
 
+void InterfacePage::openOemBurnDialog() {
+  const QStringList ips = checkedIps();
+  if (ips.isEmpty()) {
+    Toast::show(this, QStringLiteral("请先勾选一台设备"), true);
+    return;
+  }
+  if (ips.size() != 1) {
+    Toast::show(this, QStringLiteral("OEM 烧录一次只支持勾选一台设备"), true);
+    return;
+  }
+  const QString ip = ips.first();
+
+  auto *dlg = new QDialog(this);
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  dlg->setWindowTitle(QStringLiteral("SE13 OEM 烧录 · %1").arg(ip));
+  dlg->resize(560, 480);
+  auto *layout = new QVBoxLayout(dlg);
+  layout->setContentsMargins(18, 16, 18, 14);
+  layout->setSpacing(10);
+
+  auto *deviceLabel = new QLabel(ip, dlg);
+  auto *existingLabel = new QLabel(QStringLiteral("读取中…"), dlg);
+  existingLabel->setWordWrap(true);
+  auto *macLabel = new QLabel(QStringLiteral("读取中…"), dlg);
+  macLabel->setWordWrap(true);
+  auto *snEdit = new QLineEdit(dlg);
+  snEdit->setPlaceholderText(QStringLiteral("手输 DEVICE_SN（SN1）"));
+  auto *productType = new QLineEdit(
+      QStringLiteral("0x01"), dlg);
+  auto *moduleType = new QLineEdit(
+      QStringLiteral("S64-A0-A3-10"), dlg);
+  auto *dtsType = new QLineEdit(
+      m_currentDts.isEmpty() ? QStringLiteral("cv84x6_se13v1_32G")
+                             : m_currentDts, dlg);
+  auto *testCode = new QLineEdit(dlg);
+  testCode->setPlaceholderText(QStringLiteral("可选，身份回传用"));
+  auto *force = new QCheckBox(QStringLiteral("允许重新烧录（板上已有 DEVICE_SN）"), dlg);
+  auto *resultLabel = new QLabel(dlg);
+  resultLabel->setWordWrap(true);
+  resultLabel->setStyleSheet(QStringLiteral("color:#e6a23c;"));
+
+  auto *form = new QFormLayout();
+  form->addRow(QStringLiteral("设备 IP"), deviceLabel);
+  form->addRow(QStringLiteral("板端 DEVICE_SN"), existingLabel);
+  form->addRow(QStringLiteral("板端 MAC0"), macLabel);
+  form->addRow(QStringLiteral("烧录 DEVICE_SN"), snEdit);
+  form->addRow(QStringLiteral("PRODUCT_TYPE"), productType);
+  form->addRow(QStringLiteral("MODULE_TYPE"), moduleType);
+  form->addRow(QStringLiteral("DTS_TYPE"), dtsType);
+  form->addRow(QStringLiteral("产测码"), testCode);
+  layout->addLayout(form);
+  layout->addWidget(force);
+  layout->addWidget(resultLabel);
+
+  auto *buttons = new QHBoxLayout();
+  auto *refreshBtn = new QPushButton(QStringLiteral("刷新设备信息"), dlg);
+  auto *skipBtn = new QPushButton(QStringLiteral("跳过烧录"), dlg);
+  auto *burnBtn = new QPushButton(QStringLiteral("烧录 OEM"), dlg);
+  burnBtn->setObjectName(QStringLiteral("primary"));
+  auto *closeBtn = new QPushButton(QStringLiteral("关闭"), dlg);
+  buttons->addWidget(refreshBtn);
+  buttons->addStretch(1);
+  buttons->addWidget(skipBtn);
+  buttons->addWidget(burnBtn);
+  buttons->addWidget(closeBtn);
+  layout->addLayout(buttons);
+
+  auto boardDev = QSharedPointer<QString>::create();
+  auto boardMac = QSharedPointer<QString>::create();
+  auto boardMacOk = QSharedPointer<bool>::create(false);
+  QPointer<QDialog> guard(dlg);
+
+  auto refresh = [this, ip, guard, existingLabel, macLabel,
+                  boardDev, boardMac, boardMacOk]() {
+    if (!guard) return;
+    existingLabel->setText(QStringLiteral("读取中…"));
+    macLabel->setText(QStringLiteral("读取中…"));
+    const QString path =
+        QStringLiteral("oem/device-info?device_ip=") +
+        QString::fromUtf8(QUrl::toPercentEncoding(ip));
+    api()->get(path, [guard, existingLabel, macLabel,
+                      boardDev, boardMac, boardMacOk](
+                         const QJsonDocument &doc, bool ok,
+                         const QString &error) {
+      if (!guard) return;
+      if (!ok) {
+        existingLabel->setText(QStringLiteral("读取失败：%1").arg(error.left(160)));
+        macLabel->setText(QStringLiteral("读取失败"));
+        *boardMacOk = false;
+        return;
+      }
+      const QJsonObject o = doc.object();
+      *boardDev = o.value(QStringLiteral("sn1")).toString();
+      *boardMac = o.value(QStringLiteral("mac0")).toString();
+      QString mac = *boardMac;
+      mac.remove(QRegularExpression(QStringLiteral("[^0-9A-Fa-f]")));
+      *boardMacOk = (mac.size() == 12 && mac.toUpper() != QStringLiteral("000000000000"));
+      existingLabel->setText(boardDev->isEmpty() ? QStringLiteral("（空）")
+                                                 : *boardDev);
+      macLabel->setText(QStringLiteral("%1%2")
+                            .arg(boardMac->isEmpty() ? QStringLiteral("（空）")
+                                                     : *boardMac,
+                                 *boardMacOk
+                                     ? QString()
+                                     : QStringLiteral("  [异常：不能烧录]")));
+    });
+  };
+  refresh();
+
+  connect(refreshBtn, &QPushButton::clicked, dlg, refresh);
+  connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::close);
+  connect(skipBtn, &QPushButton::clicked, dlg, [guard, boardDev, boardMacOk,
+                                                resultLabel, dlg]() {
+    if (!guard) return;
+    if (boardDev->trimmed().isEmpty()) {
+      resultLabel->setText(QStringLiteral("板上没有 DEVICE_SN，无法跳过烧录"));
+      return;
+    }
+    if (!*boardMacOk) {
+      resultLabel->setText(QStringLiteral("板端 MAC0 为空/全零，不能跳过烧录"));
+      return;
+    }
+    resultLabel->setText(QStringLiteral("已跳过烧录（仅做接口测试）"));
+    dlg->accept();
+  });
+  connect(burnBtn, &QPushButton::clicked, dlg,
+          [this, guard, ip, snEdit, productType, moduleType, dtsType,
+           testCode, force, resultLabel, boardMacOk]() {
+    if (!guard) return;
+    if (!*boardMacOk) {
+      resultLabel->setText(
+          QStringLiteral("SE13 板端 MAC0 为空/全零，不能烧录；"
+                         "本流程不写 MAC，请先修复出厂 MAC"));
+      return;
+    }
+    const QString ds = snEdit->text().trimmed();
+    if (ds.isEmpty()) {
+      resultLabel->setText(QStringLiteral("请手输 DEVICE_SN"));
+      return;
+    }
+    QJsonObject body;
+    body.insert(QStringLiteral("device_ip"), ip);
+    body.insert(QStringLiteral("sn_ids"), QJsonArray());
+    body.insert(QStringLiteral("mac_ids"), QJsonArray());
+    body.insert(QStringLiteral("manual_device_sn"), ds);
+    body.insert(QStringLiteral("product_type"), productType->text().trimmed());
+    body.insert(QStringLiteral("module_type"), moduleType->text().trimmed());
+    body.insert(QStringLiteral("dts_type"), dtsType->text().trimmed());
+    body.insert(QStringLiteral("test_code"), testCode->text().trimmed());
+    body.insert(QStringLiteral("force"), force->isChecked());
+    body.insert(QStringLiteral("operator"), QStringLiteral("qt"));
+    resultLabel->setText(QStringLiteral("烧录中…"));
+    api()->post(QStringLiteral("oem/burn"), body,
+                 [guard, resultLabel](const QJsonDocument &doc, bool ok,
+                                      const QString &error) {
+                   if (!guard) return;
+                   const QJsonObject r = doc.object();
+                   if (!ok || !r.value(QStringLiteral("success")).toBool()) {
+                     const QString msg =
+                         r.value(QStringLiteral("message")).toString();
+                     resultLabel->setText(
+                         QStringLiteral("烧录失败：%1")
+                             .arg(!msg.isEmpty() ? msg : error.left(240)));
+                     return;
+                   }
+                   resultLabel->setText(
+                       QStringLiteral("烧录成功：DEVICE_SN=%1")
+                           .arg(r.value(QStringLiteral("sn1")).toString()));
+                 });
+  });
+
+  dlg->exec();
+}
+
 void InterfacePage::startManualTests() {
   if (m_autoMode) {
     Toast::show(this, QStringLiteral("自动测试运行中，请先停止"), true);
@@ -2142,6 +2325,11 @@ void InterfacePage::updateButtons() {
   m_autoStopButton->setEnabled(m_autoMode || m_running ||
                                !m_currentTestId.isEmpty());
   m_scanButton->setEnabled(!m_scanning && !m_autoMode);
+  if (m_oemButton) {
+    m_oemButton->setVisible(m_line == ProductLine::X2);
+    m_oemButton->setEnabled(!m_running && !m_autoMode &&
+                            !checkedIps().isEmpty());
+  }
 }
 
 void InterfacePage::setProgress(int percent, const QString &text) {

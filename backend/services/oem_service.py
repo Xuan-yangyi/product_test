@@ -293,6 +293,38 @@ class OemService:
     def _normalize_mac(self, v: str) -> str:
         return re.sub(r"[^0-9A-Fa-f]", "", (v or "").strip()).upper()
 
+    def _ensure_manual_sn_row(self, line: str, manual_ds: str) -> int:
+        """手输 SE13 DEVICE_SN：号池已有则复用，没有则建一条 MANUAL 号池行。
+
+        手输值仍进号池，烧录成功后按 used 记录，避免绕过重复 SN 防护。
+        """
+        ds = str(manual_ds or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", ds):
+            raise ValueError(f"手输 DEVICE_SN 非法: {ds!r}（仅允许字母、数字、下划线、连字符，4~64 位）")
+        self.ensure_tables()
+        con = self._db()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT id,status FROM oem_sn_pool WHERE line=? "
+                "AND sn1=? LIMIT 1", (line, ds)).fetchone()
+            if row:
+                status = str(row["status"] or "")
+                if status in ("used", "burning", "reserved"):
+                    raise ValueError(f"手输 DEVICE_SN {ds} 当前状态为 {status}，不能烧录")
+                con.commit()
+                return int(row["id"])
+            cur = con.execute(
+                "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                "VALUES(?,?,?,?,?)", (line, ds, ds, "unused", "MANUAL"))
+            con.commit()
+            return int(cur.lastrowid)
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
     def _pool_conflict(self, con, table: str, col: str, line: str, value: str):
         """判断一个编号能否导入当前产品线。
 
@@ -650,8 +682,13 @@ class OemService:
 
         sn_ids = [int(i) for i in (req.get("sn_ids") or [])]
         mac_ids = [int(i) for i in (req.get("mac_ids") or [])]
+        manual_ds = str(req.get("manual_device_sn") or "").strip()
+        if not sn_ids and manual_ds:
+            if not is_se13:
+                raise ValueError("手输 DEVICE_SN 仅支持 SE13")
+            sn_ids = [self._ensure_manual_sn_row(line, manual_ds)]
         if not sn_ids:
-            raise ValueError("SN 不能为空，请先在号池中选择 Device SN")
+            raise ValueError("SN 不能为空，请先在号池中选择 Device SN，或手输 SE13 DEVICE_SN")
         if not mac_ids and not is_se13:
             raise ValueError("MAC 不能为空，请先在号池中选择")
         if len(sn_ids) != 1 or len(mac_ids) > 1:

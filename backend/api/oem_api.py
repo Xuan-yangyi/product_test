@@ -42,8 +42,9 @@ class ReleaseReq(BaseModel):
 
 class BurnReq(BaseModel):
     device_ip: str
-    sn_ids: List[int]
-    mac_ids: List[int]
+    sn_ids: List[int] = []
+    mac_ids: List[int] = []
+    manual_device_sn: str = ""
     product_type: str
     module_type: str = ""
     dts_type: str = ""
