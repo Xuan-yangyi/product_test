@@ -1,6 +1,7 @@
 #include "pages/interface_page.h"
 
 #include "api_client.h"
+#include "ui/dialogs.h"
 #include "ui/product_line.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
@@ -107,6 +108,20 @@ QWidget *makeRow(QWidget *parent, QHBoxLayout **layout) {
   row->setSpacing(12);
   if (layout) *layout = row;
   return host;
+}
+
+QString interactionKey(const QJsonObject &request) {
+  const QString created =
+      request.value(QStringLiteral("created_at")).toString();
+  if (!created.isEmpty()) {
+    return request.value(QStringLiteral("test_id")).toString() +
+           QLatin1Char('|') + created;
+  }
+  return request.value(QStringLiteral("test_id")).toString() +
+         QLatin1Char('|') +
+         request.value(QStringLiteral("step_name")).toString() +
+         QLatin1Char('|') +
+         request.value(QStringLiteral("message")).toString();
 }
 
 }  // namespace
@@ -366,6 +381,12 @@ void InterfacePage::buildUi() {
 
   m_pollTimer = new QTimer(this);
   m_pollTimer->setInterval(2000);
+  m_interactTimer = new QTimer(this);
+  m_interactTimer->setInterval(2000);
+  connect(m_interactTimer, &QTimer::timeout, this, [this]() {
+    if (!m_active || !isVisible()) return;
+    pollInteractions();
+  });
   m_autoTimer = new QTimer(this);
   m_autoTimer->setSingleShot(true);
 
@@ -946,6 +967,7 @@ void InterfacePage::activate() {
     loadProfiles();
   }
   if (!m_currentTestId.isEmpty()) m_pollTimer->start(2000);
+  if (m_interactTimer) m_interactTimer->start();
   if (m_loopTimer) m_loopTimer->start();
   loadLoopTasks();
   updateButtons();
@@ -958,6 +980,7 @@ void InterfacePage::deactivate() {
   m_autoBusy = false;
   m_pollTimer->stop();
   m_autoTimer->stop();
+  if (m_interactTimer) m_interactTimer->stop();
   if (m_loopTimer) m_loopTimer->stop();
   if (m_autoMode) {
     m_autoMode = false;
@@ -1642,6 +1665,8 @@ void InterfacePage::startAutoTests() {
 void InterfacePage::stopAllTests() {
   m_stopRequested = true;
   m_queue.clear();
+  m_interactQueue.clear();
+  m_handledInteractions.clear();
   if (m_autoMode) {
     m_autoMode = false;
     m_autoTimer->stop();
@@ -1692,6 +1717,8 @@ void InterfacePage::beginTest(const QString &ip) {
   m_running = true;
   m_currentIp = ip;
   m_currentTestId.clear();
+  m_handledInteractions.clear();
+  m_interactQueue.clear();
   m_lastLoggedStatus.clear();
   m_loggedSteps = 0;
   m_logSeq = 0;
@@ -1882,6 +1909,90 @@ void InterfacePage::pollCurrentTest() {
 
 // 实时日志增量拉取：后端把每条 on_log 同时写进内存环形缓冲，这里按 seq 续传。
 // WebSocket 只推给当时在线的客户端，轮询端必须靠 after_seq 才能不漏不重。
+void InterfacePage::pollInteractions() {
+  if (!m_active || !isVisible() || m_interactBusy ||
+      m_interactDialogOpen || m_currentTestId.isEmpty()) {
+    return;
+  }
+  const QString testId = m_currentTestId;
+  const QString ip = m_currentIp;
+  m_interactBusy = true;
+  api()->get(QStringLiteral("tests/interactions/pending"),
+             [this, testId, ip](const QJsonDocument &doc, bool ok,
+                                const QString &) {
+               m_interactBusy = false;
+               if (!ok) return;
+               const QJsonArray interactions =
+                   doc.object().value(QStringLiteral("interactions")).toArray();
+               for (const QJsonValue &value : interactions) {
+                 QJsonObject request = value.toObject();
+                 if (request.value(QStringLiteral("test_id")).toString() !=
+                     testId) {
+                   continue;
+                 }
+                 const QString key = interactionKey(request);
+                 if (m_handledInteractions.contains(key)) continue;
+                 m_handledInteractions.insert(key);
+                 request.insert(
+                     QStringLiteral("message"),
+                     QStringLiteral("设备 %1：%2")
+                         .arg(ip.isEmpty() ? testId : ip,
+                              request.value(QStringLiteral("message"))
+                                  .toString()));
+                 m_interactQueue.append(request);
+               }
+               if (!m_interactQueue.isEmpty()) {
+                 QTimer::singleShot(0, this,
+                                    &InterfacePage::showNextInteraction);
+               }
+             });
+}
+
+void InterfacePage::showNextInteraction() {
+  if (!m_active || !isVisible()) return;
+  if (m_interactDialogOpen || m_interactQueue.isEmpty()) return;
+  const QJsonObject request = m_interactQueue.first();
+  m_interactQueue.removeFirst();
+  const QString key = interactionKey(request);
+  const QString testId = request.value(QStringLiteral("test_id")).toString();
+
+  m_interactDialogOpen = true;
+  m_interactBusy = true;
+
+  auto *dialog = new InteractDialog(request, this);
+  dialog->exec();
+  const QJsonObject response = dialog->response();
+  dialog->deleteLater();
+  m_interactDialogOpen = false;
+
+  if (response.isEmpty()) {
+    // 用户按 ESC/关闭：保留该请求，下一轮继续提示
+    m_handledInteractions.remove(key);
+    m_interactBusy = false;
+    QTimer::singleShot(500, this, &InterfacePage::showNextInteraction);
+    return;
+  }
+
+  api()->post(QStringLiteral("tests/") + testId +
+                  QStringLiteral("/interact"),
+              response,
+              [this, key](const QJsonDocument &, bool ok,
+                          const QString &error) {
+                if (!ok) {
+                  m_handledInteractions.remove(key);
+                  Toast::show(this,
+                              error.isEmpty()
+                                  ? QStringLiteral("人工确认提交失败")
+                                  : QStringLiteral("人工确认提交失败：%1")
+                                        .arg(error.left(160)),
+                              true);
+                }
+                m_interactBusy = false;
+                QTimer::singleShot(500, this,
+                                   &InterfacePage::showNextInteraction);
+              });
+}
+
 void InterfacePage::pollTestLogs() {
   if (m_currentTestId.isEmpty()) return;
   const QString id = m_currentTestId;
@@ -1923,6 +2034,8 @@ void InterfacePage::finishCurrentTest(const QString &status) {
   appendLog(QStringLiteral("%1 测试结束：%2").arg(ip, statusText(status)));
   m_currentTestId.clear();
   m_currentIp.clear();
+  m_handledInteractions.clear();
+  m_interactQueue.clear();
   m_running = false;
   if (status == QStringLiteral("completed")) {
     setProgress(100, QStringLiteral("%1：测试完成").arg(ip));

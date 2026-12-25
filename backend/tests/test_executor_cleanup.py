@@ -60,3 +60,23 @@ async def test_serial_required_failure_still_cleans_up():
     assert "flag_ran" not in ctx
     assert ctx.get("cleaned") is True
     ex.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_wakes_pending_interaction():
+    import asyncio
+
+    ex = TestExecutor(max_workers=1)
+    step = TestStep(
+        "led_check", "LED检查", lambda c: True, timeout=900, required=False,
+        interaction={"message": "请检查 LED", "dialog_type": "confirm",
+                     "timeout": 900},
+    )
+    task = asyncio.create_task(ex.run("t-int", [step], {}))
+    await asyncio.sleep(0.1)      # 等到 interaction future 建立
+    ex.stop("t-int")
+    await asyncio.wait_for(task, timeout=2)
+
+    status = ex.get_status("t-int")
+    assert status["status"] == "stopped"
+    ex.shutdown()

@@ -84,6 +84,8 @@ class InterfacePage : public PageWidget {
   QStringList checkedIps() const;
   void toggleSelectAll();
   void setAllCases(bool enabled);
+  void pollInteractions();
+  void showNextInteraction();
 
   void startManualTests();
   void startAutoTests();
@@ -147,6 +149,7 @@ class InterfacePage : public PageWidget {
   QPlainTextEdit *m_log = nullptr;
   QTimer *m_pollTimer = nullptr;
   QTimer *m_autoTimer = nullptr;
+  QTimer *m_interactTimer = nullptr;
 
   QVector<QJsonObject> m_devices;
   QVector<QJsonObject> m_cases;
@@ -180,6 +183,11 @@ class InterfacePage : public PageWidget {
   bool m_stopRequested = false;
   bool m_applyingCases = false;
   bool m_rebuildingDevices = false;
+  bool m_interactBusy = false;
+  bool m_interactDialogOpen = false;
+
+  QVector<QJsonObject> m_interactQueue;
+  QSet<QString> m_handledInteractions;
 
   QVector<QJsonObject> m_scanResults;
   ScanDone m_scanDone;

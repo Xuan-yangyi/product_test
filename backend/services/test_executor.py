@@ -140,6 +140,12 @@ class TestExecutor:
                     return
                 i += 1
 
+            # 最后一步执行期间被停止时，循环已结束，必须先判 stop 再按 results 算 failed
+            if self._stop_flags.get(test_id):
+                self._status[test_id]["status"] = "stopped"
+                await self._notify("on_status_change", test_id, "running", "stopped")
+                return
+
             # 检查是否有失败步骤，决定最终状态
             results = self._status[test_id].get("results", [])
             has_failure = any(r and r.get("result") == "fail" for r in results if isinstance(r, dict))
@@ -431,11 +437,24 @@ class TestExecutor:
                 future.set_result(response)
 
     def stop(self, test_id: str):
-        """停止测试（同时唤醒暂停等待，保证暂停中也能退出）"""
+        """停止测试（同时唤醒暂停/人工确认等待，保证暂停中也能退出）"""
         self._stop_flags[test_id] = True
         pause_event = self._pause_events.get(test_id)
         if pause_event is not None:
             pause_event.set()
+        # 人工确认可能正在等 900s：立即回 cancel，避免停止要等超时
+        future = self._interaction_futures.pop(test_id, None)
+        if future is not None and not future.done():
+            try:
+                loop = future.get_loop()
+                loop.call_soon_threadsafe(
+                    lambda: future.done() or future.set_result(
+                        {"action": "cancel", "value": None}))
+            except Exception:
+                try:
+                    future.set_result({"action": "cancel", "value": None})
+                except Exception:
+                    pass
 
     def pause(self, test_id: str):
         """暂停测试"""
