@@ -1653,7 +1653,17 @@ void InterfacePage::openOemBurnDialog() {
   auto *macLabel = new QLabel(QStringLiteral("读取中…"), dlg);
   macLabel->setWordWrap(true);
   auto *snEdit = new QLineEdit(dlg);
-  snEdit->setPlaceholderText(QStringLiteral("手输 DEVICE_SN（SN1）"));
+  snEdit->setPlaceholderText(QStringLiteral("手输 DEVICE_SN（SN1），或从号池选择"));
+  auto *snSource = new QLabel(QStringLiteral("手输"), dlg);
+  auto *pickSnBtn = new QPushButton(QStringLiteral("从 SN 池选择"), dlg);
+  auto *snHost = new QWidget(dlg);
+  auto *snRow = new QHBoxLayout(snHost);
+  snRow->setContentsMargins(0, 0, 0, 0);
+  snRow->setSpacing(8);
+  snRow->addWidget(snEdit, 1);
+  snRow->addWidget(pickSnBtn);
+  auto selectedSnId = QSharedPointer<int>::create(0);
+  auto selectedSnValue = QSharedPointer<QString>::create();
   auto *productType = new QLineEdit(
       QStringLiteral("0x01"), dlg);
   auto *moduleType = new QLineEdit(
@@ -1672,7 +1682,8 @@ void InterfacePage::openOemBurnDialog() {
   form->addRow(QStringLiteral("设备 IP"), deviceLabel);
   form->addRow(QStringLiteral("板端 DEVICE_SN"), existingLabel);
   form->addRow(QStringLiteral("板端 MAC0"), macLabel);
-  form->addRow(QStringLiteral("烧录 DEVICE_SN"), snEdit);
+  form->addRow(QStringLiteral("烧录 DEVICE_SN"), snHost);
+  form->addRow(QStringLiteral("SN 来源"), snSource);
   form->addRow(QStringLiteral("PRODUCT_TYPE"), productType);
   form->addRow(QStringLiteral("MODULE_TYPE"), moduleType);
   form->addRow(QStringLiteral("DTS_TYPE"), dtsType);
@@ -1737,6 +1748,37 @@ void InterfacePage::openOemBurnDialog() {
   refresh();
 
   connect(refreshBtn, &QPushButton::clicked, dlg, refresh);
+  connect(snEdit, &QLineEdit::textEdited, dlg,
+          [selectedSnId, selectedSnValue, snSource](const QString &) {
+    *selectedSnId = 0;
+    selectedSnValue->clear();
+    snSource->setText(QStringLiteral("手输（号池已有则复用，否则创建 MANUAL）"));
+  });
+  connect(pickSnBtn, &QPushButton::clicked, dlg,
+          [this, guard, dlg, snEdit, snSource, selectedSnId,
+           selectedSnValue]() {
+            if (!guard) return;
+            OemPickerDialog picker(api(), QStringLiteral("sn"), dlg);
+            picker.setLine(QStringLiteral("SE13"));
+            if (picker.exec() != QDialog::Accepted) return;
+            const QJsonObject row = picker.selected();
+            QString ds = row.value(QStringLiteral("sn1")).toString().trimmed();
+            if (ds.isEmpty())
+              ds = row.value(QStringLiteral("sn0")).toString().trimmed();
+            if (ds.isEmpty()) {
+              snSource->setText(QStringLiteral("号池行没有 SN/DEVICE_SN"));
+              return;
+            }
+            *selectedSnId = row.value(QStringLiteral("id")).toInt();
+            *selectedSnValue = ds;
+            snEdit->setText(ds);
+            snSource->setText(
+                QStringLiteral("号池 id=%1 · %2 · batch=%3 · sn0=%4")
+                    .arg(QString::number(*selectedSnId),
+                         row.value(QStringLiteral("status")).toString(),
+                         row.value(QStringLiteral("batch")).toString(),
+                         row.value(QStringLiteral("sn0")).toString()));
+          });
   connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::close);
   connect(skipBtn, &QPushButton::clicked, dlg, [guard, boardDev, boardMacOk,
                                                 resultLabel, dlg]() {
@@ -1754,7 +1796,8 @@ void InterfacePage::openOemBurnDialog() {
   });
   connect(burnBtn, &QPushButton::clicked, dlg,
           [this, guard, ip, snEdit, productType, moduleType, dtsType,
-           testCode, force, resultLabel, boardMacOk]() {
+           testCode, force, resultLabel, boardMacOk, selectedSnId,
+           selectedSnValue]() {
     if (!guard) return;
     if (!*boardMacOk) {
       resultLabel->setText(
@@ -1764,14 +1807,20 @@ void InterfacePage::openOemBurnDialog() {
     }
     const QString ds = snEdit->text().trimmed();
     if (ds.isEmpty()) {
-      resultLabel->setText(QStringLiteral("请手输 DEVICE_SN"));
+      resultLabel->setText(QStringLiteral("请手输 DEVICE_SN，或从 SN 池选择"));
       return;
+    }
+    QJsonArray snIds;
+    if (*selectedSnId > 0 && ds == *selectedSnValue) {
+      snIds.append(*selectedSnId);
     }
     QJsonObject body;
     body.insert(QStringLiteral("device_ip"), ip);
-    body.insert(QStringLiteral("sn_ids"), QJsonArray());
+    body.insert(QStringLiteral("sn_ids"), snIds);
     body.insert(QStringLiteral("mac_ids"), QJsonArray());
-    body.insert(QStringLiteral("manual_device_sn"), ds);
+    if (snIds.isEmpty()) {
+      body.insert(QStringLiteral("manual_device_sn"), ds);
+    }
     body.insert(QStringLiteral("product_type"), productType->text().trimmed());
     body.insert(QStringLiteral("module_type"), moduleType->text().trimmed());
     body.insert(QStringLiteral("dts_type"), dtsType->text().trimmed());
