@@ -869,3 +869,10 @@ SM13 dry-run：89 entries / 88 files / 1430711443 bytes / md5_ok=true / 53.9s / 
 - `Route::Firmware` + routeKey `firmware` + 左侧导航「固件升级」（配置管理下方）；
 - arm64 BMCV 构建 `product-test-console = 6ad2cb93` 已上机（备份 bak-fw-*），服务 active。
 - 说明：U 盘/SD 与 dfss 导入对话目前只在 Web/API；Qt 侧如需要下一步补。
+
+### 2026-12-26 23:57 Qt 导航/配置页位置调整（按用户要求）
+- 「固件升级」从左侧导航移到 **配置管理 → 标签行**：配置详情 / AI 配置 / 网络配置 / 存储配置 /
+  工位/平台 / **固件升级**（内嵌 FirmwarePage，切到该 tab 时 activate 刷新）。
+- 「软件升级」从配置标签行移除（tab 隐藏），移到**左下角导航「配置管理」下面**：
+  `Route::Software` → 打开配置管理并选中隐藏的 OTA tab。
+- arm64 BMCV 构建 `product-test-console = 78e9b814` 已上机（备份 bak-tabs2-*），服务 active。

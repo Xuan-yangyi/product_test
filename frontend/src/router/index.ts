@@ -1,5 +1,4 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
-import { useProductLine } from '@/stores/productLine'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -73,9 +72,10 @@ const router = createRouter({
       name: 'production',
       component: () => import('@/views/Sm13TestView.vue'),
       meta: { title: '生产测试' },
-      // SM13 只有一个合并页面：产测循环（自动 TFTP 刷机 + OEM + 接口测试 + 回填）
-      // + 同页可展开的「手动接口测试（不刷机）」；不再拆成两个入口。
-      beforeEnter: () => (useProductLine().current.value === 'SM13' ? true : '/interface-test'),
+      // SM13 是合并页面：产测循环（自动 TFTP 刷机 + OEM + 接口测试 + 回填）
+      // + 同页可展开的「手动接口测试（不刷机）」。
+      // SE13 也允许进入本页（工单任务选「生产测试」后跳转），页面内自带产品线选择；
+      // 不再对非 SM13 静默重定向到 /interface-test（否则建完任务页面跳走、任务“看不见”）。
     },
     {
       path: '/cluster-aging',

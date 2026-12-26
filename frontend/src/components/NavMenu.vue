@@ -72,12 +72,11 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files, Tickets, Promotion, Box } from '@element-plus/icons-vue'
 import { useProductLine } from '@/stores/productLine'
 
 const route = useRoute()
-const router = useRouter()
 const activeRoute = computed(() => {
   const path = route.path
   if (path.startsWith('/test-config') || path.startsWith('/test-run')) return '/cluster-aging'
@@ -97,11 +96,8 @@ const productLines = [
 
 function handleProductLineSwitch(line: string) {
   switchTo(line as 'Athena2' | 'X2' | 'SM13')
-  // SM13 主入口 = /interface-test（接口循环/产测码）。/production（产测循环）
-  // 只是高级入口，不进 SM13 导航；切到其它线时若停在 /production 则退回接口测试。
-  if (line !== 'SM13' && route.path === '/production') {
-    router.push('/interface-test')
-  }
+  // /production 对 SM13/SE13 都可达（页面内自带产品线选择），切换产品线
+  // 不再强制跳回接口测试，避免建完生产任务后被静默重定向。
 }
 </script>
 

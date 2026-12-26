@@ -57,13 +57,13 @@
               <div>SN1：{{ selectedSn.sn1 }}</div>
             </div>
             <div v-else-if="!snOptions.length" class="tip">
-              SM13 号池没有未使用的 SN：请先到「OEM 数据」导入，或到「IDH 工单」拉取
+              {{ lineLabel }} 号池没有未使用的 SN：请先到「OEM 数据」导入，或到「IDH 工单」拉取
               <el-button size="small" text @click="$router.push('/oem')">去 OEM 数据</el-button>
               <el-button size="small" text @click="$router.push('/idh')">去 IDH 工单</el-button>
               <div v-if="otherLineHint" class="tip" style="margin-top: 4px">{{ otherLineHint }}</div>
             </div>
           </el-form-item>
-          <el-form-item label="MAC">
+          <el-form-item v-if="form.line !== 'SE13'" label="MAC">
             <el-select v-model="form.mac_id" filterable style="width: 100%" placeholder="从号池选择">
               <el-option v-for="m in macOptions" :key="m.id" :value="m.id">
                 <div class="opt-main">{{ m.mac0 }}</div>
@@ -75,7 +75,7 @@
               <div>MAC1：{{ selectedMac.mac1 }}</div>
             </div>
             <div v-else-if="!macOptions.length" class="tip">
-              SM13 号池没有未使用的 MAC：请先到「OEM 数据」导入
+              {{ lineLabel }} 号池没有未使用的 MAC：请先到「OEM 数据」导入
               <el-button size="small" text @click="$router.push('/oem')">去 OEM 数据</el-button>
             </div>
           </el-form-item>
@@ -342,7 +342,7 @@
           </el-select>
         </el-form-item>
         <el-form-item label="工位名称">
-          <el-input v-model="taskForm.name" placeholder="例如 SM13-工位-01" />
+          <el-input v-model="taskForm.name" :placeholder="`例如 ${lineLabel}-工位-01`" />
         </el-form-item>
         <el-form-item label="工位设备 IP">
           <el-input v-model="taskForm.device_ip" placeholder="u-boot 会把它设为 ipaddr" />
@@ -544,8 +544,10 @@ import OemBurnDialog from '@/components/OemBurnDialog.vue'
 import TestProgress from '@/components/TestProgress.vue'
 import LogViewer from '@/components/LogViewer.vue'
 import InteractDialog from '@/components/InteractDialog.vue'
+import { useProductLine } from '@/stores/productLine'
 
 const router = useRouter()
+const productLine = useProductLine()
 
 const cfg = ref<any>(null)
 const firmwareOptions = ref<any[]>([])
@@ -665,6 +667,11 @@ const form = reactive<any>({
   tftp_root: '', station_no: '',
 })
 
+// 页面随当前产品线初始化：X2 = SE13，其余默认 SM13（/production 现在对两条线都开放）
+const lineLabel = computed(() => (form.line === 'SE13' ? 'SE13' : 'SM13'))
+const initialLine = (): 'SM13' | 'SE13' =>
+  (productLine.current.value === 'X2' ? 'SE13' : 'SM13')
+
 const statusType = computed(() => {
   const s = flow.value?.status
   return s === 'done' ? 'success' : s === 'failed' ? 'danger' : s === 'running' ? 'warning' : 'info'
@@ -770,6 +777,9 @@ function onLineChange(line: string) {
   form.mac_id = null
   pickedSn.value = null
   pickedMac.value = null
+  // 模板随产品线走：SE13 选 SE13 模板，SM13 选 SM13 模板
+  const match = profileOptions.value.find((n: string) => n.includes(line))
+  if (match) form.profile = match
   loadPool()
 }
 
@@ -781,8 +791,13 @@ async function loadAll() {
   } catch (e: any) { /* 忽略 */ }
   try {
     const pr: any = await http.get('/config/profiles', { silent: true } as any)
-    profileOptions.value = (pr?.profiles || []).map((p: any) => p.name).filter((n: string) => n.includes('SM13'))
-    if (!form.profile && profileOptions.value.length) form.profile = profileOptions.value[0]
+    // SE13/SM13 模板都列出来（任务弹窗可切产品线），默认选当前产品线对应的模板
+    profileOptions.value = (pr?.profiles || []).map((p: any) => p.name)
+      .filter((n: string) => n.includes('SM13') || n.includes('SE13'))
+    if (!form.profile) {
+      form.profile = profileOptions.value.find((n: string) => n.includes(lineLabel.value))
+        || profileOptions.value[0] || ''
+    }
   } catch (e: any) { /* 忽略 */ }
   try {
     // 恢复 DTS 的可选项：sm13v1 是正式设备 dts（16/24/32/64G）
@@ -825,7 +840,7 @@ async function loadPool() {
         .filter(([l, info]: any) => l !== form.line && (info?.sn_counts?.unused || 0) > 0)
         .map(([l, info]: any) => `${l} ${info.sn_counts.unused} 个`)
       if (parts.length) {
-        otherLineHint.value = `其他产品线还有未使用号：${parts.join('，')}。号池按产品线隔离，需在 OEM 数据页把产品线切到 SM13 后重新导入`
+        otherLineHint.value = `其他产品线还有未使用号：${parts.join('，')}。号池按产品线隔离，需在 OEM 数据页把产品线切到 ${form.line} 后重新导入`
       }
     } catch { /* 忽略 */ }
   }
@@ -1348,7 +1363,14 @@ function stopPolling() {
 }
 
 onMounted(() => {
-  Object.assign(form, LINE_DEFAULTS[form.line])
+  // /production 现在对 SM13/SE13 都开放：按当前产品线初始化表单（X2 = SE13）
+  const line = initialLine()
+  if (form.line !== line) {
+    form.line = line
+    taskForm.line = line
+    onTaskLineChange(line)
+  }
+  Object.assign(form, LINE_DEFAULTS[form.line] || LINE_DEFAULTS.SM13)
   loadAll()
   loadTasks().then(() => startTaskPolling())
   loadTftp()
