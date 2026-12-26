@@ -1,0 +1,1143 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>SE13 接口测试全流程</title><style>body{max-width:1000px;margin:24px auto;padding:0 20px;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;line-height:1.7;color:#1f2328}
+h1{border-bottom:2px solid #d0d7de;padding-bottom:8px}h2{margin-top:32px;border-bottom:1px solid #eaeef2;padding-bottom:6px}
+code{background:#f6f8fa;padding:2px 5px;border-radius:4px;font-size:90%}pre{background:#f6f8fa;padding:14px;border-radius:8px;overflow:auto}
+pre code{background:none;padding:0}table{border-collapse:collapse;width:100%;margin:12px 0}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+blockquote{border-left:4px solid #d0d7de;margin:0;padding:4px 12px;color:#57606a}</style></head><body><h1 id="se13-idh">SE13 接口测试全流程（从拉产测码到 IDH 回填）</h1>
+<ul>
+<li>版本：<strong>v1.0</strong></li>
+<li>日期：2026-12-26</li>
+<li>适用：产测平台 <strong>2.2.27</strong>，产品线 <strong>SE13（X2）</strong>，测试类型 <code>se13_interface_test</code></li>
+<li>现场基线与实测：SE9 平台工位 1 <code>192.168.1.9</code>，产测码 <code>AATEKHP8</code>（工单 <code>HQSN20261226001-ZB</code>，100 行 Device SN，35 个工单测试项），任务 <code>03e1ef0f2239</code> 第 1 轮通过（12 个步骤，11 过 1 跳过，约 37 秒）</li>
+<li>代码基线：<code>feature/qt-main-parity</code> @ <code>0025e4c</code>（VERSION 2.2.27）</li>
+</ul>
+<blockquote>
+<p>一句话：SE13 接口测试 = <strong>按产测码拉 IDH 工单 → 按工位建"接口循环任务" → 每轮领一个 Device SN 并通过 SSH 写进板端 OEM → 板端按脚本跑 12 个测试项 → 结果/身份/日志回填 IDH</strong>。全程不刷固件、不重启、不动板端 SN0/MAC。</p>
+</blockquote>
+<hr />
+<h2 id="1">1. 角色与数据流</h2>
+<pre><code>IDH 协同平台 (192.168.1.5:8081/api)
+        │  GET  /public/test/AATEKHP8            （工单快照：Device SN 列表 + 测试项）
+        │  POST /public/test/AATEKHP8/identity   （回传设备身份：SE13 只传 device_sn）
+        │  POST /public/test/AATEKHP8/sn         （回填测试结果）
+        │  POST /public/test/AATEKHP8/log        （上传 syslog/run 日志）
+        ▼
+产测平台 SE9 (/data/product_test, uvicorn :8099)
+        │  ┌─────────────── 拉工单并缓存：idh_work_orders / idh_batches
+        │  ├─────────────── 接口循环 worker：interface_loop_tasks / _runs / _sn_claims
+        │  └─────────────── 测试执行：POST /api/v1/tests → 12 个步骤
+        ▼
+SE13 被测板 (工位 1 = 192.168.1.9, linaro/linaro)
+        ├─ /factory/OEMconfig.ini      （DEVICE_SN / 产品字段 / INTERFACE_FLAG）
+        ├─ /data/SE13_test_files/      （每轮上传的测试脚本）
+        └─ /dev/mmcblk0boot1           （OEM 区：burn_oem.sh 写入）
+</code></pre>
+<p>角色分工：</p>
+<table>
+<thead>
+<tr>
+<th>对象</th>
+<th>职责</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>IDH</td>
+<td>工单与产测码的唯一来源；接收身份/结果/日志</td>
+</tr>
+<tr>
+<td>产测平台（SE9）</td>
+<td>拉工单、建循环任务、领号、SSH 烧 DEVICE_SN、发起并监控测试、回填</td>
+</tr>
+<tr>
+<td>SE13 板</td>
+<td>提供 SSH；执行测试脚本；保存 DEVICE_SN/INTERFACE_FLAG</td>
+</tr>
+<tr>
+<td>操作员</td>
+<td>换板（断电→上电）、在平台点停止/暂停/恢复、异常时人工处置</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="2">2. 前置条件</h2>
+<h3 id="21">2.1 平台配置（一次性）</h3>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>值（现场）</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>IDH 对接</td>
+<td><code>enabled=true</code>，<code>base_url=http://192.168.1.5:8081/api</code></td>
+<td>配置管理 → IDH 工单</td>
+</tr>
+<tr>
+<td>自动回填</td>
+<td><code>auto_fill=true</code></td>
+<td>测试结束自动回填结果 + 日志</td>
+</tr>
+<tr>
+<td>产品线</td>
+<td><code>line=SE13</code></td>
+<td>平台按产品线选配置/脚本</td>
+</tr>
+<tr>
+<td>工位</td>
+<td>工位 1：<code>192.168.1.9</code>（工位 1-SE13），启用</td>
+<td>配置管理 → 工位 IP 配置</td>
+</tr>
+<tr>
+<td>Profile</td>
+<td><code>SE13 S64-A0-A3-10</code>（<code>test_type=se13_interface_test</code>，<code>product_model=SE13</code>）</td>
+<td>产品类型 0x01 / 模块 S64-A0-A3-10 / DTS <code>cv84x6_se13v1_32G</code></td>
+</tr>
+<tr>
+<td>产测码</td>
+<td><code>AATEKHP8</code>（SE13 专用测试码，非正式工单）</td>
+<td>禁止使用 <code>9JP3UBCN</code>（正式工单，<code>forbidden_test_codes</code> 黑名单）</td>
+</tr>
+<tr>
+<td>固件烧录</td>
+<td>SE13 <strong>关闭</strong>（<code>flash_enabled=false</code>）</td>
+<td>接口循环不刷固件；只写 DEVICE_SN/产品字段</td>
+</tr>
+</tbody>
+</table>
+<h3 id="22-se13">2.2 SE13 板（每个工位）</h3>
+<ul>
+<li>已烧录可启动固件，SSH 打开：<code>linaro/linaro</code>，默认 22 端口；</li>
+<li>固定 IP 由 SD 卡 <code>config.txt</code> 提供（工位 1 = <code>192.168.1.9</code>）。<strong>不要删除/修改卡上 <code>config.txt</code></strong>；</li>
+<li><code>/factory/OEMconfig.ini</code> 可读（<code>read_oem.sh</code> 可执行），<code>/dev/mmcblk0boot1</code> 可写（<code>burn_oem.sh</code> 需要）；</li>
+<li>板端 <code>bm_version</code> 可执行（固件版本检查用）；</li>
+<li>夹具/外设按测试项接好：USB、SD 卡、网线（eth0/eth1）、音频回环、凤凰端子等。</li>
+</ul>
+<h3 id="23">2.3 平台本地资产</h3>
+<table>
+<thead>
+<tr>
+<th>资产</th>
+<th>路径</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>测试脚本</td>
+<td><code>data/SE13_test_files/</code></td>
+<td>每轮打包上传到板端 <code>/data/SE13_test_files/</code></td>
+</tr>
+<tr>
+<td>脚本命令/判定</td>
+<td><code>cfg/SE13_cfg/script_cmd_cfg.ini</code></td>
+<td>每个 case 的 <code>exec_cmd</code>、<code>pass_flag</code>、<code>fail_flag</code>、超时</td>
+</tr>
+<tr>
+<td>固件版本 manifest</td>
+<td><code>data/Firmware/SE13/fw_version.json</code> → 回退 <code>cfg/SE13_cfg/fw_version.json</code></td>
+<td><code>bm_version</code> 精确比对（SDK/libsophon/U-Boot/Kernel）</td>
+</tr>
+<tr>
+<td>板端烧号脚本</td>
+<td><code>data/SE13_test_files/burn_oem.sh</code></td>
+<td>由平台上传到 <code>/tmp/burn_oem.sh</code> 执行</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>说明：<code>data/SE13_test_files/</code> 在平台侧是"源目录"，板端目录每轮会先 <code>rm -rf</code> 再解压，避免残留旧脚本。</p>
+</blockquote>
+<hr />
+<h2 id="3">3. 阶段一：拉产测码（工单）</h2>
+<h3 id="31">3.1 界面操作</h3>
+<ol>
+<li>Web/Qt 进入 <strong>工单任务</strong>（<code>/idh</code>）；</li>
+<li>输入产测码 <strong><code>AATEKHP8</code></strong> → 点「获取工单」；</li>
+<li>平台拉取成功后显示：工单号 <code>HQSN20261226001-ZB</code>、待测 100 行、产品型号 <code>SE13(S64-A0-A3-10)</code>、测试项列表；</li>
+<li>平台同时把本工单的 SN/MAC 导入本地号池（生产测试用；接口测试不依赖号池）。</li>
+</ol>
+<h3 id="32">3.2 接口调用链</h3>
+<table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>调用</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>前端 <code>POST /api/v1/idh/work-order {test_code:"AATEKHP8"}</code></td>
+<td>拉工单（不导入号池）</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>idh_service.fetch_work_order()</code> → <code>GET {base_url}/public/test/AATEKHP8</code>（若带工单号则 <code>/public/test/{wo_no}/{code}</code>）</td>
+<td>IDH 3.0 推荐接口</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>code != 0</code> 抛错；否则 <code>_normalize_order_data()</code></td>
+<td>规范化并落库</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>save_batch_options()</code> + <code>save_work_order()</code></td>
+<td>写 <code>idh_batches</code> / <code>idh_work_orders</code>（工单快照）</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>_apply_identity_overlay()</code></td>
+<td>用 <code>idh_device_identity</code> 里已回读的真实 SN/MAC 覆盖显示</td>
+</tr>
+<tr>
+<td>6</td>
+<td>前端随后 <code>POST /api/v1/idh/import</code></td>
+<td>把 Device SN/SN/MAC 导入号池（接口测试可忽略）</td>
+</tr>
+</tbody>
+</table>
+<h3 id="33-aatekhp8">3.3 工单字段（AATEKHP8 实测）</h3>
+<pre><code class="language-json">{
+  &quot;test_code&quot;: &quot;AATEKHP8&quot;,
+  &quot;wo_no&quot;: &quot;HQSN20261226001-ZB&quot;,
+  &quot;wo_id&quot;: &quot;fcf41478-1c5c-421d-ae5e-3014f2187930&quot;,
+  &quot;product_model&quot;: &quot;SE13(S64-A0-A3-10)&quot;,
+  &quot;sn_count&quot;: 100,
+  &quot;sn_required&quot;: false,
+  &quot;mac_required&quot;: false,
+  &quot;production_qty&quot;: 100,
+  &quot;test_items&quot;: &quot;35 项（test_options 由此展开）&quot;,
+  &quot;oem_config&quot;: {
+    &quot;product_type&quot;: &quot;0x01&quot;, &quot;module_type&quot;: &quot;S64-A0-A3-10&quot;,
+    &quot;dts_type&quot;: &quot;cv84x6_se13v1_32G&quot;, &quot;hw_version&quot;: &quot;V1.0&quot;,
+    &quot;product&quot;: &quot;SE13&quot;, &quot;chip&quot;: &quot;CV84X6&quot;, &quot;vender&quot;: &quot;SOPHGO&quot;
+  }
+}
+</code></pre>
+<p>工单行（<code>items[]</code>）核心字段：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>device_sn</code></td>
+<td><strong>本轮测试的唯一键</strong>（SE13 板端 DEVICE_SN，平台按它领号/回填）</td>
+</tr>
+<tr>
+<td><code>sn</code></td>
+<td>SE13 工单为空（<code>sn_required=false</code>），设备回读后仅用于展示/本地留档</td>
+</tr>
+<tr>
+<td><code>mac0/mac1</code></td>
+<td>设备回读值，仅展示/留档；SE13 <strong>不回传</strong> IDH</td>
+</tr>
+<tr>
+<td><code>test_key</code></td>
+<td>规范化时固定的内部键（SE13 = <code>device_sn</code>），保证回读后结果仍能匹配</td>
+</tr>
+</tbody>
+</table>
+<p>关键规则（SE13）：</p>
+<ul>
+<li><strong>产测码唯一来源是工单平台</strong>：建循环任务时会再拉一次工单，用最新 <code>test_options</code>/<code>oem_config</code> 覆盖本地缓存（避免平台已删的项被旧缓存带进任务）；</li>
+<li><strong>设备 SN only</strong>：工单 <code>sn_required=false</code> / <code>mac_required=false</code>，平台只认 <code>device_sn</code>；</li>
+<li>产测码格式：8 位字母数字，自动去空格/连字符并转大写；正式工单码禁止用于测试。</li>
+</ul>
+<hr />
+<h2 id="4">4. 阶段二：创建"接口循环任务"</h2>
+<h3 id="41">4.1 界面操作</h3>
+<ol>
+<li>工单拉取成功后，弹出「选择测试类型」；</li>
+<li>选择 <strong>接口测试</strong>；</li>
+<li>勾选 <strong>循环任务（按工位）</strong>（不勾选则是一次性集群测试）；</li>
+<li>选择工位：<strong>工位 1-SE13（192.168.1.9）</strong>；</li>
+<li>点「创建」→ 平台按工位建任务并立即启动；</li>
+<li>页面跳到 <strong>接口测试</strong>，顶部「接口循环任务」表出现该工位任务，可点「详情」看 case 进展/轮次。</li>
+</ol>
+<h3 id="42">4.2 创建接口</h3>
+<pre><code class="language-http">POST /api/v1/interface/loop/tasks/batch
+{
+  &quot;station_nos&quot;: [1],
+  &quot;test_code&quot;: &quot;AATEKHP8&quot;,
+  &quot;wo_no&quot;: &quot;HQSN20261226001-ZB&quot;,
+  &quot;test_type&quot;: &quot;se13_interface_test&quot;,
+  &quot;product_model&quot;: &quot;SE13&quot;,
+  &quot;profile&quot;: &quot;SE13 S64-A0-A3-10&quot;,
+  &quot;test_options&quot;: { &quot;chip_type_check&quot;: true, &quot;...&quot;: true },
+  &quot;max_cycles&quot;: 0,
+  &quot;max_consecutive_failures&quot;: 3,
+  &quot;sn_same_wait_seconds&quot;: 30,
+  &quot;sn_same_retries&quot;: 3,
+  &quot;test_timeout&quot;: 3600
+}
+</code></pre>
+<h3 id="43-interface_loop_apicreate_batch">4.3 后端处理顺序（<code>interface_loop_api.create_batch</code>）</h3>
+<ol>
+<li>校验工位号 1~10、<code>test_type</code> 非空；</li>
+<li><strong>正式工单黑名单</strong>：<code>test_code in forbidden_test_codes</code> → 400；</li>
+<li><strong>重新拉一次工单</strong>：<code>fetch_work_order(wo_no, test_code)</code>，用平台 <code>test_options</code>/<code>oem_config</code> 覆盖请求体；</li>
+<li>Profile 兜底：产品型号与 profile 不匹配时按 <code>SE13</code> 找 <code>cfg/profiles/SE13 *</code>，避免 SE13 沿用 SM13 模板；</li>
+<li><strong>同工位互斥</strong>：该工位已有 <code>running/pausing/paused</code> 任务 → <strong>409</strong>，不静默替换；</li>
+<li><code>manager.create()</code>：</li>
+<li>生成 12 位任务 ID，写 <code>interface_loop_tasks</code>（<code>status=running</code>，<code>current_step=starting</code>）；</li>
+<li><code>pregenerate_oem()</code>：先领一个 Device SN、生成 <code>oem_&lt;工位IP&gt;.bin</code>、打开 TFTP（为兼容 SM13；SE13 不拉取）；</li>
+<li>启动 worker 线程。</li>
+</ol>
+<blockquote>
+<p>一个工位只保留一个任务；重复创建会先停掉旧任务（无活动任务时）。完成后可删除任务记录（<code>DELETE /tasks/{id}</code>），历史轮次保留在 <code>interface_loop_runs</code>。</p>
+</blockquote>
+<hr />
+<h2 id="5-worker">5. 阶段三：每轮循环（worker 主流程）</h2>
+<p>对应代码：<code>backend/services/interface_loop.py::InterfaceLoopTask._run()</code>。</p>
+<pre><code>while 未停止:
+  1. 刷新工位配置（配置管理改 IP 下一轮生效）
+  2. 续租工位（TTL 120s；冲突→停止）
+  3. 预算检查（max_cycles）
+  4. 从工单按顺序领 Device SN（claim）
+  5. 生成 oem_&lt;工位IP&gt;.bin（TFTP 备用）
+  6. [SE13] SSH 写板端 DEVICE_SN + 产品字段（不写 SN0/MAC）
+  7. 读板端 OEM 并校验 DEVICE_SN
+  8. 异步回传设备身份（只传 device_sn）
+  9. 创建并启动接口测试 → 等待结果
+ 10. 记录轮次；通过→等换板；失败→任务停止
+</code></pre>
+<h3 id="51-station-lease">5.1 工位互斥（station lease）</h3>
+<ul>
+<li>资源键：<code>station:&lt;工位IP&gt;</code>，类型 <code>interface</code>，TTL 120 秒；</li>
+<li>与生产循环共用 <code>station_leases</code> 表：同一工位不能同时跑生产测试和接口循环；</li>
+<li>启动时若已被占用：任务置 <code>stopped</code> + <code>current_step=station_busy</code>，消息写明占用方；</li>
+<li>暂停保留租约，停止/结束/异常释放；每轮续租，测试轮询期间每 30 秒续租一次。</li>
+</ul>
+<h3 id="52-device-snclaim">5.2 领 Device SN（claim）</h3>
+<ul>
+<li>接口：<code>idh_service.claim_next_work_order_sn(test_code, wo_no, task_id)</code>；</li>
+<li>表：<code>interface_loop_sn_claims(test_code, device_sn, task_id, status, seq)</code>，主键 <code>(test_code, device_sn)</code>；</li>
+<li>按工单原始顺序遍历，跳过已有 claim 的 SN；</li>
+<li><strong>同一任务继续</strong>：<code>in_progress/failed/burned</code> 的 claim 会被复用（<code>burned</code> 表示 OEM 已确认写进板，恢复时必须继续测同一块板，不能换号）；</li>
+<li>状态流转：<code>in_progress → burned → passed / failed</code>；<code>defective</code> 表示人工判不良；</li>
+<li>没有可用 SN：任务 <code>paused</code> + <code>waiting_sn</code>（语音提示"工单没有可用 SN"），不空转。</li>
+</ul>
+<h3 id="53-oem">5.3 生成 OEM 文件（兼容/备用）</h3>
+<ul>
+<li><code>write_station_oem(line, station_ip, sn0, sn1, mac0, mac1, product_fields)</code> 写 <code>data/Firmware/SE13/oem_192_168_1_9.bin</code>（以及 OEM_TFTP_DIR）；</li>
+<li>SE13：<code>flash_enabled=false</code> → <strong>不同步任何固件包</strong>；即使目录里有包也会 <code>[ALERT]</code>；</li>
+<li>SE13 接口循环<strong>不重启板子</strong>，所以该 bin 只是备用，板端不会拉取。</li>
+</ul>
+<h3 id="54-se13-device_sn">5.4 SE13 写 DEVICE_SN（关键步骤）</h3>
+<p><code>oem_service.burn_device_sn(..., line="SE13", force=True)</code>：</p>
+<ol>
+<li>SSH 登录 <code>192.168.1.9</code>（linaro/linaro，10s 超时）；</li>
+<li>上传 <code>burn_oem.sh</code> 到 <code>/tmp/burn_oem.sh</code> 并赋可执行；</li>
+<li><code>read_oem.sh</code> 读当前 <code>DEVICE_SN</code>：</li>
+<li>已是本轮号 → <strong>跳过烧写</strong>（换板重测不重复烧）；</li>
+<li>依次写字段（每条 <code>sudo ./burn_oem.sh &lt;字段&gt; &lt;值&gt;</code>，输出必须含 <code>QA_PASS_OEM</code>）：</li>
+</ol>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>值</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PRODUCT</td>
+<td><code>SE13</code></td>
+<td>产品名</td>
+</tr>
+<tr>
+<td>VENDER</td>
+<td><code>SOPHGO</code></td>
+<td>固定</td>
+</tr>
+<tr>
+<td>CHIP</td>
+<td><code>CV84X6</code></td>
+<td>芯片</td>
+</tr>
+<tr>
+<td>HW_VERSION</td>
+<td><code>V1.0</code></td>
+<td>硬件版本</td>
+</tr>
+<tr>
+<td>PRODUCT_TYPE</td>
+<td><code>0x01</code></td>
+<td>来自工单 <code>oem_config</code></td>
+</tr>
+<tr>
+<td>MODULE_TYPE</td>
+<td><code>S64-A0-A3-10</code></td>
+<td>来自工单/profile</td>
+</tr>
+<tr>
+<td>DTS_TYPE</td>
+<td><code>cv84x6_se13v1_32G</code></td>
+<td>来自工单/profile</td>
+</tr>
+<tr>
+<td>SN1</td>
+<td><code>HQDZTE0BFABBF0007</code></td>
+<td><strong>本轮领到的 DEVICE_SN</strong></td>
+</tr>
+<tr>
+<td>INTERFACE_FLAG</td>
+<td><code>0x00</code></td>
+<td><strong>先清接口标志</strong>，测试通过后由 <code>set_interface_flag</code> 置 0x01</td>
+</tr>
+</tbody>
+</table>
+<ol>
+<li>再次 <code>read_oem.sh</code> 回读，<code>DEVICE_SN</code> 必须等于本轮号，否则失败；</li>
+<li><strong>不写 SN0/MAC0/MAC1</strong>：SE13 的 SN/MAC 是 SM13 组装时写入的，平台只改 DEVICE_SN 与产品字段。</li>
+</ol>
+<p>失败处理：写号失败 → claim 置 <code>failed</code>、任务 <code>stopped</code> + <code>oem_failed</code>，语音播报，不继续测试。</p>
+<h3 id="55-oem">5.5 校验设备（OEM 检查）</h3>
+<p><code>_check_device()</code>：</p>
+<ul>
+<li>SSH 探测（5s 超时，5s 间隔，累计 5 分钟）→ 读 <code>/factory/OEMconfig.ini</code>；</li>
+<li><strong>读取失败 ≠ 内容不符</strong>：</li>
+<li>SSH 不通/文件读不到 → 重试，5 分钟后任务 <code>paused</code>（保留 claim，上电后恢复同一 SN）；</li>
+<li>内容不符 → 立即 <code>oem_failed</code> 停止（SE13 只校验 <code>DEVICE_SN</code>；SM13 额外校验 SN0/MAC0/MAC1）；</li>
+<li>校验通过 → claim 置 <code>burned</code>（表示 OEM 已确认写入设备，停止任务时不能释放该 SN）。</li>
+</ul>
+<h3 id="56">5.6 回传设备身份（异步，不阻塞测试）</h3>
+<p><code>_upload_identity_async()</code> → <code>idh_service.upload_device_identity()</code>：</p>
+<ul>
+<li>读取板端 <code>SN0/DEVICE_SN/MAC0/MAC1</code>，本地 <code>idh_device_identity</code> <strong>全量留档</strong>；</li>
+<li><strong>SE13 只向 IDH 发送 <code>device_sn</code></strong>（不带 sn/mac0/mac1）：</li>
+<li>原因：SE13 的 SN/MAC 借用 SM13 号，IDH 里已存在，带上会被判「SN 已存在 / MAC 已存在」整条 blocked；</li>
+<li>上传成功：日志记录 SN/Device/MAC0/MAC1（本地值）；</li>
+<li>平台冲突（<code>SN/MAC 已存在</code>）：标记 <code>blocked</code>，需 IDH 侧解绑后人工重试（<code>POST /idh/outbox/retry-identity</code>）；</li>
+<li>网络失败：进 <code>idh_outbox</code> 后台补传；</li>
+<li>失败不影响本轮测试。</li>
+</ul>
+<hr />
+<h2 id="6-se13-12">6. 阶段四：测试执行（SE13 板端 12 个步骤）</h2>
+<h3 id="61">6.1 发起测试</h3>
+<p><code>_start_test(device_sn)</code>：</p>
+<pre><code class="language-http">POST /api/v1/tests
+{
+  &quot;test_type&quot;: &quot;se13_interface_test&quot;,
+  &quot;product_model&quot;: &quot;SE13&quot;,
+  &quot;device_ip&quot;: &quot;192.168.1.9&quot;,
+  &quot;params&quot;: {
+    &quot;profile&quot;: &quot;SE13 S64-A0-A3-10&quot;,
+    &quot;oem_profile&quot;: &quot;SE13 S64-A0-A3-10&quot;,
+    &quot;test_options&quot;: { &quot;全部 case 先置 false，再叠加工单勾选项&quot;: true },
+    &quot;wo_no&quot;: &quot;HQSN20261226001-ZB&quot;,
+    &quot;test_code&quot;: &quot;AATEKHP8&quot;,
+    &quot;source&quot;: &quot;interface_loop&quot;,
+    &quot;serial_number&quot;: &quot;HQDZTE0BFABBF0007&quot;
+  }
+}
+</code></pre>
+<p>随后 <code>POST /api/v1/tests/{test_id}/start</code>。</p>
+<p>测试项展开规则（<code>expand_test_options</code>）：</p>
+<ol>
+<li>以 <code>cfg/test_case_config.ini [SE13_interface_test]</code> 为底；</li>
+<li>profile 的 <code>test_options</code> 覆盖；</li>
+<li>工单/任务 <code>test_options</code> 最高优先级；</li>
+<li><strong>循环任务强制关闭人工确认项</strong>：<code>led_check/hdmi_check/power_key_check/reset_key_check/rtc_cell_check</code>；</li>
+<li>其余 case 全部显式置 <code>false</code> 再按勾选打开，避免 profile 默认值把 <code>4g/wifi</code> 等重新打开。</li>
+</ol>
+<h3 id="62">6.2 平台执行器</h3>
+<ul>
+<li>SSH 连接 SE13（linaro/linaro，5s 超时）；</li>
+<li><strong>串行步骤</strong>：<code>upload_test_files</code> → 一组自动检查 → <code>set_interface_flag</code> → <code>remove_test_files</code>；</li>
+<li><strong>自动检查步骤并发执行</strong>：芯片/DDR/固件/eMMC/音频/USB/SD/HDMI/以太网 等（不含上传、标志位、清理）按默认 2 个并发 worker 同时跑，因此步骤编号与实际完成先后可能不完全一致；</li>
+<li>任一步骤失败 → 测试最终 <code>failed</code>（<code>required</code> 步骤失败会跳过后续测试项，但清理步骤仍执行）；</li>
+<li>每步结果写 <code>web_test_step_results</code>，实时步骤名/进度通过 <code>/tests/{id}</code> 暴露给循环任务（<code>当前步骤（n/total）</code>）；</li>
+<li>日志写 <code>log/syslog_{test_id}.log</code> 与 <code>log/run_{test_id}.jsonl</code>。</li>
+</ul>
+<h3 id="63-12">6.3 实际步骤序列（现场实测 12 步）</h3>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>case</th>
+<th>中文</th>
+<th>做什么</th>
+<th>判定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td><code>upload_test_files</code></td>
+<td>上传测试文件</td>
+<td>本地 <code>data/SE13_test_files</code> 打包 → 传 <code>/tmp</code> → <code>rm -rf /data/SE13_test_files</code> → 解压 → MD5 校验；进度分 prepare/transfer/extract/verify/done</td>
+<td>目录存在、包完整</td>
+</tr>
+<tr>
+<td>1</td>
+<td><code>chip_type_check</code></td>
+<td>芯片型号检查</td>
+<td><code>devmem 0x27102090</code>，值必须为 0（CV84X6）</td>
+<td><code>QA_PASS_CHIP</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>ddr_size_check</code></td>
+<td>DDR 容量检查</td>
+<td><code>show_ddr</code> / <code>dmesg</code> DRAM 总量（回退 <code>/proc/meminfo</code>），与 <code>DTS_TYPE</code> 的 <code>_32G</code> 比对（允许 -2/+1GB）</td>
+<td>容量匹配</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>firmware_version_check</code></td>
+<td>固件版本检查</td>
+<td><code>bm_version</code>，与 manifest（<code>data/Firmware/SE13/fw_version.json</code> → <code>cfg/SE13_cfg/fw_version.json</code>）比对 SDK/libsophon/U-Boot/Kernel</td>
+<td>字段精确匹配（U-Boot/Kernel 到 commit）</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>emmc_check</code></td>
+<td>eMMC 检查</td>
+<td><code>./check_emmc.sh</code></td>
+<td><code>QA_PASS_EMMC</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>audio_check</code></td>
+<td>音频检查</td>
+<td>音频回环脚本</td>
+<td><code>QA_PASS_*</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>usb_check</code></td>
+<td>USB 检查</td>
+<td><code>./test_usb.sh</code></td>
+<td><code>QA_PASS_USB</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td><code>sdcard_check</code></td>
+<td>SD 卡检测</td>
+<td><code>./test_sdcard.sh</code></td>
+<td><code>QA_PASS_SDCARD</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td><code>hdmi_camera_check</code></td>
+<td>HDMI 自动识别</td>
+<td><strong>接口循环直接 SKIP</strong>（无人值守，不 ping 相机/不抓帧）</td>
+<td>记 <code>skip</code>，不算失败</td>
+</tr>
+<tr>
+<td>9</td>
+<td><code>eth_check</code></td>
+<td>以太网检查</td>
+<td><code>./test_network.sh</code></td>
+<td><code>QA_PASS_NETWORK</code></td>
+</tr>
+<tr>
+<td>10</td>
+<td><code>set_interface_flag</code></td>
+<td>设置接口标志</td>
+<td><code>./set_interface_flag.sh</code> 写 <code>INTERFACE_FLAG=0x01</code> 并回读</td>
+<td><code>QA_PASS_INTERFACE_FLAG</code></td>
+</tr>
+<tr>
+<td>11</td>
+<td><code>remove_test_files</code></td>
+<td>清理测试文件</td>
+<td><code>rm -rf /data/SE13_test_files</code></td>
+<td>执行成功</td>
+</tr>
+</tbody>
+</table>
+<p>被构建器跳过的项（不会出现在步骤里）：</p>
+<table>
+<thead>
+<tr>
+<th>case</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>burn_oem</code></td>
+<td>SE13/SM13 由循环 SSH 写号，旧 OEM 流程不走</td>
+</tr>
+<tr>
+<td><code>burn_sn</code> / <code>burn_mac</code></td>
+<td>SE13 由 <code>burn_oem.sh</code> 一次性写 DEVICE_SN；独立执行会因缺参数误报 <code>QA_FAIL_OEM</code></td>
+</tr>
+<tr>
+<td>人工检查项</td>
+<td>循环无人值守，强制关闭</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>工单里 <code>rs232_check/rs485_check/can_check/5g_check/bluetooth_check/...</code> 即使为 true，只要 <code>cfg/test_case_config.ini [SE13_interface_test]</code> 没有定义该 case，就不会生成步骤。当前 SE13 定义 = 上表 12 项（含 <code>burn_*</code> 会被跳过，故最终 12 步）。</p>
+</blockquote>
+<h3 id="64">6.4 脚本执行细节</h3>
+<ul>
+<li>命令：<code>cd /data/SE13_test_files &amp;&amp; &lt;exec_cmd&gt;</code>（脚本配置 <code>cfg/SE13_cfg/script_cmd_cfg.ini</code>）；</li>
+<li>通过/失败：解析输出里的 <code>pass_flag</code> / <code>fail_flag</code>（如 <code>QA_PASS_USB</code> / <code>QA_FAIL_USB</code>）；</li>
+<li>超时：按 <code>case_timeout</code>（如 ETH 120s、USB 180s、SD 120s）；</li>
+<li>SKIP：脚本输出 <code>[SKIP]</code> 行会作为备注写进步骤详情（不判失败）；</li>
+<li>需要 root 的脚本自行 <code>sudo</code>（密码 linaro），平台以 linaro 用户执行。</li>
+</ul>
+<h3 id="65">6.5 等待测试结果</h3>
+<p><code>_wait_test()</code>：</p>
+<ul>
+<li>每 2 秒 <code>GET /api/v1/tests/{test_id}</code>；</li>
+<li>步骤名变化时更新任务 <code>current_step</code>（如 <code>USB检查（7/12）</code>）；</li>
+<li>每 30 秒续租工位；</li>
+<li>超时（默认 3600 秒）→ 调 <code>/tests/{id}/stop?reason=timeout</code>，本轮失败；</li>
+<li>任务被停止 → 调 <code>/tests/{id}/stop?reason=aborted</code>。</li>
+</ul>
+<hr />
+<h2 id="7-idh">7. 阶段五：结果、身份与日志回填 IDH</h2>
+<p>测试进入 <code>completed/failed/stopped</code> 后，<code>test_manager</code> 调度 <code>idh_service.auto_fill_on_complete(task)</code>（异步，不阻塞资源释放）：</p>
+<ol>
+<li><strong>身份补传</strong>（独立于 <code>auto_fill</code> 开关）：读设备身份，SE13 只发 <code>device_sn</code>；</li>
+<li><code>auto_fill=false</code> → 到此结束；</li>
+<li>校验 SN 属于本工单（<code>idh_device_identity</code> / claims），工程调试测试不上报；</li>
+<li><strong>上传日志</strong>：<code>POST {base_url}/public/test/{wo}/{code}/log</code>，multipart：</li>
+<li>文件内容：<code>syslog_{test_id}.log</code> + <code>run_{test_id}.jsonl</code>（截断 20MB）；</li>
+<li>表单：<code>sn</code>、<code>test_id</code>、<code>reason=completed|failed|timeout</code>、<code>test_type=interface</code>；</li>
+<li>失败/429 → <code>idh_outbox</code> 后台补传；</li>
+<li><strong>回填结果</strong>：<code>POST {base_url}/public/test/{wo}/{code}/sn</code>
+   <code>json
+   {
+     "results": [
+       {"sn": "HQDZTE0BFABBF0007", "passed": true, "result": {...}}
+     ],
+     "test_type": "interface"
+   }</code></li>
+<li>失败时带 <code>fail_items</code>（步骤名 + 错误信息）；</li>
+<li>人工停止且无失败步骤时补 <code>"测试被人工停止，未完成"</code>；</li>
+<li>写 <code>idh_fill_history</code>（本地回填历史），失败进 outbox 按退避重试。</li>
+</ol>
+<blockquote>
+<p>SE13 的 <code>sn</code> 回填值 = 本轮 <code>device_sn</code>（测试任务 <code>serial_number</code>），与工单行 <code>device_sn</code> 一致。</p>
+</blockquote>
+<hr />
+<h2 id="8">8. 阶段六：换板、继续与停止</h2>
+<h3 id="81">8.1 通过后</h3>
+<ol>
+<li>claim → <code>passed</code>，任务 <code>total_pass+1</code>、<code>last_passed_sn=本轮号</code>；</li>
+<li>语音播报 PASS；</li>
+<li>若达到 <code>max_cycles</code> → 任务 <code>stopped + done</code>（"达到计划轮次"）；</li>
+<li>否则等待换板：</li>
+<li>先等 SSH <strong>断开</strong>（断电，最多若干秒）→ <code>waiting_unplug</code>；</li>
+<li>再等 SSH <strong>恢复</strong>（新板/重新上电）→ <code>waiting_plug</code>；</li>
+<li>同一块板不断电 → 不会自动开下一轮（避免同一 SN 重复测）。</li>
+</ol>
+<h3 id="82">8.2 失败后</h3>
+<ul>
+<li>claim → <code>failed</code>，任务立即 <code>stopped + failed</code>，语音播报失败原因；</li>
+<li><strong>接口循环只跑一轮失败即停</strong>，不自动重试；</li>
+<li>人工处置：</li>
+<li><code>POST /tasks/{id}/failure-action {action:"retry"}</code>：恢复测试（同一 SN，可带 <code>max_cycles</code>）；</li>
+<li><code>POST /tasks/{id}/failure-action {action:"defective"}</code>：标记不良，建新任务；</li>
+<li><code>POST /tasks/{id}/release-claim</code>：任务已停止/暂停时，确认后强制释放 claim（设备损坏/空白板等无法证明未烧录的场景），写 <code>log/manual_release.log</code> 审计。</li>
+</ul>
+<h3 id="83">8.3 暂停/恢复/停止</h3>
+<table>
+<thead>
+<tr>
+<th>操作</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>pause</td>
+<td>worker 在安全点停住，保留工位租约与 claim；页面显示 <code>paused</code></td>
+</tr>
+<tr>
+<td>resume</td>
+<td>继续；若已完成计划轮次 → <strong>409</strong>（需显式提高 <code>max_cycles</code>，且必须 &gt; 当前轮次）</td>
+</tr>
+<tr>
+<td>stop</td>
+<td>停线程、释放工位租约、必要时关 TFTP；<code>passed/burned</code> 的 claim 保留，未完成的 claim 释放</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>预算守卫在领号之前：完成计划轮次后 resume 不会"多跑一轮"，也不会出现"领了号、烧了板、却没测"。</p>
+</blockquote>
+<hr />
+<h2 id="9-current_step">9. 状态字典（任务 <code>current_step</code>）</h2>
+<table>
+<thead>
+<tr>
+<th>值</th>
+<th>含义</th>
+<th>后续</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>starting</code></td>
+<td>任务刚创建</td>
+<td>自动进入 claiming_sn</td>
+</tr>
+<tr>
+<td><code>claiming_sn</code></td>
+<td>从工单领 Device SN</td>
+<td>有号→writing_oem；无号→waiting_sn(paused)</td>
+</tr>
+<tr>
+<td><code>writing_oem</code></td>
+<td>生成 oem_<IP>.bin</td>
+<td>burning_device_sn</td>
+</tr>
+<tr>
+<td><code>burning_device_sn</code></td>
+<td>SSH 写 DEVICE_SN+产品字段（仅 SE13）</td>
+<td>checking_device</td>
+</tr>
+<tr>
+<td><code>checking_device</code></td>
+<td>读 OEM 校验</td>
+<td>通过→device_ready；SSH 不通→paused</td>
+</tr>
+<tr>
+<td><code>waiting_ssh</code></td>
+<td>OEM 读取失败重试中</td>
+<td>5 分钟超时→paused</td>
+</tr>
+<tr>
+<td><code>device_ready</code></td>
+<td>身份已回传，准备测试</td>
+<td>进入步骤名</td>
+</tr>
+<tr>
+<td><code>&lt;中文步骤&gt;（n/12）</code></td>
+<td>测试进行中</td>
+<td>直到 completed/failed</td>
+</tr>
+<tr>
+<td><code>waiting_next</code></td>
+<td>本轮通过，等待换板</td>
+<td>新板→claiming_sn</td>
+</tr>
+<tr>
+<td><code>waiting_unplug</code> / <code>waiting_plug</code></td>
+<td>等断电 / 等上电</td>
+<td>超时→暂停</td>
+</tr>
+<tr>
+<td><code>waiting_sn</code></td>
+<td>工单无可用 SN</td>
+<td>paused</td>
+</tr>
+<tr>
+<td><code>paused</code></td>
+<td>设备不可用等</td>
+<td>resume 继续</td>
+</tr>
+<tr>
+<td><code>oem_failed</code></td>
+<td>写号/校验失败</td>
+<td>stopped，需人工</td>
+</tr>
+<tr>
+<td><code>failed</code></td>
+<td>测试失败</td>
+<td>stopped，可 retry/defective</td>
+</tr>
+<tr>
+<td><code>done</code></td>
+<td>达到计划轮次</td>
+<td>stopped</td>
+</tr>
+<tr>
+<td><code>station_busy</code></td>
+<td>工位被其它任务占用</td>
+<td>stopped</td>
+</tr>
+</tbody>
+</table>
+<p>claim 状态：<code>in_progress</code> → <code>burned</code>（OEM 已确认写入）→ <code>passed</code> / <code>failed</code>；人工不良 <code>defective</code>。</p>
+<hr />
+<h2 id="10-sop">10. 现场 SOP</h2>
+<h3 id="101">10.1 开线前</h3>
+<ol>
+<li>确认 SE13 板已插 SD 卡（<code>config.txt</code> 固定 <code>192.168.1.9</code>）、网线接测试网段、上电；</li>
+<li>平台「配置管理 → 工位 IP」确认工位 1 = <code>192.168.1.9</code>、启用；</li>
+<li>「配置管理 → IDH 工单」确认对接启用、<code>base_url</code> 正确；</li>
+<li>「配置管理 → 固件版本管理」确认 SE13 <strong>未开启烧录</strong>（接口测试不需要固件包）；</li>
+<li>板端 SSH 自检：<code>ssh linaro@192.168.1.9</code>（密码 linaro）可登录。</li>
+</ol>
+<h3 id="102">10.2 开始测试</h3>
+<ol>
+<li>工单任务 → 输入 <code>AATEKHP8</code> → 获取工单（100 行、35 项）；</li>
+<li>选择 <strong>接口测试</strong> → 勾选 <strong>循环任务（按工位）</strong> → 选工位 1 → 创建；</li>
+<li>到 <strong>接口测试</strong> 页观察任务：<code>领号 → 写 DEVICE_SN → 校验 → 上传测试文件 → 各 case（n/12）→ 通过/失败</code>。</li>
+</ol>
+<h3 id="103">10.3 每块板</h3>
+<ol>
+<li>放上待测板 → 上电；</li>
+<li>任务自动领下一个 Device SN 并写入板端（板上旧号会被覆盖，属正常）；</li>
+<li>测完：</li>
+<li>PASS：语音提示，<strong>断电</strong>换下一块（不断电不会开下一轮）；</li>
+<li>FAIL：语音提示，任务停止，按 8.2 处置。</li>
+</ol>
+<h3 id="104">10.4 收线</h3>
+<ol>
+<li>点「停止」结束循环任务（释放工位租约）；</li>
+<li>需要时删除任务记录（历史轮次仍保留）；</li>
+<li>检查 IDH 回填：工单详情里对应 Device SN 的接口测试结果为 PASS/FAIL，日志 URL 可打开。</li>
+</ol>
+<h3 id="105">10.5 异常速查</h3>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>原因</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>OEM 检查失败：DEVICE_SN 不一致</code></td>
+<td>板端旧号未被覆盖/写号失败</td>
+<td>看任务日志 <code>burning_device_sn</code>；确认 SSH/<code>burn_oem.sh</code>；必要时人工重跑</td>
+</tr>
+<tr>
+<td><code>设备不可用</code> / <code>waiting_ssh</code> 5 分钟</td>
+<td>板未上电/网线/SD 固定 IP 未生效</td>
+<td>检查上电与网络；任务 <code>paused</code>，恢复后同一 SN 继续</td>
+</tr>
+<tr>
+<td><code>工单没有可用 Device SN</code></td>
+<td>100 行已全部 claim/passed/failed</td>
+<td>换产测码/工单，或人工释放 claim</td>
+</tr>
+<tr>
+<td>身份回传 <code>blocked</code>（SN/MAC 已存在）</td>
+<td>SE13 板端 SN/MAC 借用了 SM13 号</td>
+<td>等 IDH 解绑后 <code>POST /idh/outbox/retry-identity</code>；平台不再带 sn/mac 上传</td>
+</tr>
+<tr>
+<td>测试失败 <code>QA_FAIL_*</code></td>
+<td>对应外设/夹具/脚本失败</td>
+<td>看步骤详情与 <code>syslog_{test_id}.log</code>；修夹具后 <code>failure-action=retry</code></td>
+</tr>
+<tr>
+<td>同工位创建 409</td>
+<td>已有 running/paused 任务</td>
+<td>先停止旧任务或等待</td>
+</tr>
+<tr>
+<td>TFTP 绑定 69 失败</td>
+<td>端口被占用</td>
+<td>查 <code>pgrep -af tftp</code>/服务，释放后重启任务（SE13 本身不依赖刷机）</td>
+</tr>
+<tr>
+<td>HDMI 自动识别 <code>skip</code></td>
+<td>接口循环无人值守</td>
+<td>正常；需要判屏时用单次测试/人工确认</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="11-2026-12-26">11. 实测证据（2026-12-26 现场）</h2>
+<p><strong>任务</strong> <code>03e1ef0f2239</code>（工位 1 / 192.168.1.9 / AATEKHP8 / profile SE13 S64-A0-A3-10）</p>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>轮次</td>
+<td>1 / 1（max_cycles=1）</td>
+</tr>
+<tr>
+<td>Device SN</td>
+<td><code>HQDZTE0BFABBF0007</code></td>
+</tr>
+<tr>
+<td>测试 ID</td>
+<td><code>3102b555-a79</code></td>
+</tr>
+<tr>
+<td>开始/结束</td>
+<td>21:00:58 / 21:01:36（约 37 秒）</td>
+</tr>
+<tr>
+<td>步骤</td>
+<td>12：11 passed / 0 failed / 1 skipped（hdmi_camera_check）</td>
+</tr>
+<tr>
+<td>结果</td>
+<td><code>completed</code>，claim=<code>passed</code>，<code>last_result=pass</code></td>
+</tr>
+<tr>
+<td>板端</td>
+<td>DEVICE_SN 写入并回读一致；<code>INTERFACE_FLAG=0x01</code>；<code>/data/SE13_test_files</code> 已清理</td>
+</tr>
+</tbody>
+</table>
+<p>同批次其他轮次：</p>
+<table>
+<thead>
+<tr>
+<th>任务</th>
+<th>Device SN</th>
+<th>测试 ID</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>fb7d256e875a</code></td>
+<td>HQDZTE0BFABBF0005</td>
+<td><code>6c1283ab-10f</code></td>
+<td>completed（11 过 1 跳过）</td>
+</tr>
+<tr>
+<td><code>fddf254d5dca</code></td>
+<td>HQDZTE0BFABBF0004</td>
+<td><code>98f18bdf-7b2</code></td>
+<td>completed</td>
+</tr>
+</tbody>
+</table>
+<p>工单 claim 统计（AATEKHP8）：<code>passed=4</code>、<code>failed=3</code>、<code>burned=1</code>。</p>
+<hr />
+<h2 id="12-api">12. API 一览</h2>
+<h3 id="121-se9">12.1 产测平台（SE9）</h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>路径</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/idh/work-order</code></td>
+<td>按产测码拉工单（<code>{test_code}</code>）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/idh/task</code></td>
+<td>IDH 3.0.1 创建/复用测试任务，取快照</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/v1/idh/work-orders/{code}</code></td>
+<td>工单快照 + 每个 Device SN 最近结果</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/idh/import</code></td>
+<td>工单 SN/MAC 导入本地号池</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/interface/loop/tasks/batch</code></td>
+<td>按工位建接口循环任务</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/v1/interface/loop/tasks</code></td>
+<td>任务列表</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/v1/interface/loop/tasks/{id}</code></td>
+<td>任务详情（含 runs）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/interface/loop/tasks/{id}/start</code></td>
+<td>启动（预算已满→409）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/interface/loop/tasks/{id}/pause</code></td>
+<td>暂停</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/interface/loop/tasks/{id}/resume</code></td>
+<td>恢复（可提高 max_cycles）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/interface/loop/tasks/{id}/stop</code></td>
+<td>停止</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/interface/loop/tasks/{id}/failure-action</code></td>
+<td>retry / defective</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/interface/loop/tasks/{id}/release-claim</code></td>
+<td>人工释放 claim（需 confirm+reason）</td>
+</tr>
+<tr>
+<td>DELETE</td>
+<td><code>/api/v1/interface/loop/tasks/{id}</code></td>
+<td>删除任务记录</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/v1/tests</code> + <code>/tests/{id}/start</code></td>
+<td>创建/启动单次接口测试</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/v1/tests/{id}</code></td>
+<td>步骤/状态/进度</td>
+</tr>
+</tbody>
+</table>
+<h3 id="122-idh-base_urlhttp192168158081api">12.2 IDH 公有接口（<code>{base_url}=http://192.168.1.5:8081/api</code>）</h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>路径</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/public/test/{test_code}</code></td>
+<td>拉工单（3.0）</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/public/test/{wo_no}/{test_code}</code></td>
+<td>拉工单（旧接口兼容）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/public/test/{test_code}/task</code></td>
+<td>创建/复用测试任务（3.0.1）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/public/test/{test_code}/identity</code></td>
+<td>回传设备身份（SE13 只传 <code>device_sn</code>）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/public/test/{test_code}/sn</code></td>
+<td>回填测试结果</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/public/test/{test_code}/log</code></td>
+<td>上传测试日志（multipart）</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="13">13. 代码与配置索引</h2>
+<table>
+<thead>
+<tr>
+<th>功能</th>
+<th>文件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>接口循环任务/worker</td>
+<td><code>backend/services/interface_loop.py</code>（<code>_run</code> 1584、<code>_burn_device_sn_on_board</code> 1330、<code>_check_device</code> 1187、<code>_start_test</code> 1441、<code>_wait_test</code> 1488）</td>
+</tr>
+<tr>
+<td>循环任务 API</td>
+<td><code>backend/api/interface_loop_api.py</code></td>
+</tr>
+<tr>
+<td>工单拉取/规范化</td>
+<td><code>backend/services/idh_service.py</code>（<code>fetch_work_order</code> 1268、<code>claim_next_work_order_sn</code> 970、<code>upload_identity</code> 1419、<code>auto_fill_on_complete</code> 2296）</td>
+</tr>
+<tr>
+<td>SE13 写号/读 OEM</td>
+<td><code>backend/services/oem_service.py</code>（<code>burn_device_sn</code> 1001、<code>read_device_oem</code> 1099）</td>
+</tr>
+<tr>
+<td>测试步骤构建</td>
+<td><code>backend/services/config_service.py</code>（<code>build_test_steps</code> 550）</td>
+</tr>
+<tr>
+<td>脚本执行/判定</td>
+<td><code>backend/engine/script_runner.py</code></td>
+</tr>
+<tr>
+<td>固件版本比对</td>
+<td><code>backend/services/firmware_version.py</code></td>
+</tr>
+<tr>
+<td>测试执行/回填触发</td>
+<td><code>backend/services/test_manager.py</code>、<code>backend/services/test_executor.py</code></td>
+</tr>
+<tr>
+<td>工位租约</td>
+<td><code>backend/services/station_lease.py</code></td>
+</tr>
+<tr>
+<td>工位配置</td>
+<td><code>cfg/station_config.json</code>（运行时）</td>
+</tr>
+<tr>
+<td>SE13 测试项定义</td>
+<td><code>cfg/test_case_config.ini [SE13_interface_test]</code></td>
+</tr>
+<tr>
+<td>SE13 脚本命令</td>
+<td><code>cfg/SE13_cfg/script_cmd_cfg.ini</code></td>
+</tr>
+<tr>
+<td>SE13 固件 manifest</td>
+<td><code>data/Firmware/SE13/fw_version.json</code>（优先）→ <code>cfg/SE13_cfg/fw_version.json</code></td>
+</tr>
+<tr>
+<td>SE13 测试脚本</td>
+<td><code>data/SE13_test_files/</code>（含 <code>burn_oem.sh</code>、<code>set_interface_flag.sh</code>、<code>read_oem.sh</code> 由板端提供）</td>
+</tr>
+<tr>
+<td>任务表</td>
+<td><code>results.db</code>：<code>interface_loop_tasks</code> / <code>interface_loop_runs</code> / <code>interface_loop_sn_claims</code></td>
+</tr>
+<tr>
+<td>IDH 表</td>
+<td><code>idh_work_orders</code> / <code>idh_batches</code> / <code>idh_device_identity</code> / <code>idh_fill_history</code> / <code>idh_outbox</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="a">附录 A：关键口径</h2>
+<ol>
+<li><strong>SE13 不刷固件</strong>：接口循环只写 DEVICE_SN + 产品字段；<code>flash_enabled=false</code> 时不向 TFTP 目录同步任何固件包。</li>
+<li><strong>不动板端 SN0/MAC</strong>：SE13 的 SN/MAC 由 SM13 组装时写入，接口测试只改 DEVICE_SN；身份回传 IDH 只传 <code>device_sn</code>，本地全量留档。</li>
+<li><strong>SD <code>config.txt</code> 必须保留</strong>：SE13 上电固定 IP 依赖它；U-Boot 卡住与它无关。</li>
+<li><strong>产测码</strong>：SE13 用 <code>AATEKHP8</code>；正式工单码（<code>9JP3UBCN</code> 等）禁止用于测试。</li>
+<li><strong>换板靠断电</strong>：同一块板 SSH 不断开时不会自动开下一轮；循环通过"SSH 断开→恢复"识别换板。</li>
+<li><strong>失败即停</strong>：接口循环一轮失败立即停止，需人工 retry/判不良，不自动重试。</li>
+<li><strong>无人值守</strong>：人工确认项与 HDMI 相机检查在循环里跳过（记 skip），不阻塞整轮。</li>
+</ol></body></html>
