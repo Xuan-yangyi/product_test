@@ -1012,32 +1012,43 @@ void IdhPage::createTasks() {
                 showOrder();
                 const QJsonObject oem =
                     m_order.value(QStringLiteral("oem_config")).toObject();
-                QString line = jstr(oem, "product", poolLine()).toUpper();
-                if (line.contains(QStringLiteral("SE13"))) line = QStringLiteral("SE13");
+                // 用 inferLine() 归一化，避免 OEM product 是 S64-N3-83-10/
+                // SM13 V1 等文案时把非法 line 传给生产任务。
+                const QString inferred = inferLine();
+                QString line = inferred == QStringLiteral("X2")
+                                   ? QStringLiteral("SE13")
+                                   : inferred;
                 const bool se13 = line == QStringLiteral("SE13");
+                const bool sm13 = line == QStringLiteral("SM13");
                 auto pick = [&oem](const char *key, const QString &fallback) {
                   const QString v = jstr(oem, key);
                   return v.isEmpty() ? fallback : v;
                 };
                 const QString productType =
                     se13 ? pick("product_type", QStringLiteral("0x01"))
-                         : jstr(oem, "product_type");
+                         : sm13 ? pick("product_type", QStringLiteral("0x16"))
+                                : jstr(oem, "product_type");
                 const QString moduleType =
                     se13 ? pick("module_type", QStringLiteral("S64-A0-A3-10"))
-                         : jstr(oem, "module_type");
+                         : sm13 ? pick("module_type", QStringLiteral("S64-N3-83-10"))
+                                : jstr(oem, "module_type");
                 const QString dtsType =
                     se13 ? pick("dts_type", QStringLiteral("cv84x6_se13v1_32G"))
-                         : jstr(oem, "dts_type");
+                         : sm13 ? pick("dts_type", QStringLiteral("cv84x6_sm13v1_32G"))
+                                : jstr(oem, "dts_type");
                 const QString productName =
                     se13 ? pick("product", QStringLiteral("SE13"))
-                         : jstr(oem, "product");
+                         : sm13 ? pick("product", QStringLiteral("SM13"))
+                                : jstr(oem, "product");
                 const QString chip =
                     se13 ? pick("chip", QStringLiteral("CV84X6"))
-                         : jstr(oem, "chip");
+                         : sm13 ? pick("chip", QStringLiteral("CV84X6"))
+                                : jstr(oem, "chip");
                 const QString testType =
                     se13 ? QStringLiteral("se13_interface_test")
-                         : jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
-                                "test_type", testTypeFor(kind));
+                         : sm13 ? QStringLiteral("sm13_interface_test")
+                                : jstr(m_prodConfig.value(QStringLiteral("test")).toObject(),
+                                       "test_type", testTypeFor(kind));
 
                 if (kind == QStringLiteral("production")) {
                   QJsonArray stationNos;
@@ -1059,11 +1070,14 @@ void IdhPage::createTasks() {
                       {QStringLiteral("module_type"), moduleType},
                       {QStringLiteral("dts_type"), dtsType},
                       {QStringLiteral("restore_dts"),
-                       se13 ? QString() : jstr(oem, "dts_type")},
+                       se13 ? QString()
+                            : sm13 ? pick("dts_type",
+                                          QStringLiteral("cv84x6_sm13v1_32G"))
+                                   : jstr(oem, "dts_type")},
                       {QStringLiteral("product"), productName},
                       {QStringLiteral("chip"), chip},
                       {QStringLiteral("hw_version"),
-                       pick("hw_version", QStringLiteral("V1"))},
+                       pick("hw_version", QStringLiteral("V1.0"))},
                       {QStringLiteral("firmware"),
                        jstr(m_prodConfig.value(QStringLiteral("firmware"))
                                 .toObject(),

@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -174,3 +175,117 @@ def set_root(path: str) -> dict:
     apply()
     logger.info(f"数据保存位置已切换到 {root}")
     return get_config()
+
+
+# ---------------------------------------------------------------------------
+# 磁盘 / 日志 / 备份 上限与告警（P1-8）
+# ---------------------------------------------------------------------------
+_STORAGE_LIMITS_DEFAULT = {
+    "disk_warn_percent": 85,
+    "disk_critical_percent": 95,
+    "log_dir_max_mb": 2048,
+    "backups_max_count": 40,
+    "results_db_max_mb": 2048,
+}
+_STATUS_CACHE: Optional[dict] = None
+_STATUS_CACHE_TS = 0.0
+
+
+def _limits() -> dict:
+    import json
+    limits = dict(_STORAGE_LIMITS_DEFAULT)
+    path = Config.CFG_DIR / "storage_config.json"
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k in limits:
+                    if k in data:
+                        limits[k] = data[k]
+    except Exception as e:
+        logger.warning(f"读取 storage_config.json 失败（用默认值）: {e}")
+    return limits
+
+
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+def _mb(n: int) -> float:
+    return round(n / 1024 / 1024, 2)
+
+
+def storage_status(force: bool = False) -> dict:
+    """返回磁盘/日志/DB/备份占用与超限告警，供状态栏和 API 使用。"""
+    global _STATUS_CACHE, _STATUS_CACHE_TS
+    now = time.time()
+    if (not force) and _STATUS_CACHE and now - _STATUS_CACHE_TS < 30:
+        return _STATUS_CACHE
+    limits = _limits()
+    root = Config.ATHENA2_ROOT
+    try:
+        usage = shutil.disk_usage(str(root))
+        total_gb = round(usage.total / 2**30, 1)
+        free_gb = round(usage.free / 2**30, 1)
+        used_percent = round(usage.used * 100.0 / usage.total, 1) if usage.total else 0.0
+    except Exception:
+        total_gb = free_gb = 0.0
+        used_percent = 0.0
+
+    log_dir = Config.LOG_DIR
+    log_mb = _mb(_dir_bytes(log_dir))
+    db_path = Config.DATA_DIR / "results.db"
+    try:
+        db_mb = _mb(db_path.stat().st_size) if db_path.exists() else 0.0
+    except OSError:
+        db_mb = 0.0
+    backups = root / "backups"
+    try:
+        backups_count = sum(1 for p in backups.iterdir()) if backups.is_dir() else 0
+    except OSError:
+        backups_count = 0
+
+    warnings = []
+    level = "ok"
+    if used_percent >= float(limits["disk_critical_percent"]):
+        level = "critical"
+        warnings.append(
+            f"磁盘使用 {used_percent}%（阈值 {limits['disk_critical_percent']}%）")
+    elif used_percent >= float(limits["disk_warn_percent"]):
+        level = "warn"
+        warnings.append(
+            f"磁盘使用 {used_percent}%（阈值 {limits['disk_warn_percent']}%）")
+    if log_mb >= float(limits["log_dir_max_mb"]):
+        level = "critical" if level == "critical" else "warn"
+        warnings.append(f"日志目录 {log_mb}MB（上限 {limits['log_dir_max_mb']}MB）")
+    if db_mb >= float(limits["results_db_max_mb"]):
+        level = "critical" if level == "critical" else "warn"
+        warnings.append(f"results.db {db_mb}MB（上限 {limits['results_db_max_mb']}MB）")
+    if backups_count >= int(limits["backups_max_count"]):
+        level = "critical" if level == "critical" else "warn"
+        warnings.append(
+            f"备份目录 {backups_count} 项（上限 {limits['backups_max_count']}）")
+
+    out = {
+        "level": level,
+        "warnings": warnings,
+        "disk": {"total_gb": total_gb, "free_gb": free_gb,
+                 "used_percent": used_percent},
+        "log_mb": log_mb,
+        "results_db_mb": db_mb,
+        "backups_count": backups_count,
+        "limits": limits,
+    }
+    _STATUS_CACHE = out
+    _STATUS_CACHE_TS = now
+    return out

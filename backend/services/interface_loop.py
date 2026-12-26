@@ -39,6 +39,69 @@ SSH_PROBE_TOTAL = 300
 MANUAL_CASES = {"led_check", "hdmi_check", "power_key_check",
                 "reset_key_check", "rtc_cell_check"}
 
+# ---------------------------------------------------------------------------
+# 工位互斥（station_lease）
+#
+# 资源键 `station:<ip>`，与 production/station_loop 共用 station_leases 表。
+# station_lease.py 由 product_test 合并中：未就绪时 fail-open（不阻塞现场），
+# 合并后自动按 acquire/heartbeat/release 契约生效；本模块只做适配，不重复
+# 实现租约存储/冲突判断。
+# ---------------------------------------------------------------------------
+LEASE_TTL_SECONDS = 120
+LEASE_KIND_INTERFACE = "interface"
+
+
+def _station_lease_module():
+    # 先看 sys.modules：单测会注入假模块或显式置 None；生产首次调用后两者是同一对象。
+    import sys
+    if "backend.services.station_lease" in sys.modules:
+        return sys.modules["backend.services.station_lease"]
+    try:
+        from . import station_lease
+        return station_lease
+    except Exception:
+        return None
+
+
+def _lease_result_ok(result) -> bool:
+    """兼容 bool / {"ok"|"acquired"|"success"} / 带占用方信息的返回值。"""
+    if isinstance(result, bool):
+        return result
+    if isinstance(result, dict):
+        for key in ("ok", "acquired", "success"):
+            if key in result:
+                return bool(result[key])
+        if any(result.get(k) for k in (
+                "owner", "owner_id", "conflict", "conflicts",
+                "holder", "holders")):
+            return False
+        return True
+    return bool(result)
+
+
+def _lease_owner_text(result) -> str:
+    if not isinstance(result, dict):
+        return ""
+    for key in ("owner", "owner_id", "conflict", "conflicts",
+                "holder", "holders", "message", "reason"):
+        value = result.get(key)
+        if not value:
+            continue
+        if isinstance(value, dict):
+            return str(value.get("owner_id") or value.get("owner")
+                       or value.get("kind") or value)
+        if isinstance(value, (list, tuple)):
+            parts = []
+            for item in value:
+                if isinstance(item, dict):
+                    parts.append(str(item.get("owner_id")
+                                     or item.get("owner") or item))
+                else:
+                    parts.append(str(item))
+            return ", ".join(p for p in parts if p)
+        return str(value)
+    return ""
+
 
 class OemCheckError(RuntimeError):
     """设备 OEM 内容与工单/号池不一致：必须停止任务，不能继续测试。"""
@@ -179,6 +242,47 @@ def decide_device_sn(last_passed_sn: str, observations: list[str]) -> tuple[str,
     return "pause", obs[-1]
 
 
+# ---------------------------------------------------------------- 工位互斥补登记
+def backfill_interface_leases(rows: list) -> int:
+    """服务启动时为已在跑的 interface_loop 任务补登记 lease。
+
+    调用 station_lease 的公共 helper（兼容 backfill_leases/backfill/
+    register_running/register_leases），不在这里重复实现补登记逻辑。
+    """
+    mod = _station_lease_module()
+    if mod is None:
+        return 0
+    fn = None
+    for name in ("backfill_leases", "backfill", "register_running",
+                 "register_leases"):
+        fn = getattr(mod, name, None)
+        if callable(fn):
+            break
+    if not callable(fn):
+        logger.warning("station_lease 未提供补登记 helper，跳过 interface_loop 启动补登记")
+        return 0
+    items = []
+    for row in rows or []:
+        d = dict(row or {})
+        ip = str(d.get("station_ip") or "").strip()
+        tid = str(d.get("id") or "").strip()
+        if not ip or not tid:
+            continue
+        items.append({
+            "resources": [f"station:{ip}"],
+            "kind": LEASE_KIND_INTERFACE,
+            "owner_id": f"interface_loop:{tid}",
+        })
+    if not items:
+        return 0
+    try:
+        res = fn(items)
+        return int(res) if isinstance(res, int) else len(items)
+    except Exception as e:
+        logger.warning(f"interface_loop 启动补登记 lease 失败（忽略）: {e}")
+        return 0
+
+
 class InterfaceLoopTask:
     def __init__(self, manager: "InterfaceLoopManager", row: dict):
         self.manager = manager
@@ -198,6 +302,11 @@ class InterfaceLoopTask:
         self._stop_requested = False
         self._tftp_op_lock = threading.RLock()
         self._tftp_allow_ident = None
+        # 工位互斥：owner_id 固定为本循环任务；暂停不释放，stop/结束/异常释放
+        self._lease_owner = f"interface_loop:{self.task_id}"
+        self._lease_held = False
+        self._leased_resources: list[str] = []
+        self._shared_lease = ""
 
     # ---------------------------------------------------------------- 状态
     def _update(self, **kw) -> None:
@@ -219,9 +328,192 @@ class InterfaceLoopTask:
     def _log(self, msg: str) -> None:
         logger.info("[%s] %s", self.task_id, msg)
 
+    # ------------------------------------------------------------ 工位互斥
+    def _auto_flash(self) -> bool:
+        """SM13 产测每轮都要刷机：任务启动时清 ATFT，并等待重启刷机。"""
+        if self._line() != "SM13":
+            return False
+        try:
+            from .production.flow_manager import load_config
+            return bool((load_config().get("uboot") or {}).get(
+                "sm13_auto_flash", True))
+        except Exception:
+            return True
+
+    def _play_prompt(self, ok: bool, fails: list[str]) -> None:
+        """工位语音播报：复用产测流程的 audio_prompt（USB/i2s 自动识别）。
+
+        接口循环原来不播报，这里在出结果后入队；播报失败只记日志，不影响测试。
+        """
+        try:
+            from .production import audio_prompt
+            flow = {
+                "params": {
+                    "station_no": str(self.cfg.get("station_no") or ""),
+                    "station_id": str(self.cfg.get("station_ip") or ""),
+                    "device_ip": str(self.cfg.get("station_ip") or ""),
+                },
+                "progress": {
+                    "error": "\n".join(str(x) for x in (fails or [])),
+                    "last_step": str(self.cfg.get("current_step") or ""),
+                },
+            }
+            audio_prompt.play_result(flow, ok)
+            self._log(f"语音播报已入队 ok={ok}"
+                      f" station={flow['params']['station_no'] or '-'}"
+                      f" fails={','.join(fails[:3]) if fails else '-'}")
+        except Exception as e:
+            self._log(f"语音播报失败（忽略）: {e}")
+
+    def _lease_resource_list(self) -> list[str]:
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        return [f"station:{ip}"] if ip else []
+
+    def _lease_acquire_or_block(self) -> bool:
+        """启动前获取工位租约；冲突返回 False 并写清占用方。"""
+        resources = self._lease_resource_list()
+        if not resources:
+            self._lease_held = False
+            self._leased_resources = []
+            return True
+        # 启动补登记已经拿到同一工位：直接沿用，避免重复 acquire
+        if (getattr(self, "_lease_held", False)
+                and resources == self._leased_resources):
+            return True
+        mod = _station_lease_module()
+        if mod is None:
+            # station_lease 尚未合并：fail-open，不阻塞现场
+            self._lease_held = False
+            self._leased_resources = []
+            return True
+        device_ip = str(self.cfg.get("station_ip") or "").strip()
+        try:
+            try:
+                result = mod.acquire(resources, LEASE_KIND_INTERFACE,
+                                     self._lease_owner,
+                                     ttl=LEASE_TTL_SECONDS,
+                                     device_ip=device_ip)
+            except TypeError:
+                result = mod.acquire(resources, LEASE_KIND_INTERFACE,
+                                     self._lease_owner, LEASE_TTL_SECONDS)
+        except Exception as e:
+            # 租约服务异常不能把循环拦死；记录后按无租约继续
+            self._log(f"工位互斥 acquire 异常（忽略，继续启动）: {e}")
+            self._lease_held = False
+            self._leased_resources = []
+            return True
+        if not _lease_result_ok(result):
+            owner = _lease_owner_text(result) or "未知占用方"
+            station = resources[0].split(":", 1)[-1]
+            msg = f"工位 {station} 已被 {owner} 占用，接口循环未启动"
+            self._update(status="stopped", current_step="station_busy",
+                         message=msg, last_error=msg, finished_at=_now())
+            self._log(msg)
+            return False
+        self._lease_held = True
+        self._leased_resources = resources
+        self._lease_acquire_shared(mod, device_ip)
+        return True
+
+    def _lease_shared_resource(self) -> str:
+        """接口循环也占用本产品线的 TFTP root（同线多工位共享登记）。"""
+        try:
+            from .production.flow_manager import product_tftp_dir
+            return f"tftp:{product_tftp_dir(self._line()).resolve()}"
+        except Exception:
+            return ""
+
+    def _lease_acquire_shared(self, mod, device_ip: str = "") -> None:
+        fn = getattr(mod, "acquire_shared", None)
+        if not callable(fn):
+            return
+        res = self._lease_shared_resource()
+        if not res:
+            return
+        try:
+            fn(res, LEASE_KIND_INTERFACE, self._lease_owner,
+               device_ip=device_ip, ttl=LEASE_TTL_SECONDS)
+            self._shared_lease = res
+        except Exception as e:
+            self._log(f"TFTP 共享租约登记异常（忽略）: {e}")
+
+    def _lease_heartbeat_round(self) -> bool:
+        """每轮开始续租；工位 IP 变了先释放旧租约再抢新工位。"""
+        if not getattr(self, "_lease_held", False):
+            return True
+        current = self._lease_resource_list()
+        if current != self._leased_resources:
+            self._lease_release()
+            return self._lease_acquire_or_block()
+        mod = _station_lease_module()
+        if mod is None:
+            return True
+        try:
+            try:
+                mod.heartbeat(self._leased_resources, LEASE_KIND_INTERFACE,
+                              self._lease_owner)
+            except TypeError:
+                mod.heartbeat(self._lease_owner)
+            if self._shared_lease:
+                hb = getattr(mod, "heartbeat_shared", None)
+                if callable(hb):
+                    hb(self._shared_lease, self._lease_owner,
+                       ttl=LEASE_TTL_SECONDS)
+        except Exception as e:
+            self._log(f"工位互斥 heartbeat 异常（忽略）: {e}")
+        return True
+
+    def _lease_release(self) -> None:
+        """释放租约（stop/正常结束/异常）；暂停不调用。"""
+        resources = list(getattr(self, "_leased_resources", []))
+        shared = getattr(self, "_shared_lease", "")
+        if not getattr(self, "_lease_held", False):
+            return
+        self._lease_held = False
+        self._leased_resources = []
+        self._shared_lease = ""
+        mod = _station_lease_module()
+        if mod is None:
+            return
+        try:
+            if resources:
+                try:
+                    mod.release(resources, LEASE_KIND_INTERFACE, self._lease_owner)
+                except TypeError:
+                    mod.release(self._lease_owner)
+            if shared:
+                rel = getattr(mod, "release_shared", None)
+                if callable(rel):
+                    rel(shared, self._lease_owner)
+        except Exception as e:
+            self._log(f"工位互斥 release 异常（忽略）: {e}")
+
+    # ---------------------------------------------------------------- 预算
+    def _budget_done(self, max_cycles: Optional[int] = None) -> bool:
+        """本轮预算是否已用完：max_cycles>0 且 current_cycle>=max_cycles。"""
+        try:
+            mx = int(self.cfg.get("max_cycles") if max_cycles is None else max_cycles) or 0
+            cyc = int(self.cfg.get("current_cycle") or 0)
+        except (TypeError, ValueError):
+            return False
+        return bool(mx and cyc >= mx)
+
+    def _budget_error(self, action: str = "恢复") -> str:
+        mx = int(self.cfg.get("max_cycles") or 0)
+        cyc = int(self.cfg.get("current_cycle") or 0)
+        return (f"任务已完成计划轮次（{cyc}/{mx}），不能再{action}；"
+                f"如需继续请新建任务，或显式提高 max_cycles 后再{action}")
+
     # ---------------------------------------------------------------- 控制
     def start(self, message: str = "接口循环任务运行中") -> None:
         if self._thread and self._thread.is_alive():
+            return
+        # 预算守卫：已完成计划轮次的任务不能再次启动，否则会「领号→烧板→
+        # 立刻因 cycle>=max_cycles 停止」，产生有身份无测试的设备。
+        if self._budget_done():
+            raise ValueError(self._budget_error("启动"))
+        # 工位互斥：拿不到 station:<ip> 就不启动，状态里写明占用方
+        if not self._lease_acquire_or_block():
             return
         self._stop.clear()
         self._pause.clear()
@@ -435,7 +727,22 @@ class InterfaceLoopTask:
         self._log("OEM 读取失败或为空，无法确认未烧录，按已烧录保留 claim")
         return True
 
-    def resume(self) -> dict:
+    def resume(self, max_cycles: Optional[int] = None) -> dict:
+        # 准入：已完成计划轮次的任务默认拒绝恢复（409），避免「领号→烧板→立即停」。
+        # 允许显式提高 max_cycles 后恢复（产品确需继续跑的场景）。
+        if max_cycles is not None:
+            try:
+                new_max = int(max_cycles)
+            except (TypeError, ValueError):
+                raise ValueError("max_cycles 必须是正整数")
+            cyc = int(self.cfg.get("current_cycle") or 0)
+            if new_max <= cyc:
+                raise ValueError(
+                    f"max_cycles 必须大于已完成轮次 {cyc}（收到 {new_max}）")
+            self._update(max_cycles=new_max)
+            self._log(f"恢复前提高计划轮次：max_cycles={new_max}（已完成 {cyc}）")
+        elif self._budget_done():
+            raise ValueError(self._budget_error("恢复"))
         # 恢复时重新拉工单和工位配置：平台改过的测试项/OEM 配置、工位 IP 立即生效
         self.refresh_work_order()
         ip_changed = self.refresh_station_config()
@@ -483,7 +790,8 @@ class InterfaceLoopTask:
         tid = self._current_test_id
         if tid:
             try:
-                httpx.post(f"{API_BASE}/tests/{tid}/stop", timeout=10)
+                httpx.post(f"{API_BASE}/tests/{tid}/stop",
+                           params={"reason": "aborted"}, timeout=10)
             except Exception:
                 pass
         if release_claim:
@@ -503,6 +811,8 @@ class InterfaceLoopTask:
                         pass
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
+        # 人工停止立即释放工位，避免工位被占用到 worker 退出
+        self._lease_release()
         try:
             self._release_tftp()
         except Exception:
@@ -580,10 +890,10 @@ class InterfaceLoopTask:
         defaults = {
             "SE13": {"product_type": "0x01", "module_type": "S64-A0-A3-10",
                      "dts_type": "cv84x6_se13v1_32G", "product": "SE13",
-                     "chip": "CV84X6", "hw_version": "V1", "vender": "SOPHGO"},
+                     "chip": "CV84X6", "hw_version": "V1.0", "vender": "SOPHGO"},
             "SM13": {"product_type": "0x16", "module_type": "S64-N3-83-10",
                      "dts_type": "cv84x6_sm13v1_32G", "product": "SM13",
-                     "chip": "CV84X6", "hw_version": "V1", "vender": "SOPHGO"},
+                     "chip": "CV84X6", "hw_version": "V1.0", "vender": "SOPHGO"},
         }
         line = self._line()
         out = dict(defaults.get(line, defaults["SM13"]))
@@ -653,34 +963,75 @@ class InterfaceLoopTask:
             self._ensure_tftp_locked()
 
     def _ensure_tftp_locked(self) -> None:
-        """接口循环也保持 TFTP 端口打开，root 指向本产品目录。"""
-        from .production import firmware_service
-        from .production.flow_manager import load_config, product_tftp_dir
+        """接口循环也保持 TFTP 端口打开，root 指向本产品目录。
+
+        固件同步只允许用「本 line 已 apply 的版本包」：
+        - `flash_enabled=false` → 完全跳过同步（历史缺陷：曾用全局 cv84x6 包
+          给 SE13 硬链接进 SM13 固件）；
+        - `flash_enabled=true` → 从 `Firmware/<line>/.applied_version` /
+          `.staging-*` 取本 line 的包；没有就跳过并记日志，绝不回退全局包。
+        """
+        from . import firmware_manager
+        from .production.flow_manager import product_tftp_dir
         from .production.tftp_server import get_tftp_server
 
         line = self._line()
-        cfg = load_config()
         # 产品专属 TFTP 目录（data/Firmware/<LINE>），按当前任务产品线选择
         root = product_tftp_dir(line).resolve()
         pkg = None
+        reason = ""
         try:
-            pkg = Path(firmware_service.package_dir(cfg)).resolve()
-            if not pkg.is_dir():
-                pkg = None
-        except Exception:
+            pkg, reason = firmware_manager.tftp_sync_source(
+                line, allow_unverified=bool(self.cfg.get("fw_allow_unverified") or 0))
+            if pkg is None:
+                if reason == "disabled":
+                    self._log(f"line={line} 未开启烧录，跳过固件同步")
+                elif reason == "no_applied":
+                    self._log(f"line={line} 无已 apply 版本包，跳过固件同步"
+                              "（不回退全局包）")
+                elif reason == "version_mismatch":
+                    self._log(f"line={line} 配置版本与已 apply 版本不一致，"
+                              "跳过固件同步")
+                elif reason == "md5_failed":
+                    self._log(f"line={line} 已 apply 版本包 md5 校验失败，"
+                              "跳过固件同步")
+                elif reason == "suspect":
+                    self._log(f"[ALERT] line={line} 已 apply 包身份 suspect，"
+                              "拒绝同步固件")
+                elif reason == "attested_unverified":
+                    self._log(f"line={line} 已 apply 包为 attested，任务未允许"
+                              " unverified，跳过固件同步")
+                else:
+                    self._log(f"line={line} 无法确认本线固件包（{reason}），"
+                              "跳过固件同步（不回退全局包）")
+            else:
+                pkg = Path(pkg).resolve()
+                applied_ident = (firmware_manager.read_applied(line)
+                                 .get("identity") or {})
+                applied_level = str(applied_ident.get("level") or "")
+                if applied_level == "attested":
+                    self._log(f"[WARN] line={line} 使用 attested 固件包"
+                              "（任务级 fw_allow_unverified=1）")
+                g_warn = [r for r in (applied_ident.get("warnings") or [])
+                          if str(r).startswith("shared_with_global_template")]
+                if g_warn:
+                    self._log(f"[WARN] line={line} 已 apply 包与全局模板共用 inode："
+                              + "; ".join(g_warn[:3]))
+                if reason == "staging":
+                    self._log(f"[WARN] line={line} 使用 apply 中的 staging 包")
+                if pkg == root:
+                    # 真实 apply 直接把包解压进 Firmware/<line>/，无需再同步
+                    self._log(f"line={line} 已 apply 版本包已在 TFTP 根目录，无需同步")
+                else:
+                    from .production.tftp_server import sync_tftp_root
+                    # 按 line 同步必须是真实拷贝：硬链接会让两条产品线共享
+                    # 同一 inode，身份无法区分（SE13 池包曾被当成 SM13 固件）。
+                    _n = sync_tftp_root(root, pkg, use_link=False)
+                    self._log(f"line={line} 已同步本线版本包: {pkg} → {root} "
+                              f"(新增/更新 {_n} 个)")
+        except Exception as e:
             pkg = None
-
-        # 产品目录必须自包含：把固件包内容同步进去，
-        # boot.scr/fip.bin 等从本产品目录直接可取。
-        if pkg:
-            try:
-                from .production.tftp_server import sync_tftp_root
-                _target = product_tftp_dir(line)
-                _n = sync_tftp_root(_target, pkg)
-                self._log(f"产品 TFTP 目录已同步固件文件: {_target} "
-                          f"(新增/更新 {_n} 个)")
-            except Exception as e:
-                self._log(f"同步产品 TFTP 目录失败（忽略）: {e}")
+            self._log(f"line={line} 解析本线固件包失败，跳过同步（不回退全局包）: {e}")
 
         srv = get_tftp_server()
         if srv.running:
@@ -693,12 +1044,21 @@ class InterfaceLoopTask:
                 raise RuntimeError(
                     f"TFTP 已被其它目录占用（{cur}），本任务需要 {root}")
         srv.set_root(root)
-        if pkg:
-            srv.set_extra_root(pkg)
+        # extra root 也只允许本 line 的包目录（staging 场景）；root 自身不需要
+        srv.set_extra_root(pkg if pkg and pkg != root else None)
         if not srv.start():
             raise RuntimeError(
                 "TFTP 端口 69 启动失败: " + str(srv.status().get("error") or "未知错误"))
         self._attach_tftp_listener()
+        # 同步后自检：关了烧录却仍出现烧录包 → 立即 [ALERT]（state 也会返回 warning）
+        try:
+            warn = firmware_manager.alert_if_package_but_disabled(
+                line, throttle=False,
+                cfg=firmware_manager.line_config(line, persist=False))
+            if warn:
+                self._log(f"[ALERT] {warn}")
+        except Exception as e:
+            self._log(f"TFTP 根自检失败（忽略）: {e}")
         self._log(f"接口循环 TFTP 已打开 root={root}")
 
     def _release_tftp(self) -> None:
@@ -860,13 +1220,24 @@ class InterfaceLoopTask:
                 # 文件读到了：内容不符必须立即停止，不能当成网络问题重试
                 try:
                     self._verify_oem(oem, assigned_sn, item or {})
-                except OemCheckError:
-                    raise
+                except OemCheckError as _e:
+                    # SM13 自动刷机模式：清过 ATFT 后板子重启会重新烧 OEM，
+                    # 重启窗口内 OEM 不匹配是正常的，等它刷完再判，不直接失败。
+                    if self._auto_flash() and time.time() < deadline:
+                        remain = max(0, int(deadline - time.time()))
+                        self._update(
+                            current_step="waiting_flash",
+                            message=(f"OEM 未匹配（{_e}），等待重启刷机，"
+                                     f"剩余 {remain}s"))
+                        self._log(f"OEM 未匹配，等待重启刷机: {_e}")
+                    else:
+                        raise
                 except Exception as e:
                     raise OemCheckError(f"OEM 校验异常: {e}")
-                # 回读匹配 = OEM 已确认烧入设备；停止/换任务时不能释放该 SN
-                self._mark_sn_burned(assigned_sn)
-                return oem
+                else:
+                    # 回读匹配 = OEM 已确认烧入设备；停止/换任务时不能释放该 SN
+                    self._mark_sn_burned(assigned_sn)
+                    return oem
             for _ in range(SSH_PROBE_INTERVAL):
                 if self._stop.is_set():
                     raise RuntimeError("任务已停止")
@@ -887,6 +1258,12 @@ class InterfaceLoopTask:
         def _norm(v) -> str:
             return str(v or "").strip().lower()
 
+        def _norm_mac(v) -> str:
+            # 设备 read_oem.sh 回读是 12 位十六进制（无分隔符），工单平台下发
+            # 常带冒号（E0:A5:09:03:10:01）；比较前统一去掉 : - . 空格。
+            return "".join(ch for ch in str(v or "").lower()
+                           if ch not in ":-. ")
+
         actual_sn = str(oem.get("sn0") or "").strip()
         actual_dev = str(oem.get("sn1") or "").strip()
         expect_dev = str(item.get("device_sn") or assigned_sn or "").strip()
@@ -904,7 +1281,7 @@ class InterfaceLoopTask:
             for key in ("mac0", "mac1"):
                 expect_mac = str(item.get(key) or "").strip()
                 actual_mac = str(oem.get(key) or "").strip()
-                if expect_mac and _norm(actual_mac) != _norm(expect_mac):
+                if expect_mac and _norm_mac(actual_mac) != _norm_mac(expect_mac):
                     raise OemCheckError(
                         f"{key.upper()} 不一致：设备={actual_mac or '空'} "
                         f"期望={expect_mac}")
@@ -936,8 +1313,44 @@ class InterfaceLoopTask:
                     self._log("已生成 OEM: " + ", ".join(written))
                 for err in errors:
                     self._log(f"生成 OEM 失败: {err}")
+                if self._auto_flash():
+                    try:
+                        from .oem_service import get_oem_service
+                        r = get_oem_service().clear_autotftp_marker(
+                            str(self.cfg.get("station_ip") or ""))
+                        if r.get("ok"):
+                            self._log("已清除 ATFT 标记：本轮重启将自动刷机")
+                        else:
+                            self._log(f"清除 ATFT 标记失败: {r}")
+                    except Exception as e:
+                        self._log(f"清除 ATFT 标记异常: {e}")
         except Exception as e:
             self._log(f"生成 OEM 异常: {e}")
+
+    def _burn_device_sn_on_board(self, item: dict) -> dict:
+        """把本轮领到的 Device SN 写进板端 OEM 区（仅 SE13）。
+
+        - 只写 DEVICE_SN（burn_oem.sh 的 SN1）+ 产品字段，不写 SN0/MAC0/MAC1；
+        - force：本轮领到的号是权威值，板上旧值不同也覆盖；
+        - 板上已是同一 Device SN 时跳过，换板/重测不重复烧。
+        """
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        ds = str(item.get("device_sn") or "").strip()
+        fields = self._product_fields()
+        try:
+            from .oem_service import get_oem_service
+            return get_oem_service().burn_device_sn(
+                ip, ds, line="SE13",
+                product_type=str(fields.get("product_type") or ""),
+                module_type=str(fields.get("module_type") or ""),
+                dts_type=str(fields.get("dts_type") or ""),
+                product=str(fields.get("product") or ""),
+                chip=str(fields.get("chip") or ""),
+                hw_version=str(fields.get("hw_version") or ""),
+                force=True)
+        except Exception as e:
+            return {"ok": False, "code": "exception",
+                    "message": f"写入 Device SN 异常: {e}"[:200]}
 
     def pregenerate_oem(self) -> None:
         """创建任务时先从工单按序领取 Device SN，生成 OEM 并打开 TFTP。"""
@@ -1076,23 +1489,37 @@ class InterfaceLoopTask:
         deadline = time.time() + float(self.cfg.get("test_timeout") or 3600)
         final = {}
         timed_out = True
+        last_hb = time.time()
         with httpx.Client(timeout=15) as c:
             while time.time() < deadline:
                 if self._stop.is_set():
                     try:
-                        c.post(f"{API_BASE}/tests/{test_id}/stop")
+                        c.post(f"{API_BASE}/tests/{test_id}/stop",
+                               params={"reason": "aborted"})
                     except Exception:
                         pass
                     return False, [], "已停止"
+                # 单个用例可能跑几分钟，轮询期间续租，避免租约过期被生产任务抢占
+                if time.time() - last_hb >= 30:
+                    if not self._lease_heartbeat_round():
+                        return False, [], "工位租约丢失"
+                    last_hb = time.time()
                 r = c.get(f"{API_BASE}/tests/{test_id}")
                 if r.status_code != 200:
                     time.sleep(2)
                     continue
                 final = r.json()
                 status = final.get("status", "")
-                current = final.get("current_step_name") or ""
-                if current:
-                    self._update(current_step=current)
+                # 当前步骤用中文展示名（如「上传测试文件」），并带上下标（3/18），
+                # 循环任务表/详情据此显示每个测试项进行到哪。
+                label = (final.get("current_step_label")
+                         or final.get("current_step_name") or "")
+                if label:
+                    idx = int(final.get("current_step") or 0)
+                    total = int(final.get("total_steps") or 0)
+                    text = f"{label}（{idx}/{total}）" if total else label
+                    if text != str(self.cfg.get("current_step") or ""):
+                        self._update(current_step=text)
                 if status in ("completed", "failed", "stopped"):
                     timed_out = False
                     break
@@ -1100,7 +1527,8 @@ class InterfaceLoopTask:
         if timed_out:
             try:
                 with httpx.Client(timeout=10) as c:
-                    c.post(f"{API_BASE}/tests/{test_id}/stop")
+                    c.post(f"{API_BASE}/tests/{test_id}/stop",
+                           params={"reason": "timeout"})
             except Exception:
                 pass
             return False, [], "等待接口测试超时"
@@ -1164,7 +1592,25 @@ class InterfaceLoopTask:
                     self.refresh_station_config()
                 except Exception as e:
                     self._log(f"刷新工位配置失败（忽略）: {e}")
-                cycle = int(self.cfg.get("current_cycle") or 0) + 1
+                # 每轮续租；工位 IP 被改时先释放旧工位再抢新工位
+                if not self._lease_heartbeat_round():
+                    self._play_prompt(False, ["工位租约丢失"])
+                    return
+                # 防御性预算检查：先判预算再领号，任何状态错乱都不允许出现
+                # 「领了号、烧了板、却没跑测试」。
+                cur_max = int(self.cfg.get("max_cycles") or 0)
+                cur_cycle = int(self.cfg.get("current_cycle") or 0)
+                if cur_max and cur_cycle >= cur_max:
+                    self._update(status="stopped", current_step="done",
+                                 message=f"达到计划轮次 {cur_max}",
+                                 finished_at=_now())
+                    self._log(f"预算已用完（{cur_cycle}/{cur_max}），不再领号")
+                    try:
+                        self._release_tftp()
+                    except Exception:
+                        pass
+                    return
+                cycle = cur_cycle + 1
                 self._update(current_cycle=cycle, current_step="claiming_sn",
                              message="从工单按顺序领取 Device SN")
                 item = self._claim_item()
@@ -1174,6 +1620,7 @@ class InterfaceLoopTask:
                     self._update(status="paused", current_step="waiting_sn",
                                  message="工单没有可用 Device SN，任务暂停")
                     self._log("工单没有可用 Device SN，任务暂停")
+                    self._play_prompt(False, ["工单没有可用 SN"])
                     return
                 ds = str(item["device_sn"])
                 # OEM 只依赖工单 SN/MAC，不依赖设备当前状态；先写文件再检查设备
@@ -1185,12 +1632,46 @@ class InterfaceLoopTask:
                 self._write_oem_item(item)
                 if self._stop.is_set() or getattr(self, "_stop_requested", False):
                     return
+                # SE13：接口循环领到的 Device SN 必须写进板端 OEM 区，否则板上还是
+                # 人工烧的旧号 → 必然 oem_failed。只写 DEVICE_SN+产品字段（不动
+                # SN0/MAC），已一致则跳过，不触发 TFTP/重启/刷机。
+                if self._line() == "SE13":
+                    self._update(current_step="burning_device_sn",
+                                 message=f"工单 Device SN={ds}，写入板端 OEM")
+                    burn = self._burn_device_sn_on_board(item)
+                    if not burn.get("ok"):
+                        msg = (f"写入 Device SN 失败：{burn.get('message') or burn.get('code')}")
+                        self._log(msg)
+                        self._play_prompt(False, [msg])
+                        try:
+                            from . import idh_service
+                            idh_service.set_work_order_sn_claim(
+                                str(self.cfg.get("test_code") or ""), ds,
+                                self.task_id, "failed")
+                        except Exception:
+                            pass
+                        self._update(status="stopped", current_step="oem_failed",
+                                     last_result="fail", last_error=msg,
+                                     message=f"Device SN 写入失败，任务停止：{msg}",
+                                     finished_at=_now())
+                        try:
+                            self._release_tftp()
+                        except Exception:
+                            pass
+                        return
+                    if burn.get("skipped"):
+                        self._log(f"板端 DEVICE_SN 已是 {ds}，跳过烧写")
+                    else:
+                        self._log(burn.get("message") or f"已写入 DEVICE_SN={ds}")
+                    if self._stop.is_set() or getattr(self, "_stop_requested", False):
+                        return
                 self._update(current_step="checking_device",
                              message=f"工单 Device SN={ds}，检查设备")
                 try:
                     self._check_device(ds, item)
                 except OemCheckError as e:
                     # OEM 已写入/校验失败：直接停止，不进入后续测试，SN 标记 failed
+                    self._play_prompt(False, [f"OEM检查失败: {e}"])
                     try:
                         from . import idh_service
                         idh_service.set_work_order_sn_claim(
@@ -1217,6 +1698,7 @@ class InterfaceLoopTask:
                                  message=f"设备不可用（{ds}）：{e}",
                                  last_error=str(e))
                     self._log(f"设备不可用，任务暂停: {e}")
+                    self._play_prompt(False, [f"设备不可用: {e}"])
                     return
                 if self._stop.is_set() or getattr(self, "_stop_requested", False):
                     return
@@ -1228,6 +1710,8 @@ class InterfaceLoopTask:
                 started = _now()
                 test_id = self._start_test(ds)
                 passed, fails, err = self._wait_test(test_id)
+                self._play_prompt(
+                    passed, fails or ([] if passed else ([err] if err else [])))
                 if self._stop.is_set():
                     return
                 finished = _now()
@@ -1267,8 +1751,10 @@ class InterfaceLoopTask:
                         return
                     # 同一块板 SSH 不断开时绝不自动开下一轮
                     if not self._wait_for_ssh_down():
+                        self._play_prompt(False, ["等待换板超时（设备未断电）"])
                         return
                     if not self._wait_for_ssh_up():
+                        self._play_prompt(False, ["等待换板超时（设备未上电）"])
                         return
                 else:
                     cons = int(self.cfg.get("consecutive_failures") or 0) + 1
@@ -1299,10 +1785,16 @@ class InterfaceLoopTask:
             if self._stop.is_set() or getattr(self, "_stop_requested", False):
                 self._log(f"任务已停止，忽略 worker 退出异常: {e}")
                 return
+            # 异常退出要释放工位（暂停不释放）
+            self._lease_release()
+            self._play_prompt(False, [f"任务异常: {e}"])
             self._update(status="paused", current_step="error",
                          message=f"任务异常：{e}", last_error=str(e))
         finally:
             self._current_test_id = ""
+            # 只有非暂停态才释放；无 SN/设备不可用属于暂停，保留租约
+            if str(self.cfg.get("status") or "") not in ("paused", "pausing"):
+                self._lease_release()
 
 
 class InterfaceLoopManager:
@@ -1321,10 +1813,17 @@ class InterfaceLoopManager:
                 "AND COALESCE(hidden,0)=0").fetchall()
         finally:
             con.close()
+        # 服务启动补登记：已在跑的 interface_loop 任务先登记 lease（公共 helper），
+        # 再启动 worker；已登记的任务 start() 只续期，不再重复抢同一工位。
+        backfilled = backfill_interface_leases(rows)
         for row in rows:
             t = InterfaceLoopTask(self, dict(row))
             with self._lock:
                 self._tasks[t.task_id] = t
+            ip = str(row["station_ip"] or "").strip()
+            if backfilled and ip:
+                t._lease_held = True
+                t._leased_resources = [f"station:{ip}"]
             t.start()
 
     def list(self) -> list[dict]:
@@ -1392,6 +1891,20 @@ class InterfaceLoopManager:
         ip = str(cfg.get("station_ip") or "").strip()
         if not ip:
             raise ValueError("station_ip 不能为空")
+        # 同工位已有 running/pausing/paused 任务：拒绝创建，不能静默把正在
+        # 跑的测试替换成「已停止」（现场 21:00 误杀过一轮）。
+        con = _db()
+        try:
+            row = con.execute(
+                "SELECT id,status FROM interface_loop_tasks WHERE station_ip=? "
+                "AND status IN ('running','pausing','paused') "
+                "AND COALESCE(hidden,0)=0 LIMIT 1", (ip,)).fetchone()
+        finally:
+            con.close()
+        if row:
+            raise ValueError(
+                f"工位已被任务 {row['id']} 占用（{row['status']}），"
+                "请先停止或等待")
         # 一个工位只保留一个任务：重复输入产测码/重新创建时覆盖旧任务
         with self._create_lock:
             replaced = self._replace_station_tasks(ip)
@@ -1481,9 +1994,10 @@ class InterfaceLoopManager:
         t = self._task(task_id)
         return t.pause() if t else None
 
-    def resume(self, task_id: str) -> Optional[dict]:
+    def resume(self, task_id: str,
+               max_cycles: Optional[int] = None) -> Optional[dict]:
         t = self._task(task_id)
-        return t.resume() if t else None
+        return t.resume(max_cycles=max_cycles) if t else None
 
     def stop(self, task_id: str) -> Optional[dict]:
         t = self._task(task_id)

@@ -35,6 +35,7 @@ SE13_GROUPS = [
         ("usb1_uart0_loopback_check", "USB1+UART0回环"),
         ("usb0_rtc_uart_loopback_check", "USB0+RTC UART回环"),
         ("phoenix_check", "凤凰端子检查"),
+        ("rs485_dual_board_check", "RS485双板通信检查"),
         ("io_check", "IO检查"),
     ]),
     ("网络检查", [

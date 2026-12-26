@@ -10,6 +10,23 @@ web_dir = backend_dir.parent
 sys.path.insert(0, str(web_dir))
 os.chdir(str(backend_dir))
 
+# Compatibility shim: starlette 0.27 TestClient passes `app=` to httpx.Client,
+# which httpx>=0.28 no longer accepts. Drop the unused kwarg in tests only.
+try:
+    import httpx as _httpx
+    if "app" in _httpx.Client.__init__.__code__.co_varnames:
+        pass
+    else:
+        _orig_httpx_init = _httpx.Client.__init__
+
+        def _compat_httpx_init(self, *args, **kwargs):
+            kwargs.pop("app", None)
+            return _orig_httpx_init(self, *args, **kwargs)
+
+        _httpx.Client.__init__ = _compat_httpx_init
+except Exception:
+    pass
+
 
 @pytest.fixture(scope="session")
 def app():

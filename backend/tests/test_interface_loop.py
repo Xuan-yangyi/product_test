@@ -29,6 +29,10 @@ def test_worker_pauses_when_station_unreachable(tmp_path, mocker):
         InterfaceLoopTask, "_claim_item",
         return_value={"device_sn": "DEV1", "sn": "SN1",
                       "mac0": "", "mac1": ""})
+    # SE13 会在 check_device 前先把 Device SN 写进板端；本用例只测“设备不可达
+    # 时任务暂停”，烧写走 mock（真实路径由 test_se13_loop_device_sn_burn 覆盖）。
+    mocker.patch.object(InterfaceLoopTask, "_burn_device_sn_on_board",
+                        return_value={"ok": True, "skipped": True})
     mocker.patch.object(
         InterfaceLoopTask, "_check_device",
         side_effect=RuntimeError("SSH 连接 10.255.255.1 失败"))
@@ -352,16 +356,20 @@ def _iface_task_for_tftp():
 
 
 def test_interface_loop_opens_tftp_with_product_root(tmp_path, mocker):
-    from pathlib import Path
     root = tmp_path / "Firmware" / "SE13"
-    pkg = tmp_path / "pkg"
-    pkg.mkdir()
+    global_pkg = tmp_path / "cv84x6" / "tftp"
+    global_pkg.mkdir(parents=True)
     mocker.patch("backend.services.production.flow_manager.product_tftp_dir",
                  return_value=root)
     mocker.patch("backend.services.production.flow_manager.load_config",
                  return_value={})
+    # 全局包必须彻底失效：SE13 未开烧录时绝不能同步/挂载 cv84x6 包
     mocker.patch("backend.services.production.firmware_service.package_dir",
-                 return_value=pkg)
+                 return_value=global_pkg)
+    mocker.patch("backend.services.firmware_manager.tftp_sync_source",
+                 return_value=(None, "disabled"))
+    mocker.patch("backend.services.firmware_manager."
+                 "alert_if_package_but_disabled", return_value="")
     srv = mocker.Mock()
     srv.running = False
     srv.status.return_value = {"root": str(root)}
@@ -373,7 +381,7 @@ def test_interface_loop_opens_tftp_with_product_root(tmp_path, mocker):
     task._ensure_tftp()
 
     srv.set_root.assert_called_once_with(root.resolve())
-    srv.set_extra_root.assert_called_once_with(pkg.resolve())
+    srv.set_extra_root.assert_called_once_with(None)
     srv.start.assert_called_once()
 
 
@@ -382,6 +390,8 @@ def test_interface_loop_refuses_other_tftp_root(tmp_path, mocker):
     other = tmp_path / "Firmware" / "SM13"
     mocker.patch("backend.services.production.flow_manager.product_tftp_dir",
                  return_value=root)
+    mocker.patch("backend.services.firmware_manager.tftp_sync_source",
+                 return_value=(None, "disabled"))
     srv = mocker.Mock()
     srv.running = True
     srv.status.return_value = {"root": str(other)}
@@ -849,6 +859,18 @@ def test_verify_oem_stops_on_device_sn_mismatch():
         assert "DEVICE_SN 不一致" in str(e)
     else:
         raise AssertionError("应抛 OemCheckError")
+
+
+def test_verify_oem_accepts_mac_with_separators():
+    """工单 MAC 带冒号、设备回读是 12 位十六进制时不能误判不一致。"""
+    task = object.__new__(InterfaceLoopTask)
+    task.cfg = {"test_type": "sm13_interface_test", "product_model": "SM13"}
+    item = {"sn": "SN1", "device_sn": "DEV1",
+            "mac0": "E0:A5:09:03:10:01", "mac1": "E0-A5-09-03-11-01"}
+
+    task._verify_oem({"sn0": "SN1", "sn1": "DEV1",
+                      "mac0": "e0a509031001", "mac1": "e0a509031101"},
+                     "DEV1", item)  # 一致，不抛
 
 
 def test_verify_oem_checks_sm13_sn_and_mac():

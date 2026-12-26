@@ -108,6 +108,12 @@ void MainWindow::registerPage(Route route, PageWidget *page) {
 }
 
 void MainWindow::goTo(Route route, const QJsonObject &params) {
+  // SM13 主入口 = 接口循环（产测码）：不依赖 SOC 串口，刷机由 U-Boot 自动 TFTP 完成。
+  // 产测循环（Route::Production）保留为高级入口，不再作为默认页。
+  QJsonObject effective = params;
+  if (route == Route::Production && m_productLine != ProductLine::SM13) {
+    route = Route::InterfaceTest;
+  }
   auto *page = m_pages.value(static_cast<int>(route));
   if (!page) return;
 
@@ -116,7 +122,7 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
   }
 
   m_current = route;
-  page->setParams(params);
+  page->setParams(effective);
   m_stack->setCurrentWidget(page);
   m_nav->setCurrent(route);
   page->activate();
@@ -144,8 +150,8 @@ void MainWindow::restoreSession() {
   const QString saved =
       settings.value(QStringLiteral("ui/last_route")).toString();
 
-  Route route = m_productLine == ProductLine::SM13 ? Route::Production
-                                                   : Route::InterfaceTest;
+  // SM13 默认落在接口循环；产测循环只在用户显式保存过时才恢复。
+  Route route = Route::InterfaceTest;
   for (int value = static_cast<int>(Route::Production);
        value <= static_cast<int>(Route::AiReport); ++value) {
     const Route candidate = static_cast<Route>(value);

@@ -15,6 +15,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BIN="${PT_CONSOLE_BIN:-$HERE/build/product-test-console}"
+# 优先使用随包 runtime-libs（与板端 libsophon/ffmpeg 同版本），避免
+# root 服务 PATH/LD 配置漂移导致 BMCV 静默退化。
+export LD_LIBRARY_PATH="$HERE/runtime-libs:${LD_LIBRARY_PATH:-}"
 
 modes_file=""
 mode="${PT_SCREEN_MODE:-}"

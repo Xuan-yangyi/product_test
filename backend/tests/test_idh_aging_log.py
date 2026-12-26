@@ -37,7 +37,7 @@ def test_upload_aging_log_combines_aging_and_syslog(monkeypatch, tmp_path):
     monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
     (tmp_path / "aging_T1.log").write_text("aging line\n", encoding="utf-8")
     (tmp_path / "syslog_T1.log").write_text("sys log\n", encoding="utf-8")
-    monkeypatch.setattr(idh, "_throttle", lambda: None)
+    monkeypatch.setattr(idh, "_throttle", lambda *a, **k: None)
     monkeypatch.setattr(idh.httpx, "Client", DummyClient)
 
     task = {"serial_number": "SN1", "test_id": "T1", "wo_no": "WO1",
@@ -58,7 +58,7 @@ def test_upload_aging_log_combines_aging_and_syslog(monkeypatch, tmp_path):
 
 def test_upload_aging_log_without_logs_returns_empty(monkeypatch, tmp_path):
     monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
-    monkeypatch.setattr(idh, "_throttle", lambda: None)
+    monkeypatch.setattr(idh, "_throttle", lambda *a, **k: None)
     task = {"serial_number": "SN1", "test_id": "T9", "params": {}}
     assert idh.upload_aging_log(task, "failed", cfg=_cfg()) == ""
 
@@ -82,7 +82,7 @@ def test_upload_interface_log_combines_syslog_and_run(monkeypatch, tmp_path):
     monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
     (tmp_path / "syslog_T2.log").write_bytes(b"syslog line\n")
     (tmp_path / "run_T2.jsonl").write_bytes(b'{"message":"run"}\n\x00')
-    monkeypatch.setattr(idh, "_throttle", lambda: None)
+    monkeypatch.setattr(idh, "_throttle", lambda *a, **k: None)
     monkeypatch.setattr(idh.httpx, "Client", DummyClient)
 
     task = {"serial_number": "SN2", "test_id": "T2", "wo_no": "WO1",
@@ -104,7 +104,7 @@ def test_upload_interface_log_combines_syslog_and_run(monkeypatch, tmp_path):
 def test_upload_test_log_without_wo_uses_code_path(monkeypatch, tmp_path):
     monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
     (tmp_path / "syslog_T3.log").write_text("x\n", encoding="utf-8")
-    monkeypatch.setattr(idh, "_throttle", lambda: None)
+    monkeypatch.setattr(idh, "_throttle", lambda *a, **k: None)
     monkeypatch.setattr(idh.httpx, "Client", DummyClient)
     task = {"serial_number": "SN3", "test_id": "T3", "params": {}}
     cfg = dict(_cfg(), wo_no="")

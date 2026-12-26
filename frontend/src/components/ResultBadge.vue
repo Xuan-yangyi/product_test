@@ -9,9 +9,11 @@ import { computed } from 'vue'
 
 const props = withDefaults(defineProps<{
   result: string
+  skipped?: number
   effect?: 'dark' | 'light' | 'plain'
 }>(), {
   effect: 'dark',
+  skipped: 0,
 })
 
 const tagType = computed(() => {
@@ -29,7 +31,9 @@ const tagType = computed(() => {
 
 const label = computed(() => {
   switch (props.result) {
-    case 'pass': case 'completed': return 'PASS'
+    case 'pass': case 'completed':
+      // 有跳过项时不能显示成纯 PASS，必须让“未验证”可见
+      return props.skipped > 0 ? `PASS（含跳过 ${props.skipped} 项）` : 'PASS'
     case 'fail': case 'failed': return 'FAIL'
     case 'running': return 'RUN'
     case 'pending': return 'WAIT'

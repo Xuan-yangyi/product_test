@@ -14,6 +14,7 @@ from .api.oem_api import router as oem_router
 from .api.idh_api import router as idh_router
 from .api.production_api import router as production_router
 from .api.interface_loop_api import router as interface_loop_router
+from .api.firmware_api import router as firmware_router
 from .api.system_api import router as system_router
 from .services import update_service
 import os as _os
@@ -66,6 +67,7 @@ app.include_router(oem_router)
 app.include_router(idh_router)
 app.include_router(production_router)
 app.include_router(interface_loop_router)
+app.include_router(firmware_router)
 app.include_router(system_router)
 
 _outbox_task = None
@@ -88,12 +90,46 @@ async def startup_event():
         import sqlite3 as _sqlite3
         from .config import Config as _Cfg
         _con = _sqlite3.connect(str(_Cfg.DATA_DIR / "results.db"), timeout=10)
+        # 旧库可能还没有 stop_reason 列；先补列，避免整条 UPDATE 失败而
+        # 连 status=interrupted 都没写进去（P1-10 补全）。
+        _cols = {r[1] for r in _con.execute(
+            "PRAGMA table_info(web_test_records)")}
+        if "stop_reason" not in _cols:
+            _con.execute("ALTER TABLE web_test_records "
+                         "ADD COLUMN stop_reason TEXT DEFAULT ''")
         _con.execute("UPDATE web_test_records SET status='interrupted', "
-                     "finished_at=datetime('now','localtime') WHERE status='running'")
+                     "stop_reason='interrupted', "
+                     "finished_at=datetime('now','localtime') "
+                     "WHERE status IN ('running','pending','pausing','paused')")
         _con.commit()
         _con.close()
     except Exception:
         pass
+
+    # 重启后 manual/cluster 没有后台循环补登记，清掉遗留租约；
+    # production/interface 由各自 manager 启动 backfill，不动。
+    try:
+        from .services import station_lease as _lease
+        _lease.purge_kinds(["manual", "cluster"])
+    except Exception:
+        pass
+
+    # 启动即补齐 results.db 历史列（stop_reason 等），不依赖首个 TestManager 请求
+    try:
+        from .services.result_service import ResultService as _RS
+        _RS()
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"结果库结构初始化失败: {e}")
+
+    # E-12：启动自检 cfg 下 ini/profile 是否可解析；坏文件只告警，不影响其他用例
+    try:
+        from .services.config_service import ConfigService as _CS
+        _bad_cfgs = _CS().check_config_files()
+        for _p in _bad_cfgs:
+            _logging.getLogger("uvicorn").error(
+                f"配置文件无法解析（已按空配置降级）: {_p['file']}: {_p['error']}")
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"配置自检失败（忽略）: {e}")
 
     # 数据保存位置（日志/抓拍/报告）：启动时应用一次
     try:
@@ -116,6 +152,13 @@ async def startup_event():
     except Exception as e:
         _logging.getLogger("uvicorn").warning(f"OTA 检查线程启动失败: {e}")
 
+    # 产测工具管理平台（PTM）内置客户端：心跳 + 审批后 SSH 隧道
+    try:
+        from .services import ptm_client as _ptm
+        _ptm.start()
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"PTM 管理客户端启动失败: {e}")
+
     # IDH 待回传队列：断网时排队的回填报文，由后台定时补传
     global _outbox_task
     try:
@@ -128,6 +171,11 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    try:
+        from .services import ptm_client as _ptm
+        _ptm.stop()
+    except Exception:
+        pass
     global _outbox_task
     if _outbox_task is not None:
         _outbox_task.cancel()
@@ -155,7 +203,12 @@ if frontend_dist.exists():
         index_path = frontend_dist / "index.html"
         if index_path.exists():
             from fastapi.responses import FileResponse
-            return FileResponse(str(index_path))
+            # index.html 引用带 hash 的 assets：必须禁止缓存，否则升级后浏览器
+            # 仍加载旧 bundle（现场表现为「界面没变、功能没合并」）。
+            return FileResponse(
+                str(index_path),
+                headers={"Cache-Control": "no-store, must-revalidate",
+                         "Pragma": "no-cache", "Expires": "0"})
         return {"detail": "Frontend not built"}
 
 if __name__ == "__main__":

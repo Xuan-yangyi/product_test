@@ -26,6 +26,8 @@ VERBOSE=0
 ETH0_STATIC_IP=""
 # ping 目标（留空时 eth0 用默认网关、eth1 用 192.168.150.223，保持原行为）
 PING_PEER=""
+# 平台配置下发的 eth1 回环 IP；非空时优先于 SD config.txt
+PLATFORM_ETH1_IP=""
 TEST_START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 log_info()  { echo -e "${CYAN}[INFO]${NC}  $(date '+%H:%M:%S') $*"; }
@@ -69,6 +71,7 @@ parse_args() {
         --help|-h) usage; exit 0 ;;
         --verbose|-v) VERBOSE=1 ;;
         --eth0-static-ip) ETH0_STATIC_IP="$2"; shift ;;
+        --eth1-ip) PLATFORM_ETH1_IP="$2"; shift ;;
         --peer) PING_PEER="$2"; shift ;;
         *) echo "未知参数: $1"; usage; exit 1 ;;
     esac; shift; done
@@ -139,8 +142,8 @@ ETH1_IP_APPLIED=0
 # 平台 SSH 会瞬间断连，表现为"SSH 不可达"。
 apply_eth1_runtime() {
     if [ -z "$ETH1_IP" ]; then
-        log_fail "config.txt 缺少 eth1ip，无法设置 eth1"
-        add_result "以太网连通性" "FAIL" "config.txt 缺少 eth1ip"
+        log_fail "未配置 eth1ip（平台 eth.eth1_ip 与 SD config.txt 均为空），无法设置 eth1"
+        add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"
         print_summary
     fi
     ip link show eth1 >/dev/null 2>&1 || {
@@ -268,8 +271,8 @@ restore_netplan() {
 
 apply_eth1_netplan() {
     [ -n "$ETH1_IP" ] || {
-        log_fail "config.txt 缺少 eth1ip，无法设置 eth1"
-        add_result "以太网连通性" "FAIL" "config.txt 缺少 eth1ip"
+        log_fail "未配置 eth1ip（平台 eth.eth1_ip 与 SD config.txt 均为空），无法设置 eth1"
+        add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"
         print_summary
     }
     command -v netplan >/dev/null 2>&1 || {
@@ -389,8 +392,8 @@ test_eth_basic() {
             add_result "以太网连通性" "FAIL" "eth1 NO-CARRIER"
             eth_fail=$((eth_fail+1))
         elif [ -z "$ETH1_IP" ]; then
-            log_fail "SD config.txt 缺少 eth1ip"
-            add_result "以太网连通性" "FAIL" "config.txt 缺少 eth1ip"
+            log_fail "未配置 eth1ip（平台 eth.eth1_ip 与 SD config.txt 均为空）"
+            add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"
             eth_fail=$((eth_fail+1))
         else
             apply_eth1_runtime
@@ -463,6 +466,16 @@ main() {
     trap 'restore_eth1_runtime; restore_netplan; if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${SD_IPADDR:-$ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi; if [ "$ETH0_IP_APPLIED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi' EXIT
     log_info "SE13 网络接口测试开始"
     load_sd_config
+    if [ -n "$PLATFORM_ETH1_IP" ]; then
+        case "$PLATFORM_ETH1_IP" in
+            *[!0-9.]*|.*|*.|*..*)
+                log_fail "平台配置 eth.eth1_ip 非法: $PLATFORM_ETH1_IP"
+                add_result "以太网连通性" "FAIL" "平台配置 eth.eth1_ip 非法"
+                print_summary ;;
+        esac
+        ETH1_IP="$PLATFORM_ETH1_IP"
+        log_info "eth1ip 使用平台配置: $ETH1_IP（不依赖 SD config.txt）"
+    fi
 
     test_eth_basic
     test_eth_dhcp_static

@@ -191,6 +191,34 @@ class AiService:
                     pass
         return ("", "")
 
+    @staticmethod
+    def _get_skipped_items(test_id: str) -> list:
+        """读取该测试的跳过项（result=skip），供 AI 报告点名。"""
+        con = None
+        try:
+            import sqlite3
+            from ..config import Config
+            db = Config.ATHENA2_ROOT / "data" / "results.db"
+            con = sqlite3.connect(str(db), timeout=3)
+            rows = con.execute(
+                "SELECT step_name, step_label, message FROM web_test_step_results "
+                "WHERE test_id=? AND result='skip' ORDER BY rowid",
+                (test_id,),
+            ).fetchall()
+            return [{
+                "step_name": r[0] or "",
+                "step_label": r[1] or r[0] or "",
+                "message": r[2] or "",
+            } for r in rows]
+        except Exception:
+            return []
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
     def _build_test_context(self, test_id: str) -> str:
         """构建测试上下文信息，让 AI 知道当前测试的日志位置和状态"""
         from ..config import Config
@@ -258,6 +286,15 @@ class AiService:
             "5. 优化建议",
             "",
         ]
+
+        skipped = self._get_skipped_items(test_id)
+        if skipped:
+            parts.append("## 跳过项（未验证，报告中必须点名）")
+            for it in skipped:
+                parts.append(
+                    f"- {it.get('step_label') or it.get('step_name')}: "
+                    f"{it.get('message') or '未验证'}")
+            parts.append("")
 
         if aging_log:
             parts.append("## 老化测试日志")

@@ -24,6 +24,7 @@
     "io_check": true,
     "ssd_check": false,
     "phoenix_check": true,
+    "rs485_dual_board_check": false,
     "5g_check": false,
     "bluetooth_check": false,
     "hdmi_camera_check": true

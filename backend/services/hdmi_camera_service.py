@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -49,8 +50,10 @@ DEFAULTS: Dict = {
     }
 }
 
-# ffmpeg 优先级：环境变量 > 板端 sophon ffmpeg > PATH
+# ffmpeg 优先级：PT_FFMPEG/HDMI_FFMPEG > 板端 sophon-ffmpeg-latest
+# > 旧版 sophon-ffmpeg_* > /usr/local/bin > /usr/bin > PATH
 _FFMPEG_CANDIDATES = [
+    "/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg",
     "/opt/sophon/sophon-ffmpeg_2.2.0/bin/ffmpeg",
     "/usr/local/bin/ffmpeg",
     "/usr/bin/ffmpeg",
@@ -198,13 +201,27 @@ def probe_camera(rtsp: str, attempts: int = 5, interval: float = 1.0) -> bool:
 
 
 def _ffmpeg_bin() -> str:
-    env = (os.environ.get("HDMI_FFMPEG") or "").strip()
-    if env and os.path.exists(env):
-        return env
+    """返回 ffmpeg 绝对路径；找不到时抛错并列出搜索过的位置。
+
+    root 服务的 PATH 通常不包含 /opt/sophon/...，不能再回退到裸 `ffmpeg`。
+    """
+    searched: list[str] = []
+    for var in ("PT_FFMPEG", "HDMI_FFMPEG"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            searched.append(f"{var}={val}")
+            if os.path.isfile(val) and os.access(val, os.X_OK):
+                return val
     for p in _FFMPEG_CANDIDATES:
-        if os.path.exists(p):
+        searched.append(p)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
-    return "ffmpeg"
+    w = shutil.which("ffmpeg")
+    if w:
+        return w
+    raise RuntimeError(
+        "找不到 ffmpeg，已搜索: " + "; ".join(searched)
+        + "（可设置 PT_FFMPEG 或安装到 /opt/sophon/sophon-ffmpeg-latest/bin/）")
 
 
 _PGM_RE = re.compile(rb"P5\s+(\d+)\s+(\d+)\s+255\s")

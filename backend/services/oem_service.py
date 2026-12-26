@@ -968,6 +968,134 @@ class OemService:
         """读取板上 OEMconfig.ini，返回 {KEY: value}"""
         return self._read_oem_fields_ex(ssh)[0]
 
+    def clear_autotftp_marker(self, device_ip: str, timeout: int = 10) -> dict:
+        """清除 U-Boot 自动 TFTP 完成标记（boot1 block1 的 ATFT）。
+
+        SM13 产测按设计每轮都要刷机：任务启动时清掉标记，重启后 U-Boot 才会
+        重新拉 oem_<IP>.bin + 全量固件。
+        """
+        if not device_ip:
+            raise ValueError("device_ip 不能为空")
+        ssh = SSHClient()
+        try:
+            if not ssh.connect(device_ip, user="linaro", password="linaro",
+                               timeout=max(1, int(timeout or 10))):
+                return {"ok": False, "ip": device_ip,
+                        "error": f"SSH 连接 {device_ip} 失败"}
+            cmd = ("echo 0 > /sys/block/mmcblk0boot1/force_ro; "
+                   "dd if=/dev/zero of=/dev/mmcblk0boot1 bs=512 seek=1 "
+                   "count=1 conv=notrunc 2>/dev/null; sync; "
+                   "echo 1 > /sys/block/mmcblk0boot1/force_ro; "
+                   "dd if=/dev/mmcblk0boot1 bs=512 skip=1 count=1 "
+                   "2>/dev/null | xxd -l 8")
+            out, err, code = ssh.exec_cmd(cmd, timeout=25, sudo=True,
+                                          sudo_password="linaro")
+            text = (out or "").replace(" ", "")
+            ok = code == 0 and "54465441" not in text
+            return {"ok": ok, "ip": device_ip,
+                    "marker": " ".join((out or "").split())[:80],
+                    "exit": code, "stderr": (err or "")[:120]}
+        finally:
+            ssh.close()
+
+    def burn_device_sn(self, device_ip: str, device_sn: str, line: str = "SE13",
+                       product_type: str = "", module_type: str = "",
+                       dts_type: str = "", product: str = "", chip: str = "",
+                       hw_version: str = "", force: bool = True,
+                       timeout: int = 10) -> dict:
+        """把本轮领到的 Device SN 写进板端 OEM 区（接口循环自用，不占号池）。
+
+        场景：SE13 接口循环按产测码领到 Device SN 后，必须先把该号写到板上再
+        校验/测试；板上旧值不同时（force=True）直接覆盖。只写 DEVICE_SN 与产品
+        字段，不写 SN0/MAC0/MAC1，不触发 TFTP、不重启、不刷机。
+        """
+        ip = str(device_ip or "").strip()
+        ds = str(device_sn or "").strip()
+        if not ip:
+            raise ValueError("device_ip 不能为空")
+        if not ds:
+            raise ValueError("device_sn 不能为空")
+        line = (line or "SE13").upper()
+        if line != "SE13":
+            # 其它产品线走完整 burn()（需要 SN0/MAC），不在循环里隐式烧录
+            raise ValueError("burn_device_sn 仅支持 SE13")
+        rules = self.rules()
+        ptype = str(product_type or "").strip()
+        pdef = next((p for p in rules.get("product_types", [])
+                     if p.get("code") == ptype), None)
+        if not ptype:
+            ptype = next((p.get("code") for p in rules.get("product_types", [])
+                          if (p.get("line") or "SE13").upper() == "SE13"), "")
+        pdef = pdef or {"product": product or "SE13", "chip": chip or "CV84X6",
+                        "hw_version": hw_version or "V1.0"}
+        module_type = str(module_type or pdef.get("module_type") or "").strip()
+        dts_type = str(dts_type or rules.get("default_dts") or "").strip()
+        product = str(product or pdef.get("product") or "SE13")
+        chip = str(chip or pdef.get("chip") or "CV84X6")
+        hw_version = str(hw_version or pdef.get("hw_version") or "V1.0")
+
+        ssh = SSHClient()
+        try:
+            if not ssh.connect(ip, user="linaro", password="linaro",
+                               timeout=max(1, int(timeout or 10))):
+                return {"ok": False, "code": "ssh_failed", "device_sn": ds,
+                        "message": f"SSH 连接 {ip} 失败"}
+            script = self._ensure_burn_script(ssh, line)
+            existing, read_ok = self._read_oem_fields_ex(ssh)
+            current = str((existing or {}).get("DEVICE_SN") or "").strip()
+            if not read_ok:
+                return {"ok": False, "code": "oem_read_failed", "device_sn": ds,
+                        "message": "读取板端 OEM 失败，拒绝烧写 DEVICE_SN"}
+            if current.upper() == ds.upper():
+                return {"ok": True, "skipped": True, "device_sn": ds,
+                        "existing_device_sn": current,
+                        "message": f"板端 DEVICE_SN 已是 {ds}，跳过烧写"}
+            if current and not force:
+                return {"ok": False, "code": "already_burned", "device_sn": ds,
+                        "existing_device_sn": current,
+                        "message": f"板端已有 DEVICE_SN {current}，未允许覆盖"}
+
+            fields = [
+                ("PRODUCT", product),
+                ("VENDER", rules.get("fixed", {}).get("vender", "SOPHGO")),
+                ("CHIP", chip),
+                ("HW_VERSION", hw_version),
+                ("PRODUCT_TYPE", ptype),
+                ("MODULE_TYPE", module_type),
+                ("DTS_TYPE", dts_type),
+                ("SN1", ds),
+                ("INTERFACE_FLAG", "0x00"),
+            ]
+            results = []
+            for name, value in fields:
+                if not str(value or "").strip():
+                    if name in ("MODULE_TYPE", "DTS_TYPE", "PRODUCT_TYPE"):
+                        return {"ok": False, "code": "missing_field",
+                                "device_sn": ds,
+                                "message": f"{name} 为空，拒绝烧写 DEVICE_SN"}
+                    continue
+                r = self._burn_field(ssh, script, name, str(value))
+                results.append(r)
+                if not r.get("ok"):
+                    return {"ok": False, "code": "burn_failed", "device_sn": ds,
+                            "field": name, "results": results,
+                            "message": f"烧写 {name} 失败: {r.get('message') or r.get('stderr') or ''}"[:200]}
+            # 回读校验：必须是本轮领到的 Device SN
+            after, after_ok = self._read_oem_fields_ex(ssh)
+            got = str((after or {}).get("DEVICE_SN") or "").strip()
+            if not after_ok or got.upper() != ds.upper():
+                return {"ok": False, "code": "verify_failed", "device_sn": ds,
+                        "existing_device_sn": got, "results": results,
+                        "message": f"烧写后回读 DEVICE_SN={got or '空'}，与期望 {ds} 不一致"}
+            return {"ok": True, "skipped": False, "device_sn": ds,
+                    "previous_device_sn": current,
+                    "message": f"已烧写 DEVICE_SN={ds}（原值 {current or '空'}）并回读校验通过"}
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+
     def read_device_oem(self, device_ip: str, timeout: int = 10,
                         require_fields: bool = False) -> dict:
         """读取设备当前 OEM 信息（用于烧录前防重复校验）。

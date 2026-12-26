@@ -1,0 +1,7 @@
+{
+  "disk_warn_percent": 85,
+  "disk_critical_percent": 95,
+  "log_dir_max_mb": 2048,
+  "backups_max_count": 60,
+  "results_db_max_mb": 2048
+}

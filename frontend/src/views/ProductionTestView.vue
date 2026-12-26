@@ -165,8 +165,16 @@
                 <span v-else class="tip">-</span>
               </template>
             </el-table-column>
-            <el-table-column label="状态" width="100">
+            <el-table-column label="租约" width="110">
               <template #default="{ row }">
+                <el-tag v-if="leaseOf(row.station_ip)" size="small"
+                        :type="leaseOf(row.station_ip).kind === 'interface' ? 'warning' : 'success'">
+                  {{ leaseLabel(leaseOf(row.station_ip)) }}
+                </el-tag>
+                <span v-else class="tip">无</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="100">              <template #default="{ row }">
                 <el-tag size="small"
                         :type="row.last_result === 'fail' || row.status === 'failed' ? 'danger' : taskStatusType(row.status)"
                         :class="{ 'status-fail-blink': row.status === 'failed' }">
@@ -339,6 +347,9 @@
         <el-form-item label="工位设备 IP">
           <el-input v-model="taskForm.device_ip" placeholder="u-boot 会把它设为 ipaddr" />
         </el-form-item>
+        <el-alert v-if="taskForm.device_ip && leaseOf(taskForm.device_ip)"
+                  type="warning" :closable="false" show-icon style="margin: 0 0 12px 120px"
+                  :title="`该工位已被${leaseLabel(leaseOf(taskForm.device_ip))}占用（${leaseOf(taskForm.device_ip).owner_id}）`" />
         <el-form-item label="工位号">
           <el-input v-model="taskForm.station_no" placeholder="如 1；留空按 IP 末段" />
         </el-form-item>
@@ -407,7 +418,7 @@
               {{ taskDetail.tftp_done || 0 }} / {{ taskDetail.tftp_total }} 个文件
             </div>
           </el-descriptions-item>
-          <el-descriptions-item label="测试进度">{{ taskDetail.test_step || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="测试进度">{{ testCurrentStep || taskDetail.test_step || '-' }}</el-descriptions-item>
           <el-descriptions-item label="用例 PASS/FAIL">{{ taskDetail.test_passed || 0 }} / {{ taskDetail.test_failed || 0 }}</el-descriptions-item>
           <el-descriptions-item label="最近结果">
             <el-tag v-if="taskDetail.last_result" size="small"
@@ -428,13 +439,36 @@
             </div>
           </el-descriptions-item>
         </el-descriptions>
-        <div style="margin: 12px 0 6px"><b>测试用例</b></div>
+        <!-- 本工位 TFTP 升级进展（多工位同时刷机时各自一行，任务表下方另有总览） -->
+        <template v-if="taskTftp || taskDetail.tftp_total">
+          <div style="margin: 12px 0 6px"><b>TFTP 升级进展</b></div>
+          <div class="tftp-row">
+            <span class="tftp-station">{{ taskDetail.name || taskDetail.station_ip }}</span>
+            <el-progress :percentage="Math.min(100, Number(taskTftp?.percent ?? tftpPercent(taskDetail)))"
+                         :stroke-width="10" style="flex: 1; min-width: 160px" />
+            <span class="tftp-meta">
+              {{ taskTftp?.files_done ?? (taskDetail.tftp_done || 0) }}/{{ taskTftp?.files_total ?? (taskDetail.tftp_total || 0) }} 个文件
+              <template v-if="taskTftp"> · {{ taskTftp.sent_mb }} MB · {{ taskTftp.speed_mibps }} MiB/s</template>
+            </span>
+          </div>
+        </template>
+
+        <div style="margin: 12px 0 6px"><b>测试用例</b>
+          <span class="tip" style="margin-left: 8px">进行中/等待中的用例会实时刷新</span>
+        </div>
         <div class="test-summary">
           <el-tag type="success" size="small">PASS {{ testPassed }}</el-tag>
           <el-tag type="danger" size="small">FAIL {{ testFailed }}</el-tag>
           <el-tag type="info" size="small">SKIP {{ testSkipped }}</el-tag>
           <span class="tip">共 {{ testSteps.length }} 项</span>
         </div>
+        <div v-if="testProgressInfo?.upload_test_files" class="hint" style="margin-bottom: 6px">
+          上传测试文件：{{ testProgressInfo.upload_test_files.percent || 0 }}%
+          （{{ uploadPhaseText(testProgressInfo.upload_test_files) }}）
+        </div>
+        <el-progress v-if="testProgressInfo?.upload_test_files"
+                     :percentage="Math.min(100, Number(testProgressInfo.upload_test_files.percent || 0))"
+                     :stroke-width="8" style="margin-bottom: 6px" />
         <el-table :data="testSteps" size="small" height="300" row-key="step_index"
                   empty-text="暂无测试用例结果" :row-class-name="testRowClass">
           <el-table-column type="index" label="#" width="50" />
@@ -444,13 +478,18 @@
           <el-table-column prop="step_name" label="内部名" min-width="190" show-overflow-tooltip />
           <el-table-column label="结果" width="90">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.result === 'pass' ? 'success' : row.result === 'fail' ? 'danger' : 'info'">
-                {{ String(row.result || '').toUpperCase() }}
+              <el-tag size="small"
+                      :type="row.result === 'pass' ? 'success'
+                             : row.result === 'fail' ? 'danger'
+                             : row.result === 'running' ? 'warning' : 'info'">
+                {{ row.result === 'running' ? '进行中'
+                   : row.result === 'pending' ? '等待'
+                   : String(row.result || '').toUpperCase() }}
               </el-tag>
             </template>
           </el-table-column>
           <el-table-column label="耗时" width="90">
-            <template #default="{ row }">{{ row.duration_ms || 0 }}ms</template>
+            <template #default="{ row }">{{ row.result === 'running' ? '…' : (row.duration_ms || 0) + 'ms' }}</template>
           </el-table-column>
           <el-table-column prop="message" label="详情" min-width="320" show-overflow-tooltip />
         </el-table>
@@ -470,8 +509,14 @@
           <el-table-column prop="finished_at" label="时间" width="160" />
           <el-table-column prop="error" label="错误" min-width="160" show-overflow-tooltip />
         </el-table>
-        <div style="margin: 12px 0 6px"><b>日志</b></div>
-        <pre class="log" style="max-height: 360px">{{ (taskDetail.logs || []).join('\n') || '暂无日志' }}</pre>
+        <div style="margin: 12px 0 6px"><b>日志</b>
+          <span class="tip" style="margin-left: 8px">下方为任务日志，接口测试实时日志在其后</span>
+        </div>
+        <pre class="log" style="max-height: 240px">{{ (taskDetail.logs || []).join('\n') || '暂无日志' }}</pre>
+        <template v-if="taskTestLogs.length">
+          <div style="margin: 12px 0 6px"><b>接口测试实时日志（{{ taskTestLogs.length }}）</b></div>
+          <LogViewer :logs="taskTestLogs" />
+        </template>
       </div>
       <template #footer>
         <el-button v-if="taskDetail && taskDetail.status === 'running'"
@@ -497,6 +542,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '@/api/http'
 import OemBurnDialog from '@/components/OemBurnDialog.vue'
 import TestProgress from '@/components/TestProgress.vue'
+import LogViewer from '@/components/LogViewer.vue'
 import InteractDialog from '@/components/InteractDialog.vue'
 
 const router = useRouter()
@@ -532,6 +578,7 @@ const STAGE_LABEL: Record<string, string> = {
   preparing: '准备（固件/OEM）',
   uboot: 'u-boot 烧录 OEM / TFTP 刷机',
   upgrading: 'TFTP 升级固件',
+  waiting_flash: '等待重启刷机（请重启板子）',
   booting: '启动检测（等 login）',
   testing: '接口测试',
   restore_dts: '恢复正式 DTS',
@@ -570,7 +617,10 @@ function showDoneDialog(status: string) {
 }
 
 const tasks = ref<any[]>([])
+const leases = ref<any[]>([])
 const tftpOrders = ref<any[]>([])
+// 按工位的 TFTP 升级进展（多工位同时刷机时逐个显示）
+const tftpStations = ref<any[]>([])
 let tftpLastGood = 0
 const taskCreateVisible = ref(false)
 const taskCreating = ref(false)
@@ -580,6 +630,12 @@ const taskRuns = ref<any[]>([])
 const testSteps = ref<any[]>([])
 const testStepsTestId = ref('')
 const testStepsCycle = ref(-1)
+// 当前接口测试的实时步骤/进度/日志（任务详情里展示每个测试项进展）
+const testCurrentStep = ref('')
+const testProgressInfo = ref<any>({})
+const taskTestLogs = ref<any[]>([])
+let taskLogSeq = 0
+let taskLogTestId = ''
 let taskTimer: number | undefined
 const currentInteraction = ref<any>(null)
 let interactionTimer: number | undefined
@@ -587,7 +643,7 @@ const taskForm = reactive<any>({
   line: 'SM13',
   name: '', device_ip: '', firmware: '', tftp_root: '', station_no: '', profile: '',
   dts_type: '', restore_dts: '', product_type: '', module_type: '',
-  product: 'SM13', chip: 'CV84X6', hw_version: 'V1', test_type: '',
+  product: 'SM13', chip: 'CV84X6', hw_version: 'V1.0', test_type: '',
   max_cycles: 0, max_consecutive_failures: 3, wait_down_timeout: 600,
 })
 
@@ -604,7 +660,7 @@ const LINE_DEFAULTS: Record<string, any> = {
 
 const form = reactive<any>({
   line: 'SM13', test_type: '', product_type: '', module_type: '', dts_type: '', restore_dts: '',
-  product: '', chip: 'BM1688', hw_version: 'V1',
+  product: '', chip: 'BM1688', hw_version: 'V1.0',
   sn_id: null, mac_id: null, device_ip: '', uboot_ip: '', firmware: '', profile: '',
   tftp_root: '', station_no: '',
 })
@@ -832,7 +888,17 @@ const testFailed = computed(() => testSteps.value.filter((s: any) => s.result ==
 const testSkipped = computed(() => testSteps.value.filter((s: any) => s.result === 'skip').length)
 
 function testRowClass({ row }: any) {
-  return row.result === 'fail' ? 'case-fail' : row.result === 'pass' ? 'case-pass' : 'case-skip'
+  return row.result === 'fail' ? 'case-fail' : row.result === 'pass' ? 'case-pass'
+    : row.result === 'running' ? 'case-running' : 'case-skip'
+}
+
+function uploadPhaseText(p: any) {
+  const map: Record<string, string> = {
+    prepare: '创建设备目录', pack: '打包', transfer: '传输',
+    extract: '解压', verify: 'MD5 校验', done: '完成', error: '失败',
+  }
+  const phase = map[String(p?.phase || '')] || p?.phase || ''
+  return p?.detail ? `${phase}：${p.detail}` : phase
 }
 
 // 轮询时只替换真正变化的行，未变化的行保持原对象，避免表格整体重绘闪烁
@@ -873,7 +939,7 @@ function openTaskCreate() {
     module_type: form.module_type || defs.module_type,
     product: form.product || defs.product,
     chip: form.chip || defs.chip,
-    hw_version: form.hw_version || 'V1',
+    hw_version: form.hw_version || 'V1.0',
     test_type: form.test_type || defs.test_type,
     max_cycles: 0,
     max_consecutive_failures: 3,
@@ -927,6 +993,27 @@ async function loadTasks() {
       await refreshTaskDetail()
     }
   } catch { /* 忽略 */ }
+  loadLeases()
+}
+
+async function loadLeases() {
+  try {
+    const res: any = await http.get('/production/stations/leases', { silent: true } as any)
+    leases.value = res?.leases || []
+  } catch { /* 忽略 */ }
+}
+
+function leaseOf(ip: string) {
+  return leases.value.find((l: any) => l.resource === `station:${ip}`)
+}
+
+function leaseLabel(l: any) {
+  if (!l) return ''
+  if (l.kind === 'shared') {
+    const n = Object.keys((l.meta && l.meta.owners) || {}).length
+    return `TFTP共享(${n})`
+  }
+  return l.kind === 'interface' ? '接口循环' : l.kind === 'production' ? '生产循环' : (l.kind || '占用')
 }
 
 function hasActiveTftpStage() {
@@ -943,6 +1030,9 @@ async function loadTftp() {
   try {
     const res: any = await http.get('/production/tftp/status', { silent: true } as any)
     const items = res?.orders || []
+    const stations = res?.stations || []
+    if (stations.length) tftpStations.value = stations
+    else if (!hasActiveTftpStage() && Date.now() - tftpLastGood > 15000) tftpStations.value = []
     if (items.length) {
       tftpOrders.value = items
       tftpLastGood = Date.now()
@@ -951,7 +1041,10 @@ async function loadTftp() {
       tftpOrders.value = []
     }
   } catch {
-    if (!hasActiveTftpStage() && Date.now() - tftpLastGood > 15000) tftpOrders.value = []
+    if (!hasActiveTftpStage() && Date.now() - tftpLastGood > 15000) {
+      tftpOrders.value = []
+      tftpStations.value = []
+    }
   }
 }
 
@@ -1002,7 +1095,10 @@ async function refreshTaskDetail() {
       let steps: any[] = []
       try {
         const t: any = await http.get(`/tests/${tid}`, { silent: true } as any)
-        steps = t?.steps || []
+        // 运行中优先用 all_steps（已完 + 进行中 + 待执行），否则看不到当前项
+        steps = (t?.all_steps && t.all_steps.length) ? t.all_steps : (t?.steps || [])
+        testCurrentStep.value = t?.current_step_label || t?.current_step_name || ''
+        testProgressInfo.value = t?.progress || {}
       } catch { /* 运行中的测试可能已丢失，回退到历史结果库 */ }
       if (!steps.length) {
         try {
@@ -1012,6 +1108,7 @@ async function refreshTaskDetail() {
       }
       steps = steps.slice().sort((a: any, b: any) => (a.step_index ?? 0) - (b.step_index ?? 0))
       testSteps.value = mergeRows(testSteps.value, steps, 'step_index')
+      await fetchTaskTestLogs(tid)
     }
   } catch { /* 忽略 */ }
 }
@@ -1022,9 +1119,51 @@ async function openTaskDetail(row: any) {
   testSteps.value = []
   testStepsTestId.value = ''
   testStepsCycle.value = -1
+  testCurrentStep.value = ''
+  testProgressInfo.value = {}
+  taskTestLogs.value = []
+  taskLogSeq = 0
+  taskLogTestId = ''
   taskDetailVisible.value = true
   await refreshTaskDetail()
 }
+
+// 任务详情里的接口测试实时日志：按 seq 增量拉取，避免只看到任务级少量日志
+async function fetchTaskTestLogs(testId: string) {
+  if (!testId) return
+  if (testId !== taskLogTestId) {
+    taskLogTestId = testId
+    taskLogSeq = 0
+    taskTestLogs.value = []
+  }
+  try {
+    const res: any = await http.get(`/tests/${testId}/logs`,
+      { params: { after_seq: taskLogSeq, limit: 200 }, silent: true } as any)
+    const entries = res?.logs || []
+    if (!entries.length) return
+    const next = taskTestLogs.value.slice()
+    const keys = new Set(next.map((x: any) => `${x.timestamp}|${x.source}|${x.message}`))
+    for (const e of entries) {
+      const seq = Number(e.seq || 0)
+      if (seq > taskLogSeq) taskLogSeq = seq
+      const key = `${e.timestamp}|${e.source}|${e.message}`
+      if (keys.has(key)) continue
+      keys.add(key)
+      next.push({ timestamp: e.timestamp || '', level: e.level || 'INFO',
+                  source: e.source || '', message: e.message || '' })
+    }
+    taskTestLogs.value = next.slice(-800)
+  } catch { /* 测试对象被清理时保留已有日志 */ }
+}
+
+// 任务详情里显示本工位的 TFTP 进展（多工位时只看自身，多工位总览在任务表下方）
+const taskTftp = computed(() => {
+  const ip = String(taskDetail.value?.station_ip || '')
+  if (!ip) return null
+  const rows = tftpStations.value.filter((o: any) => o.peer_ip === ip)
+  if (!rows.length) return null
+  return rows[0]
+})
 
 async function pauseTask(row: any) {
   try {
@@ -1254,6 +1393,7 @@ onBeforeUnmount(() => {
 :deep(.case-fail) { color: var(--el-color-danger); }
 :deep(.case-pass) { color: var(--el-color-success); }
 :deep(.case-skip) { color: var(--el-color-info); }
+:deep(.case-running) { color: var(--el-color-warning); font-weight: 600; }
 pre.log {
   max-height: 320px;
   overflow-y: auto;

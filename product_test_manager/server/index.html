@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>产测工具管理平台</title>
+<link rel="stylesheet" href="static/xterm/xterm.css">
+<script src="static/xterm/xterm.js"></script>
+<style>
+:root{--bg:#0f172a;--panel:#111c33;--line:#22304d;--text:#e6edf7;--muted:#8fa1bd;--blue:#3b82f6;--green:#22c55e;--red:#ef4444;--amber:#f59e0b}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
+button,input,textarea,select{font:inherit}
+button{cursor:pointer;border:1px solid var(--line);background:#1b2944;color:var(--text);border-radius:6px;padding:6px 12px}
+button:hover{border-color:var(--blue)}
+button.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+button.danger{background:#3b1d25;border-color:#7f2938;color:#fecdd3}
+input,textarea,select{background:#0b1426;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:7px 9px;outline:none}
+input:focus,textarea:focus{border-color:var(--blue)}
+a{color:#7dd3fc}
+.hidden{display:none!important}
+.login{min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(900px 500px at 50% 0%,#18305a 0%,var(--bg) 60%)}
+.login-box{width:360px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px;box-shadow:0 20px 60px #0008}
+.login-box h1{font-size:20px;margin:0 0 6px}
+.login-box p{color:var(--muted);margin:0 0 20px}
+.login-box input{width:100%;margin-bottom:12px}
+.login-box button{width:100%}
+.wrap{max-width:1440px;margin:0 auto;padding:18px}
+.top{display:flex;align-items:center;gap:14px;margin-bottom:16px}
+.top h1{font-size:22px;margin:0;flex:1}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.card .k{color:var(--muted);font-size:12px}
+.card .v{font-size:26px;font-weight:700;margin-top:4px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.search{flex:1;min-width:260px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px 9px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500;font-size:12px}
+tr.clickable:hover{background:#16233c;cursor:pointer}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.on{background:var(--green);box-shadow:0 0 8px #22c55e88}.off{background:#64748b}
+.tag{display:inline-block;background:#1e3a5f;color:#93c5fd;border-radius:4px;padding:1px 6px;font-size:12px;margin:1px}
+.tag.gray{background:#263247;color:#cbd5e1}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.muted{color:var(--muted)}
+.small{font-size:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:900px){.cards{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
+pre.out{background:#050a14;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.preset{font-size:12px;padding:4px 8px}
+.detail-head{display:flex;align-items:flex-start;gap:12px}
+.detail-head h2{font-size:19px;margin:0 0 4px}
+.modal{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-start;justify-content:center;padding:30px;overflow:auto;z-index:20}
+.modal .inner{width:min(1200px,100%);background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:16px}
+.kv{display:grid;grid-template-columns:140px 1fr;gap:6px 10px}
+.kv .k{color:var(--muted)}
+.cmd-item{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-top:8px}
+.cmd-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+.status{font-size:12px;border-radius:4px;padding:1px 6px;background:#263247}
+.status.done{background:#14331f;color:#86efac}.status.running{background:#3a2b12;color:#fcd34d}.status.pending{background:#1e3a5f;color:#93c5fd}
+.toast{position:fixed;right:18px;bottom:18px;background:#1e293b;border:1px solid var(--line);padding:10px 14px;border-radius:8px;z-index:50;box-shadow:0 8px 30px #0008}
+</style>
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form class="login-box" id="loginForm">
+    <h1>产测工具管理平台</h1>
+    <p>请输入管理员密码</p>
+    <input id="password" type="password" autocomplete="current-password" placeholder="管理员密码" required>
+    <button class="primary" type="submit">登录</button>
+    <p id="loginErr" class="small" style="color:#fca5a5;margin-top:10px"></p>
+  </form>
+</div>
+
+<div id="app" class="wrap hidden">
+  <div class="top">
+    <h1>产测工具管理平台</h1>
+    <span id="clock" class="muted small"></span>
+    <button id="refreshBtn">刷新</button>
+    <button id="logoutBtn">退出</button>
+  </div>
+  <div class="cards">
+    <div class="card"><div class="k">管理设备</div><div class="v" id="statTotal">0</div></div>
+    <div class="card"><div class="k">在线</div><div class="v" style="color:var(--green)" id="statOnline">0</div></div>
+    <div class="card"><div class="k">离线</div><div class="v" style="color:var(--muted)" id="statOffline">0</div></div>
+    <div class="card"><div class="k">挂载 DUT</div><div class="v" id="statDut">0</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="row">
+      <input id="snSearch" class="search" placeholder="按 SN / Device SN / MAC 查询身份...">
+      <button class="primary" id="searchBtn">查询身份</button>
+      <button id="clearSearchBtn">清空</button>
+    </div>
+    <div id="searchResult" class="small" style="margin-top:10px"></div>
+  </div>
+
+  <div class="panel">
+    <div class="row" style="margin-bottom:10px">
+      <strong style="flex:1">设备列表</strong>
+      <span class="muted small">别名创建后一直保留，离线也显示 · 每 5 秒自动刷新</span>
+    </div>
+
+    <div class="row" style="margin:8px 0 12px">
+      <input id="alAlias" placeholder="别名（如 工位1-SE9）" style="width:180px">
+      <input id="alSn" placeholder="SN" style="width:150px">
+      <input id="alDsn" placeholder="Device SN" style="width:170px">
+      <input id="alMac0" placeholder="MAC0" style="width:140px">
+      <input id="alMac1" placeholder="MAC1" style="width:140px">
+      <input id="alNote" placeholder="备注" style="flex:1;min-width:120px">
+      <button class="primary" id="addAlias">创建别名</button>
+    </div>
+    <div id="aliasHint" class="muted small" style="margin-bottom:8px">
+      填别名 + 任一身份字段（SN / Device SN / MAC0 / MAC1）即可创建；设备上线后自动匹配，未匹配也一直显示在列表。
+    </div>
+
+    <div style="overflow:auto">
+      <table>
+        <thead><tr>
+          <th>状态</th><th>设备 / SN</th><th>Device SN / MAC</th><th>别名</th><th>产品</th><th>版本</th><th>IP</th><th>挂载 DUT</th><th>最后心跳</th><th></th>
+        </tr></thead>
+        <tbody id="agentsBody"><tr><td colspan="10" class="muted">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <div class="row"><strong style="flex:1">命令白名单</strong><button id="refreshWl">刷新</button></div>
+      <div class="row" style="margin-top:8px">
+        <input id="wlName" placeholder="名称" style="width:120px">
+        <input id="wlCmd" placeholder="命令（精确匹配）" style="flex:1;min-width:180px">
+        <button class="primary" id="addWl">添加</button>
+      </div>
+      <div id="wlList" class="small" style="margin-top:8px"></div>
+    </div>
+    <div class="panel">
+      <div class="row"><strong style="flex:1">最近审计</strong><button id="refreshAudit">刷新</button></div>
+      <div id="auditList" class="small" style="margin-top:8px;max-height:260px;overflow:auto"></div>
+    </div>
+  </div>
+</div>
+
+<div id="detail" class="modal hidden">
+  <div class="inner">
+    <div class="detail-head">
+      <div style="flex:1">
+        <h2 id="dTitle">设备详情</h2>
+        <div id="dSub" class="muted small"></div>
+      </div>
+      <button id="closeDetail">关闭</button>
+    </div>
+    <div class="grid2" style="margin-top:14px">
+      <div class="panel" style="margin:0">
+        <strong>身份</strong>
+        <div id="dIdentity" class="kv small" style="margin-top:10px"></div>
+      </div>
+      <div class="panel" style="margin:0">
+        <strong>产测状态</strong>
+        <div id="dPt" class="kv small" style="margin-top:10px"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <strong>设备别名</strong>
+      <div id="dAliases" class="small" style="margin-top:8px"></div>
+      <div class="row" style="margin-top:8px">
+        <input id="dAliasInput" placeholder="为这台设备设置别名" style="flex:1;min-width:180px">
+        <button class="primary" id="dAliasSave">保存别名</button>
+      </div>
+    </div>
+    <div class="panel">
+      <strong>挂载 DUT / 身份绑定</strong>
+      <div id="dBindings" class="small" style="margin-top:8px"></div>
+    </div>
+    <div class="panel">
+      <strong>远程 SSH（审批后开通）</strong>
+      <div id="dTunnel" class="small" style="margin-top:8px"></div>
+      <div class="row" style="margin-top:8px">
+        <label class="muted small">有效期 <input id="tunnelTtl" type="number" value="30" min="1" max="1440" style="width:80px"> 分钟</label>
+        <button class="primary" id="approveTunnel">允许 SSH</button>
+        <button id="openTerminal">打开网页终端</button>
+        <button class="danger" id="revokeTunnel">关闭 SSH</button>
+      </div>
+    </div>
+    <div class="panel">
+      <strong>远程文件查看（SSH 只读，限 /data/product_test）</strong>
+      <div class="row" style="margin-top:8px">
+        <input id="filePath" style="flex:1" value="/data/product_test/log">
+        <button class="primary" id="listFiles">列出目录</button>
+      </div>
+      <div id="fileList" class="small" style="margin-top:8px;max-height:240px;overflow:auto"></div>
+      <pre id="fileText" class="out small hidden" style="margin-top:8px"></pre>
+    </div>
+    <div class="panel">
+      <strong>远程命令</strong>
+      <div class="row" style="margin-top:8px">
+        <button class="preset" data-cmd="uname -a">系统信息</button>
+        <button class="preset" data-cmd="uptime; free -h; df -h">负载/内存/磁盘</button>
+        <button class="preset" data-cmd="cat /factory/OEMconfig.ini">OEM 身份</button>
+        <button class="preset" data-cmd="cat /data/product_test/cfg/station_config.json 2>/dev/null">工位配置</button>
+        <button class="preset" data-cmd="tail -n 200 /data/product_test/log/product-test.log 2>/dev/null || journalctl -u product-test -n 200 --no-pager">产测服务日志</button>
+        <button class="preset" data-cmd="ls -lt /data/product_test/log | head -30">最近日志文件</button>
+        <button class="preset" data-cmd="ls -lt /data/product_test/data/ota 2>/dev/null | head -20">OTA 状态</button>
+      </div>
+      <textarea id="cmdText" rows="3" style="width:100%;margin-top:10px" placeholder="输入远程命令"></textarea>
+      <div class="row" style="margin-top:8px">
+        <label class="muted small">超时 <input id="cmdTimeout" type="number" value="60" min="1" max="600" style="width:80px"> 秒</label>
+        <button class="primary" id="runCmd">执行</button>
+        <span id="cmdHint" class="muted small"></span>
+      </div>
+      <div style="margin-top:12px">
+        <div class="row"><strong style="flex:1">命令记录</strong><button id="refreshCmds">刷新</button></div>
+        <div id="cmdList"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="terminal" class="modal hidden" style="padding:10px">
+  <div class="inner" style="width:min(1400px,100%);display:flex;flex-direction:column;height:90vh">
+    <div class="row" style="margin-bottom:8px">
+      <strong style="flex:1" id="termTitle">网页 SSH 终端</strong>
+      <span id="termHint" class="muted small"></span>
+      <button id="closeTerminal">关闭终端</button>
+    </div>
+    <div id="termBox" style="flex:1;background:#000;border-radius:8px;padding:4px;overflow:hidden"></div>
+  </div>
+</div>
+<script>
+const $ = (s) => document.querySelector(s);
+let currentAgent = null;
+let detailTimer = null;
+
+function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
+function toast(msg,err=false){const d=document.createElement('div');d.className='toast';d.style.borderColor=err?'#7f2938':'#22304d';d.textContent=msg;document.body.appendChild(d);setTimeout(()=>d.remove(),3000);}
+async function api(path,opt={}){
+  const r=await fetch('api/'+path,{credentials:'same-origin',headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt});
+  const text=await r.text();let data={};try{data=JSON.parse(text)}catch(e){data={detail:text}}
+  if(r.status===401 && path!=='login'){showLogin();throw new Error('unauthorized');}
+  if(!r.ok)throw new Error(data.detail||('HTTP '+r.status));
+  return data;
+}
+function showLogin(){$('#login').classList.remove('hidden');$('#app').classList.add('hidden');}
+function showApp(){$('#login').classList.add('hidden');$('#app').classList.remove('hidden');}
+
+$('#loginForm').addEventListener('submit',async(e)=>{
+  e.preventDefault();$('#loginErr').textContent='';
+  try{await api('login',{method:'POST',body:JSON.stringify({password:$('#password').value})});$('#password').value='';showApp();loadAgents();}
+  catch(err){$('#loginErr').textContent=err.message;}
+});
+$('#logoutBtn').onclick=async()=>{try{await api('logout',{method:'POST'})}catch(e){}showLogin();};
+$('#refreshBtn').onclick=()=>{loadAgents();loadAliasList();};
+$('#searchBtn').onclick=doSearch;
+$('#snSearch').addEventListener('keyup',e=>{if(e.key==='Enter')doSearch();});
+$('#clearSearchBtn').onclick=()=>{$('#snSearch').value='';$('#searchResult').innerHTML='';};
+$('#closeDetail').onclick=closeDetail;
+
+async function addAlias(){
+  const alias=$('#alAlias').value.trim();
+  if(!alias){toast('请填写别名',true);return;}
+  const body={alias,agent_id:'',sn:$('#alSn').value.trim(),device_sn:$('#alDsn').value.trim(),
+    mac0:$('#alMac0').value.trim(),mac1:$('#alMac1').value.trim(),note:$('#alNote').value.trim()};
+  if(!body.sn && !body.device_sn && !body.mac0 && !body.mac1){
+    toast('请填写至少一个身份字段（SN / Device SN / MAC0 / MAC1）',true);return;
+  }
+  try{
+    const r=await api('aliases',{method:'POST',body:JSON.stringify(body)});
+    $('#alAlias').value='';$('#alSn').value='';$('#alDsn').value='';$('#alMac0').value='';$('#alMac1').value='';$('#alNote').value='';
+    toast('别名已创建');
+    await loadAgents();await loadAliasList();
+  }catch(e){toast('创建失败: '+e.message,true);}
+}
+$('#addAlias').onclick=addAlias;
+async function loadAliasList(){}
+function openAliasDialog(id){
+  const row=(window.__aliasCache||[]).find(x=>String(x.id)===String(id));
+  const alias=prompt('别名名称',row?row.alias:'');
+  if(alias===null)return;
+  if(!alias.trim()){toast('别名不能为空',true);return;}
+  api('aliases/'+id,{method:'PUT',body:JSON.stringify({
+    alias:alias.trim(),
+    agent_id:row?.agent_id||'',
+    sn:row?.sn||'',device_sn:row?.device_sn||'',
+    mac0:row?.mac0||'',mac1:row?.mac1||'',note:row?.note||''})})
+  .then(()=>{toast('已更新');loadAgents();})
+  .catch(e=>toast('更新失败: '+e.message,true));
+}
+
+function fmtTime(s){if(!s)return '-';return s.replace('T',' ');}
+function payloadOf(a){return a.payload||{};}
+function dutCount(a){const b=payloadOf(a).bound_devices;return Array.isArray(b)?b.length:0;}
+function renderAgents(items){
+  const total=items.length,on=items.filter(a=>a.online).length;
+  $('#statTotal').textContent=total;$('#statOnline').textContent=on;$('#statOffline').textContent=total-on;
+  $('#statDut').textContent=items.reduce((n,a)=>n+dutCount(a),0);
+  if(!items.length){$('#agentsBody').innerHTML='<tr><td colspan="10" class="muted">还没有设备注册</td></tr>';return;}
+  $('#agentsBody').innerHTML=items.map(a=>{
+    const pt=payloadOf(a).product_test||{};
+    const als=a.aliases||[];
+    const aliasHtml=als.length?als.map(x=>`<span class="tag">${esc(x.alias)}</span>`).join(''):(a.alias?`<span class="tag">${esc(a.alias)}</span>`:'<span class="muted">-</span>');
+    const mismatch=a.alias_status==='mismatch'?`<div class="small" style="color:#fca5a5">身份与别名不一致</div>` : (a.alias_status==='unverified'?`<div class="small" style="color:#fbbf24">身份待验证</div>`:'');
+    const ph=a.placeholder;
+    return `<tr class="clickable" data-id="${esc(a.agent_id)}">
+      <td><span class="dot ${a.online?'on':'off'}"></span>${a.online?'在线':'离线'}</td>
+      <td><b>${esc(a.hostname||a.alias||a.agent_id)}</b><div class="muted small mono">SN ${esc(a.sn||'-')}</div></td>
+      <td class="mono small">${esc(a.device_sn||'-')}<div class="muted">${esc(a.mac0||'-')}</div><div class="muted">${esc(a.mac1||'')}</div></td>
+      <td>${aliasHtml}${mismatch}</td>
+      <td>${esc(a.product||'-')}<div class="muted small">${esc(a.model||'')}</div></td>
+      <td>${esc(a.version||'-')}<div class="muted small">${ph?'等待设备上线':(pt.active?'service active':'service '+esc(pt.active??'?'))}</div></td>
+      <td class="mono small">${esc(a.ip||'-')}<div class="muted">${esc(a.remote_ip||'')}</div></td>
+      <td>${ph?'-':dutCount(a)}</td>
+      <td class="small">${ph?'未匹配设备':fmtTime(a.last_seen)}</td>
+      <td>${ph?`<button data-editalias="${esc(a.alias_id)}">编辑别名</button>`:`<button data-open="${esc(a.agent_id)}">详情</button>`}</td>
+    </tr>`;
+  }).join('');
+  document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openDetail(b.dataset.open));
+  document.querySelectorAll('[data-editalias]').forEach(b=>b.onclick=(e)=>{e.stopPropagation();openAliasDialog(b.dataset.editalias)});
+  document.querySelectorAll('tr.clickable').forEach(tr=>tr.onclick=(e)=>{if(e.target.tagName!=='BUTTON')openDetail(tr.dataset.id)});
+}
+async function loadAgents(){
+  try{
+    const d=await api('agents');
+    const all=[];
+    (d.items||[]).forEach(a=>(a.aliases||[]).forEach(x=>all.push(x)));
+    window.__aliasCache=all;
+    renderAgents(d.items||[]);
+  }catch(e){if(e.message!=='unauthorized')toast('加载失败: '+e.message,true);}
+}
+async function doSearch(){
+  const q=$('#snSearch').value.trim();
+  if(!q){$('#searchResult').innerHTML='';return;}
+  try{
+    const d=await api('search?sn='+encodeURIComponent(q));
+    if(!(d.items||[]).length){$('#searchResult').innerHTML='<span class="muted">未找到绑定身份</span>';return;}
+    $('#searchResult').innerHTML=d.items.map(x=>{
+      const id=x.identity||{}, pt=x.agent?.product_test||{};
+      return `<div class="cmd-item"><div class="row"><b class="mono">${esc(x.sn)}</b>
+        <span class="tag ${x.kind==='dut'?'':'gray'}">${x.kind==='dut'?'挂载 DUT':'产测工具'}</span>
+        <span class="${x.online?'':'muted'}">${x.online?'在线':'离线'}</span>
+        <span class="muted small">${esc(x.alias||x.hostname||x.agent_id)} / ${esc(x.ip||'')}</span></div>
+        <div class="small mono" style="margin-top:4px">SN=${esc(id.sn||'-')} DEVICE_SN=${esc(id.device_sn||'-')} MAC0=${esc(id.mac0||'-')} MAC1=${esc(id.mac1||'-')}</div>
+        <div class="small muted">${esc(id.product||'')} ${esc(id.module_type||'')} ${esc(id.dts_type||'')}</div>
+      </div>`;
+    }).join('');
+  }catch(e){toast('查询失败: '+e.message,true);}
+}
+
+async function openDetail(id){
+  currentAgent=id;$('#detail').classList.remove('hidden');$('#dTitle').textContent='加载中...';
+  await loadDetail();
+  if(detailTimer)clearInterval(detailTimer);
+  detailTimer=setInterval(loadDetail,3000);
+}
+function closeDetail(){$('#detail').classList.add('hidden');currentAgent=null;if(detailTimer){clearInterval(detailTimer);detailTimer=null;}}
+async function loadDetail(){
+  if(!currentAgent)return;
+  try{
+    const d=await api('agents/'+encodeURIComponent(currentAgent));
+    const a=d.agent, pt=(a.payload||{}).product_test||{};
+    const alName=d.aliases&&d.aliases[0]?d.aliases[0].alias:'';
+    $('#dTitle').innerHTML=`${esc(alName||a.hostname||a.agent_id)} ${alName?`<span class="muted small">(${esc(a.hostname||a.agent_id)})</span>`:''} <span class="dot ${a.online?'on':'off'}"></span><span class="small ${a.online?'':'muted'}">${a.online?'在线':'离线'}</span>`;
+    $('#dSub').textContent=`agent_id ${a.agent_id} · 最后心跳 ${fmtTime(a.last_seen)} · 远程IP ${a.remote_ip||'-'}`;
+    const id=(a.payload||{}).identity||{};
+    const kv=(o)=>Object.entries(o).filter(([k,v])=>v!==''&&v!=null).map(([k,v])=>`<div class="k">${esc(k)}</div><div class="mono">${esc(v)}</div>`).join('');
+    $('#dIdentity').innerHTML=kv({sn:id.sn,device_sn:id.device_sn,mac0:id.mac0,mac1:id.mac1,product:id.product,module_type:id.module_type,dts_type:id.dts_type,hw_version:id.hw_version});
+    $('#dPt').innerHTML=kv({hostname:a.hostname,ip:a.ip,version:a.version,'service':pt.active,station_count:pt.station_count,agent_version:(a.payload||{}).agent_version,load1:(a.payload||{}).metrics?.load1,disk_free:(a.payload||{}).metrics?.disk_free});
+    const binds=d.bindings||[];
+    $('#dBindings').innerHTML=binds.length?binds.map(b=>`<div class="cmd-item"><b class="mono">${esc(b.sn)}</b> <span class="tag ${b.kind==='dut'?'':'gray'}">${b.kind}</span><div class="mono small muted">${esc(JSON.stringify(b.identity||{}))}</div></div>`).join(''):'<span class="muted">暂无</span>';
+    renderCommands(d.commands||[]);
+    renderDetailAliases(d.aliases||[], a);
+    await loadTunnel();
+    loadFiles();
+  }catch(e){if(e.message!=='unauthorized')toast('详情失败: '+e.message,true);}
+}
+let detailAliases=[];
+function renderDetailAliases(als,a){
+  detailAliases=als;
+  $('#dAliases').innerHTML=als.length?als.map(x=>`<div class="cmd-item"><b>${esc(x.alias)}</b> <span class="muted small mono">${esc(x.sn||'')} ${esc(x.device_sn||'')} ${esc(x.mac0||'')}</span>
+    <button class="preset" data-alias-del="${x.id}">删除</button></div>`).join(''):'<span class="muted">暂无别名（当前设备名 '+esc(a.hostname||a.agent_id)+'）</span>';
+  $('#dAliasInput').value=als[0]?.alias||'';
+  $('#dAliases').querySelectorAll('[data-alias-del]').forEach(b=>b.onclick=async()=>{
+    try{await api('aliases/'+b.dataset.aliasDel,{method:'DELETE'});toast('已删除别名');loadDetail();}catch(e){toast(e.message,true);}
+  });
+}
+$('#dAliasSave').onclick=async()=>{
+  if(!currentAgent)return;
+  const alias=$('#dAliasInput').value.trim();if(!alias){toast('请输入别名',true);return;}
+  try{
+    if(detailAliases.length){
+      const x=detailAliases[0];
+      await api('aliases/'+x.id,{method:'PUT',body:JSON.stringify({alias,agent_id:currentAgent,sn:x.sn||'',device_sn:x.device_sn||'',mac0:x.mac0||'',mac1:x.mac1||'',note:x.note||''})});
+    }else{
+      await api('aliases',{method:'POST',body:JSON.stringify({alias,agent_id:currentAgent,sn:'',device_sn:'',mac0:'',mac1:'',note:''})});
+    }
+    toast('别名已保存');loadDetail();loadAgents();
+  }catch(e){toast('保存失败: '+e.message,true);}
+};
+async function loadTunnel(){
+  if(!currentAgent)return;
+  try{
+    const t=await api('agents/'+encodeURIComponent(currentAgent)+'/tunnel');
+    const st=t.status||'none';
+    const label={none:'未开通',approved:'已批准',expired:'已过期',revoked:'已关闭'}[st]||st;
+    let html=`<span class="status ${st==='approved'?'done':''}">${esc(label)}</span>`;
+    if(t.active)html+=' <span class="tag">visitor active</span>';
+    if(st==='approved'){
+      html+=`<div class="mono" style="margin-top:6px">ssh -i ${esc(t.key_path||'<设备私钥>')} -p ${esc(t.local_port)} ${esc(t.ssh_user||'ptm')}@127.0.0.1</div>`;
+      html+=`<div class="muted" style="margin-top:4px">到期: ${esc(t.expires_at||'-')}</div>`;
+    }
+    $('#dTunnel').innerHTML=html;
+  }catch(e){if(e.message!=='unauthorized')$('#dTunnel').textContent='加载失败: '+e.message;}
+}
+$('#approveTunnel').onclick=async()=>{
+  if(!currentAgent)return;
+  const ttl=Number($('#tunnelTtl').value)||30;
+  try{const r=await api('agents/'+encodeURIComponent(currentAgent)+'/tunnel/approve',{method:'POST',body:JSON.stringify({ttl_minutes:ttl})});toast('已批准，设备将在 ≤20 秒内应用隧道配置');loadTunnel();setTimeout(loadTunnel,6000);setTimeout(loadFiles,6000);}
+  catch(e){toast('批准失败: '+e.message,true);}
+};
+$('#revokeTunnel').onclick=async()=>{
+  if(!currentAgent)return;
+  try{await api('agents/'+encodeURIComponent(currentAgent)+'/tunnel/revoke',{method:'POST'});toast('已关闭远程 SSH');setTimeout(loadTunnel,800);}
+  catch(e){toast('关闭失败: '+e.message,true);}
+};
+let term=null, termWs=null;
+function termConnect(){
+  if(!currentAgent)return;
+  if(termWs){try{termWs.close();}catch(e){} termWs=null;}
+  const box=$('#termBox');box.innerHTML='';
+  if(!window.Terminal){box.textContent='xterm.js 未加载';return;}
+  const w=Math.max(40,Math.floor((box.clientWidth||900)/8));
+  const h=Math.max(10,Math.floor((box.clientHeight||500)/18));
+  term=new window.Terminal({fontSize:13,cols:w,rows:h,theme:{background:'#050a14'}});
+  term.open(box);
+  term.focus();
+  const proto=location.protocol==='https:'?'wss:':'ws:';
+  $('#termHint').textContent='正在连接...';
+  termWs=new WebSocket(`${proto}//${location.host}/ptm/api/agents/${encodeURIComponent(currentAgent)}/terminal/ws`);
+  termWs.binaryType='arraybuffer';
+  termWs.onmessage=(ev)=>{
+    if(ev.data instanceof ArrayBuffer){term.write(new Uint8Array(ev.data));}
+    else {term.write(ev.data); if(String(ev.data).includes('[错误]')||String(ev.data).includes('[连接失败]'))$('#termHint').textContent='连接失败';}
+  };
+  termWs.onopen=()=>{
+    $('#termHint').textContent='已连接（经 STCP 隧道）';
+    term.focus();
+    if(termWs&&termWs.readyState===1)termWs.send(JSON.stringify({resize:[w,h]}));
+  };
+  termWs.onerror=()=>{$('#termHint').textContent='连接异常';};
+  termWs.onclose=(ev)=>{
+    $('#termHint').textContent='连接已关闭（'+ev.code+'），请确认已允许 SSH 并等待 20 秒后点击「打开网页终端」重连';
+  };
+  term.onData(d=>{if(termWs&&termWs.readyState===1)termWs.send(d);});
+  term.onResize(({cols,rows})=>{if(termWs&&termWs.readyState===1)termWs.send(JSON.stringify({resize:[cols,rows]}));});
+}
+$('#openTerminal').onclick=()=>{
+  if(!currentAgent)return;
+  $('#terminal').classList.remove('hidden');
+  $('#termTitle').textContent='网页 SSH 终端 - '+currentAgent;
+  termConnect();
+};
+$('#closeTerminal').onclick=closeTerminal;
+function closeTerminal(){
+  if(termWs){try{termWs.close();}catch(e){} termWs=null;}
+  if(term){try{term.dispose();}catch(e){} term=null;}
+  $('#terminal').classList.add('hidden');
+}
+async function loadFiles(){
+  if(!currentAgent)return;
+  const path=$('#filePath').value.trim()||'/data/product_test/log';
+  try{
+    const d=await api('agents/'+encodeURIComponent(currentAgent)+'/files?path='+encodeURIComponent(path));
+    $('#filePath').value=d.path;
+    const items=d.items||[];
+    $('#fileList').innerHTML=items.map(x=>`<div class="cmd-item"><span class="tag ${x.dir?'gray':''}">${x.dir?'目录':'文件'}</span>
+      <a href="#" data-fp="${esc((d.path.replace(/\/$/,'')+'/'+x.name))}" data-fd="${x.dir?1:0}">${esc(x.name)}</a>
+      <span class="muted"> ${x.dir?'':Math.round(x.size/1024)+' KB'} · ${esc(x.mtime)}</span>
+      ${x.dir?'':` <button class="preset" data-fr="${esc((d.path.replace(/\/$/,'')+'/'+x.name))}">查看</button>
+      <button class="preset" data-ff="${esc((d.path.replace(/\/$/,'')+'/'+x.name))}">下载</button>`}</div>`).join('')||'<span class="muted">空目录</span>';
+    $('#fileList').querySelectorAll('[data-fp]').forEach(a=>a.onclick=(e)=>{e.preventDefault();$('#filePath').value=a.dataset.fp;loadFiles();});
+    $('#fileList').querySelectorAll('[data-fr]').forEach(b=>b.onclick=()=>readFile(b.dataset.fr));
+    $('#fileList').querySelectorAll('[data-ff]').forEach(b=>b.onclick=()=>downloadFile(b.dataset.ff));
+  }catch(e){$('#fileList').innerHTML=`<span style="color:#fca5a5">${esc(e.message)}</span><div class="muted">提示：刚批准 SSH 后需等设备下一次心跳（≤20 秒）应用配置，可稍后重试「列出目录」。</div>`;}
+}
+async function readFile(p){
+  try{const d=await api('agents/'+encodeURIComponent(currentAgent)+'/files/read?path='+encodeURIComponent(p));
+    $('#fileText').classList.remove('hidden');
+    $('#fileText').textContent=d.text||'(空)';
+  }catch(e){toast('读取失败: '+e.message,true);}
+}
+function downloadFile(p){
+  const a=document.createElement('a');
+  a.href='api/agents/'+encodeURIComponent(currentAgent)+'/files/download?path='+encodeURIComponent(p);
+  a.download='';document.body.appendChild(a);a.click();a.remove();
+}
+$('#listFiles').onclick=loadFiles;
+async function loadWhitelist(){
+  try{const d=await api('whitelist');const items=d.items||[];
+    $('#wlList').innerHTML=items.map(x=>`<div class="cmd-item"><b>${esc(x.name)}</b>
+      <span class="tag ${x.enabled?'':'gray'}">${x.enabled?'启用':'停用'}</span>
+      <span class="mono small">${esc(x.command)}</span>
+      <button class="preset" data-wlt="${x.id}">${x.enabled?'停用':'启用'}</button>
+      <button class="preset" data-wld="${x.id}">删除</button></div>`).join('')||'<span class="muted">暂无白名单命令</span>';
+    $('#wlList').querySelectorAll('[data-wlt]').forEach(b=>b.onclick=async()=>{const x=items.find(i=>String(i.id)===b.dataset.wlt);try{await api('whitelist/'+x.id,{method:'PUT',body:JSON.stringify({name:x.name,command:x.command,enabled:!x.enabled})});loadWhitelist();}catch(e){toast(e.message,true);}});
+    $('#wlList').querySelectorAll('[data-wld]').forEach(b=>b.onclick=async()=>{try{await api('whitelist/'+b.dataset.wld,{method:'DELETE'});loadWhitelist();}catch(e){toast(e.message,true);}});
+  }catch(e){$('#wlList').textContent=e.message;}
+}
+$('#addWl').onclick=async()=>{
+  const command=$('#wlCmd').value.trim();if(!command)return;
+  try{await api('whitelist',{method:'POST',body:JSON.stringify({name:$('#wlName').value.trim()||command,command,enabled:true})});$('#wlCmd').value='';$('#wlName').value='';loadWhitelist();}
+  catch(e){toast(e.message,true);}
+};
+$('#refreshWl').onclick=loadWhitelist;
+async function loadAudit(){
+  try{const d=await api('audit?limit=100');const items=d.items||[];
+    $('#auditList').innerHTML=items.map(x=>`<div class="cmd-item"><span class="tag gray">${esc(x.action)}</span>
+      <span class="muted">${esc(fmtTime(x.created_at))}</span> ${x.agent_id?`<span class="mono">${esc(x.agent_id)}</span>`:''}
+      <div class="mono small muted">${esc(x.detail||'')}</div></div>`).join('')||'<span class="muted">暂无审计</span>';
+  }catch(e){$('#auditList').textContent=e.message;}
+}
+$('#refreshAudit').onclick=loadAudit;
+function statusCls(s){return s==='done'?'done':s==='running'?'running':'pending';}
+function renderCommands(cmds){
+  if(!cmds.length){$('#cmdList').innerHTML='<div class="muted small" style="margin-top:8px">暂无命令</div>';return;}
+  $('#cmdList').innerHTML=cmds.map(c=>`<div class="cmd-item">
+    <div class="cmd-head"><span class="status ${statusCls(c.status)}">${esc(c.status)}</span>
+      <span class="mono small">#${c.id}</span><span class="muted small">${fmtTime(c.created_at)}</span>
+      <span class="muted small">rc=${esc(c.rc??'-')}</span>
+      <button class="preset" data-dl="${c.id}">下载输出</button></div>
+    <div class="mono small" style="color:#cbd5e1">$ ${esc(c.command)}</div>
+    ${c.output?`<pre class="out small" id="out-${c.id}">${esc(c.output)}</pre>`:''}
+    ${c.error?`<pre class="out small" style="color:#fca5a5">${esc(c.error)}</pre>`:''}
+  </div>`).join('');
+  document.querySelectorAll('[data-dl]').forEach(b=>b.onclick=()=>{
+    const c=cmds.find(x=>String(x.id)===String(b.dataset.dl));if(!c)return;
+    const blob=new Blob([`$ ${c.command}\n\n${c.output||''}\n${c.error||''}`],{type:'text/plain'});
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`cmd-${c.id}.txt`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  });
+}
+document.querySelectorAll('.preset[data-cmd]').forEach(b=>b.onclick=()=>{$('#cmdText').value=b.dataset.cmd;});
+$('#runCmd').onclick=async()=>{
+  if(!currentAgent)return;
+  const command=$('#cmdText').value.trim();if(!command)return;
+  $('#cmdHint').textContent='已下发...';
+  try{await api('agents/'+encodeURIComponent(currentAgent)+'/commands',{method:'POST',body:JSON.stringify({command,timeout:Number($('#cmdTimeout').value)||60})});$('#cmdHint').textContent='等待设备执行';setTimeout(loadDetail,1200);}
+  catch(e){$('#cmdHint').textContent='';toast('下发失败: '+e.message,true);}
+};
+$('#refreshCmds').onclick=loadDetail;
+setInterval(()=>{$('#clock').textContent=new Date().toLocaleString();},1000);
+setInterval(()=>{if(currentAgent)loadDetail();},5000);
+(async()=>{try{await api('me');showApp();loadAgents();loadWhitelist();loadAudit();}catch(e){showLogin();}})();
+</script>
+</body>
+</html>

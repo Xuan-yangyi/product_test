@@ -26,6 +26,16 @@ from ...config import Config
 
 logger = logging.getLogger(__name__)
 
+
+def _audit(msg: str) -> None:
+    """音频播报审计日志（文件），便于现场排查“有没有播、用的哪个设备”。"""
+    try:
+        Config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(Config.LOG_DIR / "audio_prompt.log", "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
 _queue: "queue.Queue[tuple[bool, str, str]]" = queue.Queue(maxsize=32)
 _worker: threading.Thread | None = None
 _worker_lock = threading.Lock()
@@ -50,7 +60,7 @@ _LABEL_HINTS = [
     ("USB1", "usb1_uart0"), ("USB0", "usb0_rtc_uart"), ("USB", "usb"),
     ("PCIE", "pcie"), ("PCIe", "pcie"),
     ("音频数字", "audio_digital"), ("音频", "audio"),
-    ("网口", "eth"), ("网络", "eth"), ("ETHERNET", "eth"),
+    ("网口", "eth"), ("网络", "eth"), ("以太网", "eth"), ("ETHERNET", "eth"),
     ("eMMC", "emmc"), ("EMMC", "emmc"), ("SD卡", "sdcard"), ("SD", "sdcard"),
     ("串口", "uart"), ("UART", "uart"),
     ("PMBUS", "i2c_pmbus"), ("RTC I2C", "i2c_rtc"), ("I2C", "i2c_rtc"),
@@ -70,6 +80,20 @@ def _cfg() -> dict:
 def _audio_dir(cfg: dict) -> Path:
     d = Path(cfg.get("dir") or "data/audio")
     return d if d.is_absolute() else Config.ATHENA2_ROOT / d
+
+
+def _audio_dir_for(cfg: dict, usb_card: int) -> Path:
+    """USB 音响用 48kHz 音源目录（`dir_usb`），不存在则回退原目录。
+
+    i2s 路径继续用 16kHz 原目录，互不影响。
+    """
+    if usb_card >= 0:
+        raw = str(cfg.get("dir_usb") or "data/audio48").strip()
+        d = Path(raw)
+        d = d if d.is_absolute() else Config.ATHENA2_ROOT / d
+        if d.is_dir():
+            return d
+    return _audio_dir(cfg)
 
 
 def _station_no(flow: dict) -> str:
@@ -135,12 +159,13 @@ def _file(d: Path, name: str) -> Path | None:
     return p if p.is_file() else None
 
 
-def _pick_files(cfg: dict, ok: bool, station_no: str, item: str) -> list[Path]:
+def _pick_files(cfg: dict, ok: bool, station_no: str, item: str,
+                audio_dir: Path | None = None) -> list[Path]:
     """返回要播放的 WAV 列表（失败项由 工位前缀 + 失败项 拼接）。
 
     item 支持逗号分隔多个失败项，按顺序拼接为一个提示。
     """
-    d = _audio_dir(cfg)
+    d = audio_dir or _audio_dir(cfg)
     n = _station_num(station_no)
     items = [x for x in str(item or "").split(",") if x]
     parts: list[Path] = []
@@ -213,8 +238,76 @@ def _concat_wavs(parts: list[Path], out: Path) -> bool:
         return False
 
 
-def _ensure_mixer(devices: list[str]) -> None:
-    """每次播放前都重新设一次：驱动会在流结束后把 DAC 右声道重新静音。"""
+def _cards_text() -> str:
+    """读取 /proc/asound/cards（独立函数便于单测替换）。"""
+    try:
+        return Path("/proc/asound/cards").read_text(errors="ignore")
+    except Exception:
+        return ""
+
+
+def _parse_cards(text: str) -> list[tuple[int, str, str]]:
+    """解析 /proc/asound/cards -> [(card_no, id, 描述)]。
+
+    形如：
+      0 [cv186xadc      ]: cv186x_adc - cv186x_adc
+      3 [SPA3700        ]: USB-Audio - Philips SPA3700
+    """
+    out: list[tuple[int, str, str]] = []
+    for line in (text or "").splitlines():
+        m = re.match(r"\s*(\d+)\s+\[([^\]]+)\]:\s*(\S+)\s*-\s*(.*)", line)
+        if not m:
+            continue
+        out.append((int(m.group(1)), m.group(2).strip(),
+                    f"{m.group(3)} {m.group(4)}".strip()))
+    return out
+
+
+def _resolve_devices(cfg: dict) -> tuple[list[str], int]:
+    """按配置和当前声卡决定播放设备，返回 (devices, usb_card)。
+
+    - `auto_device`（默认 true）：检测到 USB-Audio 声卡就用 `hw:<n>,0`，
+      没有则回退到配置里的 `devices`（例如 i2s0 的 `hw:1,1`）。
+    - 返回的 usb_card >= 0 表示当前走 USB 音响，用于音量/跳过 tinyplay。
+    """
+    configured = cfg.get("devices") or ["plughw:1,0"]
+    if isinstance(configured, str):
+        configured = [configured]
+    if not cfg.get("auto_device", True):
+        return list(configured), -1
+    for card, _cid, desc in _parse_cards(_cards_text()):
+        if "USB-Audio" in desc or "USB Audio" in desc:
+            # 用 plughw：提示音是 16kHz，USB 音响原生 48kHz，
+            # 直接 hw 会按 48k 时钟播 16k 数据（3 倍速、尖音），必须走 plug 重采样。
+            return [f"plughw:{card},0"], card
+    return list(configured), -1
+
+
+def _ensure_mixer(devices: list[str], usb_card: int = -1, cfg: dict | None = None) -> None:
+    """每次播放前都重新设一次：驱动会在流结束后把 DAC 右声道重新静音。
+
+    USB 音响走单独的 PCM 音量控制（按 `volume_percent`，默认 50%）。
+    """
+    cfg = cfg or {}
+    if usb_card >= 0:
+        pct = int(cfg.get("volume_percent", 50) or 0)
+        pct = max(0, min(100, pct))
+        for ctrl in ("PCM", "PCM Playback Volume", "Speaker"):
+            try:
+                r = subprocess.run(["amixer", "-c", str(usb_card), "sset", ctrl,
+                                    f"{pct}%"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=5)
+                if r.returncode == 0:
+                    break
+            except Exception:
+                pass
+        try:
+            subprocess.run(["amixer", "-c", str(usb_card), "sset", "PCM", "unmute"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=5)
+        except Exception:
+            pass
     cards = set()
     for dev in devices:
         m = re.match(r"(?:plug)?hw:(\d+)", dev or "")
@@ -255,12 +348,16 @@ def _ensure_mixer(devices: list[str]) -> None:
                     pass
 
 
-def _play(path: Path, devices: list[str], cfg: dict | None = None) -> None:
-    """优先用厂商 tinyplay（card/device/period 参数固定），失败再回退 aplay。"""
+def _play(path: Path, devices: list[str], cfg: dict | None = None,
+          usb_card: int = -1) -> None:
+    """优先用厂商 tinyplay（card/device/period 参数固定），失败再回退 aplay。
+
+    USB 音响走标准 ALSA，tinyplay（厂商定制）不适用，直接走 aplay。
+    """
     cfg = cfg or {}
     t = cfg.get("tinyplay") or {}
     bin_path = str(t.get("bin") or "").strip()
-    if bin_path:
+    if bin_path and usb_card < 0:
         p = Path(bin_path)
         if not p.is_absolute():
             p = Config.ATHENA2_ROOT / p
@@ -313,15 +410,14 @@ def _worker_loop() -> None:
             cfg = _cfg()
             if not cfg.get("enabled", True):
                 continue
-            parts = _pick_files(cfg, ok, station_no, item)
+            devices, usb_card = _resolve_devices(cfg)
+            audio_dir = _audio_dir_for(cfg, usb_card)
+            parts = _pick_files(cfg, ok, station_no, item, audio_dir)
             if not parts:
-                logger.warning(f"语音文件不存在（dir={_audio_dir(cfg)}, station={station_no}, "
+                logger.warning(f"语音文件不存在（dir={audio_dir}, station={station_no}, "
                                f"ok={ok}, item={item}）")
                 continue
-            devices = cfg.get("devices") or ["plughw:1,0"]
-            if isinstance(devices, str):
-                devices = [devices]
-            _ensure_mixer(devices)
+            _ensure_mixer(devices, usb_card, cfg)
             if len(parts) == 1:
                 play_path = parts[0]
             else:
@@ -331,7 +427,8 @@ def _worker_loop() -> None:
                 else:
                     play_path = tmp
             logger.info(f"播放语音: {'+'.join(p.name for p in parts)} -> {devices}")
-            _play(play_path, devices, cfg)
+            _audit(f"play {'+'.join(p.name for p in parts)} -> {devices}")
+            _play(play_path, devices, cfg, usb_card)
         except Exception as e:
             logger.warning(f"语音提示处理失败: {e}")
         finally:

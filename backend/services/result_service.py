@@ -4,6 +4,7 @@
 """
 import json
 import logging
+import time
 import traceback
 from datetime import datetime
 from typing import List, Optional
@@ -33,6 +34,11 @@ _HISTORY_COLUMNS = {
     "temp_samples": "INTEGER DEFAULT 0",
     "module_summary": "TEXT DEFAULT ''",
     "fail_items": "TEXT DEFAULT ''",
+    # 失败原因：TestInfo/导出已经有 error/error_message，历史详情也要一致
+    "error": "TEXT DEFAULT ''",
+    "error_message": "TEXT DEFAULT ''",
+    # 停止原因：timeout / aborted / deploy_window，历史详情与 TestInfo 对齐
+    "stop_reason": "TEXT DEFAULT ''",
     "ai_level": "TEXT DEFAULT ''",
     "ai_report_path": "TEXT DEFAULT ''",
     "archive_dir": "TEXT DEFAULT ''",
@@ -77,27 +83,43 @@ class ResultService:
             logger.warning(f"SQLite 数据库初始化失败: {e}")
 
     def _ensure_history_schema(self) -> None:
-        """旧库补齐老化历史列和索引（幂等）。"""
+        """旧库补齐老化历史列和索引（幂等）。
+
+        服务刚重启时旧进程可能还持有 SQLite 写锁，第一次 ALTER 会失败；
+        这里重试 3 次，避免 stop_reason 等新列漏加导致详情/保存报错。
+        """
         if not self._session_factory:
             return
         from sqlalchemy import text
-        session = self._session_factory()
-        try:
-            cols = {row[1] for row in session.execute(
-                text("PRAGMA table_info(web_test_records)"))}
-            for name, ddl in _HISTORY_COLUMNS.items():
-                if name not in cols:
+        last_error = None
+        for attempt in range(3):
+            session = self._session_factory()
+            try:
+                cols = {row[1] for row in session.execute(
+                    text("PRAGMA table_info(web_test_records)"))}
+                for name, ddl in _HISTORY_COLUMNS.items():
+                    if name not in cols:
+                        session.execute(
+                            text(f"ALTER TABLE web_test_records ADD COLUMN {name} {ddl}"))
+                for name, target in _HISTORY_INDEXES:
                     session.execute(
-                        text(f"ALTER TABLE web_test_records ADD COLUMN {name} {ddl}"))
-            for name, target in _HISTORY_INDEXES:
-                session.execute(
-                    text(f"CREATE INDEX IF NOT EXISTS {name} ON {target}"))
-            session.commit()
-        except Exception as e:
-            session.rollback()
-            logger.warning(f"老化历史表结构升级失败: {e}")
-        finally:
-            session.close()
+                        text(f"CREATE INDEX IF NOT EXISTS {name} ON {target}"))
+                # 步骤结果表补 notes（skip/测试已停止等历史详情需要）
+                step_cols = {row[1] for row in session.execute(
+                    text("PRAGMA table_info(web_test_step_results)"))}
+                if step_cols and "notes" not in step_cols:
+                    session.execute(text(
+                        "ALTER TABLE web_test_step_results "
+                        "ADD COLUMN notes TEXT DEFAULT ''"))
+                session.commit()
+                return
+            except Exception as e:
+                last_error = e
+                session.rollback()
+                time.sleep(0.5 * (attempt + 1))
+            finally:
+                session.close()
+        logger.warning(f"老化历史表结构升级失败（已重试 3 次）: {last_error}")
 
     @staticmethod
     def _history_fields(task: dict) -> dict:
@@ -187,6 +209,15 @@ class ResultService:
             record.passed = task.get("passed", record.passed or 0)
             record.failed = task.get("failed", record.failed or 0)
             record.skipped = task.get("skipped", record.skipped or 0)
+            # 失败原因：TestInfo/导出用 error/error_message，历史详情保持一致
+            err = str(task.get("error_message") or task.get("error") or "")
+            if err:
+                record.error = err
+                record.error_message = str(
+                    task.get("error_message") or task.get("error") or err)
+            stop_reason = str(task.get("stop_reason") or "").strip()
+            if stop_reason:
+                record.stop_reason = stop_reason
             if task.get("params"):
                 record.params = task.get("params")
             if task.get("extra_info"):
@@ -254,8 +285,13 @@ class ResultService:
             session.close()
 
     def save_step_result(self, test_id: str, step_index: int, step_name: str,
-                         result: str, message: str, duration_ms: int) -> bool:
+                         result: str, message: str, duration_ms: int,
+                         step_label: str = "", notes: str = "") -> bool:
         """保存步骤结果到 SQLite
+
+        step_label 是界面展示名（如「芯片检查」），message 是结果说明（如
+        「寄存器值不符」）。历史版本误把 message 写进 step_label，导致结果
+        详情/导出显示的是消息而不是步骤名。
 
         Returns:
             True 保存成功，False 保存失败（调用方可感知）
@@ -270,10 +306,11 @@ class ResultService:
                 test_id=test_id,
                 step_index=step_index,
                 step_name=step_name,
-                step_label=message,
+                step_label=step_label or step_name,
                 result=result,
                 duration_ms=duration_ms,
                 message=message,
+                notes=notes or "",
             )
             session.add(step)
             session.commit()
@@ -383,6 +420,28 @@ class ResultService:
         finally:
             session.close()
 
+    @staticmethod
+    def _batch_for_test(test_id: str) -> str:
+        """按 test_id 查 OEM 烧录批次（无绑定/旧库时返回空）。"""
+        if not test_id:
+            return ""
+        import sqlite3
+        from ..config import Config
+        db_path = Path(Config.DATA_DIR) / "results.db"
+        if not db_path.exists():
+            return ""
+        try:
+            con = sqlite3.connect(str(db_path), timeout=10)
+            try:
+                row = con.execute(
+                    "SELECT batch FROM oem_bindings WHERE test_id=? "
+                    "ORDER BY id DESC LIMIT 1", (test_id,)).fetchone()
+                return str(row[0] or "") if row else ""
+            finally:
+                con.close()
+        except Exception:
+            return ""
+
     def get_test_detail(self, test_id: str) -> Optional[dict]:
         """获取单个测试详情（含步骤）"""
         if not self._session_factory:
@@ -394,6 +453,11 @@ class ResultService:
             if not record:
                 return None
             result = _record_to_dict(record)
+            # 跳过项只以步骤表为准：旧记录/旧 JSON 可能残留 step_name 错位
+            # 的 skipped_items（如清理步骤显示成 monitor_aging），先丢弃再重建。
+            result.pop("skipped_items", None)
+            # 列表接口会补 OEM 烧录批次，详情也补上，避免同一记录两个接口字段不一致
+            result["batch"] = self._batch_for_test(test_id)
 
             # 获取步骤
             steps = session.query(StepResult).filter_by(test_id=test_id) \
@@ -406,8 +470,18 @@ class ResultService:
                     "result": s.result,
                     "duration_ms": s.duration_ms,
                     "message": s.message,
+                    "notes": getattr(s, "notes", "") or "",
                 }
                 for s in steps
+            ]
+            result["skipped_items"] = [
+                {
+                    "step_name": s.step_name or "",
+                    "step_label": s.step_label or s.step_name or "",
+                    "message": s.message or "",
+                }
+                for s in steps
+                if str(s.result or "").lower() == "skip"
             ]
             return result
         finally:
@@ -594,7 +668,7 @@ class ResultService:
         try:
             from datetime import datetime
             stale = session.query(TestRecord).filter(
-                TestRecord.status == "running"
+                TestRecord.status.in_(["running", "pending", "pausing", "paused"])
             ).all()
 
             count = 0
@@ -602,6 +676,14 @@ class ResultService:
                 if record.test_id not in active_test_ids:
                     record.status = "interrupted"
                     record.finished_at = datetime.now()
+                    try:
+                        record.stop_reason = "interrupted"
+                    except Exception:
+                        pass
+                    try:
+                        record.error_message = "服务重启，测试中断（未恢复）"
+                    except Exception:
+                        pass
                     count += 1
 
             if count > 0:
@@ -683,6 +765,9 @@ def _record_to_dict(r: TestRecord) -> dict:
         "temp_samples": r.temp_samples or 0,
         "module_summary": _json(r.module_summary, {}),
         "fail_items": _json(r.fail_items, []),
+        "error": r.error or "",
+        "error_message": r.error_message or "",
+        "stop_reason": r.stop_reason or "",
         "ai_level": r.ai_level or "",
         "ai_report_path": r.ai_report_path or "",
         "archive_dir": r.archive_dir or "",

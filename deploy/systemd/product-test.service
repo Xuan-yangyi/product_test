@@ -10,6 +10,7 @@ User=root
 Group=root
 WorkingDirectory=@ROOT@
 Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/opt/sophon/sophon-ffmpeg-latest/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=@PYTHON@ -m uvicorn backend.main:app --host 0.0.0.0 --port 8099
 Restart=always
 RestartSec=3

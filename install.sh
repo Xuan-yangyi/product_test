@@ -6,6 +6,7 @@
 #   sudo ./install.sh --prefix /data/product_test
 #   sudo ./install.sh --offline
 #   sudo ./install.sh --check
+#   sudo ./install.sh --with-console
 #   sudo ./install.sh --with-kiosk
 #   sudo ./install.sh --with-sn-monitor
 #   sudo ./install.sh --force
@@ -34,6 +35,7 @@ PREFIX="${PT_PREFIX:-/data/product_test}"
 USE_VENV=1
 WITH_MEDIAMTX=1
 WITH_KIOSK=0
+WITH_CONSOLE=0
 WITH_SN_MONITOR=0
 SKIP_APT=0
 SKIP_PIP=0
@@ -51,6 +53,7 @@ while [ $# -gt 0 ]; do
         --prefix) PREFIX="$2"; shift 2 ;;
         --system-python) USE_VENV=0; shift ;;
         --no-mediamtx) WITH_MEDIAMTX=0; shift ;;
+        --with-console) WITH_CONSOLE=1; shift ;;
         --with-kiosk) WITH_KIOSK=1; shift ;;
         --with-sn-monitor) WITH_SN_MONITOR=1; shift ;;
         --skip-apt) SKIP_APT=1; shift ;;
@@ -62,6 +65,10 @@ while [ $# -gt 0 ]; do
         *) die "未知参数: $1（--help 查看用法）" ;;
     esac
 done
+
+if [ "$WITH_CONSOLE" -eq 1 ] && [ "$WITH_KIOSK" -eq 1 ]; then
+    die "--with-console 和 --with-kiosk 只能选一个：两者都占用 HDMI"
+fi
 
 [ "$(id -u)" -eq 0 ] || exec sudo -E bash "$0" "$@"
 
@@ -182,6 +189,9 @@ if [ "$OFFLINE" -eq 0 ] && [ "$SKIP_APT" -eq 0 ]; then
     PKGS="python3 python3-pip python3-venv curl ca-certificates alsa-utils tar gzip"
     if [ "$WITH_KIOSK" -eq 1 ]; then
         PKGS="$PKGS libqt5webenginewidgets5 libgl1-mesa-dri fonts-noto-cjk"
+    fi
+    if [ "$WITH_CONSOLE" -eq 1 ]; then
+        PKGS="$PKGS libqt5widgets5 libqt5network5 libdrm2 fonts-noto-cjk"
     fi
     # shellcheck disable=SC2086
     apt-get install -y --no-install-recommends $PKGS || \
@@ -304,10 +314,21 @@ if [ "$WITH_MEDIAMTX" -eq 1 ]; then
     if [ -n "$FF" ]; then
         cp -a mediamtx.yml "mediamtx.yml.bak-$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
         sed -i -E "s#/opt/sophon/sophon-ffmpeg_[0-9.]+/bin/ffmpeg#${FF}#g" mediamtx.yml
-        info "mediamtx.yml ffmpeg -> $FF"
+        # 后端 screen_snapshot/screen_check 也依赖 ffmpeg；root 服务 PATH 不可靠，
+        # 安装时补 /usr/local/bin 软链（代码仍优先绝对路径）。
+        ln -sfn "$FF" /usr/local/bin/ffmpeg 2>/dev/null || true
+        FFP="$(dirname "$FF")/ffprobe"
+        [ -x "$FFP" ] && ln -sfn "$FFP" /usr/local/bin/ffprobe 2>/dev/null || true
+        info "mediamtx.yml ffmpeg -> $FF；/usr/local/bin/ffmpeg 软链已更新"
     else
         warn "未找到 Sophon ffmpeg，cam_screen 转码可能不可用"
     fi
+fi
+
+# 相机地址统一：mediamtx + systemd drop-in 从 cfg/camera_config.json 生成
+if [ -f sn_monitor/deploy/apply_camera_config.py ]; then
+    python3 sn_monitor/deploy/apply_camera_config.py --systemd || \
+        warn "apply_camera_config.py 执行失败（检查 cfg/camera_config.json）"
 fi
 
 # ---------------------------------------------------------------------------
@@ -408,6 +429,39 @@ if [ "$WITH_SN_MONITOR" -eq 1 ]; then
     info "SN 监控已启动：journalctl -u product-test-sn-monitor -f"
 fi
 
+if [ "$WITH_CONSOLE" -eq 1 ]; then
+    CONSOLE_BIN=""
+    for cand in qt_console/dist/product-test-console \
+                qt_console/dist-bmcv/product-test-console \
+                qt_console/build/product-test-console; do
+        if [ -x "$cand" ]; then
+            CONSOLE_BIN="$cand"
+            break
+        fi
+    done
+    if [ -z "$CONSOLE_BIN" ]; then
+        warn "未找到 Qt console 预编译二进制（qt_console/dist/product-test-console），跳过原生控制台"
+    else
+        mkdir -p qt_console/build
+        install -m 0755 "$CONSOLE_BIN" qt_console/build/product-test-console
+        MISSING="$(ldd qt_console/build/product-test-console 2>/dev/null | grep 'not found' || true)"
+        if [ -n "$MISSING" ]; then
+            warn "Qt console 依赖库缺失，暂不启用:"
+            echo "$MISSING" | sed 's/^/    /'
+        else
+            sed -e "s|/data/product_test|$ROOT|g" qt_console/product-test-console.service \
+                > /etc/systemd/system/product-test-console.service
+            id linaro >/dev/null 2>&1 && usermod -aG input linaro || true
+            systemctl daemon-reload
+            # 原生控制台与 kiosk/SophonHDMI 互斥，必须释放 HDMI
+            systemctl disable --now product-test-ui SophonHDMI 2>/dev/null || true
+            systemctl enable product-test-console
+            systemctl restart product-test-console
+            info "product-test-console（原生 Qt 控制台）已启动"
+        fi
+    fi
+fi
+
 if [ "$WITH_KIOSK" -eq 1 ]; then
     KIOSK_BIN=""
     if [ -x qt_kiosk/prebuilt/product-test-ui ]; then
@@ -450,6 +504,10 @@ if [ "$WITH_KIOSK" -eq 1 ]; then
 fi
 
 systemctl restart product-test
+if [ "$WITH_CONSOLE" -eq 1 ] && systemctl is-active --quiet product-test-console; then
+    # product-test 重启后让控制台重新连一次 API/健康状态
+    systemctl restart product-test-console
+fi
 
 # ---------------------------------------------------------------------------
 # 8. 校验

@@ -132,9 +132,36 @@ def test_clear_interface_flag_writes_zero(mocker):
     assert t["_interface_flag_cleared"] is True
 
 
+def test_clear_interface_flag_retries_transient_failure(mocker):
+    """首次 sudo/输出采集瞬态失败，第二次成功时不应拒绝启动。"""
+    ssh = mocker.Mock()
+    ssh.exec_cmd.side_effect = [
+        ("", "[sudo] password for linaro: 1+0 records in", 1),
+        ("INTERFACE_FLAG = 0x00\n", "", 0),
+    ]
+    sleep = mocker.patch("backend.services.test_manager.time.sleep")
+    t = _task()
+    TestManager._clear_interface_flag(None, t, {"ssh_client": ssh})
+    assert t["_interface_flag_cleared"] is True
+    assert ssh.exec_cmd.call_count == 2
+    assert sleep.call_count == 1
+
+
+def test_clear_interface_flag_refuses_after_all_retries(mocker):
+    ssh = mocker.Mock()
+    ssh.exec_cmd.return_value = ("INTERFACE_FLAG = 0x01\n", "", 0)
+    sleep = mocker.patch("backend.services.test_manager.time.sleep")
+    t = _task()
+    with pytest.raises(ValueError, match="无法清除 INTERFACE_FLAG"):
+        TestManager._clear_interface_flag(None, t, {"ssh_client": ssh})
+    assert ssh.exec_cmd.call_count == 3
+    assert sleep.call_count == 2
+
+
 def test_clear_interface_flag_refuses_when_readback_is_one(mocker):
     ssh = mocker.Mock()
     ssh.exec_cmd.return_value = ("INTERFACE_FLAG = 0x01\n", "", 0)
+    mocker.patch("backend.services.test_manager.time.sleep")
     t = _task()
     with pytest.raises(ValueError, match="无法清除 INTERFACE_FLAG"):
         TestManager._clear_interface_flag(None, t, {"ssh_client": ssh})

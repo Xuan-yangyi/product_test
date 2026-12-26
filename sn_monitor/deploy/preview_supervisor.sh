@@ -22,10 +22,28 @@ set -u
 
 FFMPEG=${PREVIEW_FFMPEG:-/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg}
 
-# 主码流: /stream1(前) 与 /stream1(后)。h264_bm 只能吃 BM1688 硬解输出, 不能走 pipe:0。
+# 相机地址统一读 cfg/camera_config.json（可用 FRONT_RTSP/BACK_RTSP 覆盖）。
+cfg_rtsp() {
+  python3 - "$1" <<'PY' 2>/dev/null || true
+import json, os, sys
+name = sys.argv[1]
+paths = [os.environ.get("PT_CAMERA_CONFIG", ""),
+         "/data/product_test/cfg/camera_config.json"]
+for p in paths:
+    if not p:
+        continue
+    try:
+        cfg = json.load(open(p, encoding="utf-8"))
+        print((cfg.get(name) or {}).get("rtsp") or "")
+        raise SystemExit
+    except Exception:
+        pass
+PY
+}
+# 主码流: /stream1(后) 与 front 子码流/主码流由配置决定。
 declare -A URL=(
-  [front]="${FRONT_RTSP:-rtsp://192.168.150.9:554/stream1}"
-  [back]="${BACK_RTSP:-rtsp://192.168.150.8:554/stream1}"
+  [front]="${FRONT_RTSP:-$(cfg_rtsp front)}"
+  [back]="${BACK_RTSP:-$(cfg_rtsp back)}"
 )
 declare -A RTMP=(
   [front]="${FRONT_RTMP:-rtmp://127.0.0.1:1935/cam_front}"
@@ -40,6 +58,15 @@ declare -A BOFF=()      # 连续失败次数(决定退避档位)
 RUNNING=1
 
 log() { echo "[supervisor] $(date '+%H:%M:%S') $*"; }
+
+# 前置转码/直通标记：连续失败 >=3 次写 passthrough（前端切 WebRTC 直通），
+# 稳定运行 30s 写回 transcode。后置相机不参与（它只是离线）。
+MODE_FILE=${PREVIEW_FRONT_MODE_FILE:-/data/product_test/log/preview_front_mode}
+set_front_mode() {
+  [ "$1" = "$(cat "$MODE_FILE" 2>/dev/null)" ] && return 0
+  echo "$1" > "$MODE_FILE" 2>/dev/null && log "front 模式 -> $1"
+  return 0
+}
 
 # ★ 必须**直接后台启动**，不能写成「函数里启动再调用函数 &」：
 #   `func &` 会 fork 一个子 shell，$! 拿到的是那个子 shell 的 pid；
@@ -134,6 +161,7 @@ while [ "$RUNNING" = "1" ]; do
          && [ $(( now - ${STARTED[$name]:-$now} )) -ge 30 ]; then
         log "$name 稳定运行 30s, 退避计数清零"
         BOFF[$name]=0
+        [ "$name" = "front" ] && set_front_mode transcode
       fi
       continue
     fi
@@ -154,6 +182,9 @@ while [ "$RUNNING" = "1" ]; do
     fi
     NEXT[$name]=$(( now + delay ))
     log "⚠ $name 退出 (rc=$rc), ${delay}s 后重拉 (连续第 ${BOFF[$name]} 次)"
+    if [ "$name" = "front" ] && [ "${BOFF[$name]}" -ge 3 ]; then
+      set_front_mode passthrough
+    fi
   done
 
   # 到点且当前无进程的 -> 重拉。用 if/else 而非间接调用, 保证 $! 仍是 ffmpeg 本身

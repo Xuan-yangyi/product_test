@@ -1,0 +1,20 @@
+{
+  "_comment": "相机地址统一配置示例（下一批 relay/supervisor/mediamtx 将统一读本文件）。正面=.9，屏幕=.10，后置=.8。",
+  "front": {
+    "rtsp": "rtsp://admin:123456@192.168.150.9:554/stream2",
+    "snapshot": "http://192.168.150.9/cgi-bin/snapshot"
+  },
+  "screen": {
+    "rtsp": "rtsp://192.168.150.10:554/stream1",
+    "snapshot": "http://192.168.150.10/cgi-bin/snapshot",
+    "roi": [0.3, 0.25, 0.7, 0.75],
+    "max_value_min": 200,
+    "bright_ratio_min": 0.005,
+    "timeout_seconds": 60,
+    "poll_seconds": 2
+  },
+  "back": {
+    "rtsp": "rtsp://admin:123456@192.168.150.8:554/stream1",
+    "snapshot": "http://192.168.150.8/cgi-bin/snapshot"
+  }
+}

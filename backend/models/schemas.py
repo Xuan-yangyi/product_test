@@ -62,10 +62,26 @@ class TestInfo(BaseModel):
     created_at: datetime
     current_step: int = 0
     current_step_name: str = ""
+    current_step_label: str = ""
     total_steps: int = 0
     steps: List[dict] = Field(default_factory=list)
+    # 运行中完整步骤快照：已完 + 进行中(running) + 待执行(pending)
+    all_steps: List[dict] = Field(default_factory=list)
     # 结构化进度（如老化包上传），集群状态接口同名字段
     progress: dict = Field(default_factory=dict)
+    # 结果汇总：IDH/生产 flow 轮询 /tests/{id} 时直接读取，不再自己数 steps
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    # 跳过项结构化列表 + 整机结论标签（PASS（含跳过 N 项））
+    skipped_items: List[dict] = Field(default_factory=list)
+    result_label: Optional[str] = None
+    duration_seconds: float = 0.0
+    error: Optional[str] = None
+    error_message: Optional[str] = None
+    # "timeout" / "aborted"：区分被动超时和人工停止，IDH 回填用
+    stop_reason: Optional[str] = None
+    finished_at: Optional[datetime] = None
 
 class TestStepResult(BaseModel):
     step_index: int
@@ -153,6 +169,18 @@ class TestResultSummary(BaseModel):
     skipped: int
     duration_seconds: float
     created_at: datetime
+    # 与 /api/v1/results 的实际返回对齐，避免按该模型建模的客户端丢字段
+    board_sn: str = ""
+    device_sn: str = ""
+    mac0: str = ""
+    mac1: str = ""
+    test_code: str = ""
+    wo_no: str = ""
+    station_no: str = ""
+    batch: str = ""
+    error: Optional[str] = None
+    error_message: Optional[str] = None
+    stop_reason: str = ""
 
 class ResultQuery(BaseModel):
     serial_number: Optional[str] = None

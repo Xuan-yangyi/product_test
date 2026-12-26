@@ -75,6 +75,37 @@
       </div>
     </el-card>
 
+    <!-- 以太网回环 eth1 IP（与 SD 卡无关） -->
+    <el-card shadow="never" class="section-card station-card">
+      <template #header>
+        <div class="card-head">
+          <span>以太网回环 eth1 IP</span>
+          <el-tag size="small" type="info">eth_check 优先使用，与 SD 卡无关</el-tag>
+        </div>
+      </template>
+      <el-form :inline="true" label-width="120px">
+        <el-form-item label="默认 eth1 IP">
+          <el-input v-model="ethCfg.eth1_ip" style="width: 220px"
+                    placeholder="192.168.1.15（留空则回退读 SD config.txt）" />
+        </el-form-item>
+        <el-form-item label="SE13 覆盖">
+          <el-input v-model="ethCfg.lines.SE13" style="width: 200px"
+                    placeholder="留空用默认" />
+        </el-form-item>
+        <el-form-item label="SM13 覆盖">
+          <el-input v-model="ethCfg.lines.SM13" style="width: 200px"
+                    placeholder="留空用默认" />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" :loading="savingEth" @click="saveEthConfig">保存</el-button>
+        </el-form-item>
+      </el-form>
+      <div class="tip">
+        用于以太网回环测试：测试前把 eth1 配成该地址并 ping 对端，与 SD 卡 <code>config.txt</code> 无关。
+        默认 <code>192.168.1.15</code>；按产品线覆盖留空则用默认；全部留空才回退读 SD 卡。
+      </div>
+    </el-card>
+
     <!-- 工单平台（管理员配置，操作员只需在工单任务页输产测码） -->
     <el-card shadow="never" class="section-card station-card">
       <template #header>
@@ -514,6 +545,44 @@ async function saveStations() {
   }
 }
 
+// ---- 以太网回环 eth1 IP（与 SD 卡无关） ----
+// eth_check 优先使用这里的值；留空才回退读 SD 卡 config.txt。
+const ethCfg = reactive<any>({
+  eth1_ip: '192.168.1.15',
+  lines: { SE13: '', SM13: '' },
+})
+const savingEth = ref(false)
+
+async function loadEthConfig() {
+  try {
+    const res: any = await http.get('/production/config', { silent: true } as any)
+    const eth = res?.eth || {}
+    ethCfg.eth1_ip = eth.eth1_ip || ''
+    ethCfg.lines = { SE13: '', SM13: '', ...(eth.lines || {}) }
+  } catch (e) { /* 忽略 */ }
+}
+
+async function saveEthConfig() {
+  savingEth.value = true
+  try {
+    await http.put('/production/config', {
+      eth: {
+        eth1_ip: (ethCfg.eth1_ip || '').trim(),
+        lines: {
+          SE13: (ethCfg.lines?.SE13 || '').trim(),
+          SM13: (ethCfg.lines?.SM13 || '').trim(),
+        },
+      },
+    }, { timeout: 15000 } as any)
+    ElMessage.success('以太网回环配置已保存')
+    await loadEthConfig()
+  } catch (e: any) {
+    ElMessage.error(e?.detail || e?.message || '保存失败')
+  } finally {
+    savingEth.value = false
+  }
+}
+
 // ---- 工单平台（管理员配置） ----
 const idhCfg = reactive<any>({ base_url: '', enabled: false, auto_fill: true })
 const savingIdh = ref(false)
@@ -691,6 +760,7 @@ const testCaseGroups = computed(() => {
 onMounted(async () => {
   loadStorage()
   loadStations()
+  loadEthConfig()
   loadIdhConfig()
   loadOta()
   await loadProfiles()

@@ -1,6 +1,7 @@
 #include "pages/production_page.h"
 
 #include "api_client.h"
+#include "pages/interface_page.h"
 #include "ui/dialogs.h"
 #include "ui/product_line.h"
 #include "ui/theme.h"
@@ -26,6 +27,7 @@
 #include <QDateTime>
 #include <QSettings>
 #include <QSpinBox>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -58,6 +60,8 @@ QString stepText(const QString &step) {
   if (step == QStringLiteral("preparing")) return QStringLiteral("准备（固件/OEM）");
   if (step == QStringLiteral("uboot")) return QStringLiteral("u-boot");
   if (step == QStringLiteral("upgrading")) return QStringLiteral("TFTP 升级固件");
+  if (step == QStringLiteral("waiting_flash"))
+    return QStringLiteral("等待重启刷机（请重启板子）");
   if (step == QStringLiteral("booting")) return QStringLiteral("启动检测");
   if (step == QStringLiteral("testing")) return QStringLiteral("接口测试");
   if (step == QStringLiteral("restore_dts")) return QStringLiteral("恢复 DTS");
@@ -480,7 +484,16 @@ void ProductionPage::buildUi() {
   root->setContentsMargins(16, 16, 16, 16);
   root->setSpacing(12);
 
-  m_header = new PageHeader(QStringLiteral("生产测试"), this);
+  // 合并入口：SM13 只有「SM13 接口测试」一页（产测循环自带 TFTP 刷机 + 测试），
+  // 不再用「生产流程 / 接口测试」两个 tab；手动测试（不刷机）从页头按钮打开。
+  auto *productionTab = new QWidget(this);
+  auto *productionLayout = new QVBoxLayout(productionTab);
+  productionLayout->setContentsMargins(0, 0, 0, 0);
+  productionLayout->setSpacing(12);
+  m_productionLayout = productionLayout;
+  root->addWidget(productionTab, 1);
+
+  m_header = new PageHeader(QStringLiteral("SM13 接口测试"), this);
   m_header->setTitlePixelSize(18);
   // The main page shows the flow hint as a small tag on the right, not as a
   // second title line.
@@ -495,7 +508,7 @@ void ProductionPage::buildUi() {
   connect(m_abortButton, &QPushButton::clicked, this,
           &ProductionPage::abortFlow);
   m_header->addAction(m_abortButton);
-  root->addWidget(m_header);
+  productionLayout->addWidget(m_header);
 
   auto *scroll = new QScrollArea(this);
   scroll->setWidgetResizable(true);
@@ -544,7 +557,14 @@ void ProductionPage::buildUi() {
 
   columns->addWidget(right, 1);
   scroll->setWidget(content);
-  root->addWidget(scroll, 1);
+  productionLayout->addWidget(scroll, 1);
+
+  // 手动接口测试（不刷机）：放进弹窗，避免再多一个 tab；首次打开时创建。
+  m_manualButton = new QPushButton(QStringLiteral("展开手动接口测试"), this);
+  m_manualButton->setObjectName(QStringLiteral("ghost"));
+  m_header->addAction(m_manualButton);
+  connect(m_manualButton, &QPushButton::clicked, this,
+          &ProductionPage::toggleManualInterface);
 }
 
 QWidget *ProductionPage::buildPrepareCard() {
@@ -921,6 +941,70 @@ QWidget *ProductionPage::buildLogCard() {
 // 生命周期
 // ---------------------------------------------------------------------------
 
+void ProductionPage::toggleManualInterface() {
+  // 真正合并到一个页面：手动接口测试不再弹窗，而是同页下方可折叠的一整块区域。
+  // 首次展开时才创建 InterfacePage（避免启动就发请求）。
+  if (!m_manualSection) {
+    m_manualSection = new QWidget(this);
+    auto *lay = new QVBoxLayout(m_manualSection);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(6);
+
+    auto *head = new QWidget(m_manualSection);
+    auto *headLay = new QHBoxLayout(head);
+    headLay->setContentsMargins(0, 0, 0, 0);
+    auto *title = new QLabel(QStringLiteral("手动接口测试（不刷机）"), head);
+    QFont tf = title->font();
+    tf.setBold(true);
+    title->setFont(tf);
+    headLay->addWidget(title);
+    headLay->addStretch(1);
+    auto *hint = new QLabel(
+        QStringLiteral("已刷机单板复测用；产测循环请用上方「工位循环任务」"), head);
+    hint->setStyleSheet(QStringLiteral("color:%1;").arg(
+        QString::fromLatin1(Theme::Info)));
+    headLay->addWidget(hint);
+    lay->addWidget(head);
+
+    if (!m_interfacePage) {
+      m_interfacePage = new InterfacePage(api(), this);
+    }
+    auto *scroll = new QScrollArea(m_manualSection);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setMinimumHeight(420);
+    scroll->setWidget(m_interfacePage);
+    lay->addWidget(scroll, 1);
+    m_manualScroll = scroll;
+    // 与产测循环同页显示（上下分栏），默认收起，点页头按钮展开/收起。
+    if (m_productionLayout) m_productionLayout->addWidget(m_manualSection, 1);
+    m_manualSection->hide();
+  }
+  const bool show = !m_manualSection->isVisible();
+  m_manualSection->setVisible(show);
+  if (m_manualButton) {
+    m_manualButton->setText(show ? QStringLiteral("收起手动接口测试")
+                                 : QStringLiteral("展开手动接口测试"));
+  }
+  if (show) {
+    m_interfacePage->onProductLineChanged(m_line);
+    m_interfacePage->activate();
+  } else if (m_interfacePage) {
+    m_interfacePage->deactivate();
+  }
+}
+
+void ProductionPage::setParams(const QJsonObject &params) {
+  // /interface-test（SM13）旧路由会带 tab=interface：展开同页的手动接口测试区域，
+  // 保持旧书签/IDH 跳转可用。
+  if (jstr(params, "tab") == QStringLiteral("interface")) {
+    QTimer::singleShot(0, this, [this]() {
+      if (m_manualSection && m_manualSection->isVisible()) return;
+      toggleManualInterface();
+    });
+  }
+}
+
 void ProductionPage::activate() {
   m_active = true;
   const ProductLine line = loadProductLine();
@@ -939,6 +1023,10 @@ void ProductionPage::activate() {
   m_flowTimer->start();
   m_interactionTimer->start();
   m_tftpTimer->start();
+  if (m_manualSection && m_manualSection->isVisible() && m_interfacePage) {
+    m_interfacePage->onProductLineChanged(m_line);
+    m_interfacePage->activate();
+  }
 }
 
 void ProductionPage::deactivate() {
@@ -948,9 +1036,13 @@ void ProductionPage::deactivate() {
   m_flowTimer->stop();
   m_interactionTimer->stop();
   m_tftpTimer->stop();
+  if (m_manualSection && m_manualSection->isVisible() && m_interfacePage) {
+    m_interfacePage->deactivate();
+  }
 }
 
 void ProductionPage::onProductLineChanged(ProductLine line) {
+  if (m_interfacePage) m_interfacePage->onProductLineChanged(line);
   if (line == m_line) {
     updateLineUi();
     return;
@@ -1415,7 +1507,7 @@ QJsonObject ProductionPage::buildFlowBody() const {
               m_restoreDtsCombo->currentText().trimmed());
   body.insert(QStringLiteral("product"), productForLine(effectiveLine));
   body.insert(QStringLiteral("chip"), chipForLine(effectiveLine));
-  body.insert(QStringLiteral("hw_version"), QStringLiteral("V1"));
+  body.insert(QStringLiteral("hw_version"), QStringLiteral("V1.0"));
   body.insert(QStringLiteral("uboot_ip"), m_ubootIpEdit->text().trimmed());
   body.insert(QStringLiteral("device_ip"), m_deviceIpEdit->text().trimmed());
   body.insert(QStringLiteral("firmware"),
@@ -2068,7 +2160,7 @@ void ProductionPage::openTaskCreate() {
               m_moduleTypeEdit->text().trimmed());
   body.insert(QStringLiteral("product"), productForLine(m_line));
   body.insert(QStringLiteral("chip"), chipForLine(m_line));
-  body.insert(QStringLiteral("hw_version"), QStringLiteral("V1"));
+  body.insert(QStringLiteral("hw_version"), QStringLiteral("V1.0"));
   body.insert(QStringLiteral("wait_down_timeout"), 600);
   body.insert(QStringLiteral("server_ip"), QString());
 

@@ -68,9 +68,11 @@ class TestConfigService:
     def test_disabled_cases(self, cs):
         """禁用的测试用例标记正确"""
         cases = cs.get_test_cases("se9_interface_test")
-        for c in cases:
-            if c["name"] in ("drive_check", "4g_check", "5g_check", "wifi_check", "bluetooth_check"):
-                assert c["enabled"] is False, f"{c['name']} should be disabled"
+        # 配置会随产品演进：4g_check 在 [SE9_interface_test] 已启用，其余保持禁用
+        enabled_map = {c["name"]: c["enabled"] for c in cases}
+        for name in ("drive_check", "5g_check", "wifi_check", "bluetooth_check"):
+            assert enabled_map.get(name) is False, f"{name} should be disabled"
+        assert enabled_map.get("4g_check") is True, "4g_check should be enabled in SE9 interface config"
 
     def test_se13_sdcard_case_enabled_and_timeout(self, cs):
         """SE13 必须能展示 sdcard_check，并使用 ini 的 120s 超时"""

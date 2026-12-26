@@ -126,8 +126,7 @@
             {{ k }}={{ v }}
           </el-tag>
         </div>
-        <el-table :data="detailData.items" size="small" height="420" style="margin-top: 12px">
-          <el-table-column label="SN" min-width="180" fixed>
+        <el-table :data="detailData.items" size="small" height="420" style="margin-top: 12px">          <el-table-column label="SN" min-width="180" fixed>
             <template #default="{ row }">{{ snText(row) }}</template>
           </el-table-column>
           <el-table-column prop="device_sn" label="Device SN" min-width="180" />
@@ -172,6 +171,91 @@
             </template>
           </el-table-column>
         </el-table>
+
+        <!-- 进行中任务实时进展：当前步骤 + 每个测试项 + 实时日志（2s 增量刷新） -->
+        <div class="sn-head" style="margin-top: 14px">
+          <span>进行中任务进展（{{ liveTasks.length }}）</span>
+          <el-button size="small" text @click="refreshLive">刷新</el-button>
+        </div>
+        <el-empty v-if="!liveTasks.length" description="该工单当前没有运行中的工位任务" :image-size="50" />
+        <template v-else>
+          <el-table :data="liveTasks" size="small" style="margin-bottom: 8px">
+            <el-table-column label="工位" min-width="150">
+              <template #default="{ row }">{{ row.name || row.station_ip }}</template>
+            </el-table-column>
+            <el-table-column label="类型" width="100">
+              <template #default="{ row }">{{ row._kind === 'production' ? '产测循环' : '接口循环' }}</template>
+            </el-table-column>
+            <el-table-column label="状态" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" type="warning">{{ row.status }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="当前步骤" min-width="180">
+              <template #default="{ row }">
+                {{ row._current_step || row.current_step || '-' }}
+                <div v-if="row._test_step" class="res-time">{{ row._test_step }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="Device SN" min-width="170">
+              <template #default="{ row }">
+                {{ row.current_device_sn || row.current_sn || '-' }}
+              </template>
+            </el-table-column>
+            <el-table-column label="测试进度" min-width="150">
+              <template #default="{ row }">
+                <span v-if="row._test_total">
+                  {{ row._test_done }}/{{ row._test_total }}
+                  <el-tag size="small" type="success" style="margin-left: 4px">PASS {{ row._passed || 0 }}</el-tag>
+                  <el-tag size="small" type="danger" style="margin-left: 4px">FAIL {{ row._failed || 0 }}</el-tag>
+                </span>
+                <span v-else class="res-time">-</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="110">
+              <template #default="{ row }">
+                <el-button link type="primary" size="small" @click="showLiveLogs(row)">查看进展</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <template v-if="liveDetail">
+            <div class="hint" style="margin-bottom: 6px">
+              {{ liveDetail.title }} · 当前步骤
+              {{ liveDetail.current_step || '-' }}
+              <span v-if="liveDetail.upload">
+                · 上传 {{ liveDetail.upload.percent || 0 }}%（{{ livePhaseText(liveDetail.upload) }}）
+              </span>
+            </div>
+            <el-progress v-if="liveDetail.upload"
+                         :percentage="Math.min(100, Number(liveDetail.upload.percent || 0))"
+                         :stroke-width="8" style="margin-bottom: 6px" />
+            <el-table :data="liveDetail.steps" size="small" height="240"
+                      empty-text="尚未产生步骤">
+              <el-table-column label="#" width="50">
+                <template #default="{ row }">{{ (row.step_index ?? 0) + 1 }}</template>
+              </el-table-column>
+              <el-table-column label="测试项" min-width="180">
+                <template #default="{ row }">{{ row.step_label || row.step_name || '-' }}</template>
+              </el-table-column>
+              <el-table-column label="结果" width="90">
+                <template #default="{ row }">
+                  <el-tag size="small"
+                          :type="row.result === 'pass' ? 'success'
+                                 : row.result === 'fail' ? 'danger'
+                                 : row.result === 'running' ? 'warning' : 'info'">
+                    {{ liveResultText(row.result) }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column props="message" label="消息" min-width="280" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.message || '-' }}</template>
+              </el-table-column>
+            </el-table>
+            <div class="sn-head" style="margin-top: 10px"><span>实时日志</span></div>
+            <LogViewer :logs="liveLogs" />
+          </template>
+        </template>
       </div>
       <el-empty v-else description="加载中..." :image-size="60" />
       <template #footer>
@@ -179,7 +263,6 @@
         <el-button @click="detailVisible = false">关闭</el-button>
       </template>
     </el-dialog>
-
     <!-- 测试类型 -->
     <el-dialog v-model="typeDialog" title="选择测试类型" width="620px" destroy-on-close>
       <div class="type-list">
@@ -338,10 +421,11 @@
 
 <script setup lang="ts">
 defineOptions({ name: 'IdhWorkOrderView' })
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import http from '@/api/http'
+import LogViewer from '@/components/LogViewer.vue'
 import { useProductLine } from '@/stores/productLine'
 
 type TestKind = 'production' | 'interface' | 'aging'
@@ -378,6 +462,15 @@ const historyLoading = ref(false)
 const detailVisible = ref(false)
 const detailData = ref<any>(null)
 
+// 工单详情里的「进行中任务进展」：产测循环 + 接口循环按产测码匹配，
+// 2s 轮询当前步骤 / 测试项进度 / 实时日志（增量），避免详情页只看到历史快照。
+const liveTasks = ref<any[]>([])
+const liveDetail = ref<any>(null)
+const liveLogs = ref<any[]>([])
+let liveTimer: any = null
+let liveSeq = 0
+let liveTestId = ''
+
 const enabledStations = computed(() => stations.value.filter((s: any) => s.enabled))
 const oem = computed<any>(() => order.value?.oem_config || {})
 const snRows = computed(() => {
@@ -400,9 +493,14 @@ const isCv84Aging = computed(() => {
   const text = `${oem.value.chip || ''} ${oem.value.product || ''} ${order.value?.product_model || ''}`.toUpperCase()
   return text.includes('CV84') || text.includes('SM13') || text.includes('SE13')
 })
-const targetPath = computed(() => ({
-  production: '/production', interface: '/interface-test', aging: '/cluster-aging',
-}[testKind.value]))
+const targetPath = computed(() => {
+  if (testKind.value === 'interface' && inferLine() === 'SM13') {
+    return { path: '/production', query: { tab: 'interface' } }
+  }
+  return {
+    production: '/production', interface: '/interface-test', aging: '/cluster-aging',
+  }[testKind.value]
+})
 
 const agingDiscoverRows = computed(() => {
   const scan = agingScan.value
@@ -482,15 +580,140 @@ async function openDetail(code: string) {
   const c = (code || '').trim().toUpperCase()
   if (!c) { ElMessage.warning('缺少产测码'); return }
   detailData.value = null
+  liveTasks.value = []
+  liveDetail.value = null
+  liveLogs.value = []
+  liveSeq = 0
+  liveTestId = ''
   detailVisible.value = true
   try {
     const r: any = await http.get(`/idh/work-orders/${encodeURIComponent(c)}`,
       { silent: true } as any)
     detailData.value = r?.data || null
+    await refreshLive()
+    startLive()
   } catch (e: any) {
     ElMessage.error(errMsg(e, '加载工单结果失败'))
     detailVisible.value = false
   }
+}
+
+function stopLive() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null }
+}
+
+function startLive() {
+  stopLive()
+  liveTimer = setInterval(() => { refreshLive().catch(() => {}) }, 2000)
+}
+
+// 运行中的产测/接口循环任务：按产测码匹配，读取当前步骤与测试项进度
+async function refreshLive() {
+  const code = String(detailData.value?.test_code || codeInput.value || '').toUpperCase()
+  if (!code) return
+  const rows: any[] = []
+  try {
+    const p: any = await http.get('/production/loop/tasks', { silent: true } as any)
+    for (const t of (p?.items || [])) {
+      if (String(t.test_code || '').toUpperCase() !== code) continue
+      if (!['running', 'pausing', 'paused', 'interrupted', 'waiting_sn'].includes(String(t.status))) continue
+      rows.push({ ...t, _kind: 'production' })
+    }
+  } catch { /* 忽略 */ }
+  try {
+    const i: any = await http.get('/interface/loop/tasks', { silent: true } as any)
+    for (const t of (i?.items || [])) {
+      if (String(t.test_code || '').toUpperCase() !== code) continue
+      if (!['running', 'pausing', 'paused'].includes(String(t.status))) continue
+      rows.push({ ...t, _kind: 'interface' })
+    }
+  } catch { /* 忽略 */ }
+  liveTasks.value = rows
+  // 刷新当前选中的进展详情
+  if (liveDetail.value?.taskId) {
+    const still = rows.find((r: any) => r.id === liveDetail.value.taskId)
+    if (still) await loadLiveDetail(still)
+    else liveDetail.value = null
+  }
+}
+
+async function loadLiveDetail(row: any) {
+  const testId = String(row.current_test_id || '')
+  let testInfo: any = null
+  if (testId) {
+    try {
+      testInfo = await http.get(`/tests/${testId}`, { silent: true } as any)
+    } catch {
+      testInfo = null
+    }
+  }
+  const steps = (testInfo?.all_steps?.length ? testInfo.all_steps : (testInfo?.steps || []))
+    .slice().sort((a: any, b: any) => (a.step_index ?? 0) - (b.step_index ?? 0))
+  const done = steps.filter((s: any) => !['pending', 'running'].includes(String(s.result || ''))).length
+  liveDetail.value = {
+    taskId: row.id,
+    title: `${row.name || row.station_ip}（${row._kind === 'production' ? '产测循环' : '接口循环'}）`,
+    current_step: testInfo?.current_step_label || testInfo?.current_step_name
+      || row.current_step || row.test_step || '-',
+    upload: testInfo?.progress?.upload_test_files || testInfo?.progress?.upload || null,
+    steps,
+    done,
+    total: steps.length,
+    passed: steps.filter((s: any) => s.result === 'pass').length,
+    failed: steps.filter((s: any) => s.result === 'fail').length,
+  }
+  // 同一任务内测试项实时刷新，但不重置已滚动日志
+  await fetchLiveLogs(testId)
+}
+
+async function showLiveLogs(row: any) {
+  liveLogs.value = []
+  liveSeq = 0
+  liveTestId = ''
+  await loadLiveDetail(row)
+}
+
+async function fetchLiveLogs(testId: string) {
+  if (!testId) return
+  if (testId !== liveTestId) {
+    liveTestId = testId
+    liveSeq = 0
+    liveLogs.value = []
+  }
+  try {
+    const res: any = await http.get(`/tests/${testId}/logs`,
+      { params: { after_seq: liveSeq, limit: 200 }, silent: true } as any)
+    const entries = res?.logs || []
+    if (!entries.length) return
+    const next = liveLogs.value.slice()
+    const keys = new Set(next.map((x: any) => `${x.timestamp}|${x.source}|${x.message}`))
+    for (const e of entries) {
+      const seq = Number(e.seq || 0)
+      if (seq > liveSeq) liveSeq = seq
+      const key = `${e.timestamp}|${e.source}|${e.message}`
+      if (keys.has(key)) continue
+      keys.add(key)
+      next.push({ timestamp: e.timestamp || '', level: e.level || 'INFO',
+                  source: e.source || '', message: e.message || '' })
+    }
+    liveLogs.value = next.slice(-600)
+  } catch { /* 测试对象被清理时保留已有日志 */ }
+}
+
+function liveResultText(result: string) {
+  const map: Record<string, string> = {
+    pass: '通过', fail: '失败', skip: '跳过', running: '进行中', pending: '等待',
+  }
+  return map[String(result || '')] || (result || '-')
+}
+
+function livePhaseText(p: any) {
+  const map: Record<string, string> = {
+    prepare: '创建设备目录', pack: '打包', transfer: '传输',
+    extract: '解压', verify: 'MD5 校验', done: '完成', error: '失败',
+  }
+  const phase = map[String(p?.phase || '')] || p?.phase || ''
+  return p?.detail ? `${phase}：${p.detail}` : phase
 }
 
 async function loadSavedOrder(code: string) {
@@ -667,6 +890,11 @@ function gotoTarget() {
   router.push(targetPath.value)
 }
 
+// 弹窗关闭时停止实时进展轮询，避免后台持续请求
+watch(detailVisible, (visible) => {
+  if (!visible) stopLive()
+})
+
 // 按 OEM 产品/芯片推断产品线，避免在 SM13 工单下用 Athena2 的测试类型
 function inferLine(): 'SM13' | 'X2' | 'Athena2' {
   const text = `${oem.value.product || ''} ${order.value?.product_model || ''} ${oem.value.chip || ''}`.toUpperCase()
@@ -740,7 +968,7 @@ async function createTasks() {
         restore_dts: line === 'SE13' ? '' : (oem.value.dts_type || defs.restore_dts),
         product: oem.value.product || defs.product,
         chip: oem.value.chip || defs.chip,
-        hw_version: oem.value.hw_version || 'V1',
+        hw_version: oem.value.hw_version || 'V1.0',
         firmware: prodCfg.value?.firmware?.file || '',
         profile: profileForOrder() || prodCfg.value?.test?.profile || '',
         test_type: line === 'SE13' ? 'se13_interface_test'
@@ -786,7 +1014,7 @@ async function createTasks() {
       if (errors.length) ElMessage.warning(createdInfo.value.message)
       else ElMessage.success(createdInfo.value.message)
       stationDialog.value = false
-      if (items.length) router.push('/interface-test')
+      if (items.length) router.push(targetPath.value)
       return
     }
     const devices = rows.map((s: any) => ({
@@ -864,6 +1092,10 @@ onMounted(() => {
   loadProdConfig()
   loadProfiles()
   loadHistory()
+})
+
+onBeforeUnmount(() => {
+  stopLive()
 })
 </script>
 

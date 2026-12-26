@@ -72,11 +72,52 @@ DEFAULT_CONFIG = {
     "tftp": {"bind": "0.0.0.0", "port": 69, "blocksize": 1468,
              "windowsize": 16, "external": False, "root": ""},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
+    # 以太网回环测试用 eth1 固定 IP（与 SD 卡 config.txt 无关）。
+    # 默认 192.168.1.15，可按产品线覆盖；置空表示回退读 SD config.txt。
+    "eth": {"eth1_ip": "192.168.1.15", "lines": {}},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
                "post_boot_expect": ""},
     "test": {"test_type": "sm13_interface_test", "profile": ""},
 }
+TEST_TYPE_TO_LINE = {
+    "se13_interface_test": "SE13", "se13_aging_test": "SE13",
+    "sm13_interface_test": "SM13", "sm13_aging_test": "SM13",
+}
+
+
+def line_for_test_type(test_type: str) -> str:
+    text = str(test_type or "").strip().lower()
+    if text in TEST_TYPE_TO_LINE:
+        return TEST_TYPE_TO_LINE[text]
+    if "se13" in text:
+        return "SE13"
+    if "sm13" in text:
+        return "SM13"
+    return ""
+
+
+def eth1_ip_for_test_type(test_type: str, cfg: dict = None) -> str:
+    """以太网回环测试使用的 eth1 IP（平台配置优先，缺失时返回空串回退 SD）。
+
+    优先级：`eth.lines.<LINE>` → `eth.eth1_ip` → 空串（调用方回退读 SD
+    config.txt）。值非法时抛 ValueError，不能静默回退（现场会误判硬件）。
+    """
+    cfg = load_config() if cfg is None else (cfg or {})
+    eth = cfg.get("eth") or {}
+    line = line_for_test_type(test_type)
+    lines = eth.get("lines") or {}
+    value = lines.get(line) if line and isinstance(lines, dict) else ""
+    if not str(value or "").strip():
+        value = eth.get("eth1_ip") or ""
+    value = str(value).strip()
+    if not value:
+        return ""
+    parts = value.split(".")
+    if len(parts) != 4 or any(not p.isdigit() or not 0 <= int(p) <= 255
+                              for p in parts):
+        raise ValueError(f"平台配置 eth.eth1_ip 非法: {value!r}（需要 IPv4 地址）")
+    return value
 
 
 def _now() -> str:
@@ -676,7 +717,7 @@ class FlowManager:
                     "dts_type": params.get("dts_type", ""),
                     "product": params.get("product", ""),
                     "chip": params.get("chip", ""),
-                    "hw_version": params.get("hw_version", "V1"),
+                    "hw_version": params.get("hw_version") or "V1.0",
                     "vender": "SOPHGO",
                 })
             blob = oem_bin.build_oem_bin(fields)
@@ -861,6 +902,22 @@ class FlowManager:
 
         self._step_done(flow, detail=f"SN={flow['params'].get('sn0')} MAC={flow['params'].get('mac0')}")
         return True
+
+    def _clear_autotftp_marker(self, flow: dict) -> dict:
+        """SSH 清 U-Boot ATFT 标记；板子不在线/SSH 不通只记 warning，不失败。"""
+        ip = str(flow["params"].get("device_ip")
+                 or flow["params"].get("uboot_ip") or "").strip()
+        if not ip:
+            return {"ok": False, "error": "缺少 device_ip"}
+        try:
+            from ..oem_service import get_oem_service
+            r = get_oem_service().clear_autotftp_marker(ip)
+            if not r.get("ok"):
+                self._log(flow, f"清除 ATFT 标记失败（板子可能未上电）: {r}")
+            return {**r, "by": "ssh"}
+        except Exception as e:
+            self._log(flow, f"清除 ATFT 标记异常（忽略）: {e}")
+            return {"ok": False, "error": str(e)[:160], "by": "ssh"}
 
     def _tftp_selftest(self, flow: dict, tftp_cfg: dict, fw_name: str, is_package: bool) -> None:
         """在通知板子拉文件之前，先用本地 TFTP 客户端自检一次。
@@ -1129,8 +1186,16 @@ class FlowManager:
         self._step(flow, "uboot")
         ub = cfg.get("uboot", {})
         if ub.get("auto_tftp"):
-            self._log(flow, "auto TFTP 模式：跳过串口探测和 U-Boot 命令，等待设备上电自动升级")
-            self._step_done(flow, detail="auto TFTP")
+            # auto TFTP：板子在 Linux 下拿到新 OEM 后必须重启，才能让 U-Boot 走
+            # auto-TFTP 分支。上一轮成功刷机后 U-Boot 会置 ATFT 标记，届时整段
+            # 自动升级会被跳过（第二轮再也不刷机/不烧 OEM），所以这里先清标记。
+            self._step(flow, "waiting_flash", detail="清 ATFT，等待重启刷机")
+            atft = self._clear_autotftp_marker(flow)
+            flow["atft_clear"] = atft
+            detail = ("ATFT 已清除，请重启板子开始刷机" if atft.get("ok")
+                      else f"ATFT 未清除（{atft.get('error') or '板子未上电'}），请上电后重启刷机")
+            self._log(flow, detail)
+            self._step_done(flow, ok=True, detail=detail)
             return True
         params = flow["params"]
         ser_cfg = cfg.get("serial", {})
@@ -1178,6 +1243,18 @@ class FlowManager:
                 "sn": flow["params"].get("sn0", ""),
                 "mac": flow["params"].get("mac0", ""),
             }
+            # 串口路径同样要清 ATFT：否则 U-Boot 认为“已刷过”，跳过整段 TFTP。
+            try:
+                drv.send("cvi_auto_tftp_mark clear")
+                cleared, out = drv.wait_for(r"(ATFT|atft|clear|ok|OK|0x\w+)", 5,
+                                           should_stop=lambda: self._should_stop(flow))
+                flow["atft_clear"] = {"ok": bool(cleared), "by": "uboot",
+                                      "output": (out or "")[:120]}
+                self._log(flow, f"U-Boot ATFT 清除: {out or '无回显'}")
+            except Exception as e:
+                flow["atft_clear"] = {"ok": False, "by": "uboot", "error": str(e)[:160]}
+                self._log(flow, f"U-Boot ATFT 清除失败（继续尝试刷机）: {e}")
+
             seq = ub.get("command_sequence") or []
             if not seq:
                 raise UbootError("尚未配置 u-boot 指令序列（等硬件同事提供后填入配置）")
@@ -1468,6 +1545,14 @@ class FlowManager:
                     raise RuntimeError(f"升级后校验失败：无法 SSH 登录设备（{last_err[:120]}）")
                 if expect and expect not in out:
                     raise RuntimeError(f"升级后校验失败：{cmd} 输出不含 {expect}")
+
+            # 手动 u-boot 模式此前只在 auto TFTP 分支校验 OEM；这里补上，
+            # 避免串口烧录后 OEM 与号池不一致仍继续测试/回填。
+            if not auto_tftp:
+                device_ip = flow["params"].get("device_ip", "")
+                self._ensure_oem_sn(flow, cfg, device_ip,
+                                    float(boot.get("timeout", 300)))
+                self._report_identity(flow, device_ip)
         except Exception as e:
             self._fail(flow, f"启动检测失败: {e}")
             return False
@@ -1485,6 +1570,7 @@ class FlowManager:
         test_type = params.get("test_type") or cfg.get("test", {}).get("test_type", "")
         device_ip = params.get("device_ip", "")
         seen_steps: set = set()
+        final = {}
         try:
             # 固件包内的 fw_version.json 随测试参数下发，接口测试按包内 manifest 精确比对
             _manifest = str(params.get("fw_manifest") or "").strip()
@@ -1498,7 +1584,21 @@ class FlowManager:
                     if _cand.is_file():
                         _manifest = str(_cand)
             _test_params = {"profile": params.get("profile", ""),
-                            "flow_id": flow["flow_id"], "source": "production"}
+                            "flow_id": flow.get("flow_id", ""), "source": "production",
+                            "test_options": params.get("test_options") or {},
+                            "wo_no": params.get("wo_no", ""),
+                            "test_code": params.get("test_code", ""),
+                            "serial_number": (params.get("sn1")
+                                              or params.get("sn0") or "")}
+            # 工位循环无人值守：把任务勾选项展开成完整 {case: bool}，并强制
+            # 关闭人工确认项，避免 profile 把未选中的用例重新打开/卡在交互。
+            if params.get("loop_cycle"):
+                try:
+                    from ..interface_loop import expand_test_options, filter_manual_options
+                    _test_params["test_options"] = filter_manual_options(
+                        expand_test_options(test_type, _test_params["test_options"]))
+                except Exception as e:
+                    self._log(flow, f"展开测试项失败（沿用原 test_options）: {e}")
             if _manifest:
                 _test_params["fw_manifest"] = _manifest
             with httpx.Client(timeout=30) as client:
@@ -1522,12 +1622,23 @@ class FlowManager:
                 status = "running"
                 final = {}
                 last_touch = time.time()
+                timed_out = False
                 while time.time() < deadline:
                     if self._should_stop(flow):
                         try:
-                            client.post(f"{API_BASE}/tests/{test_id}/stop", timeout=10)
+                            client.post(f"{API_BASE}/tests/{test_id}/stop",
+                                        params={"reason": "aborted"}, timeout=10)
                         except Exception as e:
                             self._log(flow, f"停止接口测试失败（忽略）: {e}")
+                        # 生产流程任务在 test_manager 里会跳过自动回填，
+                        # 这里必须自己补一次，否则 stopped 结果不会进 IDH。
+                        if not final:
+                            final = {"steps": [], "total_steps": 0,
+                                     "passed": 0, "failed": 0}
+                        final["status"] = "stopped"
+                        final["stop_reason"] = "aborted"
+                        final["error"] = "接口测试已中止"
+                        self._fill_idh(flow, final, passed=False)
                         raise RuntimeError("已中止")
                     time.sleep(2)
                     if time.time() - last_touch >= 60:
@@ -1537,24 +1648,32 @@ class FlowManager:
                     r.raise_for_status()
                     final = r.json()
                     status = final.get("status", "")
-                    steps = final.get("steps") or []
+                    # 运行中也要带上「进行中/待执行」的步骤，flow 进度才能显示
+                    # 每个测试项进展（all_steps 缺失时退回已完成 steps）
+                    steps = (final.get("all_steps")
+                             if final.get("all_steps") else (final.get("steps") or []))
                     passed = sum(1 for s in steps if s.get("result") == "pass")
                     failed = sum(1 for s in steps if s.get("result") == "fail")
                     prog = {
                         "current": int(final.get("current_step") or 0),
                         "total": int(final.get("total_steps") or 0),
-                        "step": final.get("current_step_name") or "",
+                        "step": (final.get("current_step_label")
+                                 or final.get("current_step_name") or ""),
                         "passed": passed,
                         "failed": failed,
+                        "steps": steps,
                     }
                     for s in steps:
                         idx = s.get("step_index")
                         key = idx if idx is not None else s.get("step_name")
                         if key in seen_steps:
                             continue
+                        res = s.get("result")
+                        if res in (None, "", "running", "pending"):
+                            # 进行中/待执行项先不记日志，等落结果后再记一次
+                            continue
                         seen_steps.add(key)
                         label = s.get("step_label") or s.get("step_name") or "case"
-                        res = s.get("result")
                         msg = s.get("message") or ""
                         self._log(flow, f"测试用例 [{label}] {res}: {msg}")
                         prog["last_step"] = label
@@ -1563,6 +1682,19 @@ class FlowManager:
                     flow["progress"] = prog
                     if status in ("completed", "failed", "stopped"):
                         break
+                else:
+                    timed_out = True
+                if timed_out and status not in ("completed", "failed", "stopped"):
+                    # 等待接口测试超时：主动 stop 并标记 timeout，随后补日志/回填。
+                    try:
+                        client.post(f"{API_BASE}/tests/{test_id}/stop",
+                                    params={"reason": "timeout"}, timeout=10)
+                    except Exception as e:
+                        self._log(flow, f"超时停止接口测试失败（忽略）: {e}")
+                    status = "stopped"
+                    final["status"] = "stopped"
+                    final["stop_reason"] = "timeout"
+                    final["error"] = "接口测试超时"
                 failed_cases = [
                     f"{s.get('step_label') or s.get('step_name')}"
                     f"({s.get('step_name')}): {s.get('message') or '失败'}"
@@ -1570,6 +1702,11 @@ class FlowManager:
                     if s.get("result") == "fail"
                 ]
                 detail = "\n".join(failed_cases)
+                # 启动失败/执行器异常可能没有失败步骤：回退到 TestInfo.error，
+                # 否则 flow 只剩 status=failed，IDH 拿不到原因。
+                if not detail and status != "completed":
+                    detail = str(final.get("error")
+                                 or final.get("error_message") or "").strip()
                 self._log(flow, f"接口测试结束: {status}"
                                 f"{'；失败 case: ' + detail if detail else ''}")
                 if status != "completed" or failed_cases:
@@ -1581,6 +1718,22 @@ class FlowManager:
                     raise RuntimeError(detail or f"接口测试未通过（{status}）")
                 self._fill_idh(flow, final, passed=True)
         except Exception as e:
+            # 创建测试后若 HTTP/轮询异常退出，正常分支的 _fill_idh 不会执行；
+            # 这里补一次，避免 source=production 被 test_manager 跳过自动回填后
+            # IDH 里完全没有这台设备的结果。
+            if flow.get("test_id") and not flow.get("_idh_filled"):
+                _final = dict(final or {})
+                # 人工中止导致的异常仍是 stopped；只有真实异常才记 failed
+                _abort = flow.get("abort")
+                _final["status"] = (
+                    "stopped" if _abort is not None and _abort.is_set()
+                    else "failed")
+                _final["error"] = str(_final.get("error") or _final.get(
+                    "error_message") or e)
+                try:
+                    self._fill_idh(flow, _final, passed=False)
+                except Exception as _fe:
+                    self._log(flow, f"异常补回填 IDH 失败（忽略）: {_fe}")
             self._fail(flow, f"接口测试失败: {e}")
             return False
 
@@ -1628,7 +1781,14 @@ class FlowManager:
             con.close()
 
     def _fill_idh(self, flow: dict, final: dict, passed: bool) -> None:
-        """接口测试结束后回填 IDH（仅 IDH- 批次；断网由 idh_service 自动入队补传）。"""
+        """接口测试结束后回填 IDH（仅 IDH- 批次；断网由 idh_service 自动入队补传）。
+
+        同一 flow 只回填一次：测试内异常/中止路径可能重复调用，靠标志去重，
+        避免 IDH 历史里出现两条同 test_id 的结果。
+        """
+        if flow.get("_idh_filled"):
+            return
+        flow["_idh_filled"] = True
         try:
             batch = flow.get("batch") or ""
             sn = (flow["params"].get("sn0") or "").strip()
@@ -1654,8 +1814,21 @@ class FlowManager:
                     text = idh_service.format_fail_item(label, msg)
                     if text:
                         fail_items.append(text)
+                if not fail_items:
+                    err = str(final.get("error")
+                              or final.get("error_message") or "").strip()
+                    if err:
+                        fail_items.append(err)
+            final_status = str(final.get("status") or "").strip()
+            if passed:
+                record_status = "completed"
+            elif final_status in ("stopped", "failed"):
+                # 保留 stopped：IDH 需要区分「人工中止/超时」与「测试判失败」
+                record_status = final_status
+            else:
+                record_status = "failed"
             task = {
-                "status": "completed" if passed else "failed",
+                "status": record_status,
                 "serial_number": sn,
                 "test_id": flow.get("test_id", ""),
                 "test_type": "interface",
@@ -1665,7 +1838,15 @@ class FlowManager:
                 "total_steps": final.get("total_steps", 0),
                 "passed": final.get("passed", 0),
                 "failed": final.get("failed", 0),
+                "skipped": final.get("skipped", 0),
+                "skipped_items": final.get("skipped_items") or [],
                 "duration_seconds": final.get("duration_seconds", 0),
+                "error": str(final.get("error")
+                             or final.get("error_message") or ""),
+                "error_message": str(final.get("error_message")
+                                     or final.get("error") or ""),
+                "stop_reason": str(final.get("stop_reason") or ""),
+                "finished_at": final.get("finished_at"),
                 "wo_no": flow["params"].get("wo_no", ""),
                 "test_code": flow["params"].get("test_code", ""),
             }

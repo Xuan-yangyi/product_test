@@ -186,7 +186,7 @@ if [ "$RS485_SELF_LOOP" = "1" ]; then
     serial_loopback "RS485" /dev/ttyS2 'RS485_LOOP\r\n' \
         "回读内容不一致（检查 RS485 A/B 短接及收发器 echo）"
 else
-    add_skip "RS485: 单板自回环跳过（半双工无 local echo，需双板交叉连接，见 test_rs485.sh）"
+    add_skip "RS485: 板端 ttyS2 未覆盖（单板无 local echo，仅测到 CAN/RS485 转换器侧；需双板交叉连接，见 test_rs485.sh）"
 fi
 
 # CAN0 经外部转换器 -> RS485 回环 -> CAN0

@@ -93,3 +93,78 @@ def test_cleanup_expired_files(env):
     done = aging_archive.cleanup_expired(dry_run=False)
     assert done["deleted"] == len(rows)
     assert aging_archive.list_artifacts("t3") == []
+
+
+class _CollectSSH:
+    def __init__(self):
+        self.calls = []
+
+    def exec_cmd(self, cmd, timeout=30, sudo=False, sudo_password=""):
+        self.calls.append(cmd)
+        if cmd.startswith("ls -d /data/"):
+            return "/data/cv84x6_soc_aging\n", "", 0
+        if "-printf" in cmd:
+            return "3 300000000\n", "", 0
+        if "tar -czf" in cmd:
+            return "", "", 1  # 让 tar 失败，跳过 sftp，仅验证命令与统计
+        return "", "", 0
+
+    def open_sftp(self):
+        return None
+
+
+def test_full_archive_excludes_large_media(tmp_path):
+    ssh = _CollectSSH()
+    files, err, excluded = aging_archive._collect_device(
+        "t-ex", {}, ssh, "192.168.1.9", True, tmp_path)
+    tar_cmd = next(c for c in ssh.calls if "tar -czf" in c)
+    for pat in ("*.264", "*.265", "*.h264", "*.hevc", "*.yuv",
+                "*.mp4", "*.bin"):
+        assert f"--exclude='{pat}'" in tar_cmd
+    assert excluded == {"count": 3, "bytes": 300000000}
+    assert files == []
+    assert err == ""
+
+
+class _FakeSFTP:
+    def __init__(self):
+        self.gets = []
+
+    def get(self, remote, local):
+        self.gets.append(remote)
+        with open(local, "wb") as f:
+            f.write(b"archive")
+
+    def close(self):
+        pass
+
+
+class _FullSSH:
+    def __init__(self):
+        self.calls = []
+        self.sftp = _FakeSFTP()
+
+    def exec_cmd(self, cmd, timeout=30, sudo=False, sudo_password=""):
+        self.calls.append(cmd)
+        if cmd.startswith("ls -d /data/"):
+            return "/data/cv84x6_soc_aging\n", "", 0
+        if "-printf" in cmd:
+            return "3 300000000\n", "", 0
+        return "", "", 0
+
+    def open_sftp(self):
+        return self.sftp
+
+
+def test_full_archive_excludes_media_and_records_stats(tmp_path):
+    ssh = _FullSSH()
+    files, err, excluded = aging_archive._collect_device(
+        "t1", {}, ssh, "192.168.1.9", True, tmp_path)
+
+    assert err == ""
+    assert excluded == {"count": 3, "bytes": 300000000}
+    tar_cmd = next(c for c in ssh.calls if c.startswith("tar -czf"))
+    for pat in ("*.264", "*.265", "*.h264", "*.hevc", "*.yuv", "*.mp4", "*.bin"):
+        assert f"--exclude='{pat}'" in tar_cmd
+    assert any(kind == "device_results" for kind, _ in files)
+    assert (tmp_path / "device_results.tar.gz").is_file()

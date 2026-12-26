@@ -6,9 +6,15 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ..services import update_service
+from ..services import storage_service, update_service
 
 router = APIRouter(prefix="/api/v1/system", tags=["system"])
+
+
+@router.get("/storage")
+def storage_status():
+    """磁盘/日志/DB/备份占用与阈值告警（P1-8）。"""
+    return storage_service.storage_status()
 
 
 class UpdateConfigReq(BaseModel):

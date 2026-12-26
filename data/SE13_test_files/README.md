@@ -154,6 +154,21 @@ echo linaro | sudo -S bash test_rs485.sh --mode tester --baudrate <rate>
 
 ---
 
+### rs485_dual_board_check — 平台可选用例（双板 RS485）
+
+默认关闭。`test_case_config.ini` 的 `[SE13_interface_test] rs485_dual_board_check = 0`
+（SE13 profile 同为 false）；只有工装具备“被测板 + 对端 server 板”时才打开。
+
+- **DUT（tester）**：平台执行 `./test_rs485.sh --mode tester --batch`
+- **对端板（server）**：`bash test_rs485.sh --mode server --baudrate 115200`
+- **接线**：ttyS2 `A↔A`、`B↔B`、`GND↔GND`（半双工，平行不交叉）
+- **判定**：`QA_PASS_RS485` / `QA_FAIL_RS485`（脚本按退出码补标志）
+
+说明：单板 `test_phoenix.sh` 的板端 RS485 自回环恒 SKIP，只测到 CAN/RS485
+转换器侧；板端 ttyS2 的 RS485 只有本用例才真正覆盖。
+
+---
+
 ### test_phoenix.sh — RS232 / CAN+RS485 回环检查
 
 **测试内容**: 当前工装为 RS232 TX/RX 短接，CAN0 经 CAN/RS485 转换器与 RS485 A/B 回环。

@@ -18,7 +18,10 @@
         :class="step.result"
       >
         <ResultBadge :result="step.result" />
-        <span class="step-label">{{ step.step_label }}</span>
+        <span class="step-label">{{ step.step_label || step.step_name }}</span>
+        <span class="step-note" v-if="step.result === 'running'">
+          {{ step.message || '执行中…' }}
+        </span>
         <span class="step-duration" v-if="step.duration_ms > 0">
           {{ (step.duration_ms / 1000).toFixed(1) }}s
         </span>
@@ -37,15 +40,21 @@ const props = defineProps<{
   steps: Array<{
     step_index: number
     step_label: string
+    step_name?: string
     result: string
     duration_ms: number
+    message?: string
   }>
   status: string
 }>()
 
 const percentage = computed(() => {
   if (props.total === 0) return 0
-  return Math.round((props.current / props.total) * 100)
+  // 运行中按「已完 + 进行中」估算，避免进度条停在 0
+  const done = props.steps.filter(
+    (s) => !['pending', 'running'].includes(String(s.result || ''))).length
+  const running = props.steps.some((s) => s.result === 'running') ? 1 : 0
+  return Math.min(100, Math.round(((done + running * 0.5) / props.total) * 100))
 })
 
 const progressStatus = computed(() => {
@@ -84,6 +93,18 @@ const progressStatus = computed(() => {
 }
 .step-item.running {
   background-color: rgba(64, 158, 255, 0.1);
+}
+.step-item.running .step-label {
+  font-weight: 600;
+  color: var(--accent);
+}
+.step-item.pending .step-label {
+  color: var(--text-secondary);
+}
+.step-note {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--accent);
 }
 .step-label {
   margin-left: 8px;

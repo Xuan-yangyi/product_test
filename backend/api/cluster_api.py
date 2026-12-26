@@ -155,28 +155,64 @@ async def get_loop_timing(test_id: str):
 
 MODULE_NAMES = ["cpu", "dpu", "jpu", "tpu", "vpss_convertto", "vpss_csc", "vpu_dec", "vpu_enc"]
 
+# SE13/cv84x6 老化包的模块日志落在 results/0/<case>.log，而不是 SE9 的
+# /data/soc_aging/result/aging_<module>.log。
+CV84X6_MODULE_LOGS = {
+    "cpu": "cpu/stress-ng.log",
+    "tpu": "tpu/bmrt_test.log",
+    "vpu_dec": "vpu/bm_test.log",
+    "vpu_enc": "vpu/bmvpuenc.log",
+    "jpu": "jpu/jpumulti.log",
+    "vpss_convertto": "vpss/test_vpss_convert_to_thread.log",
+    "vpss_csc": "vpss/test_vpss_random_thread.log",
+}
+
+
+def _is_cv84x6_task(task: dict) -> bool:
+    params = task.get("params") or {}
+    text = " ".join(str(x or "") for x in (
+        task.get("product_model"), task.get("test_type"),
+        params.get("chip_model"), params.get("product"),
+    )).lower()
+    return "cv84x6" in text or "se13" in text or "sm13" in text
+
+
+def _module_log_path(module: str, chip: str = "") -> str:
+    if str(chip).lower() == "cv84x6":
+        rel = CV84X6_MODULE_LOGS.get(module)
+        if not rel:
+            return ""
+        return f"/data/cv84x6_soc_aging/results/0/{rel}"
+    return f"/data/soc_aging/result/aging_{module}.log"
+
 
 # 同步 SSH 调用放线程池执行，避免阻塞事件循环
-def _fetch_module_log(device_ip: str, module: str, tail: int) -> dict:
+def _fetch_module_log(device_ip: str, module: str, tail: int,
+                      chip: str = "") -> dict:
     from ..engine.ssh_client import SSHClient
+
+    remote_path = _module_log_path(module, chip)
+    if not remote_path:
+        return {"lines": [], "module": module, "count": 0,
+                "message": f"{chip or '当前芯片'} 没有模块 {module} 的日志映射"}
 
     ssh = SSHClient()
     try:
         if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
             return {"lines": [], "message": f"SSH 连接设备 {device_ip} 失败"}
 
-        remote_path = f"/data/soc_aging/result/aging_{module}.log"
         stdout, stderr, code = ssh.exec_cmd(
-            f"tail -n {tail} {remote_path} 2>/dev/null || echo ''",
+            f"tail -n {tail} {remote_path} 2>/dev/null || true",
             timeout=15, sudo=True, sudo_password="linaro"
         )
 
         if stdout.strip():
-            lines = [l.rstrip() for l in stdout.split("\n") if l.strip()]
+            lines = [l.rstrip() for l in stdout.splitlines() if l.strip()]
         else:
             lines = []
 
         return {"lines": lines, "module": module, "count": len(lines),
+                "path": remote_path,
                 "message": None if lines else "日志文件为空或不存在"}
     finally:
         ssh.close()
@@ -202,4 +238,8 @@ def get_module_log(test_id: str, module: str,
     if module not in MODULE_NAMES:
         return {"lines": [], "message": f"未知模块: {module}，可用: {MODULE_NAMES}"}
 
-    return _fetch_module_log(device_ip, module, tail)
+    chip = "cv84x6" if _is_cv84x6_task(task) else ""
+    if chip == "cv84x6" and module not in CV84X6_MODULE_LOGS:
+        return {"lines": [], "module": module, "count": 0,
+                "message": f"cv84x6 没有模块 {module} 的日志"}
+    return _fetch_module_log(device_ip, module, tail, chip)

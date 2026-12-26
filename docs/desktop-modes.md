@@ -55,6 +55,7 @@ TFTP、结果库完全共用。
 - 相机：MJPEG/JPEG 快照 + 硬件 H.264/HEVC 解码 + BMCV `scale_bm`（内嵌 25fps）/ DRM overlay
 - 资源：最低；但功能更新需要跟随 main 合并后再编译
 - 构建/部署：见 `qt_console/README.md`、`docs/qt-main-parity-usage.md`
+- 安装：`install.sh --with-console`（需要 `qt_console/dist/product-test-console`），OTA 2.2.3+ 也会携带并重启该二进制
 
 ## 2. 对比
 

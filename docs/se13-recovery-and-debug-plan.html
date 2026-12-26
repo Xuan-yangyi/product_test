@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>se13-recovery-and-debug-plan</title>
+<style>
+:root{--fg:#1f2328;--muted:#57606a;--line:#d0d7de;--bg:#fff;--code:#f6f8fa;--accent:#0969da}
+*{box-sizing:border-box}
+body{margin:0;padding:0;background:#f3f5f7;color:var(--fg);
+ font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:980px;margin:32px auto;background:var(--bg);padding:48px 56px;
+ border:1px solid var(--line);border-radius:10px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+h1,h2,h3,h4{line-height:1.3;margin:1.6em 0 .6em;font-weight:650}
+h1{font-size:30px;border-bottom:2px solid var(--line);padding-bottom:.3em;margin-top:0}
+h2{font-size:23px;border-bottom:1px solid var(--line);padding-bottom:.25em}
+h3{font-size:19px} h4{font-size:17px}
+p,ul,ol,table{margin:.7em 0}
+a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{background:var(--code);padding:.18em .4em;border-radius:5px;font-size:88%;
+ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre{background:var(--code);padding:14px 16px;border-radius:8px;overflow:auto;border:1px solid var(--line)}
+pre code{background:none;padding:0;font-size:13.5px}
+table{border-collapse:collapse;width:100%;font-size:14.5px;display:block;overflow:auto}
+th,td{border:1px solid var(--line);padding:8px 12px;text-align:left;vertical-align:top}
+th{background:#f6f8fa;font-weight:650;white-space:nowrap}
+tr:nth-child(even) td{background:#fbfcfd}
+blockquote{margin:1em 0;padding:.6em 1em;border-left:4px solid var(--accent);
+ background:#f6f8fa;color:var(--muted)}
+hr{border:0;border-top:1px solid var(--line);margin:2em 0}
+.foot{max-width:980px;margin:0 auto 32px;color:var(--muted);font-size:12.5px;text-align:center}
+@media print{body{background:#fff} .wrap{box-shadow:none;border:0;margin:0;padding:0;max-width:none}}
+</style></head><body>
+<div class="wrap"><h1 id="se13-2026-12-26">SE13 恢复与调试准备（2026-12-26，待用户通知后执行）</h1>
+<h2 id="1-1525">1. 现状（15:25 实测，板子已重新在线）</h2>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>值</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>连通性</td>
+<td><code>127.0.0.1:18083</code> SSH 可用，<code>192.168.1.9</code> ping 通</td>
+<td>用户已现场恢复</td>
+</tr>
+<tr>
+<td>SDK</td>
+<td>SophonSDK(CV84X6) 2.4 / libsophon 0.4.16</td>
+<td>与固件包一致</td>
+</tr>
+<tr>
+<td>OEM</td>
+<td><code>SN</code> 空、<code>DEVICE_SN</code> 空、<code>MAC0/MAC1=000000000000</code>、<code>DTS_TYPE</code> 空、<code>INTERFACE_FLAG=0</code></td>
+<td>仍是我 12:25 清空后的状态</td>
+</tr>
+<tr>
+<td>运行 DT</td>
+<td><code>compatible=linux,dummy-virt</code>，无 se13v1 设备节点</td>
+<td>因 OEM DTS 为空，U-Boot 落回默认 DT</td>
+</tr>
+<tr>
+<td>内核 MAC</td>
+<td><code>5a:df:dd:47:be:88</code>（随机）</td>
+<td>因 OEM MAC 为空</td>
+</tr>
+<tr>
+<td>IP</td>
+<td><code>192.168.1.9/24</code></td>
+<td>DHCP（随机 MAC 的租约）</td>
+</tr>
+<tr>
+<td>SD <code>config.txt</code></td>
+<td><code>ipaddr=192.168.1.9</code>、<code>serverip=192.168.1.4</code></td>
+<td>正确</td>
+</tr>
+<tr>
+<td>ATFT 标记</td>
+<td>0</td>
+<td>未置位</td>
+</tr>
+</tbody>
+</table>
+<p>结论：板子可操作，但身份为空、DT 是默认的；需要先写回 OEM（含 DTS/MAC/SN）再重启，才能进入正常产测流程。</p>
+<h2 id="2">2. 目标</h2>
+<ol>
+<li>给 SE13 写一套可用身份：<strong>SN/MAC 取自 SM13 工单未使用行，DEVICE_SN 取自 SE13 工单</strong></li>
+<li>让板子用 <code>cv84x6_se13v1_32G</code> 的设备树正常启动</li>
+<li>按用户口径跑 SE13 接口测试：<strong>只清 DEVICE_SN、不刷机</strong></li>
+</ol>
+<h2 id="3">3. 身份数据（已准备）</h2>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>值</th>
+<th>来源</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SN</td>
+<td><code>HQDZTM0BFABBG0009</code></td>
+<td>FLOWVAL1 第一条未领取行</td>
+</tr>
+<tr>
+<td>MAC0</td>
+<td><code>E0:A5:09:03:12:0A</code></td>
+<td>同一行</td>
+</tr>
+<tr>
+<td>MAC1</td>
+<td><code>E0:A5:09:03:13:0A</code></td>
+<td>同一行</td>
+</tr>
+<tr>
+<td>DEVICE_SN</td>
+<td><code>HQDZTE0BFABBF0000</code></td>
+<td>AATEKHP8 第 0 行</td>
+</tr>
+<tr>
+<td>产品字段</td>
+<td>SE13 / <code>cv84x6_se13v1_32G</code> / <code>0x01</code> / <code>S64-A0-A3-10</code> / CV84X6 / SOPHGO / V1.0</td>
+<td>SE13 产品定义</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>已生成 bin：<code>/data/product_test/data/Firmware/SE13/oem_se13_provision.bin</code>（512B，md5 <code>bb35fac7</code>）</li>
+<li><strong>注意</strong>：SM13 的 FLOWVAL1 工单里 BG0009 仍是"未领取"，必须先占位，避免 SM13 之后领到同一个 SN。</li>
+</ul>
+<h2 id="4">4. 执行步骤（用户通知后按序执行）</h2>
+<h3 id="step-1-sm13">Step 1 — 占位 SM13 工单行（防串号）</h3>
+<p>在 SE9 的 <code>results.db</code> 插入一条 claim，把 FLOWVAL1/BG0009 标记为 <code>burned</code>、<code>task_id='se13-identity'</code>。这样 SM13 任何新任务都会跳过它，不会和 SE13 撞 SN。</p>
+<h3 id="step-2-se13-oem">Step 2 — 写 SE13 OEM</h3>
+<pre><code>python3 scripts/oem_clear.py restore --ip 192.168.1.9 \
+  --file /data/product_test/data/Firmware/SE13/oem_se13_provision.bin --yes
+</code></pre>
+<p>写入后回读 <code>/factory/OEMconfig.ini</code> 校验 SN/DEVICE_SN/MAC/DTS。</p>
+<h3 id="step-3-ip">Step 3 — 固定 IP + 防误刷 + 重启</h3>
+<ol>
+<li>置 ATFT 标记（<code>boot1 block1 = ATFT</code>），保证重启不触发自动刷机</li>
+<li>netplan 把 eth0 改成静态 <code>192.168.1.9/24</code>（避免换 MAC 后 DHCP 换 IP，影响 18083 映射）</li>
+<li><code>reboot</code></li>
+</ol>
+<h3 id="step-4">Step 4 — 启动后校验</h3>
+<ul>
+<li><code>/factory/OEMconfig.ini</code>：SN=<code>HQDZTM0BFABBG0009</code>、DEVICE_SN=<code>HQDZTE0BFABBF0000</code>、MAC0=<code>e0a50903120a</code>、DTS=<code>cv84x6_se13v1_32G</code></li>
+<li><code>ip link</code>：eth0 MAC = <code>e0:a5:09:03:12:0a</code></li>
+<li><code>ip addr</code>：<code>192.168.1.9</code></li>
+<li>live DT：应有 se13v1 对应节点（至少 <code>sound_*</code>/<code>pcie</code>/<code>led</code> 与默认 DT 不同）；若仍是 <code>dummy-virt</code>，暂停并报告（说明 boot.itb 与 OEM DTS 不匹配，需要单独分析）</li>
+<li><code>INTERFACE_FLAG=0</code></li>
+</ul>
+<h3 id="step-5-se13">Step 5 — SE13 产测流程（不刷机）</h3>
+<ol>
+<li><strong>只清 DEVICE_SN</strong>：
+   <code>python3 scripts/oem_clear.py clear --ip 192.168.1.9 --fields device_sn --yes</code>
+   回读确认：SN/MAC0/MAC1/DTS 全部保留，DEVICE_SN 为空。</li>
+<li>用平台按工单烧 DEVICE_SN（<code>oem_service.burn</code>，SE13 分支只写 DEVICE_SN+产品字段；现在 MAC 有效，不再返回 <code>mac_missing</code>）：
+   - DEVICE_SN：<code>HQDZTE0BFABBF0000</code></li>
+<li>起接口测试任务：<code>test_code=AATEKHP8</code>、<code>wo_no=HQSN20261226001-ZB</code>、工位 1（192.168.1.9）、<code>profile=SE13 S64-A0-A3-10</code>、<code>test_type=se13_interface_test</code>、<code>max_cycles=1</code></li>
+<li>观察：取号 → DEVICE_SN 校验 → 测试步骤 → 结果/回填；不触发刷机</li>
+</ol>
+<h3 id="step-6">Step 6 — 记录</h3>
+<ul>
+<li>任务/测试 ID、步骤结果、板端 OEM、号池状态、IDH 回填，写入 <code>docs/sm13-test-plan-20261226.md</code> 的"执行结果"或独立 SE13 记录。</li>
+</ul>
+<h2 id="5">5. 风险与回退</h2>
+<ul>
+<li>原始 OEM 备份：<code>backups/oem/SE13_192.168.1.9_20261226-120030.bin</code>（md5 <code>d179a1eb</code>），也在 <code>Firmware/SE13/oem_restore.bin</code></li>
+<li>Step 3 若启动失败：串口 UART0 在 <code>=&gt;</code> 执行
+  <code>setenv ethaddr 3a:2a:d9:0d:b6:7f; saveenv; cvi_auto_tftp_mark; reset</code>，或 <code>tftp oem_restore.bin; cvi_oem_write 0x1002000000 0x200 0</code></li>
+<li>写 OEM/改 netplan 前先确认 <code>leases=[]</code>、无活动任务</li>
+<li>本流程<strong>不刷机</strong>；不会改动 eMMC 用户分区和数据分区</li>
+</ul>
+<h2 id="6">6. 待确认</h2>
+<ol>
+<li>是否按上面 Step 1–6 执行（用户 15:1x 要求"先别开始，等通知"）</li>
+<li>SE13 的 SN/MAC 用 FLOWVAL1 的 BG0009 这一行是否可以（会占掉该行，SM13 后续跳过）</li>
+<li>SE13 接口测试是否也只用 AATEKHP8，不做老化</li>
+</ol></div>
+<div class="foot">生成时间 2026-12-26 15:17 · 源文件 se13-recovery-and-debug-plan.md</div>
+</body></html>

@@ -46,7 +46,7 @@ def default_fields(sn: str, sn1: str, mac0: str, mac1: str, product: dict) -> di
         "PHY_LED_FLAG": "0x00",
         "VENDER": product.get("vender", "SOPHGO"),
         "DTS_TYPE": product.get("dts_type", ""),
-        "HW_VERSION": product.get("hw_version", "V1"),
+        "HW_VERSION": product.get("hw_version") or "V1.0",
         "PRODUCT": product.get("product", ""),
         "CHIP": product.get("chip", ""),
     }

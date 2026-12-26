@@ -63,6 +63,56 @@ async def test_serial_required_failure_still_cleans_up():
 
 
 @pytest.mark.asyncio
+async def test_failure_detail_is_merged_into_step_message():
+    def fail_with_detail(ctx):
+        ctx.setdefault("_step_details", {})["chip_check"] = "寄存器值不符"
+        return False
+
+    ex = TestExecutor(max_workers=1)
+    step = TestStep("chip_check", "芯片检查", fail_with_detail,
+                    timeout=5, required=False)
+    await ex.run("t-detail", [step], {})
+
+    entry = ex.get_status("t-detail")["results"][0]
+    assert entry["result"] == "fail"
+    assert "寄存器值不符" in entry["message"]
+    ex.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_step_timeout_budget_wraps_step_execution():
+    """执行步骤时必须把步骤超时写入 SSH 线程预算，并在结束后清除。"""
+    class _BudgetSSH:
+        def __init__(self):
+            self.value = None
+            self.ended = False
+
+        def begin_step_budget(self, timeout):
+            self.value = timeout
+
+        def end_step_budget(self):
+            self.ended = True
+
+    ex = TestExecutor(max_workers=1)
+    ssh = _BudgetSSH()
+    serial = _BudgetSSH()
+    context = {"ssh_client": ssh, "serial_client": serial}
+    step = TestStep("chip_check", "芯片检查",
+                    lambda c: (c["ssh_client"].value == 3.0
+                               and c["serial_client"].value == 3.0),
+                    timeout=3, required=True)
+
+    await ex.run("t-budget", [step], context)
+
+    assert ex.get_status("t-budget")["status"] == "completed"
+    assert ssh.value == 3.0
+    assert ssh.ended is True
+    assert serial.value == 3.0
+    assert serial.ended is True
+    ex.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_stop_wakes_pending_interaction():
     import asyncio
 

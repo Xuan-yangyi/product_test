@@ -69,6 +69,18 @@ def _stations_by_no() -> dict[int, dict]:
     return out
 
 
+def _forbidden_test_codes() -> set[str]:
+    """正式工单产测码黑名单（production_config.forbidden_test_codes）。"""
+    try:
+        from ..services.production.flow_manager import load_config
+        raw = load_config().get("forbidden_test_codes") or []
+        if isinstance(raw, str):
+            raw = [raw]
+        return {str(x).strip().upper() for x in raw if str(x).strip()}
+    except Exception:
+        return set()
+
+
 @router.post("/tasks/batch")
 def create_batch(req: InterfaceLoopBatchReq):
     """按工位号批量创建接口循环任务。
@@ -90,6 +102,11 @@ def create_batch(req: InterfaceLoopBatchReq):
         raise HTTPException(status_code=400, detail="最多同时创建 10 个工位任务")
     if not req.test_type:
         raise HTTPException(status_code=400, detail="缺少接口测试类型 test_type")
+    _code = str(req.test_code or "").strip().upper()
+    if _code and _code in _forbidden_test_codes():
+        raise HTTPException(
+            status_code=400,
+            detail=f"产测码 {_code} 是正式工单，禁止用于测试；请使用流程验证工单（如 FLOWVAL1）")
 
     opts = req.test_options or {}
     # 工单平台是测试项的唯一来源：创建任务时重新拉一次工单，
@@ -150,6 +167,21 @@ def create_batch(req: InterfaceLoopBatchReq):
         return {"code": 0, "data": {"items": plan, "errors": errors}}
 
     mgr = get_interface_loop_manager()
+    # 同工位已有运行/暂停任务：409，不能静默替换正在跑的测试
+    active = {}
+    try:
+        for t in mgr.list():
+            if str(t.get("status")) in ("running", "pausing", "paused"):
+                active[str(t.get("station_ip") or "")] = t
+    except Exception:
+        pass
+    for cfg in plan:
+        t = active.get(str(cfg.get("station_ip") or ""))
+        if t:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"工位 {cfg.get('station_no')} 已被任务 {t.get('id')} 占用"
+                        f"（{t.get('status')}），请先停止或等待"))
     items = []
     for cfg in plan:
         try:
@@ -183,7 +215,11 @@ def get_runs(task_id: str):
 
 @router.post("/tasks/{task_id}/start")
 def start_task(task_id: str):
-    task = get_interface_loop_manager().start(task_id)
+    try:
+        task = get_interface_loop_manager().start(task_id)
+    except ValueError as e:
+        # 已完成计划轮次等的启动被拒：409，不能让它先领号/烧板再停
+        raise HTTPException(status_code=409, detail=str(e))
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     return {"code": 0, "data": task}
@@ -197,9 +233,18 @@ def pause_task(task_id: str):
     return {"code": 0, "data": task}
 
 
+class ResumeReq(BaseModel):
+    # 仅当任务已完成计划轮次、产品确需继续跑时显式提高；必须 > current_cycle
+    max_cycles: Optional[int] = None
+
+
 @router.post("/tasks/{task_id}/resume")
-def resume_task(task_id: str):
-    task = get_interface_loop_manager().resume(task_id)
+def resume_task(task_id: str, req: Optional[ResumeReq] = None):
+    try:
+        task = get_interface_loop_manager().resume(
+            task_id, max_cycles=(req.max_cycles if req else None))
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     return {"code": 0, "data": task}
@@ -215,6 +260,7 @@ def stop_task(task_id: str):
 
 class FailureActionReq(BaseModel):
     action: str = "retry"
+    max_cycles: Optional[int] = None
 
 
 @router.post("/tasks/{task_id}/failure-action")
@@ -226,7 +272,11 @@ def loop_failure_action(task_id: str, req: FailureActionReq):
         raise HTTPException(status_code=404, detail="任务不存在")
     action = str(req.action or "").strip().lower()
     if action == "retry":
-        return {"code": 0, "data": mgr.resume(task_id)}
+        try:
+            return {"code": 0, "data": mgr.resume(
+                task_id, max_cycles=req.max_cycles)}
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e))
     if action != "defective":
         raise HTTPException(status_code=400, detail="action 必须是 retry 或 defective")
     old = mgr._task(task_id)

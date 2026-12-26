@@ -52,6 +52,9 @@ class TestRecord(Base):
     temp_samples = Column(Integer, default=0)
     module_summary = Column(Text, default="")
     fail_items = Column(Text, default="")
+    error = Column(Text, default="")
+    error_message = Column(Text, default="")
+    stop_reason = Column(String(32), default="")
     ai_level = Column(String(32), default="")
     ai_report_path = Column(String(512), default="")
     archive_dir = Column(String(512), default="")
@@ -73,6 +76,7 @@ class StepResult(Base):
     result = Column(String(16), nullable=False, default="pending")
     duration_ms = Column(Integer, default=0)
     message = Column(Text, default="")
+    notes = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.now)
 
 

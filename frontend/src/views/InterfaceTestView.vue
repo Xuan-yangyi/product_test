@@ -36,9 +36,12 @@
         <el-table-column label="轮次" width="90">
           <template #default="{ row }">{{ row.current_cycle || 0 }}</template>
         </el-table-column>
-        <el-table-column label="当前步骤" min-width="130">
+        <el-table-column label="当前步骤" min-width="170">
           <template #default="{ row }">
-            <span>{{ row.current_step || '-' }}</span>
+            <span>{{ loopStepText(row.current_step) || '-' }}</span>
+            <div v-if="row.current_step === 'waiting_flash'" class="hint flash-hint">
+              请重启板子开始刷机（U-Boot 自动 TFTP）
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="通过/失败" width="100">
@@ -77,6 +80,20 @@
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="tftpStations.length" class="tftp-panel">
+        <div class="tftp-head">
+          <span>TFTP 升级进展（按工位）</span>
+          <el-tag size="small" type="warning">{{ tftpStations.length }} 个工位刷机中</el-tag>
+        </div>
+        <div v-for="st in tftpStations" :key="st.peer_ip" class="tftp-row">
+          <span class="tftp-station">{{ st.station_name || st.peer_ip }}</span>
+          <el-progress :percentage="Math.min(100, Number(st.percent || 0))"
+                       :stroke-width="10" style="flex: 1; min-width: 140px" />
+          <span class="tftp-meta">
+            {{ st.files_done }}/{{ st.files_total }} 个文件 · {{ st.sent_mb }} MB · {{ st.speed_mibps }} MiB/s
+          </span>
+        </div>
+      </div>
     </el-card>
 
     <!-- 循环任务详情：任务、当前测试 case 进度、历史轮次 -->
@@ -103,7 +120,9 @@
             {{ loopDetail.total_pass || 0 }} / {{ loopDetail.total_fail || 0 }}
           </el-descriptions-item>
           <el-descriptions-item label="当前步骤" :span="2">
-            {{ loopDetail.current_step || '-' }}
+            {{ loopStepText(loopDetail.current_step) || '-' }}
+            <el-tag v-if="loopDetail.current_step === 'waiting_flash'" size="small"
+                    type="warning" style="margin-left: 6px">请重启板子开始刷机</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="产测码">{{ loopDetail.test_code || '-' }}</el-descriptions-item>
           <el-descriptions-item label="说明" :span="3">{{ loopDetail.message || '-' }}</el-descriptions-item>
@@ -117,23 +136,49 @@
         <template v-if="loopTest">
           <div class="hint" style="margin-bottom: 6px">
             测试 {{ loopTest.test_id }} · {{ loopTest.status }} ·
-            当前步骤 {{ loopTest.current_step_name || loopTest.current_step || '-' }}
+            当前步骤 {{ loopTest.current_step_label || loopTest.current_step_name || loopTest.current_step || '-' }}
+            <span v-if="loopTest.progress?.upload_test_files">
+              · 上传 {{ loopTest.progress.upload_test_files.percent || 0 }}%
+              （{{ uploadPhaseText(loopTest.progress.upload_test_files) }}）
+            </span>
+            <span v-else-if="loopTest.progress?.upload">
+              · 上传 {{ loopTest.progress.upload.percent || 0 }}%
+            </span>
           </div>
-          <el-table :data="loopTest.steps || []" size="small" height="260"
-                    empty-text="尚未产生步骤">
+          <el-progress
+            v-if="loopTest.progress?.upload_test_files || loopTest.progress?.upload"
+            :percentage="uploadPercent(loopTest)"
+            :stroke-width="8" style="margin-bottom: 6px" />
+          <el-table :data="loopTestSteps" size="small" height="260"
+                    empty-text="尚未产生步骤" :row-class-name="stepRowClass">
+            <el-table-column label="#" width="50">
+              <template #default="{ row }">{{ (row.step_index ?? 0) + 1 }}</template>
+            </el-table-column>
             <el-table-column label="步骤" min-width="180">
               <template #default="{ row }">
-                {{ row.step_name || row.name || '-' }}
+                {{ row.step_label || row.step_name || row.name || '-' }}
               </template>
             </el-table-column>
             <el-table-column label="结果" width="100">
               <template #default="{ row }">
-                <el-tag size="small" :type="stepTagType(row.result)">{{ row.result || '-' }}</el-tag>
+                <el-tag size="small" :type="stepTagType(row.result)">
+                  {{ stepResultText(row.result) }}
+                </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="message" label="消息" min-width="360"
+            <el-table-column label="耗时" width="90">
+              <template #default="{ row }">
+                {{ row.duration_ms ? (row.duration_ms / 1000).toFixed(1) + 's' : '-' }}
+              </template>
+            </el-table-column>
+            <el-table-column prop="message" label="消息" min-width="300"
                              show-overflow-tooltip />
           </el-table>
+          <div class="sn-head" style="margin-top: 10px">
+            <span>实时日志（增量）</span>
+            <el-button size="small" text @click="clearLoopLogs">清空</el-button>
+          </div>
+          <LogViewer :logs="loopLogs" />
         </template>
         <el-empty v-else description="当前没有进行中的接口测试" :image-size="60" />
 
@@ -617,6 +662,83 @@ const loopDetail = ref<any>(null)
 const loopRuns = ref<any[]>([])
 const loopTest = ref<any>(null)
 let loopDetailTimer: any = null
+// 按工位 TFTP 升级进展（SM13 接口循环：写 OEM 后清 ATFT，板子重启自动刷机）
+const tftpStations = ref<any[]>([])
+// 循环任务详情里的实时日志：按 seq 增量拉取 /tests/{id}/logs
+const loopLogs = ref<any[]>([])
+let loopLogSeq = 0
+let loopLogTestId = ''
+
+// 运行中步骤快照：优先 all_steps（已完 + 进行中 + 待执行）
+const loopTestSteps = computed(() => {
+  const t = loopTest.value
+  if (!t) return []
+  const steps = (t.all_steps && t.all_steps.length) ? t.all_steps : (t.steps || [])
+  return steps.slice().sort(
+    (a: any, b: any) => (a.step_index ?? 0) - (b.step_index ?? 0))
+})
+
+function stepResultText(result: string) {
+  const map: Record<string, string> = {
+    pass: '通过', fail: '失败', skip: '跳过',
+    running: '进行中', pending: '等待',
+  }
+  return map[String(result || '')] || (result || '-')
+}
+
+function stepRowClass({ row }: any) {
+  return row.result === 'running' ? 'step-running'
+    : row.result === 'pending' ? 'step-pending' : ''
+}
+
+function uploadPhaseText(p: any) {
+  const map: Record<string, string> = {
+    prepare: '创建设备目录', pack: '打包', transfer: '传输',
+    extract: '解压', verify: 'MD5 校验', done: '完成', error: '失败',
+  }
+  const phase = map[String(p?.phase || '')] || p?.phase || ''
+  return p?.detail ? `${phase}：${p.detail}` : phase
+}
+
+function uploadPercent(t: any) {
+  const p = t?.progress?.upload_test_files || t?.progress?.upload
+  return Math.max(0, Math.min(100, Number(p?.percent || 0)))
+}
+
+function clearLoopLogs() {
+  loopLogs.value = []
+}
+
+async function fetchLoopLogs(testId: string) {
+  if (!testId) return
+  if (testId !== loopLogTestId) {
+    loopLogTestId = testId
+    loopLogSeq = 0
+    loopLogs.value = []
+  }
+  try {
+    const res: any = await http.get(`/tests/${testId}/logs`,
+      { params: { after_seq: loopLogSeq, limit: 200 }, silent: true } as any)
+    const entries = res?.logs || []
+    if (!entries.length) return
+    const next = loopLogs.value.slice()
+    const keys = new Set(next.map((x: any) => `${x.timestamp}|${x.source}|${x.message}`))
+    for (const e of entries) {
+      const seq = Number(e.seq || 0)
+      if (seq > loopLogSeq) loopLogSeq = seq
+      const key = `${e.timestamp}|${e.source}|${e.message}`
+      if (keys.has(key)) continue
+      keys.add(key)
+      next.push({
+        timestamp: e.timestamp || '', level: e.level || 'INFO',
+        source: e.source || '', message: e.message || '',
+      })
+    }
+    loopLogs.value = next.slice(-800)
+  } catch {
+    // 测试对象被清理时保留已有日志
+  }
+}
 
 function parseFailItems(value: any): string[] {
   if (Array.isArray(value)) return value.map((x) => String(x))
@@ -639,6 +761,36 @@ function stepTagType(result: string) {
   return 'info'
 }
 
+// 接口循环 current_step 中文映射（后端在测试阶段会写「中文名(n/总数)」，
+// 其余阶段是英文状态码）。
+function loopStepText(step: string): string {
+  const key = String(step || '').trim()
+  const map: Record<string, string> = {
+    starting: '启动中', claiming_sn: '领取 Device SN', waiting_sn: '等待补号',
+    writing_oem: '生成 OEM', burning_device_sn: '写入 Device SN',
+    checking_device: '检查设备/OEM',
+    waiting_ssh: '等待设备 SSH', waiting_flash: '等待重启刷机',
+    oem_fetch: '设备拉取 OEM', oem_fetched: 'OEM 已拉取，烧录中',
+    device_ready: '设备就绪，开始测试',
+    waiting_unplug: '等待换板/断开', waiting_plug: '等待新板 SSH',
+    waiting_next: '等待下一块板', idle: '空闲',
+    oem_failed: 'OEM 检查失败', failed: '失败', paused: '已暂停', stopped: '已停止',
+  }
+  return map[key] || key
+}
+
+async function loadTftpStations() {
+  try {
+    const res: any = await http.get('/production/tftp/status', { silent: true } as any)
+    const stations = res?.stations || []
+    // 只保留正在刷机的工位（有文件进度或在升级阶段）
+    tftpStations.value = stations.filter((s: any) =>
+      Number(s.files_total || 0) > 0 && Number(s.files_done || 0) < Number(s.files_total))
+  } catch {
+    /* 接口不可用时保留上一帧 */
+  }
+}
+
 async function refreshLoopDetail() {
   const id = loopDetail.value?.id
   if (!id) return
@@ -653,8 +805,15 @@ async function refreshLoopDetail() {
         loopTest.value = await http.get(`/tests/${testId}`,
           { silent: true } as any)
       } catch {
-        loopTest.value = null
+        // 内存中的测试可能已结束/被清理：回退历史结果，保证仍能看到步骤
+        try {
+          loopTest.value = await http.get(`/results/${testId}`,
+            { silent: true } as any)
+        } catch {
+          loopTest.value = null
+        }
       }
+      await fetchLoopLogs(testId)
     } else {
       loopTest.value = null
     }
@@ -667,6 +826,9 @@ async function openLoopDetail(row: any) {
   loopDetail.value = row
   loopRuns.value = []
   loopTest.value = null
+  loopLogs.value = []
+  loopLogSeq = 0
+  loopLogTestId = ''
   loopDetailVisible.value = true
   await refreshLoopDetail()
   if (loopDetailTimer) clearInterval(loopDetailTimer)
@@ -678,6 +840,7 @@ function stopLoopDetail() {
     clearInterval(loopDetailTimer)
     loopDetailTimer = null
   }
+  loopDetailVisible.value = false
 }
 
 function openLoopTest(row: any) {
@@ -706,6 +869,8 @@ async function loadLoopTasks() {
   } catch {
     // 接口不可用时保留上一帧，避免表格闪空
   }
+  // 刷机进展与循环任务同频刷新
+  await loadTftpStations()
 }
 async function loopDefective(row: any) {
   try {
@@ -2050,6 +2215,13 @@ function statusText(status: string) {
   font-size: 13px;
   color: var(--text-secondary);
 }
+.tftp-panel { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border-color);
+  border-radius: 6px; background: var(--bg-secondary); }
+.tftp-head { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; }
+.tftp-row { display: flex; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; }
+.tftp-station { min-width: 150px; font-weight: 600; }
+.tftp-meta { min-width: 190px; text-align: right; color: var(--text-secondary); }
+.flash-hint { color: var(--el-color-warning); margin-top: 2px; }
 .auto-header {
   display: flex;
   align-items: center;

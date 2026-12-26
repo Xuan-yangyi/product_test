@@ -10,6 +10,7 @@
 class ApiClient;
 class Card;
 class DataTable;
+class InterfacePage;
 class PageHeader;
 class QComboBox;
 class QFrame;
@@ -18,6 +19,8 @@ class QLineEdit;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
+class QDialog;
+class QScrollArea;
 class QTimer;
 class QVBoxLayout;
 class StatusTag;
@@ -35,11 +38,13 @@ class ProductionPage : public PageWidget {
 
   void activate() override;
   void deactivate() override;
+  void setParams(const QJsonObject &params) override;
   void onProductLineChanged(ProductLine line) override;
 
  private:
   // ---- UI ----
   void buildUi();
+  void toggleManualInterface();
   QWidget *buildPrepareCard();
   QWidget *buildTasksCard();
   QWidget *buildStatusCard();
@@ -113,6 +118,11 @@ class ProductionPage : public PageWidget {
 
   // ---- 控件 ----
   PageHeader *m_header = nullptr;
+  InterfacePage *m_interfacePage = nullptr;
+  QVBoxLayout *m_productionLayout = nullptr;
+  QWidget *m_manualSection = nullptr;
+  QScrollArea *m_manualScroll = nullptr;
+  QPushButton *m_manualButton = nullptr;
   QPushButton *m_abortButton = nullptr;
 
   QLabel *m_lineLabel = nullptr;

@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ...config import Config
-from .. import storage_service
+from .. import station_lease, storage_service
 from . import firmware_service, oem_bin, oem_text
 from .flow_manager import (
     OEM_TFTP_DIR, apply_dts_line_inference, get_flow_manager, line_from_dts,
@@ -42,6 +42,13 @@ def _db():
     con = sqlite3.connect(str(Config.DATA_DIR / "results.db"), timeout=20)
     con.row_factory = sqlite3.Row
     return con
+
+
+# 工位互斥：与 interface_loop 共用 station:<ip> 租约
+LEASE_KIND = "production"
+LEASE_TTL_SECONDS = 120
+FLASH_WAIT_SECONDS = 300
+LEASE_HEARTBEAT_SECONDS = 30
 
 
 def product_tftp_base() -> Path:
@@ -145,6 +152,7 @@ def _work_order_sns(con, wo_no: str, test_code: str) -> set[str]:
 
 
 def ensure_task_tables() -> None:
+    station_lease.ensure_table()
     con = _db()
     try:
         con.execute("""
@@ -237,7 +245,8 @@ def ensure_task_tables() -> None:
                          ("test_code", "TEXT"), ("idh_task_no", "TEXT"),
                          ("idh_task_id", "TEXT"),
                          ("tftp_done", "INTEGER DEFAULT 0"),
-                         ("tftp_total", "INTEGER DEFAULT 0")):
+                         ("tftp_total", "INTEGER DEFAULT 0"),
+                         ("atft_clear", "TEXT")):
             if col not in cols:
                 con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
         con.commit()
@@ -257,14 +266,135 @@ class StationTask:
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
         self._current_flow_id = ""
+        # 本轮「清 ATFT 后等待重启刷机」的起始时间（auto_tftp 模式提示用）
+        self._flash_started = 0.0
         self._consecutive = int(cfg.get("consecutive_failures") or 0)
         self._cycle = int(cfg.get("current_cycle") or 0)
+        # 工位租约：暂停不释放；停止/结束/异常释放
+        self._lease_owner = f"production:{self.task_id}"
+        self._lease_held = False
+        self._leased_resources: list[str] = []
+        self._shared_lease = ""
+        self._lease_stop = threading.Event()
+        self._lease_thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------ 工位互斥
+    def _lease_resources(self) -> list[str]:
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        return [f"station:{ip}"] if ip else []
+
+    def _lease_tftp_resource(self) -> str:
+        """TFTP root 是同一产品线多工位共享的，用共享租约登记，不独占。"""
+        try:
+            root = task_tftp_root(str(self.cfg.get("line") or "SM13"),
+                                  self.cfg.get("tftp_root", ""))
+            return f"tftp:{root}"
+        except Exception:
+            return ""
+
+    def _lease_acquire_shared(self) -> None:
+        res = self._lease_tftp_resource()
+        if not res:
+            return
+        try:
+            station_lease.acquire_shared(
+                res, LEASE_KIND, self._lease_owner,
+                device_ip=str(self.cfg.get("station_ip") or ""),
+                ttl=LEASE_TTL_SECONDS)
+            self._shared_lease = res
+        except Exception as e:
+            self._log(f"TFTP 共享租约登记异常（忽略）: {e}")
+
+    def _lease_acquire_or_block(self) -> bool:
+        """启动前获取工位租约；冲突时不启动并写清占用方。"""
+        resources = self._lease_resources()
+        if not resources:
+            return True
+        if self._lease_held and resources == self._leased_resources:
+            return True
+        try:
+            res = station_lease.acquire(
+                resources, LEASE_KIND, self._lease_owner,
+                ttl=LEASE_TTL_SECONDS,
+                device_ip=str(self.cfg.get("station_ip") or ""))
+        except Exception as e:
+            # 租约异常不能把生产任务拦死；记录后按无租约继续
+            self._log(f"工位互斥 acquire 异常（忽略，继续启动）: {e}")
+            return True
+        if not res.get("ok"):
+            owner = station_lease.owner_text(res)
+            station = resources[0].split(":", 1)[-1]
+            msg = f"工位 {station} 已被 {owner} 占用，生产任务未启动"
+            self._update(status="stopped", current_step="station_busy",
+                         message=msg, last_error=msg, finished_at=_now(),
+                         current_flow_id="")
+            self._log(msg)
+            return False
+        self._lease_held = True
+        self._leased_resources = resources
+        self._lease_acquire_shared()
+        return True
+
+    def _lease_heartbeat(self) -> None:
+        if not self._lease_held:
+            return
+        try:
+            station_lease.heartbeat(self._leased_resources, LEASE_KIND,
+                                    self._lease_owner, ttl=LEASE_TTL_SECONDS)
+            if self._shared_lease:
+                station_lease.heartbeat_shared(self._shared_lease,
+                                               self._lease_owner,
+                                               ttl=LEASE_TTL_SECONDS)
+        except Exception as e:
+            self._log(f"工位互斥 heartbeat 异常（忽略）: {e}")
+
+    def _lease_start_heartbeat(self) -> None:
+        if self._lease_thread and self._lease_thread.is_alive():
+            return
+        self._lease_stop.clear()
+
+        def _loop():
+            while not self._lease_stop.wait(LEASE_HEARTBEAT_SECONDS):
+                if not self._lease_held:
+                    return
+                self._lease_heartbeat()
+
+        self._lease_thread = threading.Thread(
+            target=_loop, daemon=True, name=f"station-lease-{self.task_id}")
+        self._lease_thread.start()
+
+    def _lease_stop_heartbeat(self) -> None:
+        self._lease_stop.set()
+
+    def _lease_release(self) -> None:
+        if not self._lease_held:
+            return
+        resources = list(self._leased_resources)
+        shared = self._shared_lease
+        self._lease_held = False
+        self._leased_resources = []
+        self._shared_lease = ""
+        try:
+            station_lease.release(resources, LEASE_KIND, self._lease_owner)
+            if shared:
+                station_lease.release_shared(shared, self._lease_owner)
+        except Exception as e:
+            self._log(f"工位互斥 release 异常（忽略）: {e}")
+
+    def adopt_lease(self, resources: list[str], shared: str = "") -> None:
+        """create() 已提前抢占时，把租约交给任务对象，避免重复 acquire。"""
+        self._lease_held = True
+        self._leased_resources = list(resources)
+        self._shared_lease = shared or ""
 
     # ------------------------------------------------------------------ 控制
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        if not self._lease_acquire_or_block():
+            return
         self._stop.clear()
+        self._lease_start_heartbeat()
         self._log(_SESSION_MARK)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"station-task-{self.task_id}")
@@ -327,6 +457,8 @@ class StationTask:
         if not self._thread or not self._thread.is_alive():
             if release_pool:
                 self._release_claims()
+            self._lease_stop_heartbeat()
+            self._lease_release()
             self._update(status="stopped", hidden=1, message="已取消",
                          finished_at=_now(), current_step="stopped",
                          current_flow_id="")
@@ -363,6 +495,8 @@ class StationTask:
         th = getattr(self, "_thread", None)
         if th and th.is_alive():
             th.join(timeout=10)
+        self._lease_stop_heartbeat()
+        self._lease_release()
         if self._oem_burned_for_current():
             # OEM 已写入 boot 分区：SN/MAC 保持 used，不能再给别的板使用
             self._log("OEM 已写入 boot 分区，删除任务时 SN/MAC 保持 used，不释放")
@@ -501,6 +635,21 @@ class StationTask:
         self._log("任务恢复")
         return True
 
+    def _wait_for_board_power_off(self, ip: str, timeout: float) -> bool:
+        """PASS 后等待操作员断电/换板，避免下一轮继续测旧板。"""
+        if not ip:
+            return True
+        deadline = time.time() + max(1.0, float(timeout or 0))
+        while time.time() < deadline:
+            if self._stop.is_set():
+                return False
+            if not self._ssh_ok(ip):
+                self._log("已检测到设备 SSH 断开，允许进入下一轮")
+                return True
+            time.sleep(3)
+        self._log(f"等待设备断电/换板超时（{int(timeout)}s）")
+        return False
+
     def _flow_params(self, sn: dict, mac: dict) -> dict:
         opts = self.cfg.get("test_options") or {}
         if isinstance(opts, str):
@@ -516,7 +665,7 @@ class StationTask:
             "restore_dts": self.cfg.get("restore_dts", ""),
             "product": self.cfg.get("product", ""),
             "chip": self.cfg.get("chip", "CV84X6"),
-            "hw_version": self.cfg.get("hw_version", "V1"),
+            "hw_version": self.cfg.get("hw_version") or "V1.0",
             "test_type": self.cfg.get("test_type", ""),
             "profile": self.cfg.get("profile", ""),
             "test_timeout": int(self.cfg.get("test_timeout") or 3600),
@@ -554,6 +703,10 @@ class StationTask:
         mid = self.cfg.get("current_mac_id")
         line = str(self.cfg.get("line") or "SM13")
         is_se13 = line.upper() == "SE13"
+        # 已通过的本轮号仍保留 current_* 供删除/号池占用判断使用，但下一轮
+        # 绝不能再次拿它重测；只有失败/暂停等未通过轮次才走 retry。
+        if str(self.cfg.get("last_result") or "").lower() == "pass":
+            return None, None
         if not sid or (not mid and not is_se13):
             return None, None
         con = _db()
@@ -790,7 +943,7 @@ class StationTask:
                 "dts_type": self.cfg.get("dts_type", ""),
                 "product": self.cfg.get("product", ""),
                 "chip": self.cfg.get("chip", "CV84X6"),
-                "hw_version": self.cfg.get("hw_version", "V1"),
+                "hw_version": self.cfg.get("hw_version") or "V1.0",
                 "vender": "SOPHGO",
             })
         try:
@@ -884,6 +1037,31 @@ class StationTask:
             con.commit()
         finally:
             con.close()
+
+    def _clear_atft_for_flash(self, ip: str) -> dict:
+        """auto_tftp 模式每轮刷机前清 U-Boot ATFT 标记。
+
+        上一轮成功刷机后 U-Boot 会置 ATFT，重启时整段自动 TFTP 被跳过，
+        表现为第二轮不再刷机/不烧 OEM。板子未上电（SSH 不通）只记 warning，
+        不判失败；上电后重启前平台会再尝试一次。
+        """
+        if not ip:
+            return {"ok": False, "error": "缺少 station_ip"}
+        try:
+            from ..oem_service import get_oem_service
+            r = get_oem_service().clear_autotftp_marker(ip)
+        except Exception as e:
+            r = {"ok": False, "error": str(e)[:160]}
+        try:
+            import json as _json
+            self._update(atft_clear=_json.dumps(r, ensure_ascii=False))
+        except Exception:
+            pass
+        if r.get("ok"):
+            self._log("已清除 ATFT 标记：本轮重启将自动刷机")
+        else:
+            self._log(f"ATFT 未清除（板子可能未上电，继续等待）: {r}")
+        return r
 
     def _tftp_transfer(self, ip: str) -> dict | None:
         """取本工位当前最值得展示的 TFTP 传输（同一设备可能同时拉多个文件）。"""
@@ -987,11 +1165,33 @@ class StationTask:
                         break
                     time.sleep(0.5)
                 if not self._stop.is_set():
-                    self._update(current_step="uboot",
-                                 message="请给新模组上电（u-boot 烧录 OEM / TFTP 升级固件）")
+                    # auto TFTP 模式：OEM 已就绪，清 ATFT 后等操作员重启板子刷机
+                    auto_tftp = False
+                    try:
+                        auto_tftp = bool(
+                            (load_config().get("uboot") or {}).get("auto_tftp"))
+                    except Exception:
+                        auto_tftp = False
+                    if auto_tftp:
+                        self._flash_started = time.time()
+                        self._clear_atft_for_flash(ip)
+                        self._update(
+                            current_step="waiting_flash",
+                            message=("OEM 已就绪，请重启板子开始刷机"
+                                     "（U-Boot 自动 TFTP，等待 300s）"))
+                    else:
+                        self._update(
+                            current_step="uboot",
+                            message="请给新模组上电（u-boot 烧录 OEM / TFTP 升级固件）")
                     self._log(f"流程 {fid} 准备完成，进入 u-boot 烧录 / TFTP 升级阶段")
 
                 # 4) 等 flow 结束，并把接口测试 case 进展同步到任务
+                auto_tftp = False
+                try:
+                    auto_tftp = bool(
+                        (load_config().get("uboot") or {}).get("auto_tftp"))
+                except Exception:
+                    auto_tftp = False
                 cur = {}
                 while True:
                     if self._stop.is_set():
@@ -1010,6 +1210,23 @@ class StationTask:
                     if (tftp_stage and step == "booting" and tftp_stage[3]
                             and tftp_stage[2] >= tftp_stage[3]):
                         tftp_stage = None
+                    # auto TFTP：重启后到真正开始拉文件之前，保持「等待重启刷机」，
+                    # 300s 后改为超时提示（仍在等，不判失败）。
+                    if (not tftp_stage and not tid and auto_tftp
+                            and self._flash_started
+                            and step in ("waiting_flash", "uboot", "booting",
+                                         "preparing")):
+                        elapsed = int(time.time() - self._flash_started)
+                        if elapsed < FLASH_WAIT_SECONDS:
+                            self._update(
+                                current_step="waiting_flash",
+                                message=(f"请重启板子开始刷机（U-Boot 自动 TFTP，"
+                                         f"剩余 {FLASH_WAIT_SECONDS - elapsed}s）"))
+                        else:
+                            self._update(
+                                current_step="waiting_flash",
+                                message=(f"等待重启刷机超时（已 {elapsed}s），"
+                                         f"仍在上电/启动；请确认已重启板子"))
                     if tftp_stage:
                         kw = {"current_step": tftp_stage[0], "message": tftp_stage[1]}
                         if tftp_stage[3]:
@@ -1121,6 +1338,22 @@ class StationTask:
                     self._update(status="stopped", message=f"达到计划数量 {max_cycles}",
                                  finished_at=_now(), current_step="done")
                     break
+                # 通过后必须等旧板断电/换板；否则下一轮 SSH 立即连到旧板，
+                # 会用新 SN 去测旧产品，或 OEM 校验失败。
+                if result == "pass":
+                    wait_timeout = float(self.cfg.get("wait_down_timeout") or 600)
+                    if not self._wait_for_board_power_off(ip, wait_timeout):
+                        if self._stop.is_set():
+                            break
+                        self._pause.set()
+                        self._resume.clear()
+                        self._update(
+                            status="paused", pause_requested=1,
+                            current_step="waiting_power_off",
+                            message=f"等待断电/换板超时（{int(wait_timeout)}s），请断电后恢复任务")
+                        self._log("等待断电/换板超时，任务暂停；请断电/换板后点恢复")
+                        if not self._wait_if_paused():
+                            break
                 if self._consecutive >= max_consecutive:
                     raise RuntimeError(f"连续失败 {self._consecutive} 轮，任务停机")
             if self._stop.is_set():
@@ -1142,6 +1375,8 @@ class StationTask:
                          finished_at=_now(), current_step="failed", current_flow_id="")
         finally:
             self._current_flow_id = ""
+            self._lease_stop_heartbeat()
+            self._lease_release()
 
 
 class StationTaskManager:
@@ -1312,7 +1547,7 @@ class StationTaskManager:
                 "module_type": cfg.get("module_type", ""),
                 "product": cfg.get("product", ""),
                 "chip": cfg.get("chip", "CV84X6"),
-                "hw_version": cfg.get("hw_version", "V1"),
+                "hw_version": cfg.get("hw_version") or "V1.0",
                 "test_timeout": int(cfg.get("test_timeout") or 3600),
                 "dts_type": cfg.get("dts_type", ""),
                 "restore_dts": cfg.get("restore_dts", ""),
@@ -1393,6 +1628,41 @@ class StationTaskManager:
                                    (task_id,)).fetchone())
         finally:
             con.close()
+        # 工位互斥：production 与 interface 共用 station:<ip>；冲突返回 409
+        lease_resources = [f"station:{ip}"]
+        try:
+            lease_res = station_lease.acquire(
+                lease_resources, LEASE_KIND, f"production:{task_id}",
+                ttl=LEASE_TTL_SECONDS, device_ip=ip)
+        except Exception as e:
+            # 租约服务异常 fail-open，不阻塞现场
+            logger.warning("station_lease acquire 失败（忽略）: %s", e)
+            lease_res = {"ok": True}
+        if not lease_res.get("ok"):
+            owner = station_lease.owner_text(lease_res)
+            msg = f"工位 {ip} 已被 {owner} 占用"
+            con = _db()
+            try:
+                if exists:
+                    con.execute(
+                        "UPDATE station_tasks SET status='stopped', message=?, "
+                        "last_error=?, current_step='station_busy', updated_at=? "
+                        "WHERE id=?", (msg, msg, _now(), task_id))
+                else:
+                    con.execute("DELETE FROM station_tasks WHERE id=?", (task_id,))
+                con.commit()
+            finally:
+                con.close()
+            raise ValueError(msg)
+        # TFTP root 同产品线多工位共享：只登记，不独占
+        lease_shared = f"tftp:{tftp_root}"
+        try:
+            station_lease.acquire_shared(
+                lease_shared, LEASE_KIND, f"production:{task_id}",
+                device_ip=ip, ttl=LEASE_TTL_SECONDS)
+        except Exception as e:
+            logger.warning("station_lease acquire_shared 失败（忽略）: %s", e)
+            lease_shared = ""
         # 创建任务时就取号并标记 used，多工位并发创建不会拿到同一个 SN：
         # - SE13：只取 Device SN（无 MAC）
         # - SM13：取 SN+MAC 一对
@@ -1432,12 +1702,21 @@ class StationTaskManager:
                     row["current_sn"] = csn["sn0"]
                     row["current_mac"] = cmac["mac0"]
         task = StationTask(self, task_id, row)
+        task.adopt_lease(lease_resources, lease_shared)
         with self._lock:
             self._tasks[task_id] = task
         # 创建时就落一份 oem_<IP>.bin，U-Boot 上电前即可 TFTP 拉取；
         # SE13 用 Device SN，SM13 用刚预占的 SN+MAC；第一轮 prepare 会覆盖。
-        task.pregenerate_oem()
-        task.start()
+        try:
+            task.pregenerate_oem()
+            task.start()
+        except Exception:
+            station_lease.release(lease_resources, LEASE_KIND,
+                                  f"production:{task_id}")
+            if lease_shared:
+                station_lease.release_shared(lease_shared,
+                                             f"production:{task_id}")
+            raise
         return self.get(task_id)
 
     # ------------------------------------------------------------------ 控制
@@ -1502,6 +1781,29 @@ class StationTaskManager:
                 "AND COALESCE(hidden,0)=0").fetchall()
         finally:
             con.close()
+        # 服务启动补登记：已在跑的生产任务先占住 station/tftp 租约
+        try:
+            items, shared_items = [], []
+            for row in rows:
+                d = dict(row)
+                ip = str(d.get("station_ip") or "").strip()
+                owner = f"production:{d.get('id')}"
+                if ip:
+                    items.append({"resources": [f"station:{ip}"],
+                                  "kind": LEASE_KIND, "owner_id": owner,
+                                  "device_ip": ip})
+                try:
+                    root = task_tftp_root(str(d.get("line") or "SM13"),
+                                          d.get("tftp_root") or "")
+                    shared_items.append({"resource": f"tftp:{root}",
+                                         "kind": LEASE_KIND,
+                                         "owner_id": owner, "device_ip": ip})
+                except Exception:
+                    pass
+            station_lease.backfill_leases(items)
+            station_lease.backfill_shared(shared_items)
+        except Exception as e:
+            logger.warning("服务启动补登记工位租约失败（忽略）: %s", e)
         for row in rows:
             d = dict(row)
             # 释放上次进程遗留的 reserved/burning 号

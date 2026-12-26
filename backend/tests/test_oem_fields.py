@@ -70,3 +70,12 @@ def test_manual_device_sn_creates_and_reuses_pool_row(tmp_path, mocker):
         con.close()
     assert dict(row) == {"sn0": "TESTMANUAL001", "sn1": "TESTMANUAL001",
                          "status": "unused", "batch": "MANUAL"}
+
+
+def test_oem_default_hw_version_is_v1_0():
+    """规则文件 SM13/SE13 是 V1.0，调用方漏传时不能写回 V1。"""
+    from backend.services.production.oem_text import default_fields
+
+    fields = default_fields("SN0", "DEV1", "e0a509030001", "e0a509030002",
+                            {"product": "SM13", "chip": "CV84X6"})
+    assert fields["HW_VERSION"] == "V1.0"

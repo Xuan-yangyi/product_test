@@ -1,6 +1,7 @@
 """串口操作封装（适配器模式，封装现有 ops/common_ops.py 的串口操作）"""
 import serial
 import serial.tools.list_ports
+import threading
 import time
 import logging
 from typing import Optional
@@ -27,6 +28,35 @@ class SerialClient:
         self.baudrate = baudrate
         self.timeout = timeout
         self._ser: Optional[serial.Serial] = None
+        # 步骤级预算（线程本地）：executor 在步骤开始时写入截止时间，
+        # 串口等待不会超过步骤剩余时间，步骤超时后线程能尽快退出。
+        self._step_local = threading.local()
+
+    def begin_step_budget(self, timeout: float) -> None:
+        try:
+            budget = float(timeout)
+        except (TypeError, ValueError):
+            budget = 0.0
+        if budget > 0:
+            self._step_local.deadline = time.monotonic() + budget
+        else:
+            self._step_local.deadline = None
+
+    def end_step_budget(self) -> None:
+        try:
+            del self._step_local.deadline
+        except AttributeError:
+            pass
+
+    def _effective_timeout(self, timeout: float) -> float:
+        """把等待时间收紧到步骤剩余预算，已超时返回 0。"""
+        deadline = getattr(self._step_local, "deadline", None)
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 0
+        return min(timeout, remaining) if timeout > 0 else remaining
 
     @property
     def is_open(self) -> bool:
@@ -108,6 +138,9 @@ class SerialClient:
         if not self.is_open:
             raise RuntimeError(f"串口 {self.port} 未打开")
 
+        timeout = self._effective_timeout(timeout)
+        if timeout <= 0:
+            return ""
         self._reset_input()
         try:
             self._ser.timeout = timeout
@@ -147,6 +180,9 @@ class SerialClient:
         if not self.is_open:
             raise RuntimeError(f"串口 {self.port} 未打开")
 
+        timeout = self._effective_timeout(timeout)
+        if timeout <= 0:
+            return ""
         self._reset_input()
         try:
             self._ser.timeout = timeout

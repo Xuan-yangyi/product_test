@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sm13-test-plan-20261226</title>
+<style>
+:root{--fg:#1f2328;--muted:#57606a;--line:#d0d7de;--bg:#fff;--code:#f6f8fa;--accent:#0969da}
+*{box-sizing:border-box}
+body{margin:0;padding:0;background:#f3f5f7;color:var(--fg);
+ font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:980px;margin:32px auto;background:var(--bg);padding:48px 56px;
+ border:1px solid var(--line);border-radius:10px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+h1,h2,h3,h4{line-height:1.3;margin:1.6em 0 .6em;font-weight:650}
+h1{font-size:30px;border-bottom:2px solid var(--line);padding-bottom:.3em;margin-top:0}
+h2{font-size:23px;border-bottom:1px solid var(--line);padding-bottom:.25em}
+h3{font-size:19px} h4{font-size:17px}
+p,ul,ol,table{margin:.7em 0}
+a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{background:var(--code);padding:.18em .4em;border-radius:5px;font-size:88%;
+ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre{background:var(--code);padding:14px 16px;border-radius:8px;overflow:auto;border:1px solid var(--line)}
+pre code{background:none;padding:0;font-size:13.5px}
+table{border-collapse:collapse;width:100%;font-size:14.5px;display:block;overflow:auto}
+th,td{border:1px solid var(--line);padding:8px 12px;text-align:left;vertical-align:top}
+th{background:#f6f8fa;font-weight:650;white-space:nowrap}
+tr:nth-child(even) td{background:#fbfcfd}
+blockquote{margin:1em 0;padding:.6em 1em;border-left:4px solid var(--accent);
+ background:#f6f8fa;color:var(--muted)}
+hr{border:0;border-top:1px solid var(--line);margin:2em 0}
+.foot{max-width:980px;margin:0 auto 32px;color:var(--muted);font-size:12.5px;text-align:center}
+@media print{body{background:#fff} .wrap{box-shadow:none;border:0;margin:0;padding:0;max-width:none}}
+</style></head><body>
+<div class="wrap"><h1 id="sm13-v1-review">SM13 产测平台测试方案（v1，待 review）</h1>
+<p>日期：2026-12-26
+平台：SE9 <code>2.2.19-hf2</code>（含 HF-1 MAC 归一化、HF-2 DDR 判定修复）
+被测：SM13 <code>192.168.1.10</code>（工位 2）
+数据：IDH <code>FLOWVAL1 / HQSN20261226003-ZB</code>（100 套 SN+MAC，5 个夹具项关闭，aging 8 项全开）</p>
+<blockquote>
+<p>本方案只描述"测什么、怎么判、留什么证据"。执行前需 PM review 通过；执行中按批次小步推进，每批结束更新本文件。</p>
+</blockquote>
+<hr />
+<h2 id="0">0. 目的</h2>
+<ol>
+<li>验证 <strong>产测码 → 取号 → OEM → 接口测试 → 结果/身份回填 → 号池状态</strong> 全链路在正常、失败、暂停、停止、断网等场景下行为正确。</li>
+<li>重点回答四个问题：
+   - <strong>SN/MAC 会不会被覆盖、复用或漏掉？</strong>
+   - <strong>失败后重测，SN 是否被正确占用/释放？</strong>
+   - <strong>测试日志是否完整、及时、可追溯？</strong>
+   - <strong>回填到 IDH 工单平台的信息是否成功、无遗漏？</strong></li>
+<li>形成可重复执行的回归清单，后续每版平台发布前跑一遍。</li>
+</ol>
+<h2 id="1">1. 当前基线（已完成）</h2>
+<table>
+<thead>
+<tr>
+<th>轮次</th>
+<th>流程</th>
+<th>SN</th>
+<th>结果</th>
+<th>证据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>真实刷机 ×3</td>
+<td>清全部 OEM → 重启 → 1s 内建任务 → U-Boot TFTP 合并 OEM + 全量刷机</td>
+<td>BG0004 / BG0005 / BG0006</td>
+<td>每轮 <strong>14 pass / 0 fail / 1 skip（HDMI 相机无人值守跳过）</strong>，<code>INTERFACE_FLAG=0x01</code></td>
+<td>任务 <code>8d94df50759c</code> / <code>01f102c71907</code> / <code>b57c82c3b2e0</code>；测试 <code>1614c372-84e</code> / <code>5d38c0ff-a10</code> / <code>f12975ea-282</code></td>
+</tr>
+<tr>
+<td>快速流程 ×8</td>
+<td>清 OEM → SSH 写 OEM → 建任务</td>
+<td>9JP3UBCN 0001–0010</td>
+<td>失败路径 13/5/2、通过路径（FLOWVAL1）14/0/1</td>
+<td>见 <code>docs/next-batch-manifest-20261226.md</code></td>
+</tr>
+</tbody>
+</table>
+<p>已知结论：真实流程（U-Boot 拉 OEM + 全量刷机）在"清 OEM → 重启 → 立刻建任务"的顺序下稳定成立；关键时序是 OEM bin 必须在 U-Boot 取 OEM 之前就绪。</p>
+<h2 id="2">2. 测试环境与前置</h2>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>要求</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>平台</td>
+<td>SE9 <code>127.0.0.1:18024</code> → <code>:8099</code>，<code>VERSION/health = 2.2.19-hf2</code>，<code>active=[]</code>、<code>leases=[]</code></td>
+</tr>
+<tr>
+<td>工位</td>
+<td>单板轮换：工位 2=<code>192.168.1.10</code>（真实刷机固定用）；多工位用 3=<code>192.168.1.30</code>、4=<code>192.168.1.31</code>、5=<code>192.168.1.132</code>（快速流程，见 §6.10）。工位 1（SE13）不参与</td>
+</tr>
+<tr>
+<td>IDH</td>
+<td><code>192.168.1.5:8081</code>，<code>FLOWVAL1</code> 可领号；<code>idh_config</code> 不修改</td>
+</tr>
+<tr>
+<td>DUT</td>
+<td>SM13，SD <code>config.txt</code>：<code>ipaddr=192.168.1.10</code>、<code>serverip=192.168.1.4</code>，FAT32</td>
+</tr>
+<tr>
+<td>TFTP</td>
+<td>SE9 <code>0.0.0.0:69</code>，root=<code>data/Firmware/SM13</code>，包完整（<code>check_package_completeness.sh</code> 通过）</td>
+</tr>
+<tr>
+<td>夹具</td>
+<td>已知未接：CP210x（USB1+UART0）。本方案默认该项为"预期失败"，若要全绿需先插桥</td>
+</tr>
+</tbody>
+</table>
+<h2 id="3">3. 号池与状态机（判据来源）</h2>
+<p><code>interface_loop_sn_claims(test_code, device_sn, task_id, status, seq)</code>：</p>
+<pre><code>(无人占用) --claim--&gt; in_progress --OEM 回读确认--&gt; burned
+                          |                            |
+                          |--测试通过--&gt; passed        |--测试失败--&gt; failed
+                          |--任务删除且未烧录--&gt; (删除行，可再领)
+                          |--人工标不良--&gt; defective（永不复用）
+</code></pre>
+<ul>
+<li>同一 <code>task_id</code> 重入会复用自己 <code>in_progress/failed/burned</code> 的行（暂停/恢复用）。</li>
+<li><strong>新任务</strong>跳过任何已有 claim 的行（无论状态），因此"失败即占用"是默认行为。</li>
+<li><code>stop</code>：只有能确认"未烧录"才释放；已烧录/不确定一律保留。</li>
+<li><code>delete</code>：保留 <code>passed/burned</code>（以及已跑过测试的 <code>failed</code>），只释放 <code>oem_failed</code> 这类未烧录的。</li>
+<li><code>mark_defective</code>：置 <code>defective</code>，永不复用。</li>
+</ul>
+<h2 id="4">4. 两种执行模式</h2>
+<table>
+<thead>
+<tr>
+<th>模式</th>
+<th>步骤</th>
+<th>用途</th>
+<th>耗时</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>A 真实流程</strong></td>
+<td>清全部 OEM → 清 ATFT → 重启 → 1s 内建任务 → U-Boot 拉 OEM + 全量刷机 → 任务校验 → 测试</td>
+<td>验证刷机/OEM 段、换新板</td>
+<td>~3.5 min/轮</td>
+</tr>
+<tr>
+<td><strong>B 快速流程</strong></td>
+<td>清 OEM → SSH 写同 SN 的 OEM → 建任务</td>
+<td>只验证平台逻辑（取号/测试/回填/状态）</td>
+<td>~1 min/轮</td>
+</tr>
+</tbody>
+</table>
+<p>约定：涉及"刷机/换板/清 OEM"的用例用 A；涉及"失败/暂停/停止/断网"的用例用 B，避免反复刷机放大风险。</p>
+<h2 id="5">5. 测试矩阵</h2>
+<table>
+<thead>
+<tr>
+<th>组</th>
+<th>主题</th>
+<th>用例数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N</td>
+<td>正常流程</td>
+<td>6</td>
+</tr>
+<tr>
+<td>F</td>
+<td>测试中失败与重测</td>
+<td>5</td>
+</tr>
+<tr>
+<td>P</td>
+<td>暂停 / 恢复</td>
+<td>4</td>
+</tr>
+<tr>
+<td>S</td>
+<td>停止 / 删除 / 不良</td>
+<td>4</td>
+</tr>
+<tr>
+<td>E</td>
+<td>环境异常（断网/平台重启/IDH 不可达/TFTP 中断/断电）</td>
+<td>8</td>
+</tr>
+<tr>
+<td>D</td>
+<td>号池一致性（覆盖/复用/漏号）</td>
+<td>8</td>
+</tr>
+<tr>
+<td>L</td>
+<td>日志完整性/及时性</td>
+<td>6</td>
+</tr>
+<tr>
+<td>U</td>
+<td>IDH 回填完整性</td>
+<td>6</td>
+</tr>
+<tr>
+<td>C</td>
+<td>并发/工位互斥</td>
+<td>3</td>
+</tr>
+<tr>
+<td>M</td>
+<td>多工位（单板轮换 3 个工位 IP）</td>
+<td>8</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="6">6. 用例明细</h2>
+<h3 id="61-n">6.1 N — 正常流程</h3>
+<p><strong>N-01 真实流程一轮通过</strong>
+- 前置：FLOWVAL1 有余号；平台 <code>leases=[]</code>
+- 步骤：清全部 OEM → 清 ATFT → 重启 → 1s 内 POST <code>/api/v1/interface/loop/tasks/batch</code>（station 2、FLOWVAL1、max_cycles=1）
+- 预期：<code>oem_fetched → waiting_ssh → 测试 → stopped/done</code>；14 pass/0 fail/1 skip；<code>INTERFACE_FLAG=0x01</code>；claim=<code>passed</code>
+- 证据：task id、test id、<code>/tests/{id}</code> 全步骤、板端 OEM 回读、TFTP 传输记录</p>
+<p><strong>N-02 快速流程一轮通过</strong>
+- 步骤：清 OEM → <code>oem_clear restore</code> 写同 SN bin → 建任务
+- 预期：同上（不刷机）</p>
+<p><strong>N-03 连续 3 轮递增取号</strong>
+- 预期：SN 严格按工单顺序递增（如 BG0004→0005→0006），MAC 与 SN 一一对应，无跳号</p>
+<p><strong>N-04 每轮 OEM 字段正确</strong>
+- 预期：<code>SN=DEVICE_SN=工单 SN</code>、<code>MAC0/MAC1=工单 MAC</code>、<code>DTS=cv84x6_sm13v1_32G</code>、<code>INTERFACE_FLAG</code> 测试前 0、测试后 1</p>
+<p><strong>N-05 工单测试项生效</strong>
+- 预期：按 FLOWVAL1 的 26 项执行；关闭的 5 项不出现；HDMI 相机项 skip 且理由明确</p>
+<p><strong>N-06 幂等重入（同 task 再 start）</strong>
+- 步骤：任务 stopped 后再次 POST <code>/start</code>
+- 预期：复用本轮 SN（不新领号），不重复烧录，除非显式重建任务</p>
+<h3 id="62-f">6.2 F — 测试中失败与重测</h3>
+<p><strong>F-01 测试中失败（网络注入，夹具项保持关闭）</strong>
+- 前提：只使用 FLOWVAL1，5 个夹具项（eth/audio_digital/fan/usb1_uart0/usb0_rtc）<strong>保持关闭</strong>
+- 步骤：任务跑到某个步骤时，在 SE9 上用 iptables 临时 DROP 192.168.1.10（等效拔网线），保持 10–20s 再放开
+- 预期：当前步骤失败或任务暂停；失败集合与日志一致；任务停止；claim=<code>failed</code>，<code>INTERFACE_FLAG</code> 不被置位
+- 关键：<strong>重测时是否复用同一 SN？</strong> 预期：新任务不复用（跳到下一条）</p>
+<p><strong>F-02 同任务内重测（failure-action=retry）</strong>
+- 步骤：POST <code>/tasks/{id}/failure-action {"action":"retry"}</code>
+- 预期：沿用同一 SN/MAC，重新生成 OEM，重新跑测试；claim 状态回到 <code>in_progress</code></p>
+<p><strong>F-03 换新 SN 重测</strong>
+- 步骤：删除失败任务 → 建新任务
+- 预期：领到<strong>新 SN</strong>；旧 SN 仍为 <code>failed</code>，不被再次分配</p>
+<p><strong>F-04 失败后人工强制释放</strong>
+- 步骤：POST <code>/tasks/{id}/release-claim</code>（按 API 要求传原因）
+- 预期：该 SN 释放为可领；释放动作有审计日志</p>
+<p><strong>F-05 连续失败 3 轮</strong>
+- 预期：<code>consecutive_failures</code> 累计；达到阈值停止；号池连续占用、无重复</p>
+<h3 id="63-p">6.3 P — 暂停 / 恢复</h3>
+<p><strong>P-01 测试中暂停</strong>
+- 步骤：任务 running 且在某步骤时 POST <code>/pause</code>
+- 预期：当前测试跑完/或步骤边界暂停；<code>status=pausing→paused</code>；claim 保留；租约保留</p>
+<p><strong>P-02 暂停后恢复</strong>
+- 步骤：POST <code>/resume</code>
+- 预期：沿用<strong>同一 SN</strong>（<code>_regenerate_oem_on_resume</code>），不新领号；OEM 重写；测试重新开始</p>
+<p><strong>P-03 暂停中删除任务</strong>
+- 预期：按 delete 规则保留已烧录 claim；不出现"半占用"</p>
+<p><strong>P-04 暂停 → 平台重启 → 恢复</strong>
+- 步骤：暂停后重启 <code>product-test</code>，再 resume
+- 预期：任务从 DB 恢复；<code>_recover</code> 不丢号；恢复后仍用同一 SN</p>
+<h3 id="64-s">6.4 S — 停止 / 删除 / 不良</h3>
+<p><strong>S-01 测试中停止（已烧录）</strong>
+- 步骤：running 时 POST <code>/stop</code>
+- 预期：停止测试；claim 保留（<code>burned</code>/<code>failed</code>）；<code>INTERFACE_FLAG</code> 不被置位；租约释放</p>
+<p><strong>S-02 停止（未烧录，OEM 校验前）</strong>
+- 预期：claim 释放为可领；日志写明"确认未烧录，释放 claim"</p>
+<p><strong>S-03 删除任务</strong>
+- 预期：<code>passed/burned</code> claim 保留；<code>oem_failed</code> claim 释放；runs 记录删除</p>
+<p><strong>S-04 标记不良</strong>
+- 步骤：POST <code>/failure-action {"action":"defective"}</code>
+- 预期：claim=<code>defective</code>；新任务永不复用该 SN</p>
+<h3 id="65-e">6.5 E — 环境异常（<strong>无需现场人员</strong>，全部用软件手段注入）</h3>
+<p>注入手段（都在 SE9 上执行，可逆）：
+- <strong>等效拔网线</strong>：<code>iptables -I INPUT -s 192.168.1.10 -j DROP</code> + <code>-I OUTPUT -d 192.168.1.10 -j DROP</code>（恢复：<code>-D</code> 对应规则）
+- <strong>等效 TFTP 断链</strong>：<code>iptables -I INPUT -s 192.168.1.10 -p udp --dport 69 -j DROP</code>
+- <strong>等效 IDH 不可达</strong>：<code>iptables -I OUTPUT -d 192.168.1.5 -p tcp --dport 8081 -j DROP</code>
+- <strong>平台重启</strong>：<code>systemctl restart product-test</code>（空窗执行）</p>
+<p><strong>E-01 测试中断开 DUT 网络</strong>
+- 步骤：测试执行中 DROP 192.168.1.10 全部流量 10–20s，再恢复
+- 预期：当前步骤失败或任务暂停；claim 不被误释放；恢复后可按 F-02 重测；日志记录失败原因</p>
+<p><strong>E-02 刷机中断开 TFTP（U-Boot 阶段）</strong>
+- 步骤：真实流程刷机中 DROP UDP/69 5–10s 再恢复
+- 预期：U-Boot 重传或 fail-closed/脚本 reset 重试；<strong>平台不得把该 SN 标记 passed</strong>；恢复后可重刷
+- 注：若 fail-closed 停在 <code>=&gt;</code>，需串口（当前无串口访问，执行前先确认可接受）</p>
+<p><strong>E-03 平台服务重启（任务运行中）</strong>
+- 步骤：任务 running 时 <code>systemctl restart product-test</code>
+- 预期：<code>_recover</code> 把中断任务置 paused/interrupted；租约清理；恢复后同 SN</p>
+<p><strong>E-04 IDH 不可达（建任务时）</strong>
+- 步骤：DROP 到 192.168.1.5:8081，建任务
+- 预期：使用本地工单快照取号；测试继续；回填进入 outbox 排队；不改 <code>idh_config</code></p>
+<p><strong>E-05 IDH 恢复后补传</strong>
+- 步骤：恢复网络，触发/等待 outbox 补传
+- 预期：补传成功；IDH 侧记录数增加且无重复</p>
+<p><strong>E-06 DUT 失联（等效断电）</strong>
+- 步骤：测试中 DROP DUT 全部流量并保持到任务超时
+- 预期：任务暂停（SSH 不可达）、claim 保留；恢复后 resume 用同一 SN
+- 说明：无电源控制，<strong>不做真断电</strong>；用网络失联等价验证</p>
+<p><strong>E-07 重复同一产测码建任务</strong>
+- 预期：同工位旧任务被覆盖停止（<code>_replace_station_tasks</code>），旧 claim 按停止规则处理</p>
+<p><strong>E-08 并发建同一工位任务</strong>
+- 预期：只保留一个活动任务；另一个被替换；无两条同时跑</p>
+<p><strong>E-09 刷机过程中平台重启</strong>
+- 预期：TFTP 中断 → U-Boot 重试/复位；平台恢复后任务可按 E-03 恢复，不产生重复 SN</p>
+<h3 id="66-d">6.6 D — 号池一致性（重点）</h3>
+<p>每条用例都用 SQL 快照对比：<code>interface_loop_sn_claims</code>、任务 <code>current_device_sn</code>、板端 <code>DEVICE_SN</code>、IDH 工单行状态、IDH 结果记录。</p>
+<p><strong>D-01 SN 不被覆盖</strong>：每轮 <code>current_device_sn == 板端 DEVICE_SN == OEM bin SN</code>
+<strong>D-02 SN 不被复用</strong>：<code>passed/failed/burned/defective</code> 的行不会再被新任务领取（连跑 5 轮验证）
+<strong>D-03 SN 不漏号</strong>：连续领取的 SN 序号连续；DB <code>seq</code> 单调
+<strong>D-04 MAC 与 SN 配对不串</strong>：每轮 MAC 与工单行一致；板端 MAC0/MAC1 与之一致
+<strong>D-05 失败后 SN 状态正确</strong>：<code>failed</code> 且不回到可领（除显式 release）
+<strong>D-06 停止/释放后 SN 可回收（不一定换新号）</strong>
+- 背景（代码事实）：<code>release_work_order_sn_claim</code> / <code>force_release_work_order_sn_claim</code> 都是<strong>直接 DELETE 该 claim 行</strong>，不是改状态；<code>claim_next_work_order_sn</code> 取"工单顺序里第一条没有任何 claim 的行"
+- 因此：<strong>释放后该 SN 变成 free，下一次领取会重新拿到同一条 SN</strong>（前提是它是最靠前的 free 行）；不是"再消耗一个新号"
+- 步骤：
+  1. 用 FLOWVAL1 建任务，在 OEM 校验前停止（未烧录 → 自动 release，行被删除）
+  2. 记录释放前后 <code>interface_loop_sn_claims</code> 中该 SN 是否存在
+  3. 立刻重建任务
+- 预期：第 2 步该 SN 行消失；第 3 步<strong>领回同一个 SN</strong>（<code>seq</code> 相同），板端/日志一致
+- 附加验证：如果有多个 free 行（如同时释放两条），新任务按 <code>seq</code> 取最靠前那条，不跳号
+<strong>D-07 删除任务不释放已烧录 SN</strong>：删除后仍 <code>burned/passed</code>
+<strong>D-08 号池耗尽行为</strong>：把所有 pending 领完后，任务应 <code>paused/waiting_sn</code>，不报错、不重复</p>
+<h3 id="67-l">6.7 L — 日志完整性/及时性</h3>
+<p><strong>L-01 每个步骤都有记录</strong>：<code>/tests/{id}</code> 步骤数 = 测试项数；含 result/message/duration
+<strong>L-02 失败步骤带原因</strong>：<code>message</code> 含具体失败点（如 <code>eth1 NO-CARRIER</code>）
+<strong>L-03 syslog 及时</strong>：<code>log/syslog_{test_id}.log</code> 在步骤执行时即写入（对比时间戳）
+<strong>L-04 平台日志</strong>：<code>journalctl -u product-test</code> 有取号/OEM/TFTP/测试/回填关键行
+<strong>L-05 任务详情可追溯</strong>：<code>/tasks/{id}</code> 有 current_step、message、total_pass/fail、current_test_id
+<strong>L-06 刷机日志</strong>：TFTP 传输事件（文件名/字节/对端/耗时）可在平台状态或日志中查</p>
+<h3 id="68-u-idh">6.8 U — IDH 回填完整性</h3>
+<p><strong>U-01 身份回填</strong>：<code>DEVICE_SN/SN/MAC</code> 上传成功，IDH 工单行 <code>identity</code> 字段更新
+<strong>U-02 结果回填</strong>：每轮测试结果（PASS/FAIL + 失败项）写入 IDH <code>test_record</code>
+<strong>U-03 老化回填</strong>：aging 8 项跑完后 <code>aging_history</code> 有记录
+<strong>U-04 断网排队</strong>：断网期间回填进 outbox，恢复后补传成功
+<strong>U-05 无重复</strong>：同一 SN 同一测试不产生重复记录
+<strong>U-06 无遗漏</strong>：本地结果条数 = IDH 侧新增条数（按 SN 对账）</p>
+<h3 id="69-c">6.9 C — 并发/工位</h3>
+<p><strong>C-01 同工位重复建任务</strong>：只保留 1 个（见 E-07）
+<strong>C-02 不同工位并发</strong>：SE13+SM13 同时建任务时，TFTP 单 root 会冲突 → 预期第二个任务报"TFTP 已被其它目录占用"（已知限制，记为 P1）
+<strong>C-03 并发 start 守卫</strong>：同一任务并发 start 只产生一个测试（<code>_starting</code> 守卫）</p>
+<h3 id="610-m-sm13-3-ip">6.10 M — 多工位（单块 SM13 轮换 3 个工位 IP）</h3>
+<p><strong>背景</strong>：只有一块 SM13，但平台按工位 IP 建任务。用 .30 / .31 / .132 三个工位轮换同一块板，验证工位切换、租约、异常停止/失败/暂停时号池与状态机的正确性。</p>
+<p><strong>工位定义</strong>（加入 <code>station_config</code>，工位 1/2 保持不动）：</p>
+<table>
+<thead>
+<tr>
+<th>工位号</th>
+<th>IP</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3</td>
+<td><code>192.168.1.30</code></td>
+<td>主用轮换位</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>192.168.1.31</code></td>
+<td>备用轮换位</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>192.168.1.132</code></td>
+<td>第三轮换位（用户 15:0x 确认）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>切换步骤（全远程，无现场）</strong>：
+1. 板端写 SD：<code>/mnt/sd/config.txt</code> 的 <code>ipaddr</code> 改成目标工位 IP（<code>serverip</code> 保持 <code>192.168.1.4</code>）
+2. 板端改 netplan 静态 IP 为目标 IP（<code>/etc/netplan/01-netcfg.yaml</code> + <code>netplan apply</code>；SSH 会断一次，等待重连）
+3. SE9 <code>PUT /api/v1/production/stations</code> 确保 3/4/5 存在且 enabled
+4. 用<strong>快速流程</strong>（SSH 写 OEM，不刷机）跑用例，避免刷机后 DHCP 改 IP
+5. 用例结束把 SD 与 netplan 恢复回 <code>192.168.1.10</code></p>
+<blockquote>
+<p>多工位用例只走快速流程；真实刷机仍固定在 .10（回到 N-01）。</p>
+</blockquote>
+<p><strong>M-01 轮换三工位各跑一轮</strong>
+- 步骤：分别在 .30/.31/.132 建任务各跑一轮通过
+- 预期：每轮取到<strong>不同的 SN</strong>（共享同一号池，顺序递增）；每轮结束 <code>station:&lt;ip&gt;</code> 租约释放；无重复 SN</p>
+<p><strong>M-02 工位切换后旧工位租约释放</strong>
+- 步骤：.30 任务通过 → 切到 .31 建任务
+- 预期：<code>leases</code> 里 <code>.30</code> 已消失、<code>.31</code> 在任务期间存在、结束后消失</p>
+<p><strong>M-03 运行中切走工位（异常）</strong>
+- 步骤：.30 任务 running（测试中）→ 立刻把板子 IP 切到 .31
+- 预期：.30 任务因 SSH 不可达失败/暂停；claim 不丢（已烧录保留）；板子在 .31 仍可用新任务继续</p>
+<p><strong>M-04 暂停后换工位恢复</strong>
+- 步骤：.30 任务暂停 → 板子切到 .31 → <code>.30</code> 的 resume
+- 预期：<code>refresh_station_config</code> 只在 station_no 对应的 IP 变化时生效；跨工位恢复应失败或按旧 IP 重试；<strong>不得把 .31 的板当成 .30 的 SN 继续测</strong></p>
+<p><strong>M-05 同板两工位同时建任务</strong>
+- 步骤：板子在 .30，先在 .30 建任务，再在 .31 建任务（.31 无设备）
+- 预期：.31 任务 <code>waiting_ssh</code> 超时后暂停，不抢 SN；.30 任务正常；<code>leases</code> 同时有 <code>.30</code> 和 <code>.31</code> 两条也不冲突</p>
+<p><strong>M-06 失败/停止后换工位重测</strong>
+- 步骤：.30 任务失败停止 → 切 .31 → 建新任务
+- 预期：新任务领<strong>新 SN</strong>（失败 SN 不复用）；.30 的 claim 保持 failed；无跨工位串号</p>
+<p><strong>M-07 工位 IP 改了但 station_config 没改（反向验证）</strong>
+- 步骤：板子 IP 改 .30，station_config 里工位 3 仍写 .31
+- 预期：任务在 .31 上 <code>waiting_ssh</code> 超时暂停；不会误烧录、不会误标 passed</p>
+<p><strong>M-08 三工位连续轮换 9 轮（3×3）</strong>
+- 步骤：.30→.31→.132 循环 3 遍，每遍一轮通过
+- 预期：SN 连续不跳号、无重复；每轮租约释放；<code>INTERFACE_FLAG</code> 每轮先清后置；日志与回填完整</p>
+<hr />
+<h2 id="7">7. 证据规范（每个用例必须留）</h2>
+<ol>
+<li>任务快照：<code>GET /api/v1/interface/loop/tasks/{id}</code>（含 step/message/计数）</li>
+<li>测试详情：<code>GET /api/v1/tests/{test_id}</code>（全步骤）</li>
+<li>板端快照：<code>/factory/OEMconfig.ini</code>、<code>ip link</code>、<code>hv</code> 标志、<code>lsusb</code>（相关项）</li>
+<li>号池快照：<code>select device_sn,status,seq from interface_loop_sn_claims where test_code=...</code></li>
+<li>IDH 侧：工单行状态、<code>test_record</code>/<code>aging_history</code> 计数</li>
+<li>时间戳：任务创建/开始/结束、TFTP 传输、日志写入时间</li>
+</ol>
+<p>统一存 <code>docs/test-runs/SM13-&lt;日期&gt;-&lt;用例号&gt;.md</code>，并在本文件表格登记结论。</p>
+<h2 id="8">8. 判定标准</h2>
+<ul>
+<li><strong>通过</strong>：预期行为全部满足，证据齐全，号池无异常状态</li>
+<li><strong>部分通过</strong>：行为正确但存在文档/日志缺口（记 P2）</li>
+<li><strong>不通过</strong>：出现 SN 覆盖/复用/漏号、回填丢失、状态机卡死</li>
+<li>任一"不通过"立即停止该组，修完回归后再继续</li>
+</ul>
+<h2 id="9">9. 执行顺序与批次</h2>
+<table>
+<thead>
+<tr>
+<th>批次</th>
+<th>内容</th>
+<th>预计</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>B1</td>
+<td>N-01..N-06（真实/快速正常流程）</td>
+<td>30 min</td>
+</tr>
+<tr>
+<td>B2</td>
+<td>D-01..D-08（号池一致性，含耗尽）</td>
+<td>40 min</td>
+</tr>
+<tr>
+<td>B3</td>
+<td>F-01..F-05（失败/重测）</td>
+<td>30 min</td>
+</tr>
+<tr>
+<td>B4</td>
+<td>P/S（暂停/停止/删除/不良）</td>
+<td>30 min</td>
+</tr>
+<tr>
+<td>B5</td>
+<td>L/U（日志/回填）</td>
+<td>30 min</td>
+</tr>
+<tr>
+<td>B6</td>
+<td>E（环境异常，iptables 注入，无需现场）</td>
+<td>60 min</td>
+</tr>
+<tr>
+<td>B7</td>
+<td>C（并发）</td>
+<td>20 min</td>
+</tr>
+<tr>
+<td>B8</td>
+<td>M（多工位轮换，.30/.31/.132）</td>
+<td>60 min</td>
+</tr>
+</tbody>
+</table>
+<p>每批结束更新本文件"执行结果"章节并汇报 PM。</p>
+<h2 id="10">10. 数据预算与扩容</h2>
+<ul>
+<li><strong>只用 FLOWVAL1</strong>（<code>HQSN20261226003-ZB</code>）：100 套；<strong>9JP3UBCN 是正式工单，禁止使用</strong>（平台已设黑名单 <code>forbidden_test_codes</code>，接口建任务会返回 400）。</li>
+<li>9JP3UBCN 为正式工单，<strong>禁止使用</strong>；AATEKHP8 保留给 SE13。</li>
+<li>触发扩容条件：FLOWVAL1 <strong>待测 &lt; 20</strong> 时，通知「代码开发」按同规格再加 <strong>200 套</strong>：</li>
+<li>连号 SN、SN=DEVICE_SN、MAC0/MAC1 唯一，新 MAC 段避免与 03:10:/03:11:/03:12:/03:13: 冲突</li>
+<li><code>test_items</code> 与 FLOWVAL1 一致（5 个夹具项关闭、aging 8 项开启）</li>
+<li>回执 test_code/wo_no/行数/前 3 条样例</li>
+</ul>
+<h2 id="11">11. 平台已知限制（测试中按预期处理）</h2>
+<table>
+<thead>
+<tr>
+<th>级别</th>
+<th>限制</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P1</td>
+<td>TFTP 单 root，SE13+SM13 不能同时刷机</td>
+<td>串行执行；并发用例 C-02 只验证"报错而不是串文件"</td>
+</tr>
+<tr>
+<td>P1</td>
+<td>刷机后 rootfs 默认 DHCP，换 MAC 可能换 IP</td>
+<td>每轮刷机后确认 IP；必要时重设静态 .10</td>
+</tr>
+<tr>
+<td>P0</td>
+<td>清全部 OEM 前无 MAC/DTS 守卫</td>
+<td>用例前置必须备份 OEM；本方案只用已恢复的板</td>
+</tr>
+<tr>
+<td>P2</td>
+<td><code>/results</code> 的 <code>result_label</code> 为 null（与 <code>/tests</code> 不一致）</td>
+<td>记录为已知，不影响本次判定</td>
+</tr>
+</tbody>
+</table>
+<h2 id="12">12. 风险与回退</h2>
+<ul>
+<li>真实流程会全量刷机：每轮前备份 OEM（<code>oem_clear backup</code>），刷机失败按 <code>oem_restore.bin</code> + ATFT 标记 + 串口恢复</li>
+<li>断网/断电用例需要现场配合，执行前确认串口在线</li>
+<li>IDH 配置改动（E-04）必须 PM 批准并当场恢复</li>
+<li>所有破坏性操作（清 OEM/刷机/断电）逐条记录时间与操作人</li>
+</ul>
+<h2 id="13-2026-12-26-143x">13. 已对齐的决策（2026-12-26 14:3x 用户确认）</h2>
+<ol>
+<li><strong>SE13 不纳入本方案</strong>：本方案只覆盖 SM13；SE13 待恢复后另立方案。</li>
+<li><strong>E 组不需要现场人员</strong>：用 SE9 上的 <code>iptables</code> 做"等效拔网线/断 TFTP/断 IDH"，全部可逆；不做真断电。</li>
+<li><strong>F-01 的失败注入</strong>：仍只用 FLOWVAL1，<strong>5 个夹具项保持关闭</strong>（即使 USB1/UART0 桥插上也不启用该项）；失败用网络注入制造，不用夹具。</li>
+<li><strong>D-06 口径已对齐</strong>：<code>release</code> 是<strong>删除 claim 行</strong>，所以该 SN 变 free，下一次领取<strong>重新拿到同一条 SN</strong>（不是换新号）；只有该行不是最靠前 free 行时才会领到别的。</li>
+<li><strong>测试数据只使用 FLOWVAL1</strong>；待测 &lt;20 时由 PM 通知代码开发扩 200 套。</li>
+<li><strong>多工位（2026-12-26 15:0x 用户新增）</strong>：单块 SM13 轮换 3 个工位 IP（<code>192.168.1.30</code> / <code>.31</code> / <code>.132</code>），切换前改 SD <code>config.txt</code> 的 <code>ipaddr</code> 并同步 netplan；多工位用例只走快速流程，真实刷机固定在 <code>.10</code>。<code>192.168.1.132</code> 已由用户确认。<strong>测试执行需等用户通知</strong>（2026-12-26 15:1x 用户要求先等待）。</li>
+</ol>
+<p>（待改：执行结果章节在每批完成后补充）</p></div>
+<div class="foot">生成时间 2026-12-26 16:10 · 源文件 sm13-test-plan-20261226.md</div>
+</body></html>

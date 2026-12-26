@@ -61,7 +61,8 @@ def test_completed_aging_fills_history_fields(svc, tmp_path):
     assert detail["max_temp"] == 38.0
     assert detail["temp_samples"] == 2
     assert detail["module_summary"].get("TPU") == 1
-    assert detail["ai_level"] == "PASS"
+    # 60s 只跑完 TPU/VPU_DECODER/JPU，缺 VPSS×2/CPU，不能再判 PASS
+    assert detail["ai_level"] == "INCONCLUSIVE"
 
 
 def test_query_by_test_code_and_device_sn(svc, tmp_path):

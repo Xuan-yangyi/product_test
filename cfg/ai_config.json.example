@@ -1,7 +1,7 @@
 {
   "api_endpoint": "https://www.sophnet.com/api/open-apis/v1/chat/completions",
   "api_key": "YOUR_API_KEY_HERE",
-  "model": "DeepSeek-V4.1-Flash-1017",
+  "model": "DeepSeek-V4.1-Flash-1214",
   "max_tokens": 4096,
   "temperature": 0.7,
   "auto_analyze_on_complete": true,

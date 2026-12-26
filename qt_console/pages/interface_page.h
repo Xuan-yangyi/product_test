@@ -47,6 +47,7 @@ class InterfacePage : public PageWidget {
   void attachActions();
   void buildLoopCard(QVBoxLayout *layout);
   void loadLoopTasks();
+  void loadTftpProgress();
   void loopAction(const QString &action);
   void loopDelete();
   void loopDefective();
@@ -165,6 +166,8 @@ class InterfacePage : public PageWidget {
   QString m_productModel;
   QString m_profileName;
   QString m_currentDts;
+  QLineEdit *m_woNoEdit = nullptr;
+  QLineEdit *m_testCodeEdit = nullptr;
   QString m_lastLoggedStatus;
   QString m_deviceMessage = QStringLiteral("尚未扫描设备");
   // 实时日志增量拉取的游标：after_seq 之后的行才会追加，避免重复/漏行

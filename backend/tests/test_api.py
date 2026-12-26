@@ -11,7 +11,8 @@ class TestHealthCheck:
         assert r.status_code == 200
         data = r.json()
         assert data["status"] == "ok"
-        assert data["version"] == "2.0.0"
+        from backend.services.update_service import current_version
+        assert data["version"] == current_version()
 
 
 class TestTestTypes:
@@ -114,16 +115,13 @@ class TestTestExecution:
         assert r.status_code == 422
 
     def test_create_test_invalid_type(self, client):
-        """POST /api/v1/tests — 无效类型仍会创建（当前未校验test_type）"""
+        """POST /api/v1/tests — 未知 test_type 返回 400（E-07）"""
         r = client.post("/api/v1/tests", json={
             "test_type": "nonexistent_type",
             "product_model": "SE9",
         })
-        # API 当前不校验 test_type 有效性，接受任意字符串
-        assert r.status_code == 200
-        data = r.json()
-        assert "test_id" in data
-        assert data["status"] == "pending"
+        assert r.status_code == 400
+        assert "未知测试类型" in r.json()["detail"]
 
     def test_get_nonexistent_test(self, client):
         """GET /api/v1/tests/nonexistent — 应返回 404"""

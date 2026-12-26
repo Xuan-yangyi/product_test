@@ -60,6 +60,10 @@ def test_md5_mismatch_then_success_retries_and_extracts(tmp_path):
     assert len(marker_events) == 1
     assert local_md5 in marker_events[0]
     assert ssh.events.index(marker_events[0]) > ssh.events.index(tar_events[0])
+    # 解压后先统一属主，避免平台侧读取 results/logs Permission denied
+    chown_events = [e for e in ssh.events if e.startswith("chown -R linaro:linaro ")]
+    assert len(chown_events) == 1
+    assert ssh.events.index(tar_events[0]) < ssh.events.index(chown_events[0])
     # 顺序：解压 → 写标记 → chmod → 删除临时 tgz
     chmod_events = [e for e in ssh.events if e.startswith("chmod -R 755 ")]
     assert len(chmod_events) == 1
@@ -87,3 +91,27 @@ def test_five_md5_mismatches_fail_and_cleanup_temp_file(tmp_path):
     cleanups = [e for e in ssh.events if e == "rm -f /data/athena2_soc_aging_v1_2_5.tgz"]
     assert len(cleanups) >= 5
     assert ssh.events[-1] == "rm -f /data/athena2_soc_aging_v1_2_5.tgz"
+
+
+class CleanupFailSSH(FakeSSH):
+    def exec_cmd(self, cmd, timeout=30, sudo=False, sudo_password=""):
+        self.events.append(cmd)
+        if cmd.startswith("md5sum "):
+            return f"{self.remote_md5s.pop(0)}  /data/pkg.tgz\n", "", 0
+        if cmd.startswith("rm -rf /data/cv84x6_soc_aging"):
+            return "", "Permission denied", 1
+        return "", "", 0
+
+
+def test_old_dir_cleanup_failure_aborts_before_tar(tmp_path):
+    local_tgz, local_md5 = _local_package(tmp_path)
+    ssh = CleanupFailSSH([local_md5])
+
+    ok = upload_aging_package(
+        ssh, local_tgz, local_md5, "cv84x6_soc_aging",
+        "/data/cv84x6_soc_aging.tgz", ssh.logs.append,
+    )
+
+    assert ok is False
+    assert not any(e.startswith("tar -xzf ") for e in ssh.events)
+    assert any("清理旧老化目录失败" in line for line in ssh.logs)

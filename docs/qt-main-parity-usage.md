@@ -26,12 +26,12 @@
 - Qt：5.15.3（系统 Qt），EGLFS + KMS，软件光栅化（LLVMpipe）
 - libsophon：0.4.16；sophon-ffmpeg：2.2.0（硬件 H.264/HEVC/JPEG 编解码）
 - 显示器：当前 `.30` 为 **1920x1080**；历史 `.31` 为 DELL P2723D **2560x1440**
-- 后端：main v2.2.1，`http://127.0.0.1:8099/api/v1`
+- 后端：main v2.2.2，`http://127.0.0.1:8099/api/v1`
 - 服务：`product-test-console.service`（本控制台）、`product-test.service`（FastAPI）
 
 ## 3. 功能概览
 
-导航顺序与 main v2.2.1 一致：
+导航顺序与 main v2.2.2 一致：
 
 | 导航 | 页面内容 |
 |---|---|
@@ -88,6 +88,16 @@ cd qt_console
   - libsophon：`/sdk/libsophon/build/install/libsophon-0.4.16`
   - FFmpeg：`/sdk/sophon_media/install/ffmpeg/usr/local`
 - 需要本机 docker 支持 `--platform linux/arm64`（qemu binfmt）
+
+> **SE9 现场部署以 `dist-bmcv` 为准（勿用 UI-only 包）**
+>
+> - SE9 的 `run_console.sh` + `qt_console/runtime-libs` 依赖 `libbmcv/libbmlib/libavcodec`，
+>   必须部署 `build_aarch64_bmcv.sh` 产物 `dist-bmcv/product-test-console`。
+> - 2026-12-26 现场基线：`md5 284591bd54e81b4dc20a6369a81ccb1e`，
+>   BuildID `e51388e9ce0da8d016c77a48487ed59b33b0a9e2`。
+> - `dist/product-test-console`（`build_aarch64.sh`，UI-only，md5 `2cfaddfa…`）
+>   **不用于 SE9**，不要拿它的 md5 做部署校验，否则会误判成“部署未生效”。
+
 
 ### 5.2 x86 快速编译 / 单元测试
 
@@ -203,6 +213,18 @@ ssh linaro@10.80.40.30 '
   sudo systemctl start product-test-console.service
 '
 ```
+
+### 7.2.1 OTA 自动更新
+
+从 OTA 2.2.3+ 起，软件升级包会包含
+`qt_console/build/product-test-console`（及可选的 kiosk 二进制），
+升级完成后 `scripts/ota_update.py` 会自动重启正在运行的
+`product-test-console` / `product-test-ui`。上面的手工 scp 流程保留为
+离线/应急回滚方式。
+
+`package_ota.sh` 默认从 `qt_console/dist/product-test-console` 取二进制；
+如使用硬件视频版，可设置
+`PT_CONSOLE_BIN=qt_console/dist-bmcv/product-test-console ./scripts/package_ota.sh`。
 
 ### 7.3 服务检查
 
@@ -424,7 +446,7 @@ curl -s -o /tmp/front.jpg -w '%{http_code}\n' \
 - 检查 TFTP root 下的文件名：
   - auto_tftp：`oem_<设备IP>.bin`、`boot.scr`
   - 非 auto：会话目录 `oem.bin` + `<包名>/boot.scr`
-- 当前 main v2.2.1 已修复自检使用实际 OEM 文件名；板上前端 `flow_manager.py` 应与 main 一致
+- 当前 main v2.2.2 已修复自检使用实际 OEM 文件名；板上前端 `flow_manager.py` 应与 main 一致
 - 直接手工拉取：
   ```bash
   python3 - <<'PY'

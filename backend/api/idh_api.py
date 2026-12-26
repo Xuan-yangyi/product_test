@@ -21,6 +21,8 @@ class ConfigReq(BaseModel):
     line: Optional[str] = None
     # 本机号段：只传需要改的键，未传的键保持原值
     partition: Optional[dict] = None
+    # 按平台地址限流（多工位/多平台时调整配额）
+    rate_limit: Optional[dict] = None
 
 
 class WorkOrderReq(BaseModel):
@@ -254,6 +256,45 @@ def retry_outbox():
         raise HTTPException(status_code=502, detail=str(e))
 
 
+class RetryIdentityReq(BaseModel):
+    device_sn: str = ""
+    test_code: str = ""
+
+
+@router.post("/outbox/retry-identity")
+def retry_identity(req: RetryIdentityReq = RetryIdentityReq()):
+    """blocked 的身份回传行改回 pending 并用同一 Device SN 补传一次。
+
+    用于 SE13 修复「带 sn 上传被判 SN 已存在」后的历史 blocked 记录。
+    """
+    try:
+        return {"code": 0, "data": idh_service.retry_blocked_identity(
+            req.device_sn, req.test_code)}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+class OutboxDiscardReq(BaseModel):
+    ids: List[int] = []
+    status: str = "blocked"     # blocked | dead | superseded（pending 需显式 ids）
+    test_id: str = ""
+    sn: str = ""
+
+
+@router.post("/outbox/discard")
+def discard_outbox(req: OutboxDiscardReq):
+    """人工丢弃 outbox 记录（P1-3：清理 blocked/dead；不删除，状态改 discarded）。"""
+    try:
+        data = idh_service.discard_outbox(
+            ids=req.ids, status=req.status, test_id=req.test_id, sn=req.sn)
+        return {"code": 0, "message": f"已丢弃 {data['discarded']} 条待回传记录",
+                "data": data}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
 def _collect_results(wo_no: str = "") -> List[dict]:
     """收集本工单的测试结果。
 
@@ -277,7 +318,7 @@ def _collect_results(wo_no: str = "") -> List[dict]:
         # 一次 JOIN 取完，避免逐条查询；按 sn0 取最后一条绑定
         rows = con.execute(
             "SELECT b.sn0, b.burned_at, r.test_id, r.product_model, r.status, "
-            "r.total_steps, r.passed, r.failed, r.duration_seconds "
+            "r.total_steps, r.passed, r.failed, r.skipped, r.duration_seconds "
             "FROM oem_bindings b JOIN web_test_records r ON r.test_id = b.test_id "
             "WHERE b.batch=? AND b.line=? AND b.result='pass' "
             "AND b.test_id IS NOT NULL AND b.test_id != '' "
@@ -314,6 +355,7 @@ def _collect_results(wo_no: str = "") -> List[dict]:
                     "total_steps": r["total_steps"],
                     "passed_steps": r["passed"],
                     "failed_steps": r["failed"],
+                    "skipped_steps": r["skipped"],
                     "duration_seconds": r["duration_seconds"],
                     "batch": f"IDH-{wo}",
                     "burned_at": r["burned_at"],
@@ -323,6 +365,8 @@ def _collect_results(wo_no: str = "") -> List[dict]:
             if fi:
                 item["fail_items"] = fi
                 item["result"]["fail_items"] = fi
+                item["result"]["error"] = "; ".join(fi)
+                item["result"]["error_message"] = item["result"]["error"]
             out.append(item)
         return out
     finally:

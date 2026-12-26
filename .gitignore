@@ -85,3 +85,6 @@ product_test_offline_*.tar.gz
 
 dist_ota/
 product_test_offline_*.sha256
+
+# 运行时备份（OEM bin/代码快照，含 SN/MAC，不入库）
+backups/

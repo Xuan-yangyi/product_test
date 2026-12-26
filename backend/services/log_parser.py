@@ -48,6 +48,8 @@ def parse_loop_timing(test_id: str, log_dir: Path) -> dict:
             "reboot_cycles": 0,
             "total_loops": 0,
             "is_running": False,
+            "module_loops": [],
+            "is_cv84x6": False,
         }
 
     try:
@@ -56,15 +58,27 @@ def parse_loop_timing(test_id: str, log_dir: Path) -> dict:
     except Exception as e:
         logger.error(f"读取日志文件失败: {e}")
         return {"test_id": test_id, "aging_loops": [], "reboot_cycles": 0,
-                "total_loops": 0, "is_running": False}
+                "total_loops": 0, "is_running": False,
+                "module_loops": [], "is_cv84x6": False}
 
     loops = {}
     reboot_cycles = 0
     last_loop_start = 0
     # 记录 loop 编号的连续段，用于检测重启（编号重置）
     loop_numbers = []
+    module_loops: dict[str, int] = {}
+    is_cv84x6 = False
 
-    for line in content.split("\n"):
+    for line in content.splitlines():
+        # SE13 输出带 ANSI 颜色码（AGING_PASS_<MODULE>\x1b[0m: run loops），
+        # 必须先去掉颜色码再匹配。
+        clean = RE_ANSI.sub("", line)
+        # SE13: AGING_PASS_<MODULE>: run loops: N（无逐轮耗时，只有模块累计轮次）
+        m = re.search(r"AGING_PASS_([A-Za-z0-9_/\-]+):\s*run loops:\s*(\d+)", clean)
+        if m:
+            is_cv84x6 = True
+            module_loops[m.group(1)] = int(m.group(2))
+
         # 匹配 loop start
         m = RE_LOOP_START.search(line)
         if m:
@@ -126,6 +140,11 @@ def parse_loop_timing(test_id: str, log_dir: Path) -> dict:
         "reboot_cycles": reboot_cycles,
         "total_loops": len(aging_loops),
         "is_running": is_running,
+        "module_loops": [
+            {"module": k, "loops": v}
+            for k, v in sorted(module_loops.items())
+        ],
+        "is_cv84x6": is_cv84x6,
     }
 
 
@@ -158,37 +177,35 @@ def parse_temperature(test_id: str, log_dir: Path) -> dict:
     data = []
     temps = []
 
-    for line in content.split("\n"):
+    for line in content.splitlines():
         clean = RE_ANSI.sub("", line)
 
-        temp_c = None
-        aging_sec = 0
-
-        # SE9 格式: current time: ... chip temp: <millideg>; aging time: <sec>
-        m = RE_TEMP_LINE.search(clean)
-        if m:
-            temp_c = round(int(m.group(1)) / 1000.0, 1)
-            aging_sec = int(m.group(2))
-        else:
-            # SE13 格式: Aging: <sec>s  Temp: <celsius>°C
-            m = RE_TEMP_LINE_SE13.search(clean)
-            if m:
-                aging_sec = int(m.group(1))
-                temp_c = round(float(m.group(2)), 1)
-
-        if temp_c is None:
-            continue
-
-        # 提取时间戳
+        # 提取时间戳（一行内多个 \r 样本共用该行时间戳；splitlines 已拆开）
         ts_match = re.match(r"\[([^\]]+)\]", clean)
         time_str = ts_match.group(1) if ts_match else ""
 
-        data.append({
-            "time": time_str,
-            "temp_c": temp_c,
-            "aging_sec": aging_sec,
-        })
-        temps.append(temp_c)
+        # 同一行可能包含多个 SE13 样本，必须 finditer 全部取出，不能只取第一个。
+        se9_matches = list(RE_TEMP_LINE.finditer(clean))
+        if se9_matches:
+            for m in se9_matches:
+                temp_c = round(int(m.group(1)) / 1000.0, 1)
+                data.append({
+                    "time": time_str,
+                    "temp_c": temp_c,
+                    "aging_sec": int(m.group(2)),
+                })
+                temps.append(temp_c)
+            continue
+
+        se13_matches = list(RE_TEMP_LINE_SE13.finditer(clean))
+        for m in se13_matches:
+            temp_c = round(float(m.group(2)), 1)
+            data.append({
+                "time": time_str,
+                "temp_c": temp_c,
+                "aging_sec": int(m.group(1)),
+            })
+            temps.append(temp_c)
 
     max_temp = round(max(temps), 1) if temps else 0
     avg_temp = round(sum(temps) / len(temps), 1) if temps else 0

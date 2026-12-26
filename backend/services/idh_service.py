@@ -8,19 +8,24 @@
 - 工单号/产测码保存在平台配置（cfg/idh_config.json），不写入日志、不返回前端明文
 - 拉取的待测 SN 可直接导入本地号池（按工单批次），沿用现有选号烧录流程
 - 测试完成后可按 SN 回填结果；支持手动回填与自动回填开关
-- 限流 30 次/60s：不做高频轮询，全部为「拉取 → 测试 → 批量回填」
+- 限流：按平台地址分桶（默认 25 次/60s，可在 rate_limit 配置），窗口满时
+  有界等待；平台 429 按 Retry-After 标记冷却并转入 outbox 延后重传，
+  不直接抛异常丢日志/结果（多工位、多产测平台并发场景）
 """
 import hashlib
 import json
 import logging
 import math
+import random
 import re
 import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -31,12 +36,109 @@ from ..config import Config
 logger = logging.getLogger(__name__)
 
 CONFIG_PATH = Config.CFG_DIR / "idh_config.json"
-_LOCK = threading.Lock()
 
-# 本进程内的简单节流：每 60 秒最多 25 次（平台上限 30，留余量）
+# 本进程内的令牌窗口限流：默认每 60 秒最多 25 次（平台上限 30，留余量）。
+# 4 个平台/多工位场景下可在 cfg/idh_config.json 的 rate_limit 调整；
+# 限流不再直接抛异常给调用方丢失日志/结果，而是有界等待，超过等待时间后
+# 抛 IdhRateLimitedError，由 outbox 延后重试（不计失败次数）。
 _RATE_WINDOW = 60.0
 _RATE_MAX = 25
-_call_times: List[float] = []
+_RATE_MAX_WAIT = 5.0
+
+
+class IdhRateLimitedError(RuntimeError):
+    """IDH 平台限流（本地令牌窗口或服务端 429）。可延后重试，不应算作失败。"""
+
+    def __init__(self, message: str, retry_after: float = 0.0):
+        super().__init__(message)
+        self.retry_after = max(0.0, float(retry_after or 0.0))
+
+
+class _RateState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.calls: List[float] = []
+        self.blocked_until = 0.0
+
+
+_rate_states = {}
+_rate_states_lock = threading.Lock()
+# flush_outbox 等后台补传不阻塞等待本地限流，没令牌就立刻抛给上层延后重试
+_rate_local = threading.local()
+
+
+def _rate_state(cfg: Optional[dict]) -> _RateState:
+    base = str((cfg or {}).get("base_url") or "").rstrip("/").lower()
+    key = base or "_default"
+    with _rate_states_lock:
+        st = _rate_states.get(key)
+        if st is None:
+            st = _RateState()
+            _rate_states[key] = st
+        return st
+
+
+def _rate_params(cfg: Optional[dict]) -> tuple:
+    rl = (cfg or {}).get("rate_limit") or {}
+    try:
+        max_req = int(rl.get("max_requests", _RATE_MAX))
+    except (TypeError, ValueError):
+        max_req = _RATE_MAX
+    try:
+        window = float(rl.get("window_seconds", _RATE_WINDOW))
+    except (TypeError, ValueError):
+        window = _RATE_WINDOW
+    try:
+        max_wait = float(rl.get("max_wait_seconds", _RATE_MAX_WAIT))
+    except (TypeError, ValueError):
+        max_wait = _RATE_MAX_WAIT
+    return max(1, max_req), max(0.1, window), max(0.0, max_wait)
+
+
+def _effective_max_wait(cfg: Optional[dict]) -> float:
+    override = getattr(_rate_local, "max_wait", None)
+    if override is not None:
+        return max(0.0, float(override))
+    return _rate_params(cfg)[2]
+
+
+def _retry_after_seconds(headers, default: float = 5.0) -> float:
+    """解析 Retry-After（秒数或 HTTP 日期），失败返回默认值。"""
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:
+        raw = None
+    raw = str(raw or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        return max(0.5, float(raw))
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+            return max(0.5, (dt - now).total_seconds())
+    except Exception:
+        pass
+    return float(default)
+
+
+def _mark_rate_limited(cfg: Optional[dict], retry_after: float) -> None:
+    state = _rate_state(cfg)
+    # 多产测平台同时收到同一个 429 时加一点抖动，避免整批在同一秒重试
+    jitter = random.uniform(0.0, min(2.0, max(0.0, retry_after) * 0.1))
+    until = time.monotonic() + max(0.5, float(retry_after or 0.0)) + jitter
+    with state.lock:
+        state.blocked_until = max(state.blocked_until, until)
+
+
+def _reset_rate_limit() -> None:
+    """测试/配置切换用：清空本进程限流状态。"""
+    with _rate_states_lock:
+        _rate_states.clear()
+
 
 DEFAULTS = {
     "enabled": False,
@@ -45,7 +147,17 @@ DEFAULTS = {
     "test_code": "",           # 8 位产测码，不回显
     "auto_fill": True,         # 测试完成后自动回填
     "timeout": 15,
+    # IDH 单文件上限（MB）。nginx 已提到 520m，留 20MB multipart 余量。
+    # 历史配置 max_archive_mb 继续兼容。
+    "idh_file_max_mb": 500,
+    "max_archive_mb": 512,
     "line": "SE13",            # 导入号池时的产品线
+    # 按平台地址限流：多工位/多平台共享 IDH 配额时可调低，避免平台 429
+    "rate_limit": {
+        "max_requests": 25,     # 每个窗口内最多请求数
+        "window_seconds": 60,   # 窗口长度（秒）
+        "max_wait_seconds": 5,  # 本地限流时最多等待多久，超时交给 outbox 延后
+    },
     # 多台盒子同时生产：每台只领工单的一段，避免抢同一个 SN。
     # 归属按 SN 自身尾号判定，不看列表位置（列表会随回填变短、位置会漂移）。
     "partition": {
@@ -77,12 +189,44 @@ def _load() -> dict:
         data = {}
     cfg = dict(DEFAULTS)
     cfg["partition"] = dict(DEFAULTS["partition"])   # 深拷贝，避免改到模块级默认值
+    cfg["rate_limit"] = dict(DEFAULTS["rate_limit"])
     cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
-    # partition 是嵌套 dict，整体覆盖会丢默认键，这里逐键合并
+    # partition/rate_limit 是嵌套 dict，整体覆盖会丢默认键，这里逐键合并
     part = data.get("partition")
     if isinstance(part, dict):
         cfg["partition"].update({k: v for k, v in part.items() if k in DEFAULTS["partition"]})
+    rl = data.get("rate_limit")
+    if isinstance(rl, dict):
+        cfg["rate_limit"].update({k: v for k, v in rl.items() if k in DEFAULTS["rate_limit"]})
     return cfg
+
+
+def _norm_rate_limit(rl: dict, base: Optional[dict] = None) -> dict:
+    """校验限流配置：只允许正数，避免写坏后完全发不出去或无限等待。"""
+    out = dict(DEFAULTS["rate_limit"])
+    if isinstance(base, dict):
+        out.update({k: base[k] for k in out if k in base})
+    if not isinstance(rl, dict):
+        return out
+    for key in ("max_requests", "window_seconds", "max_wait_seconds"):
+        if key in rl and rl[key] not in (None, ""):
+            try:
+                val = float(rl[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"限流参数 {key} 必须是数字")
+            if key == "max_requests":
+                if val < 1:
+                    raise ValueError("限流 max_requests 必须 ≥ 1")
+                out[key] = int(val)
+            elif key == "window_seconds":
+                if val < 1:
+                    raise ValueError("限流 window_seconds 必须 ≥ 1")
+                out[key] = val
+            else:
+                if val < 0:
+                    raise ValueError("限流 max_wait_seconds 不能为负")
+                out[key] = val
+    return out
 
 
 def _norm_partition(part: dict, base: Optional[dict] = None) -> dict:
@@ -130,15 +274,52 @@ def _save(cfg: dict) -> None:
         pass
 
 
-def _throttle() -> None:
-    """按 IP 限流留余量，避免触发平台 429。"""
-    now = time.time()
-    with _LOCK:
-        _call_times[:] = [t for t in _call_times if now - t < _RATE_WINDOW]
-        if len(_call_times) >= _RATE_MAX:
-            wait = _RATE_WINDOW - (now - _call_times[0]) + 0.5
-            raise RuntimeError(f"请求过于频繁，请 {max(1, int(wait))} 秒后再试")
-        _call_times.append(now)
+def _apply_throttle(cfg: Optional[dict]) -> None:
+    """以指定 cfg 调用 _throttle；保持 _throttle() 无参签名兼容测试 mock。"""
+    _rate_local.cfg = cfg
+    try:
+        _throttle()
+    finally:
+        try:
+            del _rate_local.cfg
+        except AttributeError:
+            pass
+
+
+def _throttle(cfg: Optional[dict] = None) -> None:
+    """按平台地址限流：先等有令牌，再发请求，不再直接抛异常丢日志。
+
+    多工位/多平台时，如果本地窗口满了，最多等待 max_wait_seconds；
+    仍轮不到就抛 IdhRateLimitedError，由 outbox 按 retry_after 延后重试
+    （不计入 MAX_ATTEMPTS，避免短时限流把结果打成 dead）。
+    """
+    if cfg is None:
+        cfg = getattr(_rate_local, "cfg", None)
+    if cfg is None:
+        try:
+            cfg = _load()
+        except Exception:
+            cfg = {}
+    state = _rate_state(cfg)
+    max_req, window, max_wait = _rate_params(cfg)
+    max_wait = _effective_max_wait(cfg)
+    deadline = time.monotonic() + max_wait
+    while True:
+        now = time.monotonic()
+        with state.lock:
+            state.calls[:] = [t for t in state.calls if now - t < window]
+            if now < state.blocked_until:
+                wait = state.blocked_until - now
+            elif len(state.calls) >= max_req:
+                wait = window - (now - state.calls[0]) + 0.01
+            else:
+                state.calls.append(now)
+                return
+        if time.monotonic() + wait > deadline:
+            raise IdhRateLimitedError(
+                f"IDH 请求过于频繁，已延后重试（约 {max(1, int(wait))}s 后）",
+                retry_after=wait)
+        time.sleep(min(max(0.05, wait), 0.5))
 
 
 def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> dict:
@@ -153,7 +334,7 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    _throttle()
+    _apply_throttle(cfg)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     timeout = float(cfg.get("timeout") or 15)
     try:
@@ -161,6 +342,12 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
             raw = resp.read().decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="ignore")
+        if e.code == 429:
+            retry_after = _retry_after_seconds(getattr(e, "headers", None))
+            _mark_rate_limited(cfg, retry_after)
+            raise IdhRateLimitedError(
+                f"IDH 平台限流（HTTP 429），约 {max(1, int(retry_after))}s 后重试",
+                retry_after=retry_after)
         try:
             err = json.loads(raw)
         except Exception:
@@ -191,6 +378,7 @@ def public_config() -> dict:
         "auto_fill": cfg["auto_fill"],
         "line": cfg["line"],
         "partition": cfg["partition"],
+        "rate_limit": cfg.get("rate_limit", DEFAULTS["rate_limit"]),
     }
 
 
@@ -212,6 +400,9 @@ def update_config(payload: dict) -> dict:
             cfg[key] = payload[key]
     if "partition" in payload and payload["partition"] is not None:
         cfg["partition"] = _norm_partition(payload["partition"], cfg["partition"])
+    if "rate_limit" in payload and payload["rate_limit"] is not None:
+        cfg["rate_limit"] = _norm_rate_limit(
+            payload["rate_limit"], cfg.get("rate_limit"))
     if cfg.get("line") not in ("A2", "SE9", "SE13", "SM13"):
         raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
     # 产测码：留空表示保持不变；固定 8 位字母数字
@@ -965,7 +1156,7 @@ def get_work_order_detail(test_code: str) -> dict:
                         "test_id": prod.get("test_id") or ""}
 
             iface = _latest_record(con,
-                "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
+                "SELECT test_id,test_type,status,passed,failed,skipped,duration_seconds,"
                 "created_at,finished_at FROM web_test_records "
                 "WHERE serial_number=? AND test_type NOT LIKE '%aging%' "
                 "ORDER BY id DESC LIMIT 1", (test_key,))
@@ -993,7 +1184,7 @@ def get_work_order_detail(test_code: str) -> dict:
                     }
 
             aging = _latest_record(con,
-                "SELECT test_id,test_type,status,passed,failed,duration_seconds,"
+                "SELECT test_id,test_type,status,passed,failed,skipped,duration_seconds,"
                 "created_at,finished_at FROM web_test_records "
                 "WHERE serial_number=? AND test_type LIKE '%aging%' "
                 "ORDER BY id DESC LIMIT 1", (test_key,))
@@ -1157,6 +1348,74 @@ def _is_identity_conflict(error: object) -> bool:
     return any(k in text for k in keys)
 
 
+def _device_sn_only_order(wo_no: str = "", test_code: str = "",
+                          line: str = "") -> bool:
+    """工单是否只需要 Device SN（SE13 / sn_required=false）。
+
+    这种工单不能回传 sn：SE13 板端 SN0 可能是从 SM13 借的号，IDH 里已存在，
+    带上就会被判「SN 已存在」并整条 blocked。
+    """
+    if str(line or "").upper() == "SE13":
+        return True
+    code = normalize_test_code(test_code or "") if test_code else ""
+    if not code:
+        return False
+    try:
+        con = _results_db()
+        try:
+            row = con.execute(
+                "SELECT payload_json, product_model FROM idh_work_orders "
+                "WHERE test_code=?", (code,)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return False
+        pm = str(row["product_model"] or "").upper()
+        if "SE13" in pm:
+            return True
+        data = json.loads(row["payload_json"] or "{}")
+        if data.get("sn_required") is False or data.get("mac_required") is False:
+            return True
+        for item in data.get("items") or []:
+            sn = str(item.get("sn") or "").strip()
+            ds = str(item.get("device_sn") or "").strip()
+            if ds and (not sn or sn == ds) and not (item.get("mac0") or item.get("mac1")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def retry_blocked_identity(device_sn: str = "", test_code: str = "") -> dict:
+    """把 blocked 的身份回传行改回 pending 并立即补传一次。
+
+    典型场景：SE13 之前带 sn 上传被 IDH 判「SN 已存在」，修好 payload 后
+    用同一 device_sn 重传即可（不需要重新烧录/测试）。
+    """
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # outbox 表没有 kind 列：身份回传行的 test_id 固定为 identity:<code>:<device_sn>
+    where = ["test_id LIKE 'identity:%'", "status='blocked'"]
+    args: list = []
+    if device_sn:
+        where.append("sn=?")
+        args.append(str(device_sn).strip())
+    if test_code:
+        where.append("test_id LIKE ?")
+        args.append(f"identity:{normalize_test_code(test_code)}:%")
+    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    try:
+        cur = con.execute(
+            f"UPDATE idh_outbox SET status='pending', attempts=0, "
+            f"next_retry_at=NULL, updated_at=? WHERE {' AND '.join(where)}",
+            [now] + args)
+        con.commit()
+        reset = cur.rowcount or 0
+    finally:
+        con.close()
+    flushed = flush_outbox(force=True) if reset else {}
+    return {"reset": reset, "flush": flushed}
+
+
 def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> dict:
     """3.0.3：按 Device SN 上传设备实际读取到的 SN/MAC。
 
@@ -1169,17 +1428,32 @@ def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> 
         raise ValueError("请先配置产测码")
     wo = (wo_no or cfg.get("wo_no") or "").strip()
 
+    # SE13 / sn_required=false 的工单只认 Device SN：板端 SN0 可能是借号，
+    # 带上会被 IDH 判「SN 已存在」→ 整条 blocked。
+    sn_only = _device_sn_only_order(wo, code)
     normalized = []
+    # 本地留档用（板端实际 sn/mac 一律保留，不受 IDH 回传字段裁剪影响）
+    local_items = []
     for raw in items or []:
         ds = str(raw.get("device_sn") or raw.get("sn1") or "").strip()
         if not ds:
             continue
         item = {"device_sn": ds}
+        local = {"device_sn": ds}
         for k in ("sn", "mac0", "mac1"):
             v = str(raw.get(k) or "").strip()
-            if v:
-                item[k] = v
+            if not v:
+                continue
+            local[k] = v
+            # SE13 的 MAC 是 SM13 组装时继承的：同一物理 MAC 会同时出现在
+            # SM13 与 SE13 工单里，IDH 的「MAC 全局唯一」必然判冲突。这类
+            # device-SN-only 工单只回传 device_sn（板端 sn/mac 由
+            # record_device_identity 在本地留档，不丢）。
+            if sn_only and k in ("sn", "mac0", "mac1"):
+                continue
+            item[k] = v
         normalized.append(item)
+        local_items.append(local)
     if not normalized:
         raise ValueError("没有有效的 Device SN")
 
@@ -1189,8 +1463,8 @@ def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> 
     res = _request(cfg, "POST", path, payload)
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "上传设备身份失败")
-    # 平台回传成功后本地也留一份，工单详情直接展示设备回读值
-    for item in normalized:
+    # 平台回传成功后本地也留一份（用裁剪前的板端实际值），工单详情直接展示
+    for item in (local_items or normalized):
         record_device_identity(item["device_sn"], item.get("sn", ""),
                                item.get("mac0", ""), item.get("mac1", ""),
                                source="identity")
@@ -1847,15 +2121,37 @@ def _task_fail_items(task: dict) -> List[str]:
         if text and text not in items:
             items.append(text)
     if not items:
-        err = str(task.get("error_message") or "").strip()
+        err = str(task.get("error_message") or task.get("error") or "").strip()
         if err:
             items.append(err)
     return items
 
 
+def _task_skip_items(task: dict) -> List[dict]:
+    """提取跳过项（未验证），供 IDH 结果页/AI 汇总点名展示。"""
+    raw = task.get("skipped_items")
+    if isinstance(raw, list) and raw:
+        return [dict(x) for x in raw if isinstance(x, dict)]
+    items: List[dict] = []
+    for step in task.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        if str(step.get("result") or "").lower() != "skip":
+            continue
+        items.append({
+            "step_name": str(step.get("step_name") or ""),
+            "step_label": str(step.get("step_label") or step.get("step_name") or ""),
+            "message": str(step.get("message") or ""),
+        })
+    return items
+
+
 def _looks_like_timeout(task: dict) -> bool:
     """老化日志监控/步骤超时：用于把上传原因标记成 timeout。"""
-    parts = [str(task.get("error_message") or ""), str(task.get("message") or "")]
+    if str(task.get("stop_reason") or "").lower() == "timeout":
+        return True
+    parts = [str(task.get("error_message") or ""), str(task.get("error") or ""),
+             str(task.get("message") or "")]
     for step in task.get("steps") or []:
         if isinstance(step, dict):
             parts.append(str(step.get("message") or ""))
@@ -1864,16 +2160,9 @@ def _looks_like_timeout(task: dict) -> bool:
     return ("超时" in text) or ("timeout" in text) or ("timed out" in text)
 
 
-def upload_test_log(task: dict, test_type: str = "interface",
-                    reason: str = "", cfg: Optional[dict] = None) -> str:
-    """把测试日志上传到 IDH /public/test/.../log，返回 log_url。
-
-    - aging：aging_<test_id>.log + syslog_<test_id>.log
-    - interface：syslog_<test_id>.log + run_<test_id>.jsonl
-    - 只上传一次；失败保留本地日志，不单独重传（结果回填的 outbox 会保留
-      已成功拿到的 log_url）。
-    """
-    cfg = cfg or _load()
+def _upload_test_log_once(task: dict, test_type: str, reason: str,
+                          cfg: dict) -> str:
+    """上传一次日志；网络/HTTP 错误向上抛出，由调用方决定入 outbox 或返回空。"""
     if not (cfg.get("enabled") and cfg.get("base_url")):
         return ""
     p = task.get("params") or {}
@@ -1925,26 +2214,77 @@ def upload_test_log(task: dict, test_type: str = "interface",
             else f"/public/test/{_quote(code)}/log")
     url = (cfg.get("base_url") or "").rstrip("/") + path
     filename = f"{sn}_{test_id}_{reason or 'log'}.txt"
+    _apply_throttle(cfg)
+    timeout = max(60.0, float(cfg.get("timeout") or 15))
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.post(
+            url,
+            files={"file": (filename, blob, "text/plain")},
+            data={"sn": sn, "test_id": test_id,
+                  "reason": reason or "", "test_type": test_type})
+    if resp.status_code == 429:
+        retry_after = _retry_after_seconds(getattr(resp, "headers", None))
+        _mark_rate_limited(cfg, retry_after)
+        raise IdhRateLimitedError(
+            f"IDH 平台限流（HTTP 429），约 {max(1, int(retry_after))}s 后重试",
+            retry_after=retry_after)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+    payload = resp.json()
+    if payload.get("code") not in (0, None):
+        raise RuntimeError(str(payload.get("message") or payload)[:200])
+    log_url = str((payload.get("data") or {}).get("url") or "")
+    if log_url:
+        logger.info(f"{test_type} 日志已上传: {log_url} ({len(blob)}B)")
+    return log_url
+
+
+def _enqueue_log(task: dict, test_type: str, reason: str,
+                 error: str = "") -> int:
+    """日志上传失败/限流时入 outbox 后台补传，避免 10 工位并发时日志丢失。"""
+    test_id = str(task.get("test_id") or "").strip()
+    sn = str(task.get("serial_number") or task.get("board_sn") or "").strip()
+    if not test_id or not sn:
+        return 0
+    p = task.get("params") or {}
+    wo = str(task.get("wo_no") or p.get("wo_no") or "").strip()
+    code = str(task.get("test_code") or p.get("test_code") or "").strip()
+    item = {
+        "kind": "log",
+        "test_id": test_id,
+        "sn": sn,
+        "test_type": test_type,
+        "reason": reason or "",
+        "wo_no": wo,
+        "test_code": code,
+    }
+    return _enqueue(
+        test_id=f"log:{test_id}:{test_type}:{reason or ''}",
+        sn=sn, passed=False, detail={}, wo_no=wo, test_code=code,
+        error=error, test_type=test_type, raw_item=item,
+    )
+
+
+def upload_test_log(task: dict, test_type: str = "interface",
+                    reason: str = "", cfg: Optional[dict] = None,
+                    queue_on_fail: bool = True) -> str:
+    """把测试日志上传到 IDH /public/test/.../log，返回 log_url。
+
+    - aging：aging_<test_id>.log + syslog_<test_id>.log
+    - interface：syslog_<test_id>.log + run_<test_id>.jsonl
+    - 上传失败（含限流/断网）时把日志任务写入 outbox 后台补传，不再直接丢弃；
+      queue_on_fail=False 用于 outbox 自身重试，避免递归入队。
+    """
+    cfg = cfg or _load()
     try:
-        _throttle()
-        timeout = max(60.0, float(cfg.get("timeout") or 15))
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(
-                url,
-                files={"file": (filename, blob, "text/plain")},
-                data={"sn": sn, "test_id": test_id,
-                      "reason": reason or "", "test_type": test_type})
-        if resp.status_code >= 400:
-            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-        payload = resp.json()
-        if payload.get("code") not in (0, None):
-            raise RuntimeError(str(payload.get("message") or payload)[:200])
-        log_url = str((payload.get("data") or {}).get("url") or "")
-        if log_url:
-            logger.info(f"{test_type} 日志已上传: {log_url} ({len(blob)}B)")
-        return log_url
+        return _upload_test_log_once(task, test_type, reason, cfg)
     except Exception as e:
-        logger.warning(f"{test_type} 日志上传失败（保留本地日志，不重传）: {e}")
+        logger.warning(f"{test_type} 日志上传失败（转入待补传队列）: {e}")
+        if queue_on_fail:
+            try:
+                _enqueue_log(task, test_type, reason, error=str(e))
+            except Exception as e2:
+                logger.warning(f"日志入待补传队列失败: {e2}")
         return ""
 
 
@@ -1984,7 +2324,7 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         if not (cfg.get("base_url") and code):
             return None
         status = task.get("status")
-        if status not in ("completed", "failed"):
+        if status not in ("completed", "failed", "stopped"):
             logger.info(f"IDH 自动回填跳过：测试状态为 {status}")
             return None
         sn = (task.get("serial_number") or task.get("board_sn") or "").strip()
@@ -1999,6 +2339,11 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         is_aging = "aging" in str(task.get("test_type") or "").lower()
         test_type = "aging" if is_aging else "interface"
         fail_items = [] if passed else _task_fail_items(task)
+        stop_reason = str(task.get("stop_reason") or "").strip()
+        # 人工停止没有失败步骤（例如接口循环被操作员停止），IDH 只看到
+        # failed + 空 fail_items 无法追溯原因，补一条明确说明。
+        if not passed and not fail_items and stop_reason == "aborted":
+            fail_items = ["测试被人工停止，未完成"]
         # 测试结束/失败/超时：先把日志传到 IDH，URL 随后写进结果。
         # interface 也走 /public/test/.../log，test_type=interface。
         reason = ("completed" if status == "completed"
@@ -2012,11 +2357,23 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
             "test_id": task.get("test_id", ""),
             "product_model": task.get("product_model", ""),
             "test_type": test_type,
+            "status": status,
             "total_steps": task.get("total_steps", 0),
             "passed": task.get("passed", 0),
             "failed": task.get("failed", 0),
+            "skipped": task.get("skipped", 0),
             "duration_seconds": task.get("duration_seconds", 0),
+            "error": str(task.get("error") or task.get("error_message") or ""),
+            "error_message": str(task.get("error_message")
+                                 or task.get("error") or ""),
         }
+        if stop_reason:
+            detail["stop_reason"] = stop_reason
+        finished_at = task.get("finished_at")
+        if isinstance(finished_at, datetime):
+            detail["finished_at"] = finished_at.isoformat()
+        elif finished_at:
+            detail["finished_at"] = str(finished_at)
         if log_url:
             detail["log_url"] = log_url
         # SE13 / Device-SN-only 工单：把设备回读的 SN/Device SN/MAC0/MAC1
@@ -2028,11 +2385,29 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                     detail[key] = val
         if fail_items:
             detail["fail_items"] = fail_items
+        skip_items = _task_skip_items(task)
+        if skip_items:
+            detail["skipped_items"] = skip_items
+        if is_aging:
+            # 老化结果上报时附带 AI 结论/归档状态，IDH 结果历史可直接展示。
+            try:
+                from .result_service import ResultService
+                persisted = ResultService().get_test_detail(
+                    str(task.get("test_id") or "")) or {}
+                for key in ("ai_level", "archive_state"):
+                    val = task.get(key) or persisted.get(key)
+                    if val:
+                        detail[key] = val
+            except Exception:
+                pass
         res = fill_results([{"sn": sn, "passed": passed, "result": detail,
                              "fail_items": fail_items, "test_type": test_type}],
                            wo, code, test_type=test_type)
-        # 直连成功：作废该 SN 在队列里的旧报文体，避免补传时用旧结果覆盖新结果
-        supersede_pending(sn)
+        # 直连成功：只作废同一测试任务的旧结果，不能按 SN 无差别作废。
+        # 同一 SN 可能先有 identity（绑定冲突/重试）或其它 test_type（interface/aging）
+        # 的待回传记录，那些仍需要补传；同时也要保留别的 test_id 的记录。
+        supersede_pending(sn, test_id=task.get("test_id", ""),
+                          test_type=test_type, wo_no=wo, test_code=code)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
         # 单台回填默认不释放（会把还没测的号一起删掉），仅在显式开启时执行
         maybe_auto_release(wo or code or "", trigger="single_fill")
@@ -2059,11 +2434,23 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                     "test_id": task.get("test_id", ""),
                     "product_model": task.get("product_model", ""),
                     "test_type": q_type,
+                    "status": task.get("status", ""),
                     "total_steps": task.get("total_steps", 0),
                     "passed": task.get("passed", 0),
                     "failed": task.get("failed", 0),
+                    "skipped": task.get("skipped", 0),
                     "duration_seconds": task.get("duration_seconds", 0),
+                    "error": str(task.get("error")
+                                 or task.get("error_message") or ""),
+                    "error_message": str(task.get("error_message")
+                                         or task.get("error") or ""),
+                    **({"finished_at": task["finished_at"].isoformat()}
+                       if isinstance(task.get("finished_at"), datetime)
+                       else ({"finished_at": str(task["finished_at"])}
+                             if task.get("finished_at") else {})),
                     **({"fail_items": q_fails} if q_fails else {}),
+                    **({"skipped_items": _task_skip_items(task)}
+                       if _task_skip_items(task) else {}),
                     **({"log_url": log_url} if log_url else {}),
                 },
                 wo_no=q_wo,
@@ -2086,6 +2473,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
 
 BACKOFF_SECONDS = [30, 60, 300]   # 第 1/2/3 次失败后的重试间隔，之后固定 300s
 MAX_ATTEMPTS = 10                 # 反复失败（工单号错/平台拒绝）不再无限重试
+SENDING_STALE_SECONDS = 600       # sending 超过 10 分钟视为进程崩溃残留，回收 pending
+DEAD_RETRY_SECONDS = 1800         # dead 行冷却 30 分钟后后台再试一次
 _flush_lock = threading.Lock()    # 后台循环与人工重试互斥
 
 
@@ -2116,13 +2505,17 @@ def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
              wo_no: str, test_code: str, error: str = "",
              fail_items: Optional[List[str]] = None,
              test_type: str = "",
-             identity_items: Optional[List[dict]] = None) -> int:
+             identity_items: Optional[List[dict]] = None,
+             raw_item: Optional[dict] = None) -> int:
     """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。
 
     主库正忙（database is locked）时重试几次，仍失败则把报文体落盘，
-    绝不能因为入队失败把这条结果彻底丢掉。identity_items 非空表示身份回传。
+    绝不能因为入队失败把这条结果彻底丢掉。identity_items 非空表示身份回传；
+    raw_item 用于日志补传等自定义 kind。
     """
-    if identity_items is not None:
+    if raw_item is not None:
+        item = dict(raw_item)
+    elif identity_items is not None:
         item = {"kind": "identity", "items": list(identity_items),
                 "wo_no": wo_no, "test_code": test_code}
     else:
@@ -2132,6 +2525,21 @@ def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
             item["fail_items"] = list(fail_items)
         if test_type:
             item["test_type"] = test_type
+    # 老化结果入 outbox 时也带上 AI 结论/归档状态，IDH 补传后仍能展示。
+    if test_type == "aging" and isinstance(item.get("result"), dict):
+        result_detail = item["result"]
+        missing = [k for k in ("ai_level", "archive_state")
+                   if not result_detail.get(k)]
+        if missing:
+            try:
+                from .result_service import ResultService
+                persisted = ResultService().get_test_detail(test_id) or {}
+                for key in missing:
+                    val = persisted.get(key)
+                    if val:
+                        result_detail[key] = val
+            except Exception:
+                pass
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     last_exc = None
     for attempt in range(3):
@@ -2188,11 +2596,8 @@ def list_outbox(limit: int = 50) -> dict:
     try:
         _ensure_outbox(con)
         con.row_factory = sqlite3.Row
-        # 进程崩溃会把行卡在 sending，10 分钟后回收成 pending，否则永远不补传
-        stale = (datetime.now() - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
-        con.execute("UPDATE idh_outbox SET status='pending' "
-                    "WHERE status='sending' AND (updated_at IS NULL OR updated_at < ?)", (stale,))
-        con.commit()
+        # 列表页只做幂等回收；后台 flush 自己也会调用 _recover_outbox_rows。
+        _recover_outbox_rows(con)
         rows = con.execute(
             "SELECT id, test_id, sn, status, attempts, last_error, next_retry_at, "
             "created_at, updated_at FROM idh_outbox ORDER BY id DESC LIMIT ?",
@@ -2205,8 +2610,55 @@ def list_outbox(limit: int = 50) -> dict:
             "SELECT COUNT(*) FROM idh_outbox WHERE status='dead'").fetchone()[0]
         blocked = con.execute(
             "SELECT COUNT(*) FROM idh_outbox WHERE status='blocked'").fetchone()[0]
+        discarded = con.execute(
+            "SELECT COUNT(*) FROM idh_outbox WHERE status='discarded'").fetchone()[0]
         return {"pending": pending, "sent": sent, "dead": dead, "blocked": blocked,
+                "discarded": discarded,
                 "items": [dict(r) for r in rows]}
+    finally:
+        con.close()
+
+
+def discard_outbox(ids: Optional[List[int]] = None, status: str = "blocked",
+                   test_id: str = "", sn: str = "") -> dict:
+    """人工丢弃 outbox 行（P1-3：清理 blocked/dead 等永久不会成功的记录）。
+
+    - 只允许丢弃 blocked / dead / superseded（pending/sending 仍会自动重试，
+      不在这里丢，避免误删断网期间待补传的结果；确实要丢请先 stop 自动重试）；
+    - 按 ids 精确指定，或按 status + test_id/sn 批量匹配；
+    - 状态改 `discarded`（终态，不删除，保留 last_error 便于审计）；
+    - 典型场景：旧工单 SN 冲突（blocked=11），管理员在 IDH 解绑后若不再需要
+      补传，可直接丢弃；仍要补传则先解绑再点「立即补传」。
+    """
+    status = str(status or "blocked").strip().lower()
+    if status not in ("blocked", "dead", "superseded", "pending"):
+        raise ValueError("只能丢弃 blocked / dead / superseded / pending 状态的记录")
+    id_list = [int(x) for x in (ids or []) if str(x).strip().isdigit()]
+    if status == "pending" and not id_list:
+        # 断网期间 pending 是待补传的合法结果；只允许按 id 精确丢弃确认无用的行
+        raise ValueError("丢弃 pending 记录必须显式指定 ids，避免误删待补传结果")
+    con = sqlite3.connect(str(_outbox_db()), timeout=10)
+    try:
+        _ensure_outbox(con)
+        _recover_outbox_rows(con)
+        conds = ["status=?"]
+        args: List = [status]
+        if id_list:
+            conds.append("id IN (%s)" % ",".join("?" for _ in id_list))
+            args.extend(id_list)
+        if str(test_id or "").strip():
+            conds.append("test_id LIKE ?")
+            args.append(f"%{str(test_id).strip()}%")
+        if str(sn or "").strip():
+            conds.append("sn=?")
+            args.append(str(sn).strip())
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cur = con.execute(
+            f"UPDATE idh_outbox SET status='discarded', updated_at=? "
+            f"WHERE {' AND '.join(conds)}", [now, *args])
+        con.commit()
+        return {"discarded": cur.rowcount or 0, "status": status,
+                "ids": id_list}
     finally:
         con.close()
 
@@ -2238,13 +2690,42 @@ def _enqueue_identity(items: List[dict], wo_no: str, test_code: str,
         _mark_outbox_blocked(outbox_id, error)
     return outbox_id
 
+def _recover_outbox_rows(con, now: str = "") -> int:
+    """后台自动恢复卡住/放弃的行，不依赖有人打开 outbox 列表页。
+
+    - sending 超时：进程崩溃/被杀导致认领后没写回结果，回收为 pending；
+    - dead 冷却到期：平台短时故障/限流造成的 dead，重新排队重试；
+    - blocked 需要管理员解绑后人工 force，不做自动恢复。
+    """
+    now = now or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    stale = (datetime.now() - timedelta(
+        seconds=SENDING_STALE_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+    cur = con.execute(
+        "UPDATE idh_outbox SET status='pending', updated_at=? "
+        "WHERE status='sending' AND (updated_at IS NULL OR updated_at < ?)",
+        (now, stale))
+    recovered = cur.rowcount or 0
+    # dead 行重置尝试次数并排到当前时间，下次 flush 可重新认领；
+    # 同时限制只恢复冷却到期的行，避免平台持续故障时每轮都打满。
+    dead_before = (datetime.now() - timedelta(
+        seconds=DEAD_RETRY_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+    cur = con.execute(
+        "UPDATE idh_outbox SET status='pending', attempts=0, next_retry_at=?, "
+        "updated_at=? WHERE status='dead' "
+        "AND (updated_at IS NULL OR updated_at <= ?)",
+        (now, now, dead_before))
+    recovered += cur.rowcount or 0
+    if recovered:
+        con.commit()
+    return recovered
+
+
 def flush_outbox(force: bool = False) -> dict:
     """补传待回传记录。
 
-    force=False 只处理 next_retry_at 到期的记录（后台定时调用）；
+    force=False 只处理 next_retry_at 到期的记录（后台定时调用），
+    并自动回收卡在 sending 的残留行、冷却到期的 dead 行；
     force=True 忽略退避（人工点「立即补传」）。
-
-    并发保护：进程内互斥 + 逐条 DB 认领（pending -> sending），
     后台循环与人工重试同时触发也不会重复回填。
     """
     cfg = _load()
@@ -2254,16 +2735,22 @@ def flush_outbox(force: bool = False) -> dict:
     if not _flush_lock.acquire(blocking=False):
         return {"ok": True, "sent": 0, "failed": 0, "message": "已有补传任务在执行，请稍后刷新"}
 
-    sent = failed = 0
+    sent = failed = deferred = 0
     try:
+        # 后台补传不阻塞等本地令牌：没令牌立刻抛出 IdhRateLimitedError，
+        # 把该行按 retry_after 延后，避免一个工位卡住整个队列。
+        _rate_local.max_wait = 0.0
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         con = sqlite3.connect(str(_outbox_db()), timeout=10)
         try:
             _ensure_outbox(con)
+            # 每次 flush 先自愈：sending 残留回收、dead 冷却重排；
+            # 不能只依赖 list_outbox() 的副作用，否则后台循环永远看不到这些行。
+            _recover_outbox_rows(con, now)
             con.row_factory = sqlite3.Row
             if force:
                 rows = con.execute(
-                    "SELECT * FROM idh_outbox WHERE status IN ('pending','blocked') "
+                    "SELECT * FROM idh_outbox WHERE status IN ('pending','blocked','dead') "
                     "ORDER BY id ASC"
                 ).fetchall()
             else:
@@ -2274,13 +2761,17 @@ def flush_outbox(force: bool = False) -> dict:
         finally:
             con.close()
 
+        claim_states = ("pending", "blocked", "dead") if force else ("pending", "blocked")
+        claim_marks = ",".join("?" for _ in claim_states)
         for row in rows:
-            # 认领：只有把 pending 改成 sending 成功的那一方才发，避免重复回填
+            # 认领：只有把 pending/blocked 改成 sending 成功的那一方才发，避免重复回填。
+            # force 允许人工重放 dead（平台短时故障导致的放弃行）。
             con = sqlite3.connect(str(_outbox_db()), timeout=10)
             try:
                 cur = con.execute(
-                    "UPDATE idh_outbox SET status='sending', updated_at=? "
-                    "WHERE id=? AND status IN ('pending','blocked')", (now, row["id"]))
+                    f"UPDATE idh_outbox SET status='sending', updated_at=? "
+                    f"WHERE id=? AND status IN ({claim_marks})",
+                    (now, row["id"], *claim_states))
                 con.commit()
                 claimed = cur.rowcount == 1
             finally:
@@ -2295,11 +2786,30 @@ def flush_outbox(force: bool = False) -> dict:
             else:
                 last_error = ""
 
+            rate_limited = False
+            retry_after = 0.0
             if item is not None:
                 try:
                     if item.get("kind") == "identity":
                         upload_identity(item.get("items") or [],
                                         item.get("wo_no", ""), item.get("test_code", ""))
+                    elif item.get("kind") == "log":
+                        task = {
+                            "test_id": item.get("test_id", ""),
+                            "serial_number": item.get("sn", ""),
+                            "wo_no": item.get("wo_no", ""),
+                            "test_code": item.get("test_code", ""),
+                            "params": {"wo_no": item.get("wo_no", ""),
+                                       "test_code": item.get("test_code", "")},
+                        }
+                        url = _upload_test_log_once(
+                            task, item.get("test_type") or "interface",
+                            item.get("reason") or "", cfg)
+                        if not url:
+                            # 本地日志已不存在：无需再补传，记成功避免死循环
+                            logger.info(
+                                f"日志补传跳过（本地日志不存在）: "
+                                f"test_id={item.get('test_id', '')}")
                     else:
                         fill_results(
                             [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
@@ -2310,6 +2820,10 @@ def flush_outbox(force: bool = False) -> dict:
                             test_type=item.get("test_type") or "",
                         )
                     last_error = ""
+                except IdhRateLimitedError as e:
+                    last_error = str(e)
+                    rate_limited = True
+                    retry_after = max(1.0, float(getattr(e, "retry_after", 0.0) or 0.0))
                 except Exception as e:
                     last_error = str(e)
 
@@ -2320,6 +2834,16 @@ def flush_outbox(force: bool = False) -> dict:
                         "UPDATE idh_outbox SET status='sent', attempts=attempts+1, "
                         "last_error='', updated_at=? WHERE id=?", (now, row["id"]))
                     sent += 1
+                elif rate_limited:
+                    # 限流不是结果本身失败：不累加 attempts，按 retry_after 延后，
+                    # 避免短时高频把正常结果打进 dead。
+                    nxt = datetime.now().timestamp() + retry_after
+                    nxt_s = datetime.fromtimestamp(nxt).strftime("%Y-%m-%d %H:%M:%S")
+                    con.execute(
+                        "UPDATE idh_outbox SET status='pending', last_error=?, "
+                        "next_retry_at=?, updated_at=? WHERE id=?",
+                        (last_error[:500], nxt_s, now, row["id"]))
+                    deferred += 1
                 else:
                     attempts = int(row["attempts"] or 0) + 1
                     # 身份冲突是平台侧绑定问题，重试不会成功；直接 blocked，
@@ -2328,7 +2852,9 @@ def flush_outbox(force: bool = False) -> dict:
                             and _is_identity_conflict(last_error)):
                         status = "blocked"
                     else:
-                        # 反复失败（工单号错、平台拒绝等）不再无限重试，标 dead 交人工处理
+                        # 连续失败先标 dead（冷却后后台自动重排重试，见
+                        # _recover_outbox_rows / DEAD_RETRY_SECONDS）；
+                        # 人工「立即补传」也可强制重放 dead 行。
                         status = "dead" if attempts >= MAX_ATTEMPTS else "pending"
                     nxt = datetime.now().timestamp() + _backoff_seconds(attempts)
                     nxt_s = datetime.fromtimestamp(nxt).strftime("%Y-%m-%d %H:%M:%S")
@@ -2340,26 +2866,103 @@ def flush_outbox(force: bool = False) -> dict:
                 con.commit()
             finally:
                 con.close()
+            if rate_limited:
+                # 平台当前已限流，本轮不再继续打后面的行，交给下一轮补传
+                break
     finally:
+        try:
+            del _rate_local.max_wait
+        except AttributeError:
+            pass
         _flush_lock.release()
 
-    if sent or failed:
-        logger.info(f"IDH 待回传补传: 成功 {sent}，失败 {failed}")
-    return {"ok": True, "sent": sent, "failed": failed,
-            "message": f"补传完成：成功 {sent}，失败 {failed}"}
+    if sent or failed or deferred:
+        logger.info(f"IDH 待回传补传: 成功 {sent}，失败 {failed}，限流延后 {deferred}")
+    return {"ok": True, "sent": sent, "failed": failed, "deferred": deferred,
+            "message": f"补传完成：成功 {sent}，失败 {failed}"
+                       + (f"，限流延后 {deferred}" if deferred else "")}
 
 
-def supersede_pending(sn: str) -> int:
-    """直连回填成功后，把该 SN 在队列里的旧报文体作废，避免旧结果覆盖新结果。"""
+def _split_wo_code(wo_no: str = "", test_code: str = "") -> tuple:
+    """统一 (wo_no, test_code) 便于比较两条 outbox 是否属于同一工单。"""
+    wo = str(wo_no or "").strip()
+    if wo.startswith("IDH-"):
+        wo = wo[4:]
+    code = ""
+    try:
+        code = normalize_test_code(test_code)
+    except Exception:
+        code = str(test_code or "").strip().upper()
+    return wo, code
+
+
+def supersede_pending(sn: str, test_id: str = "", test_type: str = "",
+                      wo_no: str = "", test_code: str = "") -> int:
+    """直连回填成功后，仅作废与本次结果匹配的旧待回传记录。
+
+    旧实现按 SN 无差别把 status='pending' 全部改成 superseded，会把同一 SN
+    下其它工单/其它 test_type（interface vs aging）/其它 test_id 的待补传结果
+    以及 identity 记录一起作废，导致断网期间积压的结果永久丢失。
+
+    匹配规则：
+      - 只处理 pending（sending/sent/blocked/dead 不动），identity/log 永远不动；
+      - 传了 test_type 时只作废相同 test_type 的记录，避免 interface 回填
+        把同 SN 的 aging 待回传结果作废；
+      - 传了工单/产测码时只作废属于同一工单的记录，避免跨工单误作废；
+      - 同一工单、同一 test_type、同一 SN 的旧待回传（即使 test_id 不同，
+        比如上一轮失败入队、这一轮重测直连成功）仍应作废，否则旧结果补传
+        会覆盖新结果；信息不足以确认同工单时，仅 test_id 相同才作废。
+    """
     if not sn:
         return 0
+    test_id = str(test_id or "").strip()
+    test_type = str(test_type or "").strip().lower()
+    want_wo, want_code = _split_wo_code(wo_no, test_code)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     con = sqlite3.connect(str(_outbox_db()), timeout=10)
     try:
         _ensure_outbox(con)
+        rows = con.execute(
+            "SELECT id, test_id, payload_json FROM idh_outbox "
+            "WHERE sn=? AND status='pending'", (sn,)).fetchall()
+        ids = []
+        for row_id, row_test_id, payload_json in rows:
+            try:
+                item = json.loads(payload_json or "{}")
+            except Exception:
+                continue
+            # identity/log 记录是设备身份/日志回传，不是本次测试结果，不能顺手作废
+            if item.get("kind") in ("identity", "log"):
+                continue
+            item_test_id = str(item.get("test_id") or row_test_id or "").strip()
+            same_id = bool(test_id and item_test_id == test_id)
+            item_type = str(item.get("test_type") or "").strip().lower()
+            if test_type and item_type and item_type != test_type:
+                continue
+            item_wo, item_code = _split_wo_code(
+                item.get("wo_no"), item.get("test_code"))
+            wo_match = True
+            if want_wo and item_wo and item_wo != want_wo:
+                wo_match = False
+            if want_code and item_code and item_code != want_code:
+                wo_match = False
+            if not wo_match:
+                continue
+            if not same_id:
+                # 不同 test_id：必须能确认同一 test_type 且同一工单，
+                # 否则可能是其它工单/老化/旧格式记录，保守不做废。
+                if not test_type or not item_type:
+                    continue
+                if not ((want_wo and item_wo) or (want_code and item_code)):
+                    continue
+            ids.append(row_id)
+        if not ids:
+            return 0
+        marks = ",".join("?" for _ in ids)
         cur = con.execute(
-            "UPDATE idh_outbox SET status='superseded', updated_at=? "
-            "WHERE sn=? AND status='pending'", (now, sn))
+            f"UPDATE idh_outbox SET status='superseded', updated_at=? "
+            f"WHERE id IN ({marks}) AND status='pending'",
+            [now, *ids])
         con.commit()
         return cur.rowcount
     except Exception as e:
@@ -2381,6 +2984,79 @@ async def outbox_loop(interval: float = 60.0) -> None:
 
 
 
+def _normalize_archive_state(value: str) -> str:
+    state = str(value or "").strip().lower()
+    return state if state in ("none", "complete", "partial", "disabled") else "none"
+
+
+def _aging_ai_summary(test_id: str) -> str:
+    """取 aging_analysis 的 hints 前 3 条，最多 500 字；取不到返回空串。"""
+    try:
+        from .aging_analysis import analyze_aging
+        res = analyze_aging(test_id) or {}
+        hints = [str(x).strip() for x in (res.get("hints") or [])
+                 if str(x or "").strip()]
+        return "；".join(hints[:3])[:500]
+    except Exception as e:
+        logger.warning(f"读取老化 AI 摘要失败 [{test_id}]: {e}")
+        return ""
+
+
+def _zip_aging_fallback(archive_dir: str, test_id: str) -> Optional[Path]:
+    """精简包：只含 meta.json + aging_log.log.gz + syslog.log.gz。"""
+    src = Path(archive_dir) if archive_dir else None
+    if not src or not src.is_dir():
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(test_id or "unknown"))
+    out = Path("/tmp") / f"aging_{safe}_fallback.zip"
+    names = ("meta.json", "aging_log.log.gz", "syslog.log.gz")
+    count = 0
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name in names:
+            p = src / name
+            if p.is_file():
+                zf.write(p, name)
+                count += 1
+    if not count:
+        try:
+            out.unlink()
+        except Exception:
+            pass
+        return None
+    return out
+
+
+_TERMINAL_STATUSES = {"completed", "failed", "stopped", "interrupted"}
+
+
+def _record_status(test_id: str) -> str:
+    try:
+        con = _results_db()
+        try:
+            row = con.execute(
+                "SELECT status FROM web_test_records WHERE test_id=?",
+                (test_id,)).fetchone()
+            return str(row[0] or "") if row else ""
+        finally:
+            con.close()
+    except Exception:
+        return ""
+
+
+def _wait_terminal_status(test_id: str, timeout: float = 120.0,
+                          interval: float = 2.0) -> str:
+    """等测试进入终态再上传，避免 IDH 收到 status=running/空 module_summary。"""
+    import time as _time
+    deadline = _time.time() + max(0.0, float(timeout))
+    while True:
+        status = _record_status(test_id)
+        if not status or status in _TERMINAL_STATUSES:
+            return status
+        if _time.time() >= deadline:
+            return status
+        _time.sleep(max(0.05, float(interval)))
+
+
 def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
     """把一次老化历史（元数据 + summary/full 归档）上传到 IDH。
 
@@ -2391,6 +3067,8 @@ def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
     cfg = _load()
     if not (cfg.get("enabled") and cfg.get("base_url")):
         return None
+    # 归档可能在终态落库前触发；先等 completed/failed/stopped/interrupted
+    _wait_terminal_status(test_id)
     try:
         from .result_service import ResultService
         from . import aging_archive
@@ -2409,7 +3087,76 @@ def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
         return None
     wo = str(detail.get("wo_no") or cfg.get("wo_no") or "").strip()
     status = str(detail.get("status") or "")
-    result = "pass" if status == "completed" else "fail"
+    ai_level = str(detail.get("ai_level") or "").strip().upper()
+    # 与 IDH 侧结果归一化保持一致：风险/不确定不能当 PASS，也不能当 FAIL。
+    if ai_level in ("PASS_WITH_RISK", "INCONCLUSIVE"):
+        result = "risk"
+    elif ai_level == "FAIL":
+        result = "fail"
+    elif status == "completed":
+        result = "pass"
+    else:
+        result = "fail"
+    archive_state = _normalize_archive_state(detail.get("archive_state") or "none")
+    # 老化 AI 摘要按契约：aging_analysis.hints 前 3 条，≤500 字；取不到为空。
+    ai_summary = _aging_ai_summary(test_id)
+
+    # 文件上限按 idh_file_max_mb（旧配置 max_archive_mb 兼容）。
+    # 超限先回退 meta+日志精简包；精简包仍超限则跳文件，不写 outbox。
+    upload_full = bool(full)
+    zip_path = None
+    zip_error = ""
+    fallback_used = False
+    skipped_size = False
+    skipped_mb = 0.0
+    limit_mb = float(cfg.get("idh_file_max_mb")
+                     or cfg.get("max_archive_mb") or 200)
+    limit_bytes = max(1, int(limit_mb * 1024 * 1024))
+    try:
+        zip_path = aging_archive.zip_archive(
+            test_id, summary_only=not upload_full)
+        if zip_path and zip_path.is_file() and zip_path.stat().st_size > limit_bytes:
+            size_mb = zip_path.stat().st_size / 1024 / 1024
+            logger.warning(f"老化归档 {test_id} 超 IDH 上限：{size_mb:.1f}MB > "
+                           f"{limit_mb:.0f}MB，回退精简包")
+            try:
+                zip_path.unlink()
+            except Exception:
+                pass
+            fallback = _zip_aging_fallback(
+                str(detail.get("archive_dir") or ""), test_id)
+            if fallback and fallback.is_file():
+                fallback_mb = fallback.stat().st_size / 1024 / 1024
+                if fallback_mb > limit_mb:
+                    skipped_size = True
+                    skipped_mb = fallback_mb
+                    try:
+                        fallback.unlink()
+                    except Exception:
+                        pass
+                    zip_path = None
+                    archive_state = "partial"
+                    try:
+                        aging_archive._update_record(test_id, archive_state="partial")
+                    except Exception:
+                        pass
+                    logger.warning(
+                        f"老化精简包仍超 IDH 上限：{fallback_mb:.1f}MB > "
+                        f"{limit_mb:.0f}MB，跳过文件上传")
+                else:
+                    zip_path = fallback
+                    fallback_used = True
+                    archive_state = "partial"
+                    try:
+                        aging_archive._update_record(test_id, archive_state="partial")
+                    except Exception:
+                        pass
+            else:
+                zip_path = None
+                zip_error = "无法生成 meta+日志精简包"
+    except Exception as e:
+        zip_error = str(e)
+        logger.warning(f"打包老化归档失败 [{test_id}]: {e}")
 
     body = {
         "test_id": test_id,
@@ -2427,6 +3174,8 @@ def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
         "module_summary": detail.get("module_summary") or {},
         "fail_items": detail.get("fail_items") or [],
         "ai_level": detail.get("ai_level") or "",
+        "archive_state": archive_state,
+        "ai_summary": ai_summary[:500],
         "started_at": detail.get("created_at") or "",
         "finished_at": detail.get("finished_at") or "",
     }
@@ -2440,42 +3189,56 @@ def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
     except Exception as e:
         logger.warning(f"老化历史上传失败（元数据）[{test_id}]: {e}")
         _update_history_sync(test_id, "meta_failed", "")
-        outbox_add(test_id, full, f"元数据: {e}")
+        outbox_add(test_id, upload_full, f"元数据: {e}")
         return {"ok": False, "error": str(e)}
 
-    # 归档 zip（summary/full 由归档目录内容决定）
-    zip_path = None
-    try:
-        zip_path = aging_archive.zip_archive(test_id)
-    except Exception as e:
-        logger.warning(f"打包老化归档失败 [{test_id}]: {e}")
+    # 归档 zip 已在元数据前准备好（超限时回退精简包）
+    if zip_error:
+        logger.warning(f"打包老化归档失败 [{test_id}]: {zip_error}")
+    if skipped_size:
+        _update_history_sync(test_id, "file_skipped_size", "")
+        logger.warning(f"老化归档 {test_id} 文件跳过：精简包 "
+                       f"{skipped_mb:.1f}MB 仍超过 {limit_mb:.0f}MB")
+        return {"ok": False, "history_id": history_id, "skipped": True,
+                "reason": "file_skipped_size", "size_mb": round(skipped_mb, 1)}
     if not zip_path or not zip_path.is_file():
         _update_history_sync(test_id, "file_missing", "")
-        outbox_add(test_id, full, "归档 zip 不存在")
+        outbox_add(test_id, upload_full, "归档 zip 不存在")
         return {"ok": False, "history_id": history_id, "error": "archive zip missing"}
 
     url = (cfg.get("base_url") or "").rstrip("/") + \
         f"/public/test/{_quote(code)}/aging/history/{_quote(history_id)}/file"
     try:
-        _throttle()
+        _apply_throttle(cfg)
         timeout = max(120.0, float(cfg.get("timeout") or 15) * 10)
         with httpx.Client(timeout=timeout) as client, open(zip_path, "rb") as f:
             resp = client.post(
                 url,
                 files={"file": (zip_path.name, f, "application/zip")},
-                data={"kind": "full" if full else "summary"},
+                data={"kind": "full" if upload_full else "summary"},
             )
+        if resp.status_code == 429:
+            retry_after = _retry_after_seconds(getattr(resp, "headers", None))
+            _mark_rate_limited(cfg, retry_after)
+            raise IdhRateLimitedError(
+                f"IDH 平台限流（HTTP 429），约 {max(1, int(retry_after))}s 后重试",
+                retry_after=retry_after)
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
         payload = resp.json()
         file_url = str(((payload.get("data") or {}).get("url")) or "")
-        _update_history_sync(test_id, "ok", file_url)
-        logger.info(f"老化历史已上传 IDH: {test_id} kind={'full' if full else 'summary'} {file_url}")
-        return {"ok": True, "history_id": history_id, "url": file_url}
+        _update_history_sync(
+            test_id, "file_summary_fallback" if fallback_used else "ok", file_url)
+        logger.info(
+            f"老化历史已上传 IDH: {test_id} "
+            f"kind={'full' if upload_full else 'summary'}"
+            f"{'（精简包）' if fallback_used else ''} {file_url}")
+        return {"ok": True, "history_id": history_id, "url": file_url,
+                "fallback": fallback_used}
     except Exception as e:
         logger.warning(f"老化历史上传失败（文件）[{test_id}]: {e}")
         _update_history_sync(test_id, "file_failed", "")
-        outbox_add(test_id, full, f"文件: {e}")
+        outbox_add(test_id, upload_full, f"文件: {e}")
         return {"ok": False, "history_id": history_id, "error": str(e)}
     finally:
         try:

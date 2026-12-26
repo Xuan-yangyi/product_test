@@ -31,15 +31,15 @@
       <el-icon><Tickets /></el-icon>
       <span>工单任务</span>
     </el-menu-item>
-    <el-menu-item v-if="currentLine === 'SM13'" index="/production">
+    <el-menu-item v-if="currentLine === 'SM13'" index="/interface-test">
       <el-icon><Promotion /></el-icon>
-      <span>生产测试</span>
+      <span>SM13 接口测试</span>
     </el-menu-item>
     <el-menu-item index="/cluster-aging">
       <el-icon><Connection /></el-icon>
       <span>老化测试</span>
     </el-menu-item>
-    <el-menu-item index="/interface-test">
+    <el-menu-item v-if="currentLine !== 'SM13'" index="/interface-test">
       <el-icon><Cpu /></el-icon>
       <span>接口测试</span>
     </el-menu-item>
@@ -63,16 +63,21 @@
       <el-icon><Setting /></el-icon>
       <span>配置管理</span>
     </el-menu-item>
+    <el-menu-item index="/firmware">
+      <el-icon><Box /></el-icon>
+      <span>固件版本</span>
+    </el-menu-item>
   </el-menu>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useRoute } from 'vue-router'
-import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files, Tickets, Promotion } from '@element-plus/icons-vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Document, Setting, Connection, Cpu, Picture, VideoCamera, ArrowDown, Files, Tickets, Promotion, Box } from '@element-plus/icons-vue'
 import { useProductLine } from '@/stores/productLine'
 
 const route = useRoute()
+const router = useRouter()
 const activeRoute = computed(() => {
   const path = route.path
   if (path.startsWith('/test-config') || path.startsWith('/test-run')) return '/cluster-aging'
@@ -92,6 +97,11 @@ const productLines = [
 
 function handleProductLineSwitch(line: string) {
   switchTo(line as 'Athena2' | 'X2' | 'SM13')
+  // SM13 主入口 = /interface-test（接口循环/产测码）。/production（产测循环）
+  // 只是高级入口，不进 SM13 导航；切到其它线时若停在 /production 则退回接口测试。
+  if (line !== 'SM13' && route.path === '/production') {
+    router.push('/interface-test')
+  }
 }
 </script>
 

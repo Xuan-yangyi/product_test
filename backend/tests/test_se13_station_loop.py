@@ -556,3 +556,142 @@ def test_mark_defective_sets_pool_status(tmp_path, mocker):
         assert con.execute("SELECT status FROM oem_mac_pool WHERE id=1").fetchone()[0] == "defective"
     finally:
         con.close()
+
+
+def test_pick_retry_skips_passed_pair(tmp_path, mocker):
+    """PASS 后 current_* 只为删除/占用判断保留，下一轮必须取新号。"""
+    from backend.config import Config
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    con.execute("CREATE TABLE oem_sn_pool"
+                "(id INTEGER PRIMARY KEY,line TEXT,sn0 TEXT,sn1 TEXT,status TEXT,batch TEXT)")
+    con.execute("CREATE TABLE oem_mac_pool"
+                "(id INTEGER PRIMARY KEY,line TEXT,mac0 TEXT,mac1 TEXT,status TEXT,batch TEXT)")
+    con.execute("INSERT INTO oem_sn_pool VALUES(1,'SM13','SN0','DEV1','used','')")
+    con.execute("INSERT INTO oem_mac_pool VALUES(1,'SM13','e0a509030e97','e0a509030e33','used','')")
+    con.commit()
+    con.close()
+
+    task = object.__new__(station_loop.StationTask)
+    task.cfg = {"line": "SM13", "current_sn_id": 1, "current_mac_id": 1,
+                "last_result": "pass"}
+    assert task._pick_retry() == (None, None)
+
+
+def test_wait_for_board_power_off_detects_ssh_down(mocker):
+    task = object.__new__(station_loop.StationTask)
+    task.cfg = {}
+    task._stop = mocker.Mock()
+    task._stop.is_set.return_value = False
+    task._ssh_ok = mocker.Mock(return_value=False)
+    task._log = lambda msg: None
+    assert task._wait_for_board_power_off("10.0.0.1", 10) is True
+
+
+def _seed_pool(tmp_path, mocker, line="SE13", n=6):
+    from backend.config import Config
+    from backend.services.oem_service import get_oem_service
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    svc = get_oem_service()
+    svc.ensure_tables()
+    con = svc._db()
+    try:
+        for i in range(n):
+            con.execute(
+                "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch) "
+                "VALUES(?,?,?,'unused','IDH-W1')",
+                (line, f"SN{i}", f"DEV{i}"))
+            if line != "SE13":
+                con.execute(
+                    "INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch) "
+                    "VALUES(?,?,?,'unused','IDH-W1')",
+                    (line, f"M{i}", f"M{i}B"))
+        con.commit()
+    finally:
+        con.close()
+    return svc
+
+
+def test_claim_first_sn_concurrent_threads_unique(tmp_path, mocker):
+    """C-05：3+ 工位并发创建时，_claim_first_sn 不能拿到重复 SN。"""
+    import threading
+    svc = _seed_pool(tmp_path, mocker, "SE13", 6)
+    workers = 6
+    barrier = threading.Barrier(workers)
+    results, errors = [], []
+
+    def claim():
+        try:
+            barrier.wait(timeout=10)
+            results.append(station_loop.StationTask._claim_first_sn("SE13", "IDH-W1"))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=claim) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert not errors
+    assert len(results) == workers
+    assert all(r for r in results)
+    ids = [r["id"] for r in results]
+    sns = [r["sn0"] for r in results]
+    assert len(set(ids)) == workers
+    assert len(set(sns)) == workers
+    con = svc._db()
+    try:
+        rows = con.execute(
+            "SELECT id,status FROM oem_sn_pool WHERE id IN (%s)"
+            % ",".join("?" * workers), ids).fetchall()
+    finally:
+        con.close()
+    assert len(rows) == workers
+    assert all(r["status"] == "used" for r in rows)
+
+
+def test_claim_first_pair_concurrent_threads_unique(tmp_path, mocker):
+    """C-05：SM13 并发创建时 SN 与 MAC 都不能重复。"""
+    import threading
+    svc = _seed_pool(tmp_path, mocker, "SM13", 6)
+    workers = 6
+    barrier = threading.Barrier(workers)
+    results, errors = [], []
+
+    def claim():
+        try:
+            barrier.wait(timeout=10)
+            results.append(station_loop.StationTask._claim_first_pair("SM13", "IDH-W1"))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=claim) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert not errors
+    assert len(results) == workers
+    assert all(sn and mac for sn, mac in results)
+    sn_ids = [sn["id"] for sn, _ in results]
+    mac_ids = [mac["id"] for _, mac in results]
+    sns = [sn["sn0"] for sn, _ in results]
+    macs = [mac["mac0"] for _, mac in results]
+    assert len(set(sn_ids)) == workers
+    assert len(set(mac_ids)) == workers
+    assert len(set(sns)) == workers
+    assert len(set(macs)) == workers
+    con = svc._db()
+    try:
+        sn_rows = con.execute(
+            "SELECT status FROM oem_sn_pool WHERE id IN (%s)"
+            % ",".join("?" * workers), sn_ids).fetchall()
+        mac_rows = con.execute(
+            "SELECT status FROM oem_mac_pool WHERE id IN (%s)"
+            % ",".join("?" * workers), mac_ids).fetchall()
+    finally:
+        con.close()
+    assert all(r["status"] == "used" for r in sn_rows)
+    assert all(r["status"] == "used" for r in mac_rows)

@@ -42,6 +42,15 @@
               </template>
             </div>
           </div>
+          <div v-if="s==='back' && backOffline" class="frame placeholder" style="position:absolute;inset:0;z-index:1;background:rgba(0,0,0,0.85);display:flex;align-items:center;justify-content:center;pointer-events:none">
+            <div style="text-align:center">
+              <p class="ph-main" style="color:#fff">后置相机离线</p>
+              <p class="ph-sub" style="color:#aaa">相机未接入/不可达，接线后自动恢复</p>
+            </div>
+          </div>
+          <div v-if="s==='front' && frontPassthrough && !boardOffline" class="passthrough-hint">
+            前置转码失败，已切直通（HEVC）；部分客户端需专用播放器
+          </div>
           <video :ref="el=>setVideoRef(s,el)" autoplay playsinline muted class="frame" @click="toggleFullscreen(s)" @loadedmetadata="updateQrGuide" style="cursor:pointer" :style="filterStyle" title="点击全屏" />
           <!-- 中心 25% 对位框：二维码落在这块区域里解码最稳（镜头中心成像最锐）。
                框按视频实际显示区域计算，兼容 16:9 / 4:3 与黑边。 -->
@@ -193,6 +202,8 @@ const filterStyle = computed(() => ({
 const pcMap = new Map()
 const videoRefs = new Map()
 const webrtcConnecting = ref(true)
+const boardUrlRef = ref('')
+let lastFrontMode = 'transcode'
 
 // —— 板子离线处理：完全停 + 手动恢复（不做任何自动重试）——
 // 为什么不自动重试：板子没接时重试永远不会成功，只会刷日志/刷弹窗。
@@ -235,7 +246,8 @@ async function startWebRTC(c, u, delay) {
  pc.ontrack=(ev)=>{ const v=videoRefs.get(c); if(v&&ev.streams[0]){v.srcObject=ev.streams[0];if(c==='front')webrtcConnecting.value=false} }
  try{ const o=await pc.createOffer(); await pc.setLocalDescription(o)
   await new Promise(r=>{if(pc.iceGatheringState==='complete')r();else{const ck=()=>{if(pc.iceGatheringState==='complete')r();else setTimeout(ck,200)};ck()}})
-  const r=await fetch('/api/v1/camera/webrtc/whep/cam_'+c,{method:'POST',headers:{'Content-Type':'application/sdp'},body:pc.localDescription.sdp})
+  const path = (c==='front' && frontPassthrough.value) ? 'cam_front_passthrough' : ('cam_'+c)
+  const r=await fetch('/api/v1/camera/webrtc/whep/'+path,{method:'POST',headers:{'Content-Type':'application/sdp'},body:pc.localDescription.sdp})
   if(!r.ok)throw new Error('WHEP '+r.status); await pc.setRemoteDescription({type:'answer',sdp:await r.text()})
   console.log('WebRTC '+c+' connected'); whepFails=0
  }catch(e){console.warn('WebRTC '+c+':',e);stopWebRTC(c);onWebrtcFail(c,u)} }
@@ -250,6 +262,7 @@ function onWebrtcFail(c: string, u: string){
   }
 }
 async function initWebRTC(){ try{ const cfg=await(await fetch('/api/v1/camera/webrtc/config')).json()
+ boardUrlRef.value = cfg.boardUrl || ''
  for(const cn of cfg.cams) startWebRTC(cn,cfg.boardUrl, cn==='front'?1000:2000) }catch(e){console.error('WebRTC init:',e)} }
 
 
@@ -332,6 +345,17 @@ const frontOnline = computed<boolean>(() => {
   const c = cameras.value.find((x: any) => x.name === 'front')
   return !!(c && c.source_ok)
 })
+// 后置相机不可达：显式显示「离线」，不再黑屏/一直转圈
+const backOffline = computed<boolean>(() => {
+  const c = cameras.value.find((x: any) => x.name === 'back')
+  return !!c && !c.source_ok
+})
+// 前置转码失败时 relay 报 mode=passthrough：改走 cam_front_passthrough 直通
+const frontMode = computed<string>(() => {
+  const c = cameras.value.find((x: any) => x.name === 'front')
+  return String((c && (c as any).mode) || 'transcode')
+})
+const frontPassthrough = computed<boolean>(() => frontMode.value === 'passthrough')
 
 function sideLabel(name: CamSide) {
   return name === 'front' ? '正面' : '背面'
@@ -401,6 +425,15 @@ async function poll() {
     cameras.value = r.cameras
     fps.value = Math.round(r.fps_cap ?? 0)
     pollFails = 0                                 // 成功：清零离线计数
+    // 前置模式切换（transcode <-> passthrough）：重建前置 WHEP，避免停在旧流
+    const modeNow = String((r.cameras.find((c: any) => c.name === 'front') || {}).mode || 'transcode')
+    if (modeNow !== lastFrontMode && r.boardUrl !== undefined) {
+      // boardUrl 不在 status 里；沿用 initWebRTC 的 boardUrl 通过 ref 保存
+    }
+    if (modeNow !== lastFrontMode && boardUrlRef.value) {
+      lastFrontMode = modeNow
+      startWebRTC('front', boardUrlRef.value, 0)
+    }
     // 该路已经能出帧了就把重连标记摘掉，让 <img> 自己接管
     if (failed.value.size) {
       const next = new Set(failed.value)
@@ -553,6 +586,11 @@ onBeforeUnmount(() => {
 .card-head .title {
   font-size: 14px;
   font-weight: 600;
+}
+.passthrough-hint {
+  position: absolute; left: 8px; bottom: 8px; z-index: 2;
+  background: rgba(190, 110, 0, 0.92); color: #fff;
+  font-size: 12px; padding: 2px 8px; border-radius: 4px;
 }
 .frame-wrap {
   position: relative;

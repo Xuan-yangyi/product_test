@@ -41,11 +41,13 @@ def _is_under(path: Path, base: Path) -> bool:
         return False
 
 
-def sync_tftp_root(root, package) -> int:
-    """把固件包内容（硬链接优先）同步到产品 TFTP 目录。
+def sync_tftp_root(root, package, use_link: bool = True) -> int:
+    """把固件包内容同步到产品 TFTP 目录。
 
     oem_*.bin / config.txt / OEMconfig.ini 属于任务/产品动态文件，不覆盖。
-    同一文件系统用硬链接，避免每个产品复制一份 1GB+ 固件。
+    `use_link=True`（生产流程默认）同一文件系统用硬链接，避免每个产品复制
+    一份 1GB+ 固件；`use_link=False` 强制真实拷贝，用于「按 line 同步已
+    apply 版本包」——硬链接会让两条产品线共享同一 inode，身份无法区分。
     """
     import os
     import shutil
@@ -73,10 +75,14 @@ def sync_tftp_root(root, package) -> int:
                 if dst.is_dir():
                     continue
                 dst.unlink()
-            try:
-                os.link(src, dst)
-            except OSError:
-                shutil.copy2(src, dst)
+            if use_link:
+                try:
+                    os.link(src, dst)
+                    count += 1
+                    continue
+                except OSError:
+                    pass
+            shutil.copy2(src, dst)
             count += 1
         except Exception:
             continue

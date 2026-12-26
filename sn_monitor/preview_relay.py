@@ -11,6 +11,8 @@
 
 import json
 import os
+
+import camera_config
 import re
 import subprocess
 import threading
@@ -27,10 +29,8 @@ PORT = int(os.environ.get("PREVIEW_PORT", "8091"))
 FFMPEG = os.environ.get("PREVIEW_FFMPEG",
                         "/opt/sophon/sophon-ffmpeg-latest/bin/ffmpeg")
 CAMERAS = {
-    "front": os.environ.get("PREVIEW_RTSP_FRONT",
-                            "rtsp://admin:123456@192.168.150.9:554/stream1"),
-    "back": os.environ.get("PREVIEW_RTSP_BACK",
-                           "rtsp://admin:123456@192.168.150.8:554/stream1"),
+    "front": camera_config.rtsp("front"),
+    "back": camera_config.rtsp("back"),
 }
 RES_HEIGHT = {"4k": 1080, "1080p": 1080, "720p": 720, "360p": 360}
 DEFAULT_RES = os.environ.get("PREVIEW_RES", "720p")
@@ -39,6 +39,21 @@ BOUNDARY = "snframe"
 # sn_monitor 落盘的正面命中结果（只读，用于调机页回显/弹窗）
 RESULTS_DIR = os.environ.get("PREVIEW_RESULTS_DIR",
                              "/data/product_test/sn_monitor/data/sn_results")
+# 前置转码/直通模式标记：supervisor 在 ffmpeg 连续失败后写 passthrough，
+# 前端据此切到 cam_front_passthrough（WebRTC 直通），并在状态里标 mode。
+FRONT_MODE_FILE = os.environ.get(
+    "PREVIEW_FRONT_MODE_FILE", "/data/product_test/log/preview_front_mode")
+
+
+def front_mode() -> str:
+    try:
+        with open(FRONT_MODE_FILE, "r") as f:
+            mode = (f.read() or "").strip().lower()
+        if mode in ("passthrough", "transcode"):
+            return mode
+    except Exception:
+        pass
+    return "transcode"
 _CAP_RE = re.compile(r"^sn_([A-Z0-9]+)_(\d{8}_\d{6})\.jpg$")
 
 
@@ -148,7 +163,13 @@ class Camera:
         with self.lock:
             age = time.time() - self.frame_at if self.frame_at else None
             ok = bool(self.frame and age is not None and age < 10)
-        return {"name": self.name, "source_ok": ok,
+        mode = "stream"
+        if self.name == "front":
+            # 转码失败后 supervisor 会置 passthrough：前端改用直通路径
+            mode = "transcode" if ok else front_mode()
+        elif not ok:
+            mode = "offline"
+        return {"name": self.name, "source_ok": ok, "mode": mode,
                 "err": "" if ok else (self.error or "等待画面"),
                 "age": round(age, 1) if age is not None else None}
 

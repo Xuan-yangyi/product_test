@@ -4,7 +4,9 @@
 使用 asyncio.Lock 实现。
 """
 import asyncio
+import errno
 import logging
+import os
 from typing import Dict, Optional
 from ..engine.serial_client import SerialClient
 
@@ -21,6 +23,77 @@ class ResourcePool:
         self._locks: Dict[str, asyncio.Lock] = {}
         self._clients: Dict[str, SerialClient] = {}
         self._in_use: Dict[str, bool] = {}
+
+    @staticmethod
+    def _serial_process_holders(port: str) -> list:
+        """返回打开着该串口设备的进程 PID 列表（best-effort）。
+
+        pyserial 的 exclusive=True 在部分版本/内核上不会设置 TIOCEXCL，
+        被 console/getty 占用的 ttyS0 仍能被 root 打开。这里直接扫
+        /proc/<pid>/fd，平台以 root 运行时可看到所有进程的 fd。
+        """
+        try:
+            real = os.path.realpath(port)
+        except OSError:
+            return []
+        holders = []
+        try:
+            pids = [n for n in os.listdir("/proc") if n.isdigit()]
+        except OSError:
+            return []
+        for pid in pids:
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if os.path.realpath(os.path.join(fd_dir, fd)) == real:
+                        holders.append(int(pid))
+                        break
+                except OSError:
+                    continue
+        return holders
+
+    @staticmethod
+    def _kernel_console_devices() -> set:
+        """从 /proc/consoles 读取内核当前占用的 console 设备名。"""
+        try:
+            with open("/proc/consoles", "r") as f:
+                return {line.split()[0] for line in f if line.strip()}
+        except OSError:
+            return set()
+
+    def serial_port_error(self, port: str) -> str:
+        """E-03：启动前精确识别串口不存在/被占用，返回错误文案。
+
+        返回空串表示可用。只做探测，不占用锁；真正分配仍走 acquire_serial。
+        socket:// 串口服务器不做本机设备节点探测，交给 acquire 阶段。
+        """
+        port = str(port or "").strip()
+        if not port or port.startswith("socket://"):
+            return ""
+        if port in self._clients:
+            return f"串口被占用: {port}"
+        if not os.path.exists(port):
+            return f"串口不存在: {port}"
+        # 内核 console（如 /dev/ttyS0）即使 root 也可能打开成功，先按
+        # /proc/consoles 判断；再扫 /proc/*/fd 找持有该设备的进程。
+        if os.path.basename(port) in self._kernel_console_devices():
+            return f"串口被占用: {port}"
+        if self._serial_process_holders(port):
+            return f"串口被占用: {port}"
+        # 非阻塞探测：root 打开可能成功，但至少能识别 EACCES/EBUSY；
+        # 不再用 pyserial exclusive 长时间阻塞。
+        try:
+            fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError as e:
+            if e.errno in (errno.EACCES, errno.EBUSY, errno.EPERM):
+                return f"串口被占用: {port}"
+            return f"串口不可用: {port}（{e}）"
+        return ""
 
     async def acquire_serial(self, port: str, baudrate: int = 115200) -> Optional[SerialClient]:
         """获取串口资源

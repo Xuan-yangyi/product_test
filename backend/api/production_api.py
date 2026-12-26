@@ -15,6 +15,7 @@ from ..services.production.flow_manager import (
     load_config, save_config,
 )
 from ..services.production.station_loop import get_station_task_manager
+from ..services import station_lease
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ class FlowRequest(BaseModel):
     restore_dts: str = ""      # 测试通过后切回的正式 dts；留空按 oem_rules 的 production_restore_dts
     product: str = ""
     chip: str = "BM1688"
-    hw_version: str = "V1"
+    hw_version: str = "V1.0"
     sn_id: Optional[int] = None
     mac_id: Optional[int] = None
     device_ip: str = ""          # 系统 IP（SSH/接口测试）
@@ -71,7 +72,7 @@ class BatchTasksRequest(BaseModel):
     restore_dts: str = "cv84x6_sm13v1_32G"
     product: str = "SM13"
     chip: str = "CV84X6"
-    hw_version: str = "V1"
+    hw_version: str = "V1.0"
     firmware: str = ""
     tftp_root: str = ""
     test_type: str = ""
@@ -312,7 +313,10 @@ def start_loop(req: LoopRequest):
     for t in mgr.list():
         if t.get("station_ip") == params["station_ip"] and t.get("status") in (
                 "running", "pausing", "paused", "interrupted"):
-            return {"code": 0, "data": t}
+            raise HTTPException(
+                status_code=409,
+                detail=(f"工位 {params['station_ip']} 已有任务 "
+                        f"{t.get('id')}（{t.get('status')}），请先停止或使用该任务"))
     try:
         return {"code": 0, "data": mgr.create(params)}
     except ValueError as e:
@@ -576,6 +580,17 @@ def tftp_status():
 @router.get("/stations")
 def get_stations():
     return station_config.load()
+
+
+@router.get("/stations/leases")
+def get_station_leases():
+    """当前工位租约；生产循环/接口循环互斥状态。"""
+    try:
+        leases = station_lease.list_leases()
+    except Exception as e:
+        logger.warning("读取工位租约失败: %s", e)
+        leases = []
+    return {"leases": leases, "count": len(leases)}
 
 
 @router.put("/stations")

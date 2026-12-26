@@ -7,8 +7,8 @@
 
 清单格式：
 {
-  "version": "2.2.1",
-  "url": "http://123.56.73.173/product-test-ota/product_test_ota_2.2.1_arm64v8.tar.gz",
+  "version": "2.2.2",
+  "url": "http://123.56.73.173/product-test-ota/product_test_ota_2.2.2_arm64v8.tar.gz",
   "sha256": "....",
   "size": 12345678,
   "notes": "更新内容...",

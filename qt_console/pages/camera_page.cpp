@@ -1424,6 +1424,8 @@ void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
   if (statusUnavailable) {
     statusUnavailable = false;
     qInfo() << "CameraPage: status API recovered; resuming board cameras";
+    // 状态 API 恢复也补一次屏幕 live；不能只等 30s retry（页面可能刚激活）
+    if (!screenLive || !screenLive->isRunning()) startScreenLive();
   }
 
   const QJsonObject root = doc.object();
@@ -1641,9 +1643,12 @@ void CameraPage::Impl::fetchScreenConfig() {
              // the backend config.
              const bool overridden =
                  !qEnvironmentVariable("PT_CAMERA_SCREEN_RTSP").trimmed().isEmpty();
-             if (!overridden && !rtsp.isEmpty() && rtsp != screenRtsp) {
+             if (!overridden && !rtsp.isEmpty()) {
                screenRtsp = rtsp;
-               if (screenLive) startScreenLive();
+               // 不只在「配置变化」时启动：初始默认值与后端一致，或上次
+               // live 失败时，这里也要补一次启动（屏幕窗口要实时流）。
+               if (!screenLive || !screenLive->isRunning())
+                 startScreenLive();
              }
              const QJsonObject last =
                  root.value(QStringLiteral("last")).toObject();

@@ -37,13 +37,18 @@ class TestExecutor:
         self._stop_flags: Dict[str, bool] = {}
         self._pause_events: Dict[str, asyncio.Event] = {}
         self._interaction_futures: Dict[str, asyncio.Future] = {}
+        # 测试步骤中文展示名（step_name -> label），供 /tests/{id} 在步骤运行中返回
+        self._step_labels: Dict[str, Dict[str, str]] = {}
+        # 当前测试的步骤计划（step_index 顺序）与在途步骤，用于运行中返回完整步骤列表
+        self._plan: Dict[str, list] = {}
+        self._inflight: Dict[str, Dict[int, float]] = {}
 
     def register_callbacks(self, test_id: str, callbacks: dict):
         """注册回调
 
         callbacks: {
             "on_step_start": async fn(test_id, step_index, step_name),
-            "on_step_complete": async fn(test_id, step_index, result, message, duration),
+            "on_step_complete": async fn(test_id, step_index, result, message, duration, step_label, notes),
             "on_status_change": async fn(test_id, old_status, new_status),
             "on_log": async fn(test_id, level, source, message),
             "on_interaction_required": async fn(test_id, step_name, message, dialog_type, timeout) -> dict,
@@ -70,6 +75,14 @@ class TestExecutor:
             "results": [],
             "start_time": time.time(),
         }
+        # 记录步骤计划（名称/展示名），运行中 GET /tests/{id} 据此返回
+        # 「已完 + 进行中 + 待执行」的完整步骤列表，而不是只看到已完成项。
+        self._plan[test_id] = [
+            {"step_index": i, "step_name": s.name, "step_label": s.label}
+            for i, s in enumerate(steps)
+        ]
+        self._step_labels[test_id] = {s.name: s.label for s in steps}
+        self._inflight[test_id] = {}
 
         await self._notify("on_status_change", test_id, "pending", "running")
 
@@ -79,6 +92,7 @@ class TestExecutor:
             while i < n:
                 # 检查停止标志
                 if self._stop_flags.get(test_id):
+                    await self._finalize_inflight_step_on_stop(test_id, steps, i)
                     self._status[test_id]["status"] = "stopped"
                     await self._notify("on_status_change", test_id, "running", "stopped")
                     return
@@ -86,15 +100,22 @@ class TestExecutor:
                 # 等待暂停解除（暂停中被 stop 时事件会被 set，从而退出等待）
                 await self._pause_events[test_id].wait()
                 if self._stop_flags.get(test_id):
+                    await self._finalize_inflight_step_on_stop(test_id, steps, i)
                     self._status[test_id]["status"] = "stopped"
                     await self._notify("on_status_change", test_id, "running", "stopped")
                     return
 
-                # 已有失败项时，不执行 Set Interface Flag，标记为 SKIP（不是 FAIL）
-                if steps[i].name == "set_interface_flag" and context.get("_has_failure"):
+                # 已有失败项时，不执行 Set Interface Flag，标记为 SKIP（不是 FAIL）；
+                # skip_blocks_flag=1 时有跳过项也跳过设置。
+                _skip_blocks = (bool(context.get("_skip_blocks_flag"))
+                                and bool(context.get("_has_skip")))
+                if steps[i].name == "set_interface_flag" and (
+                        context.get("_has_failure") or _skip_blocks):
                     self._status[test_id]["current_step"] = i + 1
                     await self._notify("on_step_start", test_id, i, steps[i].name)
-                    msg = "存在失败测试项，跳过设置接口标志"
+                    msg = ("存在失败测试项，跳过设置接口标志"
+                           if context.get("_has_failure")
+                           else "存在跳过项（skip_blocks_flag=1），跳过设置接口标志")
                     entry = {
                         "step_index": i,
                         "step_name": steps[i].name,
@@ -102,10 +123,12 @@ class TestExecutor:
                         "result": StepResultEnum.skip.value,
                         "duration_ms": 0,
                         "message": msg,
+                        "notes": msg,
                     }
                     self._status[test_id]["results"].append(entry)
                     await self._notify("on_step_complete", test_id, i,
-                                       StepResultEnum.skip.value, msg, 0)
+                                       StepResultEnum.skip.value, msg, 0,
+                                       steps[i].label, msg)
                     i += 1
                     continue
 
@@ -126,13 +149,11 @@ class TestExecutor:
                     i = end
                     continue
 
-                result, duration = await self._run_step_report(test_id, i, steps[i], context, n)
-                detail = ""
-                if not result:
-                    detail = (context.get("_step_details") or {}).get(steps[i].name, "")
+                outcome, duration = await self._run_step_report(test_id, i, steps[i], context, n)
+                detail = (context.get("_step_details") or {}).get(steps[i].name, "")
                 self._status[test_id]["results"].append(
-                    self._make_result_entry(i, steps[i], result, duration, detail))
-                if steps[i].required and not result:
+                    self._make_result_entry(i, steps[i], outcome, duration, detail))
+                if steps[i].required and outcome == "fail":
                     await self._finalize_after_abort(
                         test_id, steps, i + 1, context, n)
                     self._status[test_id]["status"] = "failed"
@@ -165,6 +186,7 @@ class TestExecutor:
         "audio_digital_loopback_check",
         "sdcard_check",
         "phoenix_check", "can_check", "rs232_check", "rs485_check",
+        "rs485_dual_board_check",
         "4g_check", "wifi_check", "bluetooth_check", "io_check",
     }
     # 有顺序语义、永不并行的步骤
@@ -189,49 +211,214 @@ class TestExecutor:
         return True
 
     @staticmethod
-    def _make_result_entry(i: int, step, result: bool, duration: int,
+    def _is_skip_result(result) -> bool:
+        return isinstance(result, dict) and result.get("_skip") is True
+
+    # ------------------------------------------------------------------
+    # 步骤实时视图：已完 + 进行中 + 待执行
+    # ------------------------------------------------------------------
+    def _mark_inflight(self, test_id: str, i: int) -> None:
+        self._inflight.setdefault(test_id, {})[i] = time.time()
+
+    def _clear_inflight(self, test_id: str, i: int) -> None:
+        self._inflight.get(test_id, {}).pop(i, None)
+
+    def _clear_all_inflight(self, test_id: str) -> None:
+        self._inflight.get(test_id, {}).clear()
+
+    def _build_all_steps(self, test_id: str) -> list:
+        """按步骤计划拼出完整列表：已完成(result=pass/fail/skip)、
+        进行中(result=running)、待执行(result=pending)。
+        """
+        plan = self._plan.get(test_id) or []
+        st = self._status.get(test_id) or {}
+        results = st.get("results") or []
+        by_idx: Dict[int, dict] = {}
+        extra: list = []
+        plan_idx = set()
+        for p in plan:
+            try:
+                plan_idx.add(int(p["step_index"]))
+            except Exception:
+                pass
+        for r in results:
+            if not isinstance(r, dict):
+                continue
+            idx = r.get("step_index")
+            if idx is None:
+                extra.append(r)
+                continue
+            idx = int(idx)
+            by_idx[idx] = r
+            # 兼容未预注册计划的历史/单测状态：保留计划外结果
+            if plan_idx and idx not in plan_idx:
+                extra.append(r)
+        inflight = self._inflight.get(test_id) or {}
+        if str(st.get("status") or "") != "running":
+            # 终态时不能残留进行中
+            inflight = {}
+        out: list = []
+        for p in plan:
+            idx = int(p["step_index"])
+            if idx in by_idx:
+                out.append(by_idx[idx])
+            elif idx in inflight:
+                out.append({
+                    "step_index": idx,
+                    "step_name": p.get("step_name", ""),
+                    "step_label": p.get("step_label", ""),
+                    "result": "running",
+                    "duration_ms": int((time.time() - inflight[idx]) * 1000),
+                    "message": "执行中",
+                    "notes": "",
+                })
+            else:
+                out.append({
+                    "step_index": idx,
+                    "step_name": p.get("step_name", ""),
+                    "step_label": p.get("step_label", ""),
+                    "result": "pending",
+                    "duration_ms": 0,
+                    "message": "",
+                    "notes": "",
+                })
+        # 计划外的已完成步骤（如单测直接构造 _status）
+        for idx in sorted(by_idx):
+            if idx not in plan_idx:
+                out.append(by_idx[idx])
+        out.extend(extra)
+        return out
+
+    @classmethod
+    def _make_result_entry(cls, i: int, step, result, duration: int,
                            detail: str = "") -> dict:
-        msg = f"步骤 {step.label} {'通过' if result else '失败'}"
-        if not result and detail:
-            msg = f"{msg}: {detail}"
+        notes = ""
+        if cls._is_skip_result(result):
+            outcome = StepResultEnum.skip.value
+            msg = str(result.get("message") or f"步骤 {step.label} 已跳过")
+            # PM 验收口径：skip 的 notes 也要写原因（如“测试已停止”）
+            notes = msg
+        elif isinstance(result, str) and result in (
+                StepResultEnum.pass_.value, StepResultEnum.fail.value,
+                StepResultEnum.skip.value):
+            outcome = result
+            label = {StepResultEnum.pass_.value: "通过",
+                     StepResultEnum.fail.value: "失败",
+                     StepResultEnum.skip.value: "跳过"}[outcome]
+            msg = f"步骤 {step.label} {label}"
+            if detail and outcome != StepResultEnum.pass_.value:
+                msg = f"{msg}: {detail}"
+                if outcome == StepResultEnum.skip.value:
+                    notes = detail
+            elif detail:
+                # 通过的步骤也可能带备注（如 phoenix 的 RS485 未覆盖），
+                # 用括号附在消息里，避免静默通过。
+                msg = f"{msg}（{detail}）"
+                notes = detail
+        else:
+            outcome = (StepResultEnum.pass_.value if result
+                       else StepResultEnum.fail.value)
+            msg = f"步骤 {step.label} {'通过' if result else '失败'}"
+            if not result and detail:
+                msg = f"{msg}: {detail}"
+            elif result and detail:
+                msg = f"{msg}（{detail}）"
+                notes = detail
         return {
             "step_index": i,
             "step_name": step.name,
             "step_label": step.label,
-            "result": (StepResultEnum.pass_ if result else StepResultEnum.fail).value,
+            "result": outcome,
             "duration_ms": duration,
             "message": msg,
+            "notes": notes,
         }
 
-    async def _run_step_report(self, test_id: str, i: int, step, context: dict, total: int):
-        """执行单步并发出开始/完成通知，返回 (result, duration_ms)。"""
+    async def _finalize_inflight_step_on_stop(self, test_id: str,
+                                              steps: list, idx: int) -> None:
+        """用户 stop 时，把已开始/即将开始但未落结果的步骤补记为 skip。"""
+        st = self._status.get(test_id) or {}
+        results = st.setdefault("results", [])
+        cur = int(st.get("current_step") or 0)
+        # 一个步骤都没跑过时（stop 在首步前）不补记，避免虚报
+        if cur <= 0 and not results:
+            return
+        if idx < 0 or idx >= len(steps):
+            return
+        if any(int(r.get("step_index", -1)) == idx for r in results):
+            return
+        step = steps[idx]
+        msg = "测试已停止"
+        entry = {
+            "step_index": idx,
+            "step_name": step.name,
+            "step_label": step.label,
+            "result": StepResultEnum.skip.value,
+            "duration_ms": 0,
+            "message": msg,
+            "notes": msg,
+        }
+        results.append(entry)
+        # 先发 step_start，让 TestManager 建立 step_index -> step_name 映射；
+        # 否则补记时 fallback 到 _current_step_name（上一步名），出现同名重复行。
+        await self._notify("on_step_start", test_id, idx, step.name)
+        await self._notify("on_step_complete", test_id, idx,
+                           StepResultEnum.skip.value, msg, 0, step.label, msg)
+
+    async def _run_step_report(self, test_id: str, i: int, step, context: dict,
+                               total: int):
+        """执行单步并发出开始/完成通知，返回 (outcome, duration_ms)。
+
+        outcome 为 pass/fail/skip；skip 不判失败，也不计入 passed。
+        """
         cur = self._status[test_id].get("current_step", 0)
         self._status[test_id]["current_step"] = max(cur, i + 1)
+        self._mark_inflight(test_id, i)
         await self._notify("on_step_start", test_id, i, step.name)
         await self._notify("on_log", test_id, "INFO", step.name,
                            f"[{i+1}/{total}] 开始执行: {step.label}")
 
         step_start = time.time()
         try:
-            result = await self._execute_step(step, context, test_id)
+            raw = await self._execute_step(step, context, test_id)
         except Exception as e:
-            result = False
-            logger.error(f"步骤 [{step.name}] 执行异常: {type(e).__name__}: {e}")
-            await self._notify("on_log", test_id, "ERROR", step.name,
-                               f"{type(e).__name__}: {e}")
+            if context.get("_stopped"):
+                raw = self._skip_result("测试已停止")
+                context.setdefault("_step_details", {})[step.name] = "测试已停止"
+                logger.info(f"步骤 [{step.name}] 因用户停止而中断: {e}")
+            else:
+                raw = False
+                detail = f"{type(e).__name__}: {e}"
+                context.setdefault("_step_details", {})[step.name] = detail
+                logger.error(f"步骤 [{step.name}] 执行异常: {detail}")
+                await self._notify("on_log", test_id, "ERROR", step.name, detail)
+        finally:
+            self._clear_inflight(test_id, i)
         duration = int((time.time() - step_start) * 1000)
 
-        if not result:
+        # 用户 stop 时，无论步骤返回 False、正常返回还是超时，都按 SKIP 收尾。
+        # monitor_aging 收到 stop 后会主动返回 False，不能因此记 FAIL。
+        if context.get("_stopped") and not self._is_skip_result(raw):
+            raw = self._skip_result("测试已停止")
+            context.setdefault("_step_details", {})[step.name] = "测试已停止"
+
+        outcome = self._step_outcome(raw)
+        if outcome == StepResultEnum.fail.value:
             context["_has_failure"] = True
-        detail = ""
-        if not result:
-            detail = (context.get("_step_details") or {}).get(step.name, "")
-        entry = self._make_result_entry(i, step, result, duration, detail)
+        elif outcome == StepResultEnum.skip.value:
+            # 供 skip_blocks_flag 使用；默认不影响整机结论
+            context["_has_skip"] = True
+        detail = (context.get("_step_details") or {}).get(step.name, "")
+        entry = self._make_result_entry(i, step, raw, duration, detail)
         await self._notify("on_step_complete", test_id, i, entry["result"],
-                           entry["message"], duration)
-        await self._notify("on_log", test_id, "INFO" if result else "ERROR", step.name,
-                           f"[{i+1}/{total}] {entry['message']} (耗时 {duration}ms)")
-        return result, duration
+                           entry["message"], duration, step.label,
+                           entry.get("notes", ""))
+        await self._notify(
+            "on_log", test_id,
+            "ERROR" if outcome == StepResultEnum.fail.value else "INFO",
+            step.name,
+            f"[{i+1}/{total}] {entry['message']} (耗时 {duration}ms)")
+        return outcome, duration
 
     # 清理步骤：required 失败后仍然必须执行
     _CLEANUP_STEPS = {"remove_test_files", "remove_aging_files"}
@@ -249,13 +436,11 @@ class TestExecutor:
             self._status[test_id]["current_step"] = max(cur, i + 1)
 
             if step.name in self._CLEANUP_STEPS:
-                result, duration = await self._run_step_report(
+                outcome, duration = await self._run_step_report(
                     test_id, i, step, context, total)
-                detail = ""
-                if not result:
-                    detail = (context.get("_step_details") or {}).get(step.name, "")
+                detail = (context.get("_step_details") or {}).get(step.name, "")
                 self._status[test_id]["results"].append(
-                    self._make_result_entry(i, step, result, duration, detail))
+                    self._make_result_entry(i, step, outcome, duration, detail))
                 continue
 
             await self._notify("on_step_start", test_id, i, step.name)
@@ -270,10 +455,11 @@ class TestExecutor:
                 "result": StepResultEnum.skip.value,
                 "duration_ms": 0,
                 "message": msg,
+                "notes": msg,
             }
             self._status[test_id]["results"].append(entry)
             await self._notify("on_step_complete", test_id, i,
-                               StepResultEnum.skip.value, msg, 0)
+                               StepResultEnum.skip.value, msg, 0, step.label, msg)
             await self._notify("on_log", test_id, "WARNING", step.name, msg)
 
     async def _run_parallel_group(self, test_id: str, steps: list, start: int, end: int,
@@ -290,6 +476,7 @@ class TestExecutor:
         async def _spawn(i: int, step):
             cur = self._status[test_id].get("current_step", 0)
             self._status[test_id]["current_step"] = max(cur, i + 1)
+            self._mark_inflight(test_id, i)
             await self._notify("on_step_start", test_id, i, step.name)
             await self._notify("on_log", test_id, "INFO", step.name,
                                f"[{i+1}/{total}] 开始执行: {step.label}")
@@ -302,6 +489,7 @@ class TestExecutor:
                     for t in list(running):
                         t.cancel()
                     await asyncio.gather(*running.keys(), return_exceptions=True)
+                    self._clear_all_inflight(test_id)
                     running.clear()
                     pending.clear()
                     break
@@ -326,8 +514,12 @@ class TestExecutor:
                 for task in done:
                     idx, step, t0 = running.pop(task)
                     duration = int((time.time() - t0) * 1000)
+                    self._clear_inflight(test_id, idx)
                     try:
-                        result = bool(task.result())
+                        raw = task.result()
+                        # 保留 SKIP 哨兵，不能 bool() 成 PASS，否则人工跳过
+                        # 会在并行车道被记成通过。
+                        result = raw if self._is_skip_result(raw) else bool(raw)
                     except asyncio.CancelledError:
                         continue
                     except Exception as e:
@@ -335,35 +527,75 @@ class TestExecutor:
                         logger.error(f"步骤 [{step.name}] 执行异常: {type(e).__name__}: {e}")
                         await self._notify("on_log", test_id, "ERROR", step.name,
                                            f"{type(e).__name__}: {e}")
-                    if not result:
+                    outcome = self._step_outcome(result)
+                    if outcome == StepResultEnum.fail.value:
                         context["_has_failure"] = True
-                    detail = ""
-                    if not result:
-                        detail = (context.get("_step_details") or {}).get(step.name, "")
+                    elif outcome == StepResultEnum.skip.value:
+                        context["_has_skip"] = True
+                    detail = (context.get("_step_details") or {}).get(step.name, "")
                     entry = self._make_result_entry(idx, step, result, duration, detail)
                     finished.append((idx, entry))
                     await self._notify("on_step_complete", test_id, idx,
-                                       entry["result"], entry["message"], duration)
+                                       entry["result"], entry["message"], duration,
+                                       step.label, entry.get("notes", ""))
                     await self._notify("on_log", test_id, "INFO" if result else "ERROR",
                                        step.name,
                                        f"[{idx+1}/{total}] {entry['message']} (耗时 {duration}ms)")
         finally:
             for t in list(running):
                 t.cancel()
+            self._clear_all_inflight(test_id)
 
         finished.sort(key=lambda x: x[0])
         self._status[test_id]["results"].extend(e for _, e in finished)
         return any(steps[idx].required and entry["result"] == "fail"
                    for idx, entry in finished)
 
+    async def _await_step_future(self, future, timeout: float, test_id: str,
+                                 context: dict, step_name: str = ""):
+        """等待线程步骤完成，同时每 200ms 响应 stop。
+
+        `asyncio.wait_for(future, timeout)` 在步骤线程阻塞时不会感知 stop：
+        manager 的 stop 只能 abort SSH，本地 MD5/上传循环仍会继续，导致
+        2s 后保存时在途步骤还没有 skip 行（C-08 upload stop 复现）。
+        用 shield + 短轮询保留 future，stop 时立即返回，让调用方补 skip；
+        线程本身由 manager 的 ssh.abort() 收尾。
+        """
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + float(timeout)
+        while True:
+            if self._stop_flags.get(test_id) or context.get("_stopped"):
+                detail = "测试已停止"
+                if step_name:
+                    context.setdefault("_step_details", {})[step_name] = detail
+                # 消费线程最终异常，避免 "Future exception was never retrieved"
+                future.add_done_callback(
+                    lambda f: f.exception() if not f.cancelled() else None)
+                return self._skip_result(detail)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                future.cancel()
+                raise asyncio.TimeoutError
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(future), timeout=min(0.2, remaining))
+            except asyncio.TimeoutError:
+                continue
+
     async def _execute_step(self, step: TestStep, context: dict, test_id: str) -> bool:
         """在线程池中执行单个步骤"""
         loop = asyncio.get_event_loop()
 
-        # 接口测试标志：只有所有已选测试项都通过才设置
-        if step.name == "set_interface_flag" and context.get("_has_failure"):
+        # 接口测试标志：默认只有存在失败项才跳过；skip_blocks_flag=1 时
+        # 有跳过项（未验证）也不设置标志，供客户按需收紧。
+        _skip_blocks = (bool(context.get("_skip_blocks_flag"))
+                        and bool(context.get("_has_skip")))
+        if step.name == "set_interface_flag" and (
+                context.get("_has_failure") or _skip_blocks):
+            reason = ("存在失败的测试项" if context.get("_has_failure")
+                      else "存在跳过项（skip_blocks_flag=1）")
             await self._notify("on_log", test_id, "WARNING", step.name,
-                               "存在失败的测试项，跳过「设置接口标志」")
+                               f"{reason}，跳过「设置接口标志」")
             return False
 
         # 检查是否需要交互
@@ -373,17 +605,30 @@ class TestExecutor:
                 step.interaction.get("dialog_type", "confirm"),
                 step.interaction.get("timeout", 300),
             )
-            if interaction_result["action"] == "cancel":
+            action = (interaction_result or {}).get("action")
+            context["interaction_value"] = (interaction_result or {}).get("value")
+            if action == "confirm":
+                pass
+            elif action == "skip":
+                # 「跳过」只表示没有验证：记 SKIP（可见、不计 passed），
+                # 但不能静默当成 PASS。整机 stop 时写“测试已停止”。
+                detail = ("测试已停止" if (interaction_result or {}).get("_stopped")
+                          else "人工跳过，未验证")
+                context.setdefault("_step_details", {})[step.name] = detail
+                return self._skip_result(detail)
+            elif (interaction_result or {}).get("_timeout"):
+                detail = "人工确认超时，未确认"
+                context.setdefault("_step_details", {})[step.name] = detail
                 return False
-            if interaction_result["action"] == "skip":
-                return True  # 跳过但标记为通过
-            context["interaction_value"] = interaction_result.get("value")
+            elif action == "cancel":
+                detail = "人工确认异常（取消）"
+                context.setdefault("_step_details", {})[step.name] = detail
+                return False
+            else:
+                detail = f"未知交互响应: {action!r}"
+                context.setdefault("_step_details", {})[step.name] = detail
+                return False
 
-        future = loop.run_in_executor(
-            self._executor,
-            step.execute,
-            context,
-        )
         # 步骤超时：超时置该步失败，由调用方停止后续（required 步骤会失败退出）
         timeout = getattr(step, "timeout", None) or 3600
         try:
@@ -392,12 +637,40 @@ class TestExecutor:
             timeout = 3600.0
         if timeout <= 0:
             timeout = 3600.0
+
+        def _run_step():
+            # 线程本地步骤预算：步骤内所有 SSH/串口等待都不超过步骤剩余时间，
+            # 避免步骤已判超时而远端脚本/串口读仍在跑自己的长超时。
+            clients = [
+                c for c in (context.get("ssh_client"),
+                            context.get("serial_client"))
+                if c is not None and hasattr(c, "begin_step_budget")
+            ]
+            for c in clients:
+                c.begin_step_budget(timeout)
+            try:
+                return step.execute(context)
+            finally:
+                for c in clients:
+                    if hasattr(c, "end_step_budget"):
+                        c.end_step_budget()
+
+        future = loop.run_in_executor(
+            self._executor,
+            _run_step,
+        )
         try:
-            result = await asyncio.wait_for(future, timeout=timeout)
+            result = await self._await_step_future(
+                future, timeout, test_id, context, step.name)
         except asyncio.TimeoutError:
+            if context.get("_stopped"):
+                detail = "测试已停止"
+                context.setdefault("_step_details", {})[step.name] = detail
+                return self._skip_result(detail)
+            detail = f"步骤执行超时（{timeout:g}s）"
+            context.setdefault("_step_details", {})[step.name] = detail
             logger.error(f"步骤 [{step.name}] 执行超时 ({timeout}s)")
-            await self._notify("on_log", test_id, "ERROR", step.name,
-                               f"步骤执行超时 ({timeout}s)")
+            await self._notify("on_log", test_id, "ERROR", step.name, detail)
             return False
 
         # 步骤自查「无法自动判定」（如 HDMI 屏幕相机不可达 / 抓帧失败）时返回哨兵，
@@ -405,11 +678,39 @@ class TestExecutor:
         if isinstance(result, dict) and result.get("_manual_confirm"):
             msg = str(result.get("message") or "请人工确认该测试项是否正常")
             await self._notify("on_log", test_id, "WARNING", step.name, msg)
+            # PM 决策：人工兜底等待时间取 min(900, step.timeout)，避免为了
+            # 一个没人应答的弹窗把整步拖过步骤超时。
+            try:
+                step_timeout = int(float(getattr(step, "timeout", None) or 900))
+            except (TypeError, ValueError):
+                step_timeout = 900
+            wait = max(1, min(int(result.get("timeout", 900)), step_timeout))
             ir = await self._request_interaction(
-                test_id, step.name, msg, "confirm", int(result.get("timeout", 900)))
+                test_id, step.name, msg, "confirm", wait)
             action = (ir or {}).get("action")
             context["interaction_value"] = (ir or {}).get("value")
-            return action != "cancel"
+            if action == "confirm":
+                return True
+            if action == "skip":
+                detail = ("测试已停止" if (ir or {}).get("_stopped")
+                          else "人工跳过，未验证")
+                context.setdefault("_step_details", {})[step.name] = detail
+                return self._skip_result(detail)
+            if (ir or {}).get("_timeout"):
+                detail = f"人工确认超时（{wait}s），未确认"
+            elif action == "cancel":
+                detail = "人工确认异常（取消）"
+            else:
+                detail = f"未知交互响应: {action!r}"
+            context.setdefault("_step_details", {})[step.name] = detail
+            return False
+        if isinstance(result, dict) and result.get("_skip"):
+            return result
+        # 用户主动 stop 后，步骤返回 False（如 upload 被 SSH abort）不能记 FAIL
+        if not result and context.get("_stopped"):
+            detail = "测试已停止"
+            context.setdefault("_step_details", {})[step.name] = detail
+            return self._skip_result(detail)
         return bool(result)
 
     async def _request_interaction(self, test_id: str, step_name: str,
@@ -427,7 +728,22 @@ class TestExecutor:
             result = await asyncio.wait_for(future, timeout=timeout)
             return result
         except asyncio.TimeoutError:
-            return {"action": "cancel", "value": None}
+            # 区分「人工取消」和「没人应答超时」，失败详情要能看出原因
+            return {"action": "cancel", "value": None, "_timeout": True}
+
+    @staticmethod
+    def _skip_result(message: str) -> dict:
+        """步骤跳过哨兵：由调用方记 SKIP，而不是 PASS/FAIL。"""
+        return {"_skip": True, "message": message}
+
+    @classmethod
+    def _step_outcome(cls, raw) -> str:
+        """把步骤返回值归一成 pass/fail/skip。"""
+        if isinstance(raw, dict):
+            if raw.get("_skip"):
+                return StepResultEnum.skip.value
+            return StepResultEnum.pass_.value if raw else StepResultEnum.fail.value
+        return StepResultEnum.pass_.value if raw else StepResultEnum.fail.value
 
     def resolve_interaction(self, test_id: str, response: dict):
         """解析交互响应"""
@@ -442,17 +758,19 @@ class TestExecutor:
         pause_event = self._pause_events.get(test_id)
         if pause_event is not None:
             pause_event.set()
-        # 人工确认可能正在等 900s：立即回 cancel，避免停止要等超时
+        # 人工确认可能正在等 900s：整机 stop 时按 SKIP 收尾，不要记 FAIL；
+        # 用户主动 cancel/超时仍走 FAIL。
         future = self._interaction_futures.pop(test_id, None)
         if future is not None and not future.done():
             try:
                 loop = future.get_loop()
                 loop.call_soon_threadsafe(
                     lambda: future.done() or future.set_result(
-                        {"action": "cancel", "value": None}))
+                        {"action": "skip", "value": None, "_stopped": True}))
             except Exception:
                 try:
-                    future.set_result({"action": "cancel", "value": None})
+                    future.set_result(
+                        {"action": "skip", "value": None, "_stopped": True})
                 except Exception:
                     pass
 
@@ -469,8 +787,27 @@ class TestExecutor:
             pause_event.set()
 
     def get_status(self, test_id: str) -> Optional[dict]:
-        """获取测试状态"""
-        return self._status.get(test_id)
+        """获取测试状态。
+
+        运行中附带完整步骤列表 `all_steps`（已完 + 进行中 + 待执行）与
+        当前步骤信息，供 /tests/{id} 的详情/当前步骤实时展示；`results`
+        仍只含已落结果的步骤（保持兼容）。
+        """
+        st = self._status.get(test_id)
+        if st is None:
+            return None
+        view = dict(st)
+        all_steps = self._build_all_steps(test_id)
+        view["all_steps"] = all_steps
+        # 当前步骤：优先取第一个 running，否则取最后已完成
+        running = next((s for s in all_steps
+                        if isinstance(s, dict) and s.get("result") == "running"), None)
+        done = [s for s in all_steps
+                if isinstance(s, dict) and s.get("result") not in ("pending", "running")]
+        cur = running or (done[-1] if done else None)
+        view["current_step_name"] = (cur or {}).get("step_name") or ""
+        view["current_step_label"] = (cur or {}).get("step_label") or ""
+        return view
 
     def get_all_status(self) -> Dict[str, dict]:
         """获取所有测试状态"""

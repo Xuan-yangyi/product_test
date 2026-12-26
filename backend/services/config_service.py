@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shlex
+import tarfile
 from pathlib import Path
 from typing import List, Dict
 from ..config import Config
@@ -23,6 +24,72 @@ _CHIP_TYPE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 # 老化包上传：每次传输后都校验远端 md5，不一致则重传（最多 5 次）
 AGING_UPLOAD_MAX_ATTEMPTS = 5
+
+_AGING_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def consume_complete_log_lines(partial: str, chunk: str) -> tuple[list[str], int, str]:
+    """从增量日志中只消费已完整结束的行，返回 (lines, consumed_bytes, partial)。
+
+    日志可能以 ``\\n`` 或 ``\\r`` 结尾（SE13 温度行用 ``\\r``），也可能在一行
+    中间被 ``tail -c`` 截断。这里只消费带行结束符的段；最后半行原样留到下一轮
+    拼接到新内容前，保证字节位置不会多算或漏算。空行同样消费字节，但不返回
+    给调用方写日志。
+    """
+    text = (partial or "") + (chunk or "")
+    consumed_text = ""
+    lines: list[str] = []
+    for segment in text.splitlines(keepends=True):
+        if not segment.endswith(("\n", "\r")):
+            break
+        consumed_text += segment
+        line = segment.rstrip("\r\n")
+        if line:
+            lines.append(line)
+    remainder = text[len(consumed_text):]
+    return lines, len(consumed_text.encode("utf-8")), remainder
+
+
+def aging_package_version(local_tgz: str) -> str:
+    """读取老化包版本号（优先包内 ``version``，避免从文件名误匹配 cv84x6）。"""
+    path = Path(local_tgz)
+    try:
+        st = path.stat()
+        key = (str(path), int(st.st_mtime), int(st.st_size))
+    except OSError:
+        return "unknown"
+    if key in _AGING_VERSION_CACHE:
+        return _AGING_VERSION_CACHE[key]
+    version = ""
+    # 同目录 sidecar：允许发布时把版本单独放一个文件
+    for name in ("version", "VERSION", f"{path.stem}.version"):
+        p = path.with_name(name)
+        if p.is_file():
+            try:
+                version = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if version:
+                    break
+            except Exception:
+                pass
+    if not version:
+        try:
+            with tarfile.open(path, "r|gz") as tf:
+                for member in tf:
+                    if member.isfile() and (
+                            member.name == "version" or
+                            member.name.endswith("/version")):
+                        f = tf.extractfile(member)
+                        if f:
+                            version = f.read().decode("utf-8", errors="ignore").strip()
+                        break
+        except Exception as e:
+            logger.warning(f"读取老化包版本失败 {path}: {e}")
+    if not version:
+        # 只接受 _v<4位以上> 形式；cv84x6_soc_aging.tgz 里的 v84 不应被识别成版本
+        m = re.search(r"(?:^|[_-])v(\d{4,}[_\d]*)", path.name)
+        version = m.group(1).replace("_", ".") if m else "unknown"
+    _AGING_VERSION_CACHE[key] = version or "unknown"
+    return _AGING_VERSION_CACHE[key]
 
 
 def _file_md5(path: str) -> str:
@@ -124,16 +191,28 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
 
     # 校验通过后才解压
     push_log("校验通过，开始解压老化包...")
-    # 旧目录可能是 root 属主（上轮异常/清理失败），先删掉再解压，避免 tar 权限拒绝
+    # 旧目录可能是 root 属主（上轮异常/清理失败），先删掉再解压，避免 tar 权限拒绝。
+    # 2.4GB 包解压后的目录可能很大，rm 超时不能只给 60s。
     try:
-        ssh.exec_cmd(f"rm -rf /data/{aging_dir}", timeout=60, sudo=True,
-                     sudo_password="linaro")
+        _, rm_err, rm_code = ssh.exec_cmd(
+            f"rm -rf /data/{aging_dir}", timeout=300, sudo=True,
+            sudo_password="linaro")
     except Exception as e:
-        push_log(f"清理旧老化目录失败（继续尝试解压）: {e}")
+        rm_err, rm_code = str(e), -1
+    if rm_code != 0:
+        push_log(f"清理旧老化目录失败 (exit={rm_code}): {rm_err[:200]}")
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+        except Exception:
+            pass
+        return False
+    push_log("旧老化目录已清理")
     _phase("extract", attempt)
+    # 统一用 root 解压：旧目录/结果目录可能是 root 属主；--no-same-owner
+    # 避免包内 uid/gid 污染现场，解压后再统一 chown 给 linaro。
     _, stderr, code = ssh.exec_cmd(
         f"tar -xzf {shlex.quote(remote_tgz)} -C /data --no-same-owner",
-        timeout=timeout,
+        timeout=max(timeout, 1800), sudo=True, sudo_password="linaro",
     )
     if code != 0:
         push_log(f"解压失败 (exit={code}): {stderr[:200]}")
@@ -143,6 +222,19 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
             pass
         return False
     push_log("老化包解压完成")
+
+    # 解压后统一属主，避免平台侧读取 results/logs 时 Permission denied。
+    _, stderr, code = ssh.exec_cmd(
+        f"chown -R linaro:linaro /data/{aging_dir}",
+        timeout=300, sudo=True, sudo_password="linaro",
+    )
+    if code != 0:
+        push_log(f"设置老化目录属主失败: {stderr[:200]}")
+        try:
+            ssh.exec_cmd(f"rm -f {shlex.quote(remote_tgz)}", timeout=10)
+        except Exception:
+            pass
+        return False
 
     # 解压成功后才写部署标记，供下次幂等跳过
     push_log("写入部署标记...")
@@ -180,6 +272,59 @@ def upload_aging_package(ssh, local_tgz: str, local_md5: str, aging_dir: str,
     _phase("done", attempt)
     return True
 
+
+
+def aging_process_alive(ssh):
+    """检查 DUT 上 cv84x6_soc_aging 进程是否存活。
+
+    Returns True/False；SSH 查询失败返回 None（不能误判为进程已死）。
+    """
+    try:
+        # 用 [c] 避免 pgrep -f 匹配到执行这条命令的 shell 自身
+        # （shell 的 cmdline 含同样的字符串，不加括号会恒返回 0）。
+        out, _, _ = ssh.exec_cmd(
+            "pgrep -f '[c]v84x6_soc_aging --aging_time' >/dev/null 2>&1; echo $?",
+            timeout=5)
+        lines = [x.strip() for x in str(out or "").splitlines() if x.strip()]
+        if not lines:
+            return None
+        return lines[-1] == "0"
+    except Exception:
+        return None
+
+
+def aging_kill_processes(ssh, timeout=15) -> bool:
+    """SIGKILL 老化主进程及其模块子进程，返回是否已无残留。
+
+    kill 主进程不会带走 vpss/stress-ng 等子进程；它们会继续跑并重建
+    /data/cv84x6_soc_aging，导致清理步骤假成功、下一次测试被 CPU 占用。
+    所有 pkill -f 模式都用 '[x]' 写法，避免匹配到执行命令的 shell 自身。
+    SSH 已 abort 时返回 False，由调用方决定是否重连后再杀。
+    """
+    cmd = (
+        "pkill -9 -f '[c]v84x6_soc_aging' 2>/dev/null; "
+        "pkill -9 -f '[t]est.sh --chip cv84x6 --chip_mode soc' 2>/dev/null; "
+        "pkill -9 -f '[t]est_vpss' 2>/dev/null; "
+        "pkill -9 -f '[t]est_vpu' 2>/dev/null; "
+        "pkill -9 -f '[t]est_jpu' 2>/dev/null; "
+        "pkill -9 -f '[t]est_tpu' 2>/dev/null; "
+        "pkill -9 -f '[j]pumulti' 2>/dev/null; "
+        "pkill -9 -f '[b]mrt_test' 2>/dev/null; "
+        "pkill -9 -f '[b]m_test' 2>/dev/null; "
+        "pkill -9 -f '[b]mvpuenc' 2>/dev/null; "
+        "pkill -9 -f '[s]tress-ng' 2>/dev/null; "
+        "sleep 1; "
+        "pgrep -f '[c]v84x6_soc_aging --aging_time' >/dev/null "
+        "&& echo ALIVE || echo CLEAN"
+    )
+    try:
+        out, _, _ = ssh.exec_cmd(cmd, timeout=timeout, sudo=True,
+                                 sudo_password="linaro")
+        return "CLEAN" in str(out or "")
+    except Exception:
+        return False
+
+
 # 测试类型 → test_case_config.ini section 名称映射
 # ui_config.ini [test_case] 中的 key 是 snaked_lowercase，
 # 但 test_case_config.ini 中的 section 是 PascalCase 混合格式
@@ -210,6 +355,15 @@ TEST_TYPE_TO_CFG_SUBDIR = {
 
 class ConfigService:
     """配置服务"""
+
+    def get_skip_blocks_flag(self) -> bool:
+        """有 SKIP 时是否禁止设置接口标志（默认 false，客户可按需开启）。"""
+        try:
+            cfg = self._read_ini("test_case_config.ini")
+            raw = str(cfg.get("Global", "skip_blocks_flag", fallback="0")).strip()
+            return raw.lower() in ("1", "true", "yes", "on")
+        except Exception:
+            return False
 
     def get_test_types(self) -> list:
         """获取可用的测试类型列表
@@ -703,12 +857,12 @@ class ConfigService:
                             except Exception:
                                 pass
 
-                        # 提取老化包版本号
+                        # 提取老化包版本号：读包内 version，不能从
+                        # cv84x6_soc_aging.tgz 文件名误匹配成 v84。
                         _tgz_basename = _os.path.basename(local_tgz)
                         _pkg_total = _os.path.getsize(local_tgz)
-                        _version_match = __import__("re").search(r'v(\d+[_\d]*)', _tgz_basename)
-                        _aging_version = _version_match.group(1).replace("_", ".") if _version_match else "unknown"
-                        _push_log(f"老化测试版本: v{_aging_version}")
+                        _aging_version = aging_package_version(local_tgz)
+                        _push_log(f"老化测试版本: {_aging_version}")
 
                         # 结构化上传进度（写入当前测试任务的 progress.upload，
                         # 供 /tests/{id} 与集群状态接口返回，Web/Qt 显示进度条）
@@ -932,6 +1086,11 @@ class ConfigService:
                             if _aging_time <= 0:
                                 _push_syslog(f"aging_time 必须 > 0，当前 {_aging_time}")
                                 return False
+                            if _aging_time < 600:
+                                _push_syslog(
+                                    f"警告：aging_time={_aging_time}s 低于 cv84x6 建议下限 600s，"
+                                    "VPSS/JPU/CPU 等模块可能无法完成首轮，结果仅作冒烟参考")
+
                         else:
                             try:
                                 loop = int(loop)
@@ -953,22 +1112,38 @@ class ConfigService:
                             # 管道只作用于第一条命令。必须用 sh -c '...' 把整段包起来，
                             # 否则 kill/pkill 以 linaro 身份运行，杀不掉 root 的老化进程。
                             _kill_inner = (
-                                "cd /data/cv84x6_soc_aging 2>/dev/null; "
+                                "cd /data/cv84x6_soc_aging 2>/dev/null || exit 0; "
                                 "if [ -f .aging.pid ]; then "
                                 "kill -TERM $(cat .aging.pid) 2>/dev/null; sleep 3; "
                                 "kill -9 $(cat .aging.pid) 2>/dev/null; rm -f .aging.pid; "
                                 "fi; "
                                 "pkill -9 -f \"[c]v84x6_soc_aging --aging_time\" 2>/dev/null; sleep 1; "
+                                # 2023 残留的 .pgid 可能指向已被复用的进程组；只杀 comm
+                                # 明确是 cv84x6_soc_aging 的组，绝不盲目 kill 任意 pgid。
                                 "for f in results/*/*.pgid; do "
-                                "[ -e \"$f\" ] && kill -9 -$(head -n 1 \"$f\") 2>/dev/null; "
+                                "[ -e \"$f\" ] || continue; "
+                                "pgid=$(head -n 1 \"$f\" 2>/dev/null); "
+                                "case \"$pgid\" in \"\"|*[!0-9]*) rm -f \"$f\"; continue;; esac; "
+                                "comm=$(ps -o comm= -p \"$pgid\" 2>/dev/null | tr -d \" \"); "
+                                "case \"$comm\" in *cv84x6_soc_aging*) kill -9 -\"$pgid\" 2>/dev/null;; esac; "
+                                "rm -f \"$f\"; "
                                 "done; "
-                                "sleep 1; echo KILLED"
+                                # 启动前清理旧 results/logs/aging.log，避免 root 属主和旧日志影响本轮
+                                "rm -rf results logs; rm -f .aging.pid .aging.pgid /data/aging.log; "
+                                "mkdir -p results logs; "
+                                "chown -R linaro:linaro results logs 2>/dev/null || true; "
+                                "echo CLEANED"
                             )
                             _kill_cmd = "sh -c '" + _kill_inner + "'"
-                            try:
-                                ssh.exec_cmd(_kill_cmd, timeout=30, sudo=True, sudo_password="linaro")
-                            except Exception:
-                                pass
+                            _clean_out, _clean_err, _clean_code = ssh.exec_cmd(
+                                _kill_cmd, timeout=90, sudo=True,
+                                sudo_password="linaro")
+                            if _clean_code != 0 or "CLEANED" not in (_clean_out or ""):
+                                _push_syslog(
+                                    f"启动前清理失败 (exit={_clean_code}): "
+                                    f"{(_clean_err or _clean_out)[:200]}")
+                                return False
+                            _push_syslog("已清理旧 results/logs/aging.log/.pid/.pgid")
 
                             cmd = (
                                 f"sh -c 'cd /data/cv84x6_soc_aging && "
@@ -1048,6 +1223,9 @@ class ConfigService:
                         aging_pos = 0
                         prev_aging_pos = -1
                         idle_count = 0
+                        # E-10：进程消失需连续 2 次确认（间隔 >=30s），
+                        # 避免用例切换/短暂重启时 pgrep 恰逢空窗误判。
+                        dead_probe = {"count": 0, "since": 0.0, "pos": -1}
                         max_idle = 120  # 10 分钟无新日志视为异常
                         start_time = time.time()
                         max_duration = 86400 * 3  # 最长 3 天
@@ -1070,50 +1248,59 @@ class ConfigService:
                         except (ValueError, Exception):
                             pass
 
+                        # 每个日志源保留上一轮未以 \n/\r 结束的半行；下次从
+                        # 同一个 last_pos 重新读取并拼接，避免半行丢字节或重复。
+                        partials: dict[str, str] = {}
+
                         def read_remote_log(remote_path, last_pos, source, local_file, sudo=False):
-                            """读取远程日志增量，返回 (new_pos, has_pass, has_fail)"""
+                            """读取远程日志增量，返回 (new_pos, has_pass, has_fail, has_end)"""
+                            if last_pos <= 0:
+                                partials[source] = ""
                             if sudo:
                                 stdout, stderr, code = ssh.exec_cmd(
-                                    f"tail -c +{last_pos + 1} {remote_path} 2>/dev/null || echo ''",
+                                    f"tail -c +{last_pos + 1} {remote_path} 2>/dev/null || true",
                                     timeout=10, sudo=True, sudo_password="linaro"
                                 )
                             else:
                                 stdout, stderr, code = ssh.exec_cmd(
-                                    f"tail -c +{last_pos + 1} {remote_path} 2>/dev/null || echo ''",
+                                    f"tail -c +{last_pos + 1} {remote_path} 2>/dev/null || true",
                                     timeout=10
                                 )
-                            new_content = stdout
-                            new_pos = last_pos
+                            new_content = stdout or ""
                             has_pass = False
                             has_fail = False
+                            has_end = False
 
-                            if new_content and new_content.strip():
-                                lines = new_content.split("\n")
-                                for line in lines:
-                                    if not line.strip():
-                                        continue
-                                    ts = datetime.now().isoformat()
-                                    try:
-                                        with open(local_file, "a") as f:
-                                            f.write(f"[{ts}] {line}\n")
-                                    except Exception:
-                                        pass
-                                    if on_log:
-                                        on_log(test_id, "INFO", source, line)
-                                    new_pos += len(line.encode()) + 1
+                            lines, consumed, rest = consume_complete_log_lines(
+                                partials.get(source, ""), new_content)
+                            partials[source] = rest
+                            new_pos = last_pos + consumed
+                            for line in lines:
+                                ts = datetime.now().isoformat()
+                                try:
+                                    with open(local_file, "a") as f:
+                                        f.write(f"[{ts}] {line}\n")
+                                except Exception:
+                                    pass
+                                if on_log:
+                                    on_log(test_id, "INFO", source, line)
 
-                                    if source == "aging":
-                                        # SE9: AGING_PASS_TEST / AGING_REBOOT_PASS
-                                        # SE13: AGING_PASS_ALL / AGING_FAIL:
-                                        if ("AGING_PASS_TEST" in line or "AGING_REBOOT_PASS" in line
-                                                or "AGING_PASS_ALL" in line):
-                                            has_pass = True
-                                        # 注意：模块级 AGING_FAIL_<MODULE> 不算整体失败，只认最终 "AGING_FAIL:"
-                                        if ("AGING_FAIL_TEST" in line or "AGING_REBOOT_FAIL" in line
-                                                or "AGING_FAIL:" in line):
-                                            has_fail = True
+                                if source == "aging":
+                                    # SE9: AGING_PASS_TEST / AGING_REBOOT_PASS
+                                    # SE13: AGING_PASS_ALL / AGING_FAIL:
+                                    if ("AGING_PASS_TEST" in line or "AGING_REBOOT_PASS" in line
+                                            or "AGING_PASS_ALL" in line):
+                                        has_pass = True
+                                    # 注意：模块级 AGING_FAIL_<MODULE> 不算整体失败，只认最终 "AGING_FAIL:"
+                                    if ("AGING_FAIL_TEST" in line or "AGING_REBOOT_FAIL" in line
+                                            or "AGING_FAIL:" in line):
+                                        has_fail = True
+                                    # END 是正常收尾标记：即使没有 PASS_ALL，
+                                    # 也不能当成“进程被 kill 未产生结果”。
+                                    if "END" in line and "elapsed=" in line:
+                                        has_end = True
 
-                            return new_pos, has_pass, has_fail
+                            return new_pos, has_pass, has_fail, has_end
 
                         def check_truncated(remote_path, last_pos, sudo=False):
                             """检查远程文件是否被截断"""
@@ -1222,6 +1409,25 @@ class ConfigService:
                                            f"老化归档失败: {e}")
 
                         while True:
+                            # 用户主动 stop 后立即退出监控，避免监控线程继续
+                            # 重连/等待，导致 _tasks 存活并挡住同一 DUT 的下一次测试。
+                            if context.get("_stopped"):
+                                # stop 时主进程可能仍在 DUT 上跑；先杀主进程和
+                                # 模块子进程，再退出监控，避免残留进程抢 CPU/VPSS，
+                                # 也避免监控线程继续重连挡住下一次测试。
+                                if not aging_kill_processes(ssh):
+                                    try:
+                                        _k = SSHClient()
+                                        if _k.connect(device_ip, user="linaro",
+                                                      password="linaro", timeout=8):
+                                            aging_kill_processes(_k)
+                                            _k.close()
+                                    except Exception:
+                                        pass
+                                if on_log:
+                                    on_log(test_id, "INFO", "aging", "测试已停止，退出老化监控")
+                                return False
+
                             if time.time() - start_time > max_duration:
                                 logger.error("老化测试监控超时（3天）")
                                 if on_log:
@@ -1231,7 +1437,7 @@ class ConfigService:
 
                             try:
                                 # 读取 aging.log
-                                aging_pos, has_pass, has_fail = read_remote_log(
+                                aging_pos, has_pass, has_fail, has_end = read_remote_log(
                                     "/data/aging.log", aging_pos, "aging", aging_log_file, sudo=True
                                 )
                                 if has_pass:
@@ -1247,13 +1453,53 @@ class ConfigService:
                                     _archive(True, "fail")
                                     return False
 
+                                # END 是老化脚本正常收尾；此时进程退出是预期行为，
+                                # 不按 E-10 的“进程消失未产生结果”判 FAIL。
+                                if has_end:
+                                    if on_log:
+                                        on_log(test_id, "INFO", "aging",
+                                               "老化日志出现 END，正常结束监控")
+                                    _archive(False, "end")
+                                    return True
+
                                 # 空闲检测
                                 if aging_pos == prev_aging_pos:
                                     idle_count += 1
                                 else:
                                     idle_count = 0
+                                    dead_probe.update(count=0, since=0.0, pos=-1)
 
                                 prev_aging_pos = aging_pos
+
+                                # E-10：老化进程被 kill 后日志不再更新，必须
+                                # 主动查 pgrep；否则 monitor 会一直等到 3 天超时。
+                                # 连续 2 次（间隔 >=30s）确认进程仍不存在才判 FAIL，
+                                # 避免模块切换时短暂重启造成误判。
+                                if idle_count >= 6:
+                                    _alive = aging_process_alive(ssh)
+                                    if _alive is True:
+                                        dead_probe.update(count=0, since=0.0, pos=-1)
+                                    elif _alive is False:
+                                        _now = time.time()
+                                        if (dead_probe["count"] == 0
+                                                or aging_pos != dead_probe["pos"]):
+                                            dead_probe.update(
+                                                count=1, since=_now, pos=aging_pos)
+                                            if on_log:
+                                                on_log(test_id, "WARN", "aging",
+                                                       "老化进程暂未检测到，30s 后复核")
+                                        elif _now - dead_probe["since"] >= 30:
+                                            detail = ("老化进程已不存在（被 kill/崩溃）；"
+                                                      "老化进程已退出但未产生结果")
+                                            context.setdefault(
+                                                "_step_details", {})[case_name] = detail
+                                            if on_log:
+                                                on_log(test_id, "ERROR", "aging", detail)
+                                            # 主进程被杀后模块子进程仍会继续跑，
+                                            # 先全部 SIGKILL，再归档/清理。
+                                            aging_kill_processes(ssh)
+                                            _archive(True, "process_killed")
+                                            return False
 
                                 if idle_count > max_idle:
                                     logger.warning("日志长时间无更新")
@@ -1315,11 +1561,20 @@ class ConfigService:
                     ssh = context.get("ssh_client")
                     if not ssh:
                         return False
+                    # 先杀残留模块进程，否则它们会继续往目录里写，rm -rf 后
+                    # 目录又被重建（E-10 kill 主进程后实测）。
+                    aging_kill_processes(ssh)
                     cmd = ("rm -rf /data/cv84x6_soc_aging /data/soc_aging "
-                           "2>/dev/null; echo PASS")
+                           "2>/dev/null; "
+                           "if [ -e /data/cv84x6_soc_aging ]; then echo LEFTOVER; "
+                           "else echo PASS; fi")
                     stdout, stderr, code = ssh.exec_cmd(
                         cmd, timeout=60, sudo=True, sudo_password="linaro")
-                    ok = code == 0 and "PASS" in (stdout or "")
+                    ok = (code == 0 and "PASS" in (stdout or "")
+                          and "LEFTOVER" not in (stdout or ""))
+                    if not ok:
+                        detail = "老化目录清理失败（仍存在），请检查残留进程"
+                        context.setdefault("_step_details", {})[name] = detail
                     cb = context.get("_on_log_callback")
                     if cb:
                         cb(context.get("test_id", ""), "INFO", "syslog",
@@ -1349,7 +1604,8 @@ class ConfigService:
                     },
                 )
             elif name == "hdmi_camera_check":
-                # 外设自动检查：HDMI 相机自动识别，不转人工
+                # 外设自动检查：优先自动识别；相机不可达/抓帧失败/等待超时
+                # 不直接判失败，转人工确认屏幕画面，避免相机工装故障误判产品。
                 def make_hdmi_camera(case_name):
                     def execute(context):
                         from .hdmi_camera_service import (
@@ -1372,9 +1628,27 @@ class ConfigService:
                             except Exception:
                                 pass
 
-                        def _fail(reason: str):
-                            _push_log(f"HDMI自动识别失败: {reason}")
-                            return False
+                        # 接口循环无人值守：没有操作员能确认弹窗，也不应该
+                        # 反复 ping/抓帧占用工位；直接记 SKIP（可见但不判整机失败）。
+                        if str(_params.get("source") or "") == "interface_loop":
+                            msg = "接口循环无人值守，跳过 HDMI 相机检查"
+                            _push_log(msg)
+                            return {"_skip": True, "message": msg}
+
+                        def _fail(reason: str, timeout: int = 900):
+                            """自动识别不可用时返回哨兵，由 executor 弹一次人工确认。"""
+                            _push_log(f"HDMI自动识别失败，转人工确认: {reason}")
+                            # 人工也判异常时，把具体原因写进失败详情
+                            context.setdefault("_step_details", {})[case_name] = reason
+                            return {
+                                "_manual_confirm": True,
+                                "message": (
+                                    f"HDMI 自动识别失败：{reason}。"
+                                    f"请人工确认屏幕画面是否正常"
+                                    f"（确认=正常 / 取消=异常）"
+                                ),
+                                "timeout": timeout,
+                            }
 
                         try:
                             cfg = _hdmi_cfg()["screen"]
@@ -1411,22 +1685,20 @@ class ConfigService:
                         _tries = res.get("attempts", 0)
                         _why = ("连续检测次数已达上限" if res.get("reason") == "max_attempts"
                                 else "累计等待已达上限")
-                        _push_log(f"HDMI自动识别失败: {_why}（{_tries} 次未检测到画面），"
-                                  f"最后 max={res.get('max')} "
-                                  f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
-                        return False
+                        return _fail(
+                            f"{_why}（{_tries} 次未检测到画面），"
+                            f"最后 max={res.get('max')} "
+                            f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
                     return execute
 
-                try:
-                    from .hdmi_camera_service import load_config as _hdmi_load
-                    _t = int(_hdmi_load()["screen"].get("timeout_seconds", 60))
-                except Exception:
-                    _t = 60
                 step = TestStep(
                     name=name,
                     label=case["label"],
                     execute=make_hdmi_camera(name),
-                    timeout=_t + 60,
+                    # 手动工位需要给操作员留足确认时间（min(900, step.timeout)
+                    # 取 900）；自动识别自身仍受 hdmi_camera timeout_seconds 限制。
+                    # interface_loop 在 execute 入口直接 SKIP，不受此影响。
+                    timeout=900,
                     required=False,
                 )
             elif name in ("led_check", "power_key_check", "reset_key_check", "rtc_cell_check"):
@@ -1466,8 +1738,27 @@ class ConfigService:
                             except Exception:
                                 pass
 
+                        # 结构化进度（阶段 + 百分比）：详情页「当前步骤」显示
+                        # 打包/上传/解压/校验各阶段，避免只看到“上传测试文件”不动。
+                        _on_prog = context.get("_on_progress_callback")
+
+                        def _set_progress(percent, phase, detail=""):
+                            if not _on_prog:
+                                return
+                            try:
+                                _on_prog(test_id, {"upload_test_files": {
+                                    "percent": int(percent),
+                                    "phase": phase,
+                                    "detail": str(detail or "")[:200],
+                                }})
+                            except Exception:
+                                pass
+
                         if not ssh:
                             _push_log("上传测试文件失败: 无 SSH 连接")
+                            _set_progress(100, "error", "无 SSH 连接")
+                            context.setdefault("_step_details", {})[case_name] = (
+                                "无 SSH 连接，无法上传测试文件")
                             return False
 
                         local_dir = _Config_up.DATA_DIR / {
@@ -1483,9 +1774,13 @@ class ConfigService:
                         }.get(context.get("test_type", ""), "SE9_test_files")
                         if not local_dir.exists():
                             _push_log(f"上传测试文件失败: 本地目录不存在 {local_dir}")
+                            _set_progress(100, "error", f"本地目录不存在 {local_dir}")
+                            context.setdefault("_step_details", {})[case_name] = (
+                                f"本地目录不存在 {local_dir}")
                             return False
 
                         _push_log("开始上传测试文件到设备...")
+                        _set_progress(5, "prepare", "创建设备目录")
                         try:
                             # 创建远程目录
                             # 根据 test_type 确定 DUT 上测试文件目录
@@ -1545,10 +1840,13 @@ class ConfigService:
                                 size_mb = _os_up2.path.getsize(tar_local) / 1024.0 / 1024.0
                                 _push_log(f"  打包 {packed} 个文件（{size_mb:.2f} MB），"
                                           f"上传 {remote_tar}")
+                                _set_progress(25, "pack", f"已打包 {packed} 个文件 {size_mb:.2f}MB")
                                 import time as _time_up
                                 _ip = str(context.get("device_ip") or "")
                                 ok = False
                                 for _attempt in range(1, 4):
+                                    _set_progress(30, "transfer",
+                                                  f"上传中（第 {_attempt}/3 次）{size_mb:.2f}MB")
                                     ok = ssh.upload_file(tar_local, remote_tar)
                                     if ok:
                                         break
@@ -1570,6 +1868,7 @@ class ConfigService:
                                 if ok:
                                     # 以 root 解压：目标目录里可能有历史 root 文件；
                                     # 解压后再 chown 回 linaro，保证后续脚本可执行。
+                                    _set_progress(55, "extract", "设备端解压中")
                                     _extract = (
                                         f"tar -xzf {remote_tar} -C {_remote_dir} && "
                                         f"rm -f {remote_tar} && "
@@ -1599,6 +1898,7 @@ class ConfigService:
                                 ssh.exec_cmd(f"chmod +x {_remote_dir}/*.sh", timeout=10,
                                             sudo=True, sudo_password="linaro")
                                 _push_log("测试文件上传完成，开始 md5sum 校验...")
+                                _set_progress(70, "verify", "本地 MD5 计算中")
                                 # 本地实际文件 MD5（递归，不含 .md5 清单文件）
                                 local_map = {}
                                 for lroot, _ldirs, lfiles in _os_up2.walk(str(local_dir)):
@@ -1670,11 +1970,18 @@ class ConfigService:
 
                             if all_ok:
                                 _push_log("测试文件上传完成且校验通过")
+                                _set_progress(100, "done", "上传并校验完成")
                             else:
                                 _push_log("测试文件上传或校验存在问题")
+                                _set_progress(100, "error", "上传或校验失败")
+                                context.setdefault("_step_details", {})[case_name] = (
+                                    "测试文件上传或 MD5 校验失败（详见 syslog）")
                             return all_ok
                         except Exception as e:
                             _push_log(f"上传测试文件异常: {e}")
+                            _set_progress(100, "error", f"上传异常: {e}")
+                            context.setdefault("_step_details", {})[case_name] = (
+                                f"上传测试文件异常: {e}")
                             return False
                     return execute
 
@@ -1847,9 +2154,29 @@ class ConfigService:
                             actual_gb = int(m.group(1))
                             if m.group(2).upper() == "MB":
                                 actual_gb = -(-int(m.group(1)) // 1024)
-                        # 部分板卡（如 SM13）show_ddr 返回 SIZE:0GB，回退读 /proc/meminfo
+                        # 部分板卡（如 SM13）show_ddr 返回 SIZE:0GB。
+                        # 先读内核启动打印的 DRAM 总量（dmesg "Memory: avail/total"，
+                        # total 含 TPU/CMA 保留内存）；再退 /proc/meminfo（只含可用内存，
+                        # SM13 32G 板 MemTotal 仅 2.5G，用它会把容量算小 30G）。
                         if actual_gb <= 0:
-                            _push_log(f"DDR检查: show_ddr 未给出有效容量（{output.strip()[:120]}），回退读 /proc/meminfo")
+                            _push_log(f"DDR检查: show_ddr 未给出有效容量（{output.strip()[:120]}），回退读内核 DRAM 总量")
+                            try:
+                                dm_out, _, _ = ssh.exec_cmd(
+                                    "dmesg 2>/dev/null | grep -m1 'Memory:'",
+                                    timeout=10, sudo=True, sudo_password="linaro"
+                                )
+                                dm = _re_ddr.search(
+                                    r"Memory:\s*\d+K/(\d+)K", dm_out or "")
+                                if dm:
+                                    total_kb = int(dm.group(1))
+                                    actual_gb = int(round(total_kb / (1024 * 1024)))
+                                    _push_log(
+                                        f"DDR检查: dmesg DRAM 总量 = {total_kb} kB"
+                                        f"（含保留内存）")
+                            except Exception as e:
+                                _push_log(f"DDR检查: 读取 dmesg DRAM 总量异常: {e}")
+                        if actual_gb <= 0:
+                            _push_log("DDR检查: 内核 DRAM 总量不可用，回退读 /proc/meminfo")
                             try:
                                 mi_out, _, _ = ssh.exec_cmd(
                                     "grep MemTotal /proc/meminfo", timeout=10,
@@ -1889,14 +2216,15 @@ class ConfigService:
                             return False
                         expected_gb = int(m3.group(1))
                         _push_log(f"DDR检查: 期望 DDR = {expected_gb}GB")
-                        # meminfo 口径少了 CMA/保留内存，允许最多 2GB 的向下偏差
-                        slack = 2 if from_meminfo else 0
-                        if expected_gb - slack <= actual_gb <= expected_gb:
+                        # dmesg 总量含保留内存，但内核可用段比标称少 1~2GB；
+                        # meminfo 只含可用内存，向下偏差可能很大（32G 板只剩 2.5G），
+                        # 所以两种来源都允许 2GB 向下偏差，向上只允许 1GB（取整误差）。
+                        if expected_gb - 2 <= actual_gb <= expected_gb + 1:
                             _push_log(f"DDR检查通过: 实际 {actual_gb}GB ≈ 期望 {expected_gb}GB")
                             return True
                         else:
                             _push_log(f"DDR检查失败: 实际 {actual_gb}GB 不在期望 {expected_gb}GB"
-                                      f"{'（允许 -%dGB）' % slack if slack else ''} 范围内 (DTS_TYPE={dts_type})")
+                                      f"（允许 -2GB/+1GB）范围内 (DTS_TYPE={dts_type})")
                             return False
                     return execute
                 step = TestStep(
@@ -1942,6 +2270,19 @@ class ConfigService:
                             return False
                         ok = result["result"] == "pass"
                         if ok:
+                            # 脚本通过也可能有 SKIP 子项（如 phoenix 的板端 RS485），
+                            # 必须作为备注带进步骤消息，不能静默 PASS。
+                            _out = result.get("output") or ""
+                            _skips = [ln.strip() for ln in _out.split("\n")
+                                      if "[SKIP]" in ln]
+                            if _skips:
+                                _note = "；".join(_skips)
+                                # 步骤详情限长，避免把整个脚本输出塞进结果页/IDH
+                                if len(_note) > 500:
+                                    _note = _note[:500] + "…"
+                                context.setdefault(
+                                    "_step_details", {})[case_name] = _note
+                                _push_log(f"注意: {label} — {_note}")
                             _push_log(f"完成: {label} — 通过 (耗时 {result.get('duration', 0):.1f}s)")
                         else:
                             output = result.get("output", "")
@@ -1955,7 +2296,9 @@ class ConfigService:
                             else:
                                 detail = "(无输出，可能是硬件未连接或脚本立即退出)"
                             try:
-                                context.setdefault("_step_details", {})[name] = detail
+                                # 必须用当前步骤的 case_name；闭包里的外层 name
+                                # 在循环结束后会变成最后一个用例，导致失败详情挂错 key。
+                                context.setdefault("_step_details", {})[case_name] = detail
                             except Exception:
                                 pass
                             _push_log(f"失败: {label} — {detail}")
@@ -2248,10 +2591,38 @@ class ConfigService:
         parser.optionxform = str  # 保留 key 原始大小写
         cfg_path = Config.CFG_DIR / filename
         if cfg_path.exists():
-            parser.read(str(cfg_path), encoding="utf-8")
+            # E-12：坏 ini（缺 section 头、重复 section、坏插值、缺 =）不能让接口 500，
+            # 返回空配置并记录明确错误，其他用例不受影响。
+            try:
+                parser.read(str(cfg_path), encoding="utf-8")
+            except configparser.Error as e:
+                logger.error("配置文件解析失败（按空配置处理）%s: %s", cfg_path, e)
+                parser = configparser.ConfigParser()
+                parser.optionxform = str
         else:
             logger.warning("Config file not found: %s", cfg_path)
         return parser
+
+    def check_config_files(self) -> List[Dict[str, str]]:
+        """E-12：扫描 cfg 下的 ini 与 profile 配置，返回无法解析的文件清单。"""
+        problems: List[Dict[str, str]] = []
+        candidates = sorted(Config.CFG_DIR.glob("*.ini"))
+        profiles = Config.CFG_DIR / "profiles"
+        if profiles.is_dir():
+            candidates += sorted(profiles.glob("*/OEMconfig.ini"))
+            candidates += sorted(profiles.glob("*/*.ini"))
+        for path in candidates:
+            parser = configparser.ConfigParser()
+            parser.optionxform = str
+            try:
+                parser.read(str(path), encoding="utf-8")
+                # 触发一次插值，捕获坏 % 写法
+                for section in parser.sections():
+                    for key in parser[section]:
+                        parser[section][key]
+            except configparser.Error as e:
+                problems.append({"file": str(path), "error": f"{type(e).__name__}: {e}"})
+        return problems
 
     def _get_type_label(self, type_key: str) -> str:
         """获取测试类型的中文标签
@@ -2313,6 +2684,7 @@ class ConfigService:
             "io_check": "IO检测",
             "rs232_check": "RS232检测",
             "rs485_check": "RS485检测",
+            "rs485_dual_board_check": "RS485双板通信检查",
             "phoenix_check": "凤凰端子检查",
             "chip_type_check": "芯片型号检查",
             "firmware_version_check": "固件版本检查",

@@ -63,11 +63,18 @@ const router = createRouter({
       meta: { title: '配置管理' },
     },
     {
+      path: '/firmware',
+      name: 'firmware',
+      component: () => import('@/views/FirmwareManageView.vue'),
+      meta: { title: '固件版本' },
+    },
+    {
       path: '/production',
       name: 'production',
-      component: () => import('@/views/ProductionTestView.vue'),
+      component: () => import('@/views/Sm13TestView.vue'),
       meta: { title: '生产测试' },
-      // 生产测试是 SM13 专属流程：直接输 URL 进来时，非 SM13 产品线退回接口测试
+      // SM13 只有一个合并页面：产测循环（自动 TFTP 刷机 + OEM + 接口测试 + 回填）
+      // + 同页可展开的「手动接口测试（不刷机）」；不再拆成两个入口。
       beforeEnter: () => (useProductLine().current.value === 'SM13' ? true : '/interface-test'),
     },
     {
@@ -81,6 +88,15 @@ const router = createRouter({
       name: 'interface-test',
       component: () => import('@/views/InterfaceTestView.vue'),
       meta: { title: '接口测试' },
+      // SM13 主入口就是本页（接口循环/产测码 + 手动接口测试同页），
+      // 不再重定向到 /production（产测循环只是高级入口）。
+    },
+    {
+      // 手动接口测试（不刷机）：SM13 也允许直达，用于已刷机单板复测
+      path: '/interface-manual',
+      name: 'interface-manual',
+      component: () => import('@/views/InterfaceTestView.vue'),
+      meta: { title: '手动接口测试' },
     },
     {
       path: '/product-model/new',

@@ -5,7 +5,7 @@
 
 > **当前分支：`feature/qt-main-parity`（原生 Qt 控制台）**
 >
-> 本分支 = main v2.2.1 功能 + `qt_console/` 原生 Qt HDMI 控制台；Web 产测的安装与使用方式不变。
+> 本分支 = main v2.2.2 功能 + `qt_console/` 原生 Qt HDMI 控制台；Web 产测的安装与使用方式不变。
 >
 > - 快速开始 / 部署：[`README.qt-main-parity.md`](README.qt-main-parity.md)
 > - 完整使用说明：[`docs/qt-main-parity-usage.md`](docs/qt-main-parity-usage.md)
@@ -52,6 +52,7 @@ sudo ./install.sh
 |---|---|
 | `--prefix /data/product_test` | 安装目录（默认） |
 | `--no-mediamtx` | 不安装/不启动预览中继 |
+| `--with-console` | 安装并启用 HDMI 原生 Qt 控制台（需要 `qt_console/dist/product-test-console`） |
 | `--with-kiosk` | 同时启用 HDMI Qt kiosk（需要 `qt_kiosk/build/product-test-ui`） |
 | `--system-python` | 不用 venv，使用系统 python3 |
 | `--skip-apt` | 跳过 apt（离线/已装依赖） |

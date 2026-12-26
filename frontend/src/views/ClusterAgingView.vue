@@ -226,7 +226,7 @@
         <el-tab-pane label="温度曲线" name="temp">
           <TempChart :data="temperatureData" />
         </el-tab-pane>
-        <el-tab-pane label="每轮时间分布" name="timing">
+        <el-tab-pane v-if="!isCv84x6Line" label="每轮时间分布" name="timing">
           <LoopTimingChart :data="loopTimingData" :summary="loopTimingSummary" />
         </el-tab-pane>
         <el-tab-pane label="模块日志" name="moduleLog">

@@ -2,7 +2,7 @@
 """product_test OTA 升级执行器（独立进程）
 
 由 update_service 通过 systemd-run 启动，避免主服务重启时被一起杀掉。
-流程：下载 → 校验 sha256 → 解压 → 备份 → 覆盖代码/前端/脚本 → 重启 → 健康检查；
+流程：下载 → 校验 sha256 → 解压 → 备份 → 覆盖代码/前端/Qt 控制台/脚本 → 重启 → 健康检查；
 任何一步失败都保留旧版本；覆盖后失败自动回滚并重启旧版本。
 """
 from __future__ import annotations
@@ -22,7 +22,13 @@ from pathlib import Path
 
 CODE_DIRS = ["backend", "frontend/dist", "docs", "data/audio",
              "data/SM13_test_files", "data/SE13_test_files", "scripts"]
-CODE_FILES = ["VERSION", "install.sh"]
+CODE_FILES = ["VERSION", "install.sh",
+              # 原生 Qt 控制台：必须随 OTA 更新，否则 HDMI UI 会停留在旧版本
+              "qt_console/build/product-test-console",
+              "qt_console/run_console.sh",
+              "qt_console/cursor.json",
+              # kiosk 可选；安装包没有该文件时自动跳过
+              "qt_kiosk/build/product-test-ui"]
 
 
 def now() -> str:
@@ -117,15 +123,35 @@ def service_restart(service: str) -> None:
 
 
 def restart_ui_if_active() -> None:
-    """OTA 更新了 frontend/dist，HDMI kiosk 需要重启才能加载新页面。"""
+    """OTA 更新了 frontend/dist 或 Qt 二进制后，重启正在运行的 HDMI 客户端。
+
+    原生控制台和 kiosk 是互斥的两种桌面形态，这里按实际 active 的服务重启，
+    不主动启动未启用的形态。
+    """
+    for service in ("product-test-console", "product-test-ui"):
+        try:
+            r = subprocess.run(["systemctl", "is-active", "--quiet", service],
+                               timeout=10)
+            if r.returncode == 0:
+                subprocess.run(["systemctl", "restart", service],
+                               timeout=30, check=False)
+        except Exception:
+            continue
+
+
+def replace_file(src: Path, dst: Path) -> None:
+    """原子替换文件，避免覆盖正在运行的 Qt 二进制时出现 Text file busy。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.ota-{os.getpid()}.tmp")
     try:
-        r = subprocess.run(["systemctl", "is-active", "--quiet", "product-test-ui"],
-                           timeout=10)
-        if r.returncode == 0:
-            subprocess.run(["systemctl", "restart", "product-test-ui"],
-                           timeout=30, check=False)
-    except Exception:
-        pass
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
 
 
 def backup_item(root: Path, backup: Path, rel: str) -> bool:
@@ -152,8 +178,7 @@ def install_item(root: Path, staging: Path, rel: str) -> bool:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src, dst, symlinks=True)
     else:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        replace_file(src, dst)
     return True
 
 
@@ -171,7 +196,7 @@ def restore(root: Path, backup: Path, rel: str) -> None:
     if src.is_dir():
         shutil.copytree(src, dst, symlinks=True)
     else:
-        shutil.copy2(src, dst)
+        replace_file(src, dst)
 
 
 def main() -> int:

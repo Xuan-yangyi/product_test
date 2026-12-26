@@ -135,7 +135,7 @@
             </el-table-column>
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
-                <ResultBadge :result="row.status" />
+                <ResultBadge :result="row.status" :skipped="row.skipped" />
               </template>
             </el-table-column>
             <el-table-column label="通过/失败" width="100">

@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import shutil
+import shutil
 import sqlite3
 import threading
 import time
@@ -35,10 +36,17 @@ DEFAULT_CONFIG = {
     "quota_gb": 25,
     "cleanup_interval_hours": 6,
     "max_full_mb": 2048,
+    "min_free_mb": 200,
 }
 
 _scheduler_lock = threading.Lock()
 _scheduler_started = False
+
+# full 归档排除的大体积媒体/码流文件；只保留日志与文本结果。
+ARCHIVE_EXCLUDE_PATTERNS = (
+    "*.264", "*.265", "*.h264", "*.hevc", "*.yuv",
+    "*.mp4", "*.bin",
+)
 
 
 def load_config() -> dict:
@@ -189,33 +197,63 @@ def _infer_full(test_id: str) -> bool:
 
 
 def _collect_device(test_id: str, task: dict, ssh, device_ip: str,
-                    full: bool, dest: Path) -> tuple[list[tuple[str, Path]], str]:
-    """采集设备端 results/logs；返回 (artifacts, 错误说明)。"""
+                    full: bool, dest: Path) -> tuple[list[tuple[str, Path]], str, dict]:
+    """采集设备端 results/logs；返回 (artifacts, 错误说明, 排除统计)。"""
     from ..engine.ssh_client import SSHClient
     own_ssh = False
     if ssh is None and device_ip:
         ssh = SSHClient()
         if not ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
-            return [], f"SSH 连接 {device_ip} 失败"
+            return [], f"SSH 连接 {device_ip} 失败", {"count": 0, "bytes": 0}
         own_ssh = True
     if ssh is None:
-        return [], "没有 device_ip/SSH 连接"
+        return [], "没有 device_ip/SSH 连接", {"count": 0, "bytes": 0}
 
     files: list[tuple[str, Path]] = []
+    excluded = {"count": 0, "bytes": 0}
     try:
         out, _, _ = ssh.exec_cmd(
             "ls -d /data/cv84x6_soc_aging /data/soc_aging 2>/dev/null | head -1",
             timeout=10)
         pkg = (out or "").strip().splitlines()[-1] if (out or "").strip() else ""
         if not pkg:
-            return [], "设备上没有找到老化目录"
+            return [], "设备上没有找到老化目录", excluded
         if full:
+            # 失败 full 归档只收日志/文本结果；原始码流/媒体文件单个可达
+            # 100MB+，全部打包会让失败归档膨胀到 700MB+（2.2.15 实测 783MB）。
+            # 双重过滤：扩展名黑名单 + 单文件 >10MB（防止漏网的其它大文件）。
+            find_expr = " -o ".join(
+                f"-name '{p}'" for p in ARCHIVE_EXCLUDE_PATTERNS)
+            big_list = f"/tmp/aging_big_{test_id}.list"
+            try:
+                stat_out, _, _ = ssh.exec_cmd(
+                    f"cd {pkg} && find results logs -type f "
+                    f"\\( {find_expr} -o -size +10M \\) "
+                    f"-printf '%s\\n' 2>/dev/null | "
+                    f"awk '{{n++; s+=$1}} END {{print n+0, s+0}}'",
+                    timeout=30, sudo=True, sudo_password="linaro")
+                parts = str(stat_out or "").split()
+                if len(parts) >= 2:
+                    excluded = {"count": int(parts[0]), "bytes": int(parts[1])}
+            except Exception:
+                pass
+            # tar --exclude-from 需要相对 pkg 的成员名，和 -C {pkg} 一致
+            ssh.exec_cmd(
+                f": > {big_list}; cd {pkg} && "
+                f"find results logs -type f -size +10M -print "
+                f">> {big_list} 2>/dev/null; true",
+                timeout=30, sudo=True, sudo_password="linaro")
+            excludes = " ".join(
+                f"--exclude='{p}'" for p in ARCHIVE_EXCLUDE_PATTERNS)
             remote_tar = f"/tmp/aging_results_{test_id}.tar.gz"
             ssh.exec_cmd(f"rm -f {remote_tar}", timeout=10, sudo=True,
                          sudo_password="linaro")
             _, stderr, code = ssh.exec_cmd(
-                f"tar -czf {remote_tar} -C {pkg} results logs 2>/dev/null",
+                f"tar -czf {remote_tar} {excludes} "
+                f"--exclude-from={big_list} -C {pkg} results logs 2>/dev/null",
                 timeout=300, sudo=True, sudo_password="linaro")
+            ssh.exec_cmd(f"rm -f {big_list}", timeout=10, sudo=True,
+                         sudo_password="linaro")
             if code == 0:
                 ssh.exec_cmd(f"chmod 644 {remote_tar}", timeout=10, sudo=True,
                              sudo_password="linaro")
@@ -250,7 +288,7 @@ def _collect_device(test_id: str, task: dict, ssh, device_ip: str,
                 sudo_password="linaro")
             remote = (out or "").strip().splitlines()[-1] if (out or "").strip() else ""
             if not remote:
-                return [], "设备上没有 aging_summary.log"
+                return [], "设备上没有 aging_summary.log", excluded
             tmp_remote = f"/tmp/aging_summary_{test_id}.log"
             ssh.exec_cmd(f"cp {remote} {tmp_remote} 2>/dev/null; "
                          f"chmod 644 {tmp_remote} 2>/dev/null",
@@ -263,9 +301,9 @@ def _collect_device(test_id: str, task: dict, ssh, device_ip: str,
                 files.append(("device_summary", local))
             ssh.exec_cmd(f"rm -f {tmp_remote}", timeout=10, sudo=True,
                          sudo_password="linaro")
-        return files, ""
+        return files, "", excluded
     except Exception as e:
-        return files, f"设备采集失败: {e}"
+        return files, f"设备采集失败: {e}", excluded
     finally:
         if own_ssh:
             try:
@@ -281,6 +319,16 @@ def archive_test(test_id: str, task: Optional[dict] = None, ssh=None,
     cfg = load_config()
     if not cfg.get("enabled", True):
         return {"enabled": False, "state": "disabled"}
+    # E-05：归档前检查目标盘空间，不足直接拒绝，避免写半包
+    try:
+        _free = shutil.disk_usage(str(_root())).free / 1024 / 1024
+    except Exception:
+        _free = None
+    _min_free = float(cfg.get("min_free_mb") or 200)
+    if _free is not None and _free < _min_free:
+        return {"enabled": True, "state": "failed", "dir": "", "full": bool(full),
+                "files": [],
+                "error": f"磁盘空间不足: 可用 {_free:.0f}MB < 阈值 {_min_free:.0f}MB，已跳过归档"}
     task = dict(task or {})
     task.setdefault("test_id", test_id)
     fields = _task_fields(task)
@@ -314,7 +362,8 @@ def archive_test(test_id: str, task: Optional[dict] = None, ssh=None,
                 errors.append(f"{kind}: {e}")
 
     # 设备端 results/logs
-    dev_files, dev_err = _collect_device(test_id, task, ssh, device_ip, full, dest)
+    dev_files, dev_err, dev_excluded = _collect_device(
+        test_id, task, ssh, device_ip, full, dest)
     files.extend(dev_files)
     if dev_err:
         errors.append(dev_err)
@@ -335,6 +384,7 @@ def archive_test(test_id: str, task: Optional[dict] = None, ssh=None,
         "product_model": task.get("product_model", ""),
         "device_ip": device_ip,
         "full": full,
+        "device_excluded": dev_excluded,
         "params": task.get("params") or {},
         "steps": task.get("steps") or [],
         "analysis": {
@@ -347,8 +397,21 @@ def archive_test(test_id: str, task: Optional[dict] = None, ssh=None,
         "errors": errors,
     }
     meta_path = dest / "meta.json"
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2),
-                         encoding="utf-8")
+    try:
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+    except Exception as e:
+        shutil.rmtree(dest, ignore_errors=True)
+        _cleanup_empty_parents(dest, _root())
+        return {"enabled": True, "state": "failed", "dir": "", "full": bool(full),
+                "files": [], "error": f"归档写入失败（已清理半包）: {e}"}
+    # 复制阶段遇到 ENOSPC 也清理半包，不把 partial 目录留给现场
+    if any(("No space left" in x or "ENOSPC" in x) for x in errors):
+        shutil.rmtree(dest, ignore_errors=True)
+        _cleanup_empty_parents(dest, _root())
+        return {"enabled": True, "state": "failed", "dir": "", "full": bool(full),
+                "files": [], "error": "磁盘空间不足，归档写入失败，已清理半包: "
+                                       + "; ".join(errors)}
 
     artifact_files = files + [("meta", meta_path)]
     for kind, path in artifact_files:
@@ -374,6 +437,20 @@ def archive_test(test_id: str, task: Optional[dict] = None, ssh=None,
     return {"enabled": True, "state": state, "dir": str(dest),
             "full": full, "files": [str(p) for _, p in artifact_files],
             "error": "; ".join(errors)}
+
+
+def _cleanup_empty_parents(dest: Path, root: Path) -> None:
+    """写失败清理后，顺带删除空的 code/wo/day 目录，避免留下“半包”骨架。"""
+    p = dest.parent
+    root = root.resolve() if hasattr(root, "resolve") else root
+    while True:
+        try:
+            if p.resolve() == root:
+                break
+            p.rmdir()
+        except OSError:
+            break
+        p = p.parent
 
 
 def _upload_idh_async(test_id: str, full: bool, errors: list) -> None:
@@ -414,8 +491,11 @@ def artifact_by_id(test_id: str, artifact_id: int) -> Optional[dict]:
         con.close()
 
 
-def zip_archive(test_id: str) -> Optional[Path]:
-    """把该 test 的归档目录压成一个 zip，返回路径。"""
+def zip_archive(test_id: str, summary_only: bool = False) -> Optional[Path]:
+    """把该 test 的归档目录压成一个 zip，返回路径。
+
+    summary_only=True 只保留元数据/设备 summary，供 IDH 单文件超限时降级上传。
+    """
     con = _db()
     try:
         row = con.execute(
@@ -433,11 +513,18 @@ def zip_archive(test_id: str) -> Optional[Path]:
         src.resolve().relative_to(root)
     except ValueError:
         return None
-    out = Path("/tmp") / f"aging_{_safe(test_id)}.zip"
+    suffix = "_summary" if summary_only else ""
+    out = Path("/tmp") / f"aging_{_safe(test_id)}{suffix}.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in src.rglob("*"):
-            if p.is_file():
-                zf.write(p, p.relative_to(src))
+            if not p.is_file():
+                continue
+            if summary_only:
+                name = p.name.lower()
+                if not (name == "meta.json" or "summary" in name
+                        or name.startswith("aging_log") or name.startswith("syslog")):
+                    continue
+            zf.write(p, p.relative_to(src))
     return out
 
 

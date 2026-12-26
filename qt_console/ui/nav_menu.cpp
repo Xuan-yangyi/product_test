@@ -348,14 +348,20 @@ void NavMenu::rebuildItems() {
 
   addGroupLabel(QStringLiteral("生产"));
   addItem(Route::Idh, QStringLiteral("工单任务"));
-  if (m_line == ProductLine::SM13) {
-    addItem(Route::Production, QStringLiteral("生产测试"));
-  }
   addGroupGap();
 
   addGroupLabel(QStringLiteral("测试"));
   for (const NavEntry &entry : kTest) {
+    // SM13 主入口给「SM13 接口测试」（接口循环，产测码；不依赖 SOC 串口）。
+    if (m_line == ProductLine::SM13 && entry.route == Route::InterfaceTest) {
+      addItem(entry.route, QStringLiteral("SM13 接口测试"));
+      continue;
+    }
     addItem(entry.route, QString::fromUtf8(entry.label));
+  }
+  // 产测循环需要 SOC 串口，只在非 SM13（调试/工装）时保留，不进 SM13 导航。
+  if (m_line != ProductLine::SM13) {
+    addItem(Route::Production, QStringLiteral("产测循环"));
   }
   addGroupGap();
 
@@ -384,7 +390,7 @@ void NavMenu::rebuildItems() {
       break;
     }
   }
-  if (!visible && m_line != ProductLine::SM13) {
+  if (!visible) {
     m_current = Route::InterfaceTest;
     for (QAbstractButton *button : m_group->buttons()) {
       if (m_group->id(button) == static_cast<int>(Route::InterfaceTest)) {

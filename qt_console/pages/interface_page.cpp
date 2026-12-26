@@ -185,6 +185,37 @@ QString InterfacePage::ipToString(quint32 value) {
       .arg(value & 0xff);
 }
 
+namespace {
+
+// 接口循环 current_step 中文映射：SM13 写 OEM 后会清 ATFT 并等板子重启刷机，
+// 必须让操作员看到「请重启板子开始刷机」，而不是英文状态码。
+QString loopStepText(const QString &step) {
+  const QString key = step.trimmed();
+  if (key == QStringLiteral("starting")) return QStringLiteral("启动中");
+  if (key == QStringLiteral("claiming_sn")) return QStringLiteral("领取 Device SN");
+  if (key == QStringLiteral("waiting_sn")) return QStringLiteral("等待补号");
+  if (key == QStringLiteral("writing_oem")) return QStringLiteral("生成 OEM");
+  if (key == QStringLiteral("burning_device_sn"))
+    return QStringLiteral("写入 Device SN");
+  if (key == QStringLiteral("checking_device")) return QStringLiteral("检查设备/OEM");
+  if (key == QStringLiteral("waiting_ssh")) return QStringLiteral("等待设备 SSH");
+  if (key == QStringLiteral("waiting_flash")) return QStringLiteral("等待重启刷机");
+  if (key == QStringLiteral("oem_fetch")) return QStringLiteral("设备拉取 OEM");
+  if (key == QStringLiteral("oem_fetched")) return QStringLiteral("OEM 已拉取，烧录中");
+  if (key == QStringLiteral("device_ready")) return QStringLiteral("设备就绪，开始测试");
+  if (key == QStringLiteral("waiting_unplug")) return QStringLiteral("等待换板/断开");
+  if (key == QStringLiteral("waiting_plug")) return QStringLiteral("等待新板 SSH");
+  if (key == QStringLiteral("waiting_next")) return QStringLiteral("等待下一块板");
+  if (key == QStringLiteral("idle")) return QStringLiteral("空闲");
+  if (key == QStringLiteral("oem_failed")) return QStringLiteral("OEM 检查失败");
+  if (key == QStringLiteral("failed")) return QStringLiteral("失败");
+  if (key == QStringLiteral("paused")) return QStringLiteral("已暂停");
+  if (key == QStringLiteral("stopped")) return QStringLiteral("已停止");
+  return key;
+}
+
+}  // namespace
+
 void InterfacePage::resizeEvent(QResizeEvent *event) {
   PageWidget::resizeEvent(event);
   if (!m_rootLayout) return;
@@ -204,7 +235,8 @@ void InterfacePage::buildUi() {
   m_dtsButton = new QPushButton(QStringLiteral("DTS 配置"), this);
   m_oemButton = new QPushButton(QStringLiteral("烧录 OEM"), this);
   m_oemButton->setObjectName(QStringLiteral("primary"));
-  m_oemButton->setVisible(m_line == ProductLine::X2);
+  m_oemButton->setVisible(m_line == ProductLine::X2 ||
+                          m_line == ProductLine::SM13);
   header->addAction(m_dtsLabel);
   header->addAction(m_oemButton);
   header->addAction(m_dtsButton);
@@ -286,6 +318,23 @@ void InterfacePage::buildUi() {
   autoRow2->addWidget(m_autoStopButton);
   autoRow2->addStretch(1);
   autoCard->addWidget(autoHost2);
+
+  // 手工接口测试的工单上下文：用于结果关联和 IDH 回填；调试可不填。
+  QHBoxLayout *orderRow = nullptr;
+  QWidget *orderHost = makeRow(autoCard, &orderRow);
+  orderRow->addWidget(new QLabel(QStringLiteral("工单号"), orderHost));
+  m_woNoEdit = new QLineEdit(orderHost);
+  m_woNoEdit->setPlaceholderText(QStringLiteral("可选，IDH 回填用"));
+  m_woNoEdit->setMinimumWidth(220);
+  orderRow->addWidget(m_woNoEdit);
+  orderRow->addWidget(new QLabel(QStringLiteral("产测码"), orderHost));
+  m_testCodeEdit = new QLineEdit(orderHost);
+  m_testCodeEdit->setPlaceholderText(QStringLiteral("可选，身份/结果回填用"));
+  m_testCodeEdit->setMinimumWidth(180);
+  orderRow->addWidget(m_testCodeEdit);
+  orderRow->addStretch(1);
+  autoCard->addWidget(orderHost);
+
   m_autoState = mutedLabel(QStringLiteral("未启动"), autoCard);
   m_autoState->setWordWrap(true);
   autoCard->addWidget(m_autoState);
@@ -356,6 +405,9 @@ void InterfacePage::buildUi() {
   QHBoxLayout *startRow = nullptr;
   QWidget *startHost = makeRow(m_casesCard, &startRow);
   m_writeOem = new QCheckBox(QStringLiteral("写入 OEM"), startHost);
+  // SE13/SM13 的 OEM 由页头“烧录 OEM”弹窗完成；后端会跳过 burn_oem，
+  // 这个复选框对它们是无效控件，直接隐藏避免误以为已经写 OEM。
+  m_writeOem->setVisible(m_line == ProductLine::Athena2);
   startRow->addWidget(m_writeOem);
   startRow->addStretch(1);
   m_startButton = new QPushButton(QStringLiteral("开始接口测试"), startHost);
@@ -556,8 +608,12 @@ void InterfacePage::loadLoopTasks() {
               row, 4,
               mk(QString::number(
                   task.value(QStringLiteral("current_cycle")).toInt())));
-          QString stepText =
-              task.value(QStringLiteral("current_step")).toString();
+          QString stepText = loopStepText(
+              task.value(QStringLiteral("current_step")).toString());
+          if (task.value(QStringLiteral("current_step")).toString()
+              == QStringLiteral("waiting_flash")) {
+            stepText = QStringLiteral("等待重启刷机（请重启板子）");
+          }
           if (!message.isEmpty()) {
             if (!stepText.isEmpty()) stepText += QStringLiteral(" · ");
             stepText += message;
@@ -657,6 +713,46 @@ void InterfacePage::loadLoopTasks() {
                                  "「接口循环测试」创建。")
                 : QStringLiteral("%1 个循环任务 · 每 3 秒刷新")
                       .arg(items.size()));
+        // 刷机进度：写 OEM 后平台清 ATFT，板子重启由 U-Boot 自动 TFTP；
+        // 这里显示每个工位的文件进度，并提示「请重启板子」。
+        loadTftpProgress();
+      });
+}
+
+void InterfacePage::loadTftpProgress() {
+  if (!m_active) return;
+  api()->get(
+      QStringLiteral("production/tftp/status"),
+      [this](const QJsonDocument &doc, bool ok, const QString &) {
+        if (!m_active) return;
+        QStringList rows;
+        if (ok) {
+          for (const QJsonValue &v :
+               doc.object().value(QStringLiteral("stations")).toArray()) {
+            const QJsonObject st = v.toObject();
+            const int done = st.value(QStringLiteral("files_done")).toInt();
+            const int total = st.value(QStringLiteral("files_total")).toInt();
+            if (total <= 0 || done >= total) continue;
+            rows << QStringLiteral("%1 刷机 %2/%3（%4%）")
+                        .arg(st.value(QStringLiteral("station_name")).toString(),
+                             QString::number(done), QString::number(total),
+                             QString::number(
+                                 st.value(QStringLiteral("percent")).toInt()));
+          }
+        }
+        bool waitingFlash = false;
+        for (const QJsonObject &t : m_loopTasks) {
+          if (t.value(QStringLiteral("current_step")).toString() ==
+              QStringLiteral("waiting_flash")) {
+            waitingFlash = true;
+            break;
+          }
+        }
+        QStringList parts = rows;
+        if (waitingFlash)
+          parts.prepend(QStringLiteral("等待重启刷机：请重启板子开始刷机"));
+        if (!parts.isEmpty())
+          m_loopHint->setText(parts.join(QStringLiteral(" · ")));
       });
 }
 
@@ -1020,6 +1116,7 @@ void InterfacePage::onProductLineChanged(ProductLine line) {
   loadTestTypes();
   loadTestCases();
   loadProfiles();
+  updateButtons();
 }
 
 void InterfacePage::updateDtsUi() {
@@ -1082,6 +1179,25 @@ void InterfacePage::loadTestTypes() {
       const QJsonObject type = value.toObject();
       const QString key = type.value(QStringLiteral("type")).toString();
       if (key.isEmpty()) continue;
+      const QString lower = key.toLower();
+      bool allowed = false;
+      switch (m_line) {
+        case ProductLine::SM13:
+          allowed = lower.startsWith(QStringLiteral("sm13_")) &&
+                    lower.endsWith(QStringLiteral("_interface_test"));
+          break;
+        case ProductLine::X2:
+          allowed = lower.startsWith(QStringLiteral("se13_")) &&
+                    lower.endsWith(QStringLiteral("_interface_test"));
+          break;
+        case ProductLine::Athena2:
+          // A2 覆盖 SE9/EVB；仍只允许接口测试，避免从接口页启动老化。
+          allowed = lower.endsWith(QStringLiteral("_interface_test")) &&
+                    !lower.startsWith(QStringLiteral("se13_")) &&
+                    !lower.startsWith(QStringLiteral("sm13_"));
+          break;
+      }
+      if (!allowed) continue;
       const QString label = type.value(QStringLiteral("label")).toString();
       combo->addItem(label.isEmpty() ? key
                                      : QStringLiteral("%1 (%2)").arg(label, key),
@@ -1123,6 +1239,13 @@ void InterfacePage::loadTestCases() {
                      name == QStringLiteral("burn_mac")) {
                    continue;
                  }
+                 // SE13/SM13 的 OEM 通过页头“烧录 OEM”弹窗完成，
+                 // config_service 也会跳过 burn_oem；不要在测试项里显示无效项。
+                 if (name == QStringLiteral("burn_oem") &&
+                     (m_line == ProductLine::X2 ||
+                      m_line == ProductLine::SM13)) {
+                   continue;
+                 }
                  item.insert(QStringLiteral("label"),
                              caseLabelFor(name,
                                           item.value(QStringLiteral("label"))
@@ -1147,7 +1270,22 @@ void InterfacePage::loadProfiles() {
     for (const QJsonValue &value : profiles) {
       const QString name =
           value.toObject().value(QStringLiteral("name")).toString();
-      if (!name.isEmpty()) names.append(name);
+      if (name.isEmpty()) continue;
+      const QString upper = name.toUpper();
+      bool allowed = false;
+      switch (m_line) {
+        case ProductLine::SM13:
+          allowed = upper.contains(QStringLiteral("SM13"));
+          break;
+        case ProductLine::X2:
+          allowed = upper.contains(QStringLiteral("SE13"));
+          break;
+        case ProductLine::Athena2:
+          allowed = !upper.contains(QStringLiteral("SM13")) &&
+                    !upper.contains(QStringLiteral("SE13"));
+          break;
+      }
+      if (allowed) names.append(name);
     }
     QComboBox *combo = m_profileCombo;
     if (!combo) return;
@@ -1638,10 +1776,12 @@ void InterfacePage::openOemBurnDialog() {
     return;
   }
   const QString ip = ips.first();
+  const bool isSm13 = m_line == ProductLine::SM13;
+  const QString oemLine = oemLineKey(m_line);
 
   auto *dlg = new QDialog(this);
   dlg->setAttribute(Qt::WA_DeleteOnClose);
-  dlg->setWindowTitle(QStringLiteral("SE13 OEM 烧录 · %1").arg(ip));
+  dlg->setWindowTitle(QStringLiteral("%1 OEM 烧录 · %2").arg(oemLine, ip));
   dlg->resize(560, 480);
   auto *layout = new QVBoxLayout(dlg);
   layout->setContentsMargins(18, 16, 18, 14);
@@ -1653,8 +1793,12 @@ void InterfacePage::openOemBurnDialog() {
   auto *macLabel = new QLabel(QStringLiteral("读取中…"), dlg);
   macLabel->setWordWrap(true);
   auto *snEdit = new QLineEdit(dlg);
-  snEdit->setPlaceholderText(QStringLiteral("手输 DEVICE_SN（SN1），或从号池选择"));
-  auto *snSource = new QLabel(QStringLiteral("手输"), dlg);
+  snEdit->setReadOnly(isSm13);
+  snEdit->setPlaceholderText(
+      isSm13 ? QStringLiteral("从 SM13 SN 池选择 DEVICE_SN")
+              : QStringLiteral("手输 DEVICE_SN（SN1），或从号池选择"));
+  auto *snSource = new QLabel(isSm13 ? QStringLiteral("号池") : QStringLiteral("手输"),
+                              dlg);
   auto *pickSnBtn = new QPushButton(QStringLiteral("从 SN 池选择"), dlg);
   auto *snHost = new QWidget(dlg);
   auto *snRow = new QHBoxLayout(snHost);
@@ -1664,13 +1808,34 @@ void InterfacePage::openOemBurnDialog() {
   snRow->addWidget(pickSnBtn);
   auto selectedSnId = QSharedPointer<int>::create(0);
   auto selectedSnValue = QSharedPointer<QString>::create();
+
+  // SM13 和 SE13 的 OEM 策略不同：SE13 只写 DEVICE_SN（保留板端 SN/MAC），
+  // SM13 必须从号池同时选 SN+MAC，后端才会写完整 OEM。
+  auto *macEdit = new QLineEdit(dlg);
+  macEdit->setReadOnly(true);
+  macEdit->setPlaceholderText(QStringLiteral("从 SM13 MAC 池选择 MAC0/MAC1"));
+  auto *pickMacBtn = new QPushButton(QStringLiteral("从 MAC 池选择"), dlg);
+  auto *macHost = new QWidget(dlg);
+  auto *macRow = new QHBoxLayout(macHost);
+  macRow->setContentsMargins(0, 0, 0, 0);
+  macRow->setSpacing(8);
+  macRow->addWidget(macEdit, 1);
+  macRow->addWidget(pickMacBtn);
+  auto selectedMacId = QSharedPointer<int>::create(0);
+  auto selectedMacValue = QSharedPointer<QString>::create();
+  auto *macSource = new QLabel(QStringLiteral("未选择"), dlg);
+
   auto *productType = new QLineEdit(
-      QStringLiteral("0x01"), dlg);
+      isSm13 ? QStringLiteral("0x16") : QStringLiteral("0x01"), dlg);
+  productType->setReadOnly(isSm13);
   auto *moduleType = new QLineEdit(
-      QStringLiteral("S64-A0-A3-10"), dlg);
+      isSm13 ? QStringLiteral("S64-N3-83-10") : QStringLiteral("S64-A0-A3-10"), dlg);
   auto *dtsType = new QLineEdit(
-      m_currentDts.isEmpty() ? QStringLiteral("cv84x6_se13v1_32G")
-                             : m_currentDts, dlg);
+      m_currentDts.isEmpty()
+          ? (isSm13 ? QStringLiteral("cv84x6_sm13v1_32G")
+                    : QStringLiteral("cv84x6_se13v1_32G"))
+          : m_currentDts,
+      dlg);
   auto *testCode = new QLineEdit(dlg);
   testCode->setPlaceholderText(QStringLiteral("可选，身份回传用"));
   auto *force = new QCheckBox(QStringLiteral("允许重新烧录（板上已有 DEVICE_SN）"), dlg);
@@ -1684,6 +1849,10 @@ void InterfacePage::openOemBurnDialog() {
   form->addRow(QStringLiteral("板端 MAC0"), macLabel);
   form->addRow(QStringLiteral("烧录 DEVICE_SN"), snHost);
   form->addRow(QStringLiteral("SN 来源"), snSource);
+  if (isSm13) {
+    form->addRow(QStringLiteral("烧录 MAC"), macHost);
+    form->addRow(QStringLiteral("MAC 来源"), macSource);
+  }
   form->addRow(QStringLiteral("PRODUCT_TYPE"), productType);
   form->addRow(QStringLiteral("MODULE_TYPE"), moduleType);
   form->addRow(QStringLiteral("DTS_TYPE"), dtsType);
@@ -1711,7 +1880,7 @@ void InterfacePage::openOemBurnDialog() {
   QPointer<QDialog> guard(dlg);
 
   auto refresh = [this, ip, guard, existingLabel, macLabel,
-                  boardDev, boardMac, boardMacOk]() {
+                  boardDev, boardMac, boardMacOk, isSm13]() {
     if (!guard) return;
     existingLabel->setText(QStringLiteral("读取中…"));
     macLabel->setText(QStringLiteral("读取中…"));
@@ -1719,7 +1888,7 @@ void InterfacePage::openOemBurnDialog() {
         QStringLiteral("oem/device-info?device_ip=") +
         QString::fromUtf8(QUrl::toPercentEncoding(ip));
     api()->get(path, [guard, existingLabel, macLabel,
-                      boardDev, boardMac, boardMacOk](
+                      boardDev, boardMac, boardMacOk, isSm13](
                          const QJsonDocument &doc, bool ok,
                          const QString &error) {
       if (!guard) return;
@@ -1740,7 +1909,7 @@ void InterfacePage::openOemBurnDialog() {
       macLabel->setText(QStringLiteral("%1%2")
                             .arg(boardMac->isEmpty() ? QStringLiteral("（空）")
                                                      : *boardMac,
-                                 *boardMacOk
+                                 *boardMacOk || isSm13
                                      ? QString()
                                      : QStringLiteral("  [异常：不能烧录]")));
     });
@@ -1756,10 +1925,10 @@ void InterfacePage::openOemBurnDialog() {
   });
   connect(pickSnBtn, &QPushButton::clicked, dlg,
           [this, guard, dlg, snEdit, snSource, selectedSnId,
-           selectedSnValue]() {
+           selectedSnValue, oemLine]() {
             if (!guard) return;
             OemPickerDialog picker(api(), QStringLiteral("sn"), dlg);
-            picker.setLine(QStringLiteral("SE13"));
+            picker.setLine(oemLine);
             if (picker.exec() != QDialog::Accepted) return;
             const QJsonObject row = picker.selected();
             QString ds = row.value(QStringLiteral("sn1")).toString().trimmed();
@@ -1779,6 +1948,29 @@ void InterfacePage::openOemBurnDialog() {
                          row.value(QStringLiteral("batch")).toString(),
                          row.value(QStringLiteral("sn0")).toString()));
           });
+  connect(pickMacBtn, &QPushButton::clicked, dlg,
+          [this, guard, dlg, macEdit, macSource, selectedMacId,
+           selectedMacValue, oemLine]() {
+            if (!guard) return;
+            OemPickerDialog picker(api(), QStringLiteral("mac"), dlg);
+            picker.setLine(oemLine);
+            if (picker.exec() != QDialog::Accepted) return;
+            const QJsonObject row = picker.selected();
+            const QString mac = row.value(QStringLiteral("mac0")).toString().trimmed();
+            if (mac.isEmpty()) {
+              macSource->setText(QStringLiteral("号池行没有 MAC0"));
+              return;
+            }
+            *selectedMacId = row.value(QStringLiteral("id")).toInt();
+            *selectedMacValue = mac;
+            macEdit->setText(mac);
+            macSource->setText(
+                QStringLiteral("号池 id=%1 · %2 · batch=%3 · mac1=%4")
+                    .arg(QString::number(*selectedMacId),
+                         row.value(QStringLiteral("status")).toString(),
+                         row.value(QStringLiteral("batch")).toString(),
+                         row.value(QStringLiteral("mac1")).toString()));
+          });
   connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::close);
   connect(skipBtn, &QPushButton::clicked, dlg, [guard, boardDev, boardMacOk,
                                                 resultLabel, dlg]() {
@@ -1795,11 +1987,11 @@ void InterfacePage::openOemBurnDialog() {
     dlg->accept();
   });
   connect(burnBtn, &QPushButton::clicked, dlg,
-          [this, guard, ip, snEdit, productType, moduleType, dtsType,
-           testCode, force, resultLabel, boardMacOk, selectedSnId,
-           selectedSnValue]() {
+          [this, guard, ip, isSm13, oemLine, snEdit, macEdit, productType,
+           moduleType, dtsType, testCode, force, resultLabel, boardMacOk,
+           selectedSnId, selectedSnValue, selectedMacId, selectedMacValue]() {
     if (!guard) return;
-    if (!*boardMacOk) {
+    if (!isSm13 && !*boardMacOk) {
       resultLabel->setText(
           QStringLiteral("SE13 板端 MAC0 为空/全零，不能烧录；"
                          "本流程不写 MAC，请先修复出厂 MAC"));
@@ -1807,18 +1999,38 @@ void InterfacePage::openOemBurnDialog() {
     }
     const QString ds = snEdit->text().trimmed();
     if (ds.isEmpty()) {
-      resultLabel->setText(QStringLiteral("请手输 DEVICE_SN，或从 SN 池选择"));
+      resultLabel->setText(
+          isSm13 ? QStringLiteral("请从 SM13 SN 池选择 Device SN")
+                 : QStringLiteral("请手输 DEVICE_SN，或从 SN 池选择"));
       return;
     }
     QJsonArray snIds;
     if (*selectedSnId > 0 && ds == *selectedSnValue) {
       snIds.append(*selectedSnId);
     }
+    if (isSm13 && snIds.isEmpty()) {
+      resultLabel->setText(QStringLiteral("SM13 必须从 SN 池选择 Device SN，不能手输"));
+      return;
+    }
+    QJsonArray macIds;
+    if (isSm13) {
+      const QString mac = macEdit->text().trimmed();
+      if (*selectedMacId <= 0 || mac.isEmpty() ||
+          mac != *selectedMacValue) {
+        resultLabel->setText(QStringLiteral("SM13 必须从 MAC 池选择 MAC0"));
+        return;
+      }
+      macIds.append(*selectedMacId);
+    }
+    if (isSm13 && productType->text().trimmed() != QStringLiteral("0x16")) {
+      resultLabel->setText(QStringLiteral("SM13 PRODUCT_TYPE 必须为 0x16"));
+      return;
+    }
     QJsonObject body;
     body.insert(QStringLiteral("device_ip"), ip);
     body.insert(QStringLiteral("sn_ids"), snIds);
-    body.insert(QStringLiteral("mac_ids"), QJsonArray());
-    if (snIds.isEmpty()) {
+    body.insert(QStringLiteral("mac_ids"), macIds);
+    if (!isSm13 && snIds.isEmpty()) {
       body.insert(QStringLiteral("manual_device_sn"), ds);
     }
     body.insert(QStringLiteral("product_type"), productType->text().trimmed());
@@ -1829,8 +2041,8 @@ void InterfacePage::openOemBurnDialog() {
     body.insert(QStringLiteral("operator"), QStringLiteral("qt"));
     resultLabel->setText(QStringLiteral("烧录中…"));
     api()->post(QStringLiteral("oem/burn"), body,
-                 [guard, resultLabel](const QJsonDocument &doc, bool ok,
-                                      const QString &error) {
+                 [guard, resultLabel, oemLine](const QJsonDocument &doc, bool ok,
+                                               const QString &error) {
                    if (!guard) return;
                    const QJsonObject r = doc.object();
                    if (!ok || !r.value(QStringLiteral("success")).toBool()) {
@@ -1842,8 +2054,10 @@ void InterfacePage::openOemBurnDialog() {
                      return;
                    }
                    resultLabel->setText(
-                       QStringLiteral("烧录成功：DEVICE_SN=%1")
-                           .arg(r.value(QStringLiteral("sn1")).toString()));
+                       QStringLiteral("%1 烧录成功：DEVICE_SN=%2，MAC0=%3")
+                           .arg(oemLine,
+                                r.value(QStringLiteral("sn1")).toString(),
+                                r.value(QStringLiteral("mac0")).toString()));
                  });
   });
 
@@ -1972,6 +2186,12 @@ void InterfacePage::beginTest(const QString &ip) {
   if (!m_profileName.isEmpty()) {
     params.insert(QStringLiteral("oem_profile"), m_profileName);
   }
+  const QString woNo = m_woNoEdit ? m_woNoEdit->text().trimmed() : QString();
+  const QString testCode =
+      m_testCodeEdit ? m_testCodeEdit->text().trimmed() : QString();
+  if (!woNo.isEmpty()) params.insert(QStringLiteral("wo_no"), woNo);
+  if (!testCode.isEmpty()) params.insert(QStringLiteral("test_code"), testCode);
+  params.insert(QStringLiteral("source"), QStringLiteral("interface_page"));
   const QJsonObject body{
       {QStringLiteral("test_type"), m_testType},
       {QStringLiteral("product_model"), m_productModel},
@@ -2376,8 +2596,14 @@ void InterfacePage::updateButtons() {
                                !m_currentTestId.isEmpty());
   m_scanButton->setEnabled(!m_scanning && !m_autoMode);
   if (m_oemButton) {
-    m_oemButton->setVisible(m_line == ProductLine::X2);
+    m_oemButton->setVisible(m_line == ProductLine::X2 ||
+                            m_line == ProductLine::SM13);
     m_oemButton->setEnabled(!m_running && !m_autoMode);
+  }
+  if (m_writeOem) {
+    const bool show = m_line == ProductLine::Athena2;
+    m_writeOem->setVisible(show);
+    if (!show) m_writeOem->setChecked(false);
   }
 }
 

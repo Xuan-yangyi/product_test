@@ -13,7 +13,7 @@
         <el-descriptions-item label="主板 SN">{{ detail.board_sn || '-' }}</el-descriptions-item>
         <el-descriptions-item label="设备 IP">{{ detail.device_ip || '-' }}</el-descriptions-item>
         <el-descriptions-item label="状态">
-          <ResultBadge :result="detail.status" />
+          <ResultBadge :result="detail.status" :skipped="detail.skipped" />
         </el-descriptions-item>
         <el-descriptions-item label="通过/失败/跳过">
           {{ detail.passed || 0 }} / {{ detail.failed || 0 }} / {{ detail.skipped || 0 }}
@@ -23,8 +23,20 @@
         </el-descriptions-item>
         <el-descriptions-item label="创建时间">{{ detail.created_at }}</el-descriptions-item>
         <el-descriptions-item label="完成时间">{{ detail.finished_at || '-' }}</el-descriptions-item>
+        <el-descriptions-item v-if="detail.stop_reason" label="停止原因">
+          <el-tag size="small" type="warning">{{ stopReasonText }}</el-tag>
+        </el-descriptions-item>
       </el-descriptions>
     </el-card>
+
+    <!-- 跳过项：未验证，必须显式列出，不能静默 PASS -->
+    <el-alert v-if="skippedSteps.length > 0" type="warning" :closable="false"
+              show-icon class="skip-alert"
+              :title="`本次测试有 ${skippedSteps.length} 项跳过（未验证）`">
+      <div v-for="s in skippedSteps" :key="s.step_name" class="skip-item">
+        {{ s.step_label || s.step_name }}：{{ s.message || '未验证' }}
+      </div>
+    </el-alert>
 
     <!-- 步骤结果 -->
     <el-card shadow="never" class="steps-card" v-if="steps.length > 0">
@@ -71,7 +83,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import ResultBadge from '@/components/ResultBadge.vue'
 import AiChat from '@/components/AiChat.vue'
@@ -86,6 +98,17 @@ const steps = ref<any[]>([])
 const agingLog = ref<string[]>([])
 const syslogLines = ref<string[]>([])
 const activeLogTab = ref('aging')
+const skippedSteps = computed(() =>
+  steps.value.filter((s: any) => s.result === 'skip'))
+
+const stopReasonText = computed(() => {
+  const r = String(detail.value?.stop_reason || '')
+  const map: Record<string, string> = {
+    aborted: '人工停止', timeout: '超时', stopped: '已停止',
+    interrupted: '平台重启中断',
+  }
+  return map[r] || r
+})
 
 onMounted(async () => {
   loading.value = true

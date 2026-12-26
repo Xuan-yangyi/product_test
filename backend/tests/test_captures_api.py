@@ -14,6 +14,8 @@ def _png_bytes() -> bytes:
 
 def test_post_capture_writes_file_and_row(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "DATA_DIR", tmp_path)
+    from backend.services import storage_service
+    monkeypatch.setattr(storage_service, "data_root", lambda: tmp_path)
     client = TestClient(app)
 
     resp = client.post("/api/v1/captures",
