@@ -66,7 +66,7 @@ const router = createRouter({
       path: '/firmware',
       name: 'firmware',
       component: () => import('@/views/FirmwareManageView.vue'),
-      meta: { title: '固件版本' },
+      meta: { title: '固件升级' },
     },
     {
       path: '/production',

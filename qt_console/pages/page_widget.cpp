@@ -28,6 +28,10 @@ QString routeKey(Route route) {
       return QStringLiteral("product-model");
     case Route::AiReport:
       return QStringLiteral("ai-report");
+    case Route::Firmware:
+      return QStringLiteral("firmware");
+    case Route::Software:
+      return QStringLiteral("software-upgrade");
   }
   return QStringLiteral("production");
 }

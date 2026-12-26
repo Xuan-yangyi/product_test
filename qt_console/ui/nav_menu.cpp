@@ -359,10 +359,8 @@ void NavMenu::rebuildItems() {
     }
     addItem(entry.route, QString::fromUtf8(entry.label));
   }
-  // 产测循环需要 SOC 串口，只在非 SM13（调试/工装）时保留，不进 SM13 导航。
-  if (m_line != ProductLine::SM13) {
-    addItem(Route::Production, QStringLiteral("产测循环"));
-  }
+  // PM 裁决：非 SM13 的「产测循环」是死入口（goTo/restoreSession 会重定向到
+  // 接口测试），导航项删除；ProductionPage/Route 保留给 SM13 工单任务使用。
   addGroupGap();
 
   addGroupLabel(QStringLiteral("资源"));
@@ -380,6 +378,7 @@ void NavMenu::rebuildItems() {
   m_itemsLayout->addWidget(divider);
 
   addItem(Route::Config, QStringLiteral("配置管理"));
+  addItem(Route::Software, QStringLiteral("软件升级"));
 
   // 保持当前选中项；当前路由不在菜单里时按原逻辑回退。
   bool visible = false;

@@ -65,7 +65,7 @@
     </el-menu-item>
     <el-menu-item index="/firmware">
       <el-icon><Box /></el-icon>
-      <span>固件版本</span>
+      <span>固件升级</span>
     </el-menu-item>
   </el-menu>
 </template>

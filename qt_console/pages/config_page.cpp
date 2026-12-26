@@ -1,4 +1,5 @@
 #include "pages/config_page.h"
+#include "pages/firmware_page.h"
 
 #include "api_client.h"
 #include "ui/dialogs.h"
@@ -360,6 +361,14 @@ ConfigPage::ConfigPage(ApiClient *api, QWidget *parent)
   buildUi();
 }
 
+void ConfigPage::showOtaTab() {
+  if (!m_tabs) return;
+  if (m_otaIndex >= 0) {
+    m_tabs->setTabVisible(m_otaIndex, true);
+    m_tabs->setCurrentIndex(m_otaIndex);
+  }
+}
+
 void ConfigPage::buildUi() {
   auto *layout = new QVBoxLayout(this);
   layout->setContentsMargins(20, 20, 20, 20);
@@ -427,7 +436,18 @@ void ConfigPage::buildUi() {
   m_tabs->addTab(buildNetworkTab(), QStringLiteral("网络配置"));
   m_tabs->addTab(buildStorageTab(), QStringLiteral("存储配置"));
   m_tabs->addTab(buildStationTab(), QStringLiteral("工位/平台"));
-  m_tabs->addTab(buildOtaTab(), QStringLiteral("软件升级"));
+  m_firmwareTab = new FirmwarePage(api(), m_rightCard);
+  m_tabs->addTab(m_firmwareTab, QStringLiteral("固件升级"));
+  // 软件升级从 tab 行移除，改由左下导航「软件升级」进入（只保留隐藏页）。
+  m_otaIndex = m_tabs->addTab(buildOtaTab(), QStringLiteral("软件升级"));
+  m_tabs->setTabVisible(m_otaIndex, false);
+  connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
+    if (m_firmwareTab && m_tabs->currentWidget() == m_firmwareTab)
+      m_firmwareTab->activate();
+    if (m_otaIndex >= 0 && index != m_otaIndex &&
+        m_tabs->isTabVisible(m_otaIndex))
+      m_tabs->setTabVisible(m_otaIndex, false);
+  });
   rightLayout->addWidget(m_tabs, 1);
   body->addWidget(m_rightCard, 1);
 

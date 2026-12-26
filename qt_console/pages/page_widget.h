@@ -23,7 +23,9 @@ enum class Route {
   Config,
   Devices,
   ProductModel,
-  AiReport
+  AiReport,
+  Firmware,
+  Software
 };
 
 QString routeKey(Route route);

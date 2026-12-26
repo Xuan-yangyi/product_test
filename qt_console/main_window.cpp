@@ -5,6 +5,7 @@
 #include "pages/ai_report_page.h"
 #include "pages/camera_page.h"
 #include "pages/config_page.h"
+#include "pages/firmware_page.h"
 #include "pages/device_page.h"
 #include "pages/idh_page.h"
 #include "pages/interface_page.h"
@@ -80,6 +81,7 @@ void MainWindow::buildUi() {
   registerPage(Route::Camera, new CameraPage(m_api, this));
   registerPage(Route::Idh, new IdhPage(m_api, this));
   registerPage(Route::Config, new ConfigPage(m_api, this));
+  registerPage(Route::Firmware, new FirmwarePage(m_api, this));
   registerPage(Route::Devices, new DevicePage(m_api, this));
   registerPage(Route::ProductModel, new ProductModelPage(m_api, this));
   registerPage(Route::AiReport, new AiReportPage(m_api, this));
@@ -114,6 +116,10 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
   if (route == Route::Production && m_productLine != ProductLine::SM13) {
     route = Route::InterfaceTest;
   }
+  // 「软件升级」不是独立页：打开配置管理并切到 OTA tab。
+  const bool softwareTab = (route == Route::Software);
+  const Route navRoute = softwareTab ? Route::Software : route;
+  if (softwareTab) route = Route::Config;
   auto *page = m_pages.value(static_cast<int>(route));
   if (!page) return;
 
@@ -124,8 +130,11 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
   m_current = route;
   page->setParams(effective);
   m_stack->setCurrentWidget(page);
-  m_nav->setCurrent(route);
+  m_nav->setCurrent(navRoute);
   page->activate();
+  if (softwareTab) {
+    if (auto *cfg = qobject_cast<ConfigPage *>(page)) cfg->showOtaTab();
+  }
   saveSession();
 }
 
@@ -153,7 +162,7 @@ void MainWindow::restoreSession() {
   // SM13 默认落在接口循环；产测循环只在用户显式保存过时才恢复。
   Route route = Route::InterfaceTest;
   for (int value = static_cast<int>(Route::Production);
-       value <= static_cast<int>(Route::AiReport); ++value) {
+       value <= static_cast<int>(Route::Firmware); ++value) {
     const Route candidate = static_cast<Route>(value);
     if (routeKey(candidate) == saved) {
       route = candidate;

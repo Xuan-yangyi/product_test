@@ -852,3 +852,20 @@ SM13 dry-run：89 entries / 88 files / 1430711443 bytes / md5_ok=true / 53.9s / 
 - 页面激活时实测：`ss` 显示 `product-test-co` 到 `192.168.150.10:554` 长连接；
   日志 `CameraPage: screen RTSP live started ... 784 x 442`、`live fps 25`、`/camera/screen/check pass=true`。
 - `camera_page.cpp` 保持「启动即尝试 live」逻辑（931 + 1651 行），未回退。
+
+### 2026-12-26 23:35 Qt 控制台：删除 SE13 死入口「产测循环」+ 新增「固件升级」页
+- `qt_console/ui/nav_menu.cpp`：删除非 SM13 追加 `Route::Production` 的导航块；
+  `ProductionPage`/`Route::Production` 与 goTo/restoreSession 重定向均保留（SM13 工单任务仍可用）。
+- 新增 `qt_console/pages/firmware_page.{h,cpp}` + `Route::Firmware` + CMake：
+  池列表（identity 徽标/原因/shared_lines/已应用）、校验/背书/应用、烧录配置、清理。
+- 导航：SE13 = 工单任务 / 老化测试 / 接口测试 / 测试结果 / OEM 数据 / 外观检测 / 调机预览 / 配置管理 / 固件升级；
+  **无「产测循环」**。SM13 主入口仍为「SM13 接口测试」。
+- BMCV 构建：`product-test-console = 6ad2cb93e6c35863c0fd3be8cfbe2783`（bm_dev_request×2），已上机；
+  屏幕实时流 `live fps 24-26` 正常；备份 `backups/product-test-console.bak-*`。
+
+### 2026-12-26 23:40 Qt 控制台新增「固件升级」页
+- 新 `qt_console/pages/firmware_page.{h,cpp}`：池列表（identity 徽标/原因/shared_lines）、
+  校验(dry-run)、背书(unknown)、应用(ok/attested)、烧录配置(开关/绑定版本/allow/reason/操作人)、清理；
+- `Route::Firmware` + routeKey `firmware` + 左侧导航「固件升级」（配置管理下方）；
+- arm64 BMCV 构建 `product-test-console = 6ad2cb93` 已上机（备份 bak-fw-*），服务 active。
+- 说明：U 盘/SD 与 dfss 导入对话目前只在 Web/API；Qt 侧如需要下一步补。

@@ -25,6 +25,7 @@ class QSpinBox;
 class QTimer;
 class QStackedWidget;
 class QTabWidget;
+class FirmwarePage;
 class QWidget;
 
 // Native port of frontend/src/views/ConfigManageView.vue.
@@ -42,6 +43,7 @@ class ConfigPage : public PageWidget {
   void activate() override;
   void deactivate() override;
   void onProductLineChanged(ProductLine line) override;
+  void showOtaTab();
 
  private:
   void buildUi();
@@ -126,6 +128,8 @@ class ConfigPage : public PageWidget {
   StatusTag *m_moduleTag = nullptr;
   QPushButton *m_deleteBtn = nullptr;
   QTabWidget *m_tabs = nullptr;
+  FirmwarePage *m_firmwareTab = nullptr;
+  int m_otaIndex = -1;
   DataTable *m_stationTable = nullptr;
   QLineEdit *m_idhBaseUrl = nullptr;
   QCheckBox *m_idhEnabled = nullptr;
