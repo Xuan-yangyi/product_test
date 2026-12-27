@@ -696,3 +696,124 @@ def test_save_fill_history_falls_back_to_ref_sn_when_sn_omitted(
     finally:
         con.close()
     assert row and row[0] == fx.DEV_A
+
+
+# ---------------------------------------------------------------- B1 复核回归（旧号遮蔽 / 跨单 / aging）
+def test_reburn_detail_prefers_reburn_record_when_old_device_has_history(
+        monkeypatch, mocker, tmp_path):
+    """旧号有历史记录时，reburn 单应显示本次 reburn 新号结果而非旧号记录。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-old-prod", serial_number=fx.DEV_A,
+                       test_code=fx.PROD_CODE, test_type="se13_interface_test")
+    _insert_web_record(tmp_path, test_id="t-new-reburn",
+                       serial_number=fx.NEW_DEV_A, test_code=fx.RW_CODE,
+                       test_type="se13_interface_test",
+                       params=json.dumps({"ref_sn": fx.DEV_A,
+                                          "device_sn": fx.NEW_DEV_A}))
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["interface"] and item["interface"]["test_id"] == "t-new-reburn"
+
+
+def test_rw2_reburn_detail_does_not_show_rw1_keep_record(
+        monkeypatch, mocker, tmp_path):
+    """RW1 keep 与 RW2 reburn 同旧号：RW2 不串到 RW1 的记录。"""
+    c1, c2 = "AATEKHP8RW1", "AATEKHP8RW2"
+    p1 = fx.rework_se13_payload(code=c1, reburn=False)
+    p2 = fx.rework_se13_payload(code=c2, reburn=True)
+    _install(monkeypatch, mocker, tmp_path, None,
+             payloads={c1: p1, c2: p2}, code=c2)
+    idh_service.fetch_work_order("", c1)
+    idh_service.fetch_work_order("", c2)
+    _insert_web_record(tmp_path, test_id="t-rw1-keep", serial_number=fx.DEV_A,
+                       test_code=c1, test_type="se13_interface_test")
+    _insert_web_record(tmp_path, test_id="t-rw2-reburn",
+                       serial_number=fx.NEW_DEV_A, test_code=c2,
+                       test_type="se13_interface_test",
+                       params=json.dumps({"ref_sn": fx.DEV_A,
+                                          "device_sn": fx.NEW_DEV_A}))
+    item2 = idh_service.get_work_order_detail(c2)["items"][0]
+    assert item2["interface"] and item2["interface"]["test_id"] == "t-rw2-reburn"
+
+
+def test_reburn_aging_detail_prefers_new_device_record(
+        monkeypatch, mocker, tmp_path):
+    """aging 同样：旧号有历史老化记录时，reburn 单显示新号老化结果。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-old-aging", serial_number=fx.DEV_A,
+                       test_code=fx.PROD_CODE, test_type="se13_aging_test")
+    _insert_web_record(tmp_path, test_id="t-new-aging",
+                       serial_number=fx.NEW_DEV_A, test_code=fx.RW_CODE,
+                       test_type="se13_aging_test",
+                       params=json.dumps({"ref_sn": fx.DEV_A,
+                                          "device_sn": fx.NEW_DEV_A}))
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["aging"] and item["aging"]["test_id"] == "t-new-aging"
+
+
+def test_reburn_detail_sm13_old_device_has_history(monkeypatch, mocker, tmp_path):
+    """SM13 reburn：旧号(SN0)已有生产记录时，显示本次 reburn 新号结果。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(reburn=True),
+             line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-old-sm13", serial_number=fx.SN0_A,
+                       test_code=fx.PROD_CODE, test_type="sm13_interface_test")
+    _insert_web_record(tmp_path, test_id="t-new-sm13",
+                       serial_number=fx.NEW_DEV_SM_A, test_code=fx.RW_CODE,
+                       test_type="sm13_interface_test",
+                       params=json.dumps({"ref_sn": fx.SN0_A,
+                                          "device_sn": fx.NEW_DEV_SM_A}))
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["interface"] and item["interface"]["test_id"] == "t-new-sm13"
+
+
+def test_reburn_old_test_key_fallback_is_scoped_to_order(monkeypatch, mocker, tmp_path):
+    """返工单无新号记录时，旧号回退只认 test_code=本单，不串到生产/其它返工单。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-prod", serial_number=fx.DEV_A,
+                       test_code=fx.PROD_CODE, test_type="se13_interface_test")
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["interface"] is None
+    # 本单旧号记录（keep/同单重测）仍可回退查到
+    _insert_web_record(tmp_path, test_id="t-same-order", serial_number=fx.DEV_A,
+                       test_code=fx.RW_CODE, test_type="se13_interface_test")
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["interface"] and item["interface"]["test_id"] == "t-same-order"
+
+
+def test_production_identity_key_does_not_enable_rework_fallback(
+        monkeypatch, mocker, tmp_path):
+    """生产单即使带 identity_key 字段也不启用返工回退（仅 order_type=rework）。"""
+    payload = fx.production_payload()
+    payload["items"][0]["identity_key"] = fx.DEV_A
+    _install(monkeypatch, mocker, tmp_path, payload,
+             line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    idh_service.fetch_work_order("", fx.PROD_CODE)
+    _insert_web_record(tmp_path, test_id="t-prod-ref", serial_number="OTHER-DEV",
+                       test_code=fx.PROD_CODE,
+                       test_type="se13_interface_test",
+                       params=json.dumps({"ref_sn": fx.DEV_A}))
+    item = idh_service.get_work_order_detail(fx.PROD_CODE)["items"][0]
+    assert item["interface"] is None
+
+
+def test_save_fill_history_production_keeps_original_sn(monkeypatch, mocker, tmp_path):
+    """_save_fill_history：生产单 sn 缺失时保持原口径（不兜底 ref_sn/device_sn）。"""
+    fake = _install(monkeypatch, mocker, tmp_path, fx.production_payload(),
+                    line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    idh_service.fetch_work_order("", fx.PROD_CODE)
+    res = idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A,
+                               test_id="t-fh-prod")],
+        wo_no=WO_PROD, test_code=fx.PROD_CODE, test_type="interface")
+    assert res["updated"] == 1
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        row = con.execute(
+            "SELECT sn FROM idh_fill_history WHERE test_code=? ORDER BY id DESC LIMIT 1",
+            (fx.PROD_CODE,)).fetchone()
+    finally:
+        con.close()
+    assert row and row[0] == ""
