@@ -25,6 +25,11 @@ window.RTCPeerConnection = class extends EventTarget {
   async createOffer() { return {sdp: 'offer'} }
   async setLocalDescription(o) { this.localDescription = o }
   async setRemoteDescription() {
+    if (window.holdIce) {
+      this.ontrack({streams: [new MediaStream()]})
+      this.earlyTrack = true
+      return
+    }
     this.iceConnectionState = 'connected'
     this.oniceconnectionstatechange()
     this.ontrack({streams: [new MediaStream()]})
@@ -138,6 +143,19 @@ def main():
         page.clock.fast_forward(5000)
         assert page.evaluate("peers.length") == 3
         print("PASS cancelled delayed camera opens and deduplicated keep-alive cards")
+
+        # Browsers may dispatch track while the ICE transport is still negotiating.
+        page.evaluate("window.holdIce = true")
+        page.goto("http://product.test/#/camera-preview")
+        for attempt in range(1, 4):
+            page.wait_for_function("n => peers.filter(p => p.earlyTrack).length === n", arg=3 * attempt)
+            expect(page.get_by_text("WebRTC 连接中...", exact=True)).to_be_visible()
+            page.clock.fast_forward(16000)
+            assert page.evaluate("peers.every(pc => pc.closed)")
+            page.clock.fast_forward(3500)
+        expect(page.locator(".ph-main")).to_have_text("板子未连接")
+        assert page.evaluate("peers.length") == 12
+        print("PASS early tracks do not mask ICE timeout, retries stop after three attempts")
         assert not errors, errors
         browser.close()
 

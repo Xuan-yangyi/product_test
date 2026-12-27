@@ -50,21 +50,29 @@ export function openCamera(
     }
 
     dispose = close
-    // Bound ICE gathering, signaling and the wait for the first track.
+    // A remote description can dispatch track before ICE is connected.
     timer = window.setTimeout(fail, 15000)
     try {
       const pc = new RTCPeerConnection({ iceServers: [] })
       peer = pc
       pc.addTransceiver('video', { direction: 'recvonly' })
+      let hasTrack = false
+      function updateState() {
+        if (signal.aborted || !hasTrack) return
+        if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') return
+        window.clearTimeout(timer)
+        attempts = 0
+        onState('online')
+      }
       pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') fail()
-        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') attempts = 0
+        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') return fail()
+        updateState()
       }
       pc.ontrack = (event) => {
         if (signal.aborted) return
-        window.clearTimeout(timer)
+        hasTrack = true
         video.srcObject = event.streams[0] ?? new MediaStream([event.track])
-        onState('online')
+        updateState()
       }
       await pc.setLocalDescription(await pc.createOffer())
       await waitForIce(pc, signal)
