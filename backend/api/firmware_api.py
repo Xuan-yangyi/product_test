@@ -217,7 +217,6 @@ class PrepareReq(BaseModel):
 @router.post("/prepare")
 def post_prepare(req: PrepareReq):
     """P1-1：按工单 firmware 块准备 TFTP 根；不创建测试任务。"""
-    # 全局关闭时快速拒绝；按线白名单在 prepare/start_job 解析 line 后再判。
     if not firmware_manager.auto_provision_enabled():
         raise HTTPException(
             status_code=409,
@@ -225,30 +224,31 @@ def post_prepare(req: PrepareReq):
                     "message": "固件自动准备未启用"
                                "（firmware.auto_provision.enabled=false）"})
     try:
-        data = firmware_prepare.start_job(
+        data = firmware_prepare.prepare(
             req.test_code, req.wo_no, operator=req.operator,
-            allow_attested=req.allow_attested, reason=req.reason)
+            allow_attested=req.allow_attested, reason=req.reason,
+            enforce_auto_gate=True)
     except firmware_prepare.PrepareError as e:
         detail = {"code": e.code, "message": e.message}
         detail.update(e.detail)
         raise HTTPException(status_code=e.status_code, detail=detail)
     return {"code": 0, "data": data,
-            "job_id": data.get("job_id"),
-            "ready": data.get("ready", False),
+            "prepare_id": data.get("prepare_id"),
             "status": data.get("status"),
-            "stage": data.get("stage")}
+            "package": data.get("package"),
+            "root": data.get("root")}
 
 
 @router.post("/jobs")
 def create_job(req: PrepareReq):
     """P1-1 job 化：拉码成功后单独调用，平台异步准备固件。"""
-    # 全局关闭时快速拒绝；按线白名单在 prepare/start_job 解析 line 后再判。
     if not firmware_manager.auto_provision_enabled():
         raise HTTPException(
             status_code=409,
             detail={"code": "fw_auto_provision_disabled",
                     "message": "固件自动准备未启用"
                                "（firmware.auto_provision.enabled=false）"})
+    # 按线白名单在 start_job 解析 line 后判定，避免 HTTP 层绕过。
     try:
         data = firmware_prepare.start_job(
             req.test_code, req.wo_no, operator=req.operator,

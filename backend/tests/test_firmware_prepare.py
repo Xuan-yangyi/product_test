@@ -640,3 +640,22 @@ def test_api_jobs_line_allowlist_blocks_sm13(client, monkeypatch):
         assert r.json()["detail"]["code"] == "fw_auto_provision_disabled"
     finally:
         fpm.idh_service.fetch_work_order = orig
+
+
+def test_api_per_line_gate_blocks_sm13(client, monkeypatch):
+    _write_cfg(auto=True)
+    raw = json.loads(fm.config_path().read_text(encoding="utf-8"))
+    raw["auto_provision"] = {"enabled": True, "lines": ["SE13"]}
+    fm.config_path().write_text(json.dumps(raw), encoding="utf-8")
+    order = {"test_code": "SMOKE", "wo_no": "WO1", "product_model": "SM13",
+             "firmware": {"mode": "no_flash"}}
+    import backend.services.firmware_prepare as fpm
+    orig = fpm.idh_service.fetch_work_order
+    fpm.idh_service.fetch_work_order = lambda *a, **k: order
+    try:
+        for path in ("/api/v1/firmware/prepare", "/api/v1/firmware/jobs"):
+            r = client.post(path, json={"test_code": "SMOKE", "operator": "t"})
+            assert r.status_code == 409, (path, r.text)
+            assert r.json()["detail"]["code"] == "fw_auto_provision_disabled"
+    finally:
+        fpm.idh_service.fetch_work_order = orig
