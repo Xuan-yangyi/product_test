@@ -129,7 +129,7 @@
             :page-size="filters.page_size"
             :total="total"
             layout="prev, pager, next"
-            @current-change="search"
+            @current-change="loadPage"
             style="margin-top: 16px; justify-content: center;"
           />
         </el-card>
@@ -256,8 +256,6 @@ const filters = reactive({
   test_type: '',
   status: '',
   batch: '',
-  start_date: '',
-  end_date: '',
   page: 1,
   page_size: 20,
 })
@@ -298,7 +296,6 @@ onMounted(async () => {
   await testStore.fetchTypes()
   testTypes.value = testStore.testTypes
   search()
-  fetchStats()
   fetchEngine()
 })
 
@@ -331,8 +328,7 @@ function summaryFilters() {
   const f: any = {}
   if (filters.status) f.status = filters.status
   if (filters.serial_number) f.serial_number = filters.serial_number
-  if (filters.start_date) f.start_date = filters.start_date
-  if (filters.end_date) f.end_date = filters.end_date
+  if (dateRange.value?.length === 2) [f.start_date, f.end_date] = dateRange.value
   return f
 }
 
@@ -400,31 +396,42 @@ async function openReport(id: string) {
 }
 
 // ---------------- 结果列表 ----------------
-async function search() {
-  loading.value = true
-  // 查询条件变化时回到第一页，避免在第 N 页查询得到空列表
-  filters.page = 1
-  try {
-    if (dateRange.value && dateRange.value.length === 2) {
-      filters.start_date = dateRange.value[0]
-      filters.end_date = dateRange.value[1]
-    } else {
-      filters.start_date = ''
-      filters.end_date = ''
-    }
-    const res: any = await testApi.getResults(filters)
-    results.value = res.items || []
-    total.value = res.total || 0
-  } catch (e) {
-  } finally {
-    loading.value = false
+function queryFilters() {
+  return {
+    serial_number: filters.serial_number || undefined,
+    test_type: filters.test_type || undefined,
+    status: filters.status || undefined,
+    batch: filters.batch || undefined,
+    start_date: dateRange.value?.[0],
+    end_date: dateRange.value?.[1],
   }
 }
 
-async function fetchStats() {
+let applied = queryFilters()
+let requestId = 0
+
+async function search() {
+  applied = queryFilters()
+  filters.page = 1
+  const current = applied
+  const request = testApi.getStatistics(current).then(data => {
+    if (current === applied) Object.assign(stats, data)
+  })
+  await Promise.allSettled([request, loadPage(1)])
+}
+
+async function loadPage(page: number) {
+  const id = ++requestId
+  loading.value = true
   try {
-    Object.assign(stats, (await testApi.getStatistics()) || {})
-  } catch (e) {}
+    const res: any = await testApi.getResults({ ...applied, page, page_size: filters.page_size })
+    if (id !== requestId) return
+    results.value = res.items || []
+    total.value = res.total || 0
+  } catch { /* 由请求拦截器提示 */ }
+  finally {
+    if (id === requestId) loading.value = false
+  }
 }
 
 function viewDetail(testId: string) {
@@ -434,14 +441,7 @@ function viewDetail(testId: string) {
 async function handleExport() {
   exporting.value = true
   try {
-    const params: any = {}
-    if (filters.test_type) params.test_type = filters.test_type
-    if (filters.status) params.status = filters.status
-    if (filters.serial_number) params.serial_number = filters.serial_number
-    if (filters.batch) params.batch = filters.batch
-    if (filters.start_date) params.start_date = filters.start_date
-    if (filters.end_date) params.end_date = filters.end_date
-    const blob: any = await testApi.exportCsv(params)
+    const blob: any = await testApi.exportCsv(queryFilters())
     const url = window.URL.createObjectURL(new Blob([blob]))
     const link = document.createElement('a')
     link.href = url
