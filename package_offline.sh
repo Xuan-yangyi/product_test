@@ -27,35 +27,46 @@ MTX_VER=v1.8.0
 MTX="$ROOT/deploy/mediamtx_${MTX_VER}_linux_${ARCH}.tar.gz"
 NAME="product_test_offline_${VERSION}_${ARCH}.tar.gz"
 OUT="$ROOT/$NAME"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 
 echo "[package] 版本=$VERSION 架构=$ARCH Python=cp$PYVER"
 
-# 1. Python wheels（目标架构）
-mkdir -p "$WHEELS"
-if ! compgen -G "$WHEELS/*.whl" >/dev/null; then
-    echo "[package] 下载 Python wheels -> $WHEELS"
-    python3 -m pip download -d "$WHEELS" \
-        --only-binary=:all: \
-        --platform "$PLATFORM" \
-        --python-version "$PYVER" \
-        --implementation cp \
-        --abi "cp${PYVER}" \
-        -r "$ROOT/backend/requirements.txt"
+# 1. 用目标平台和 ABI 解析整套依赖。缓存可混存多个架构，包里只带本次解析选中的文件。
+mkdir -p "$WHEELS" "$STAGE/deploy"
+# pip 的 --python-version 只约束 wheel / Requires-Python。高版本构建机按本机
+# python_version 解析 anyio 条件依赖，给 Python 3.10 打包时会漏掉 exceptiongroup。
+target_deps=()
+case "$PYVER" in
+    38|39|310) target_deps+=("exceptiongroup>=1.0.2") ;;
+esac
+resolve_wheels() {
+    python3 -m pip download --only-binary=:all: --find-links "$WHEELS" \
+        --platform "$PLATFORM" --python-version "$PYVER" --implementation cp \
+        --abi "cp${PYVER}" -r "$ROOT/backend/requirements.txt" "${target_deps[@]}" "$@"
+}
+if resolve_wheels --no-index -d "$STAGE/cached" >"$STAGE/cache.log" 2>&1; then
+    echo "[package] 复用匹配的离线依赖"
+    mv "$STAGE/cached" "$STAGE/deploy/wheels"
 else
-    echo "[package] 复用已有 wheels: $(ls "$WHEELS"/*.whl | wc -l) 个"
+    echo "[package] 缓存不完整，下载目标架构的依赖"
+    resolve_wheels -d "$STAGE/deploy/wheels"
+    cp "$STAGE/deploy/wheels/"*.whl "$WHEELS/"
 fi
 
 # 2. MediaMTX 本地包
-if [ ! -f "$MTX" ]; then
+if ! tar -tzf "$MTX" >/dev/null 2>&1; then
     echo "[package] 下载 MediaMTX ${MTX_VER} ${ARCH}"
     URL="https://github.com/bluenviron/mediamtx/releases/download/${MTX_VER}/mediamtx_${MTX_VER}_linux_${ARCH}.tar.gz"
-    curl -fL --retry 3 -o "$MTX" "$URL"
+    curl -fL --retry 3 -o "$STAGE/mediamtx.tar.gz" "$URL"
+    tar -tzf "$STAGE/mediamtx.tar.gz" >/dev/null
+    mv "$STAGE/mediamtx.tar.gz" "$MTX"
 else
     echo "[package] 复用已有 MediaMTX 包: $MTX"
 fi
 
 # 3. 离线说明
-cat > "$ROOT/deploy/OFFLINE_README.txt" <<'EOF'
+cat > "$STAGE/deploy/OFFLINE_README.txt" <<EOF
 离线一键安装包
 ================
 
@@ -63,26 +74,34 @@ cat > "$ROOT/deploy/OFFLINE_README.txt" <<'EOF'
     sudo ./install.sh --offline
 
 说明：
-- Python 依赖从 deploy/wheels 离线安装（cp310，对应目标架构）
-- MediaMTX 使用 deploy/mediamtx_v1.8.0_linux_<arch>.tar.gz
+- Python 依赖从 deploy/wheels 离线安装（cp${PYVER}，${PLATFORM}）
+- MediaMTX 使用 deploy/${MTX##*/}
 - 不再访问 apt/PyPI/GitHub
-- 系统需已安装 python3/pip（建议 Python 3.10）；缺 venv 时脚本会回退系统 python
+- 系统需已安装对应版本的 Python 和 pip，缺 venv 时脚本会回退系统 python
 - 固件包需单独放到 data/Firmware/cv84x6/tftp/
 EOF
 
 # 4. 打包（排除 git/node_modules/运行时数据/固件/敏感配置）
-#    先写到 /tmp，避免 tar 把正在生成的压缩包自身扫进去
-TMP_OUT="/tmp/$NAME"
+#    data 下仅分发测试资源，避免打入运行记录、抓拍、数据库、OTA 备份或固件。
+resources=()
+for item in "$ROOT"/data/{*_test_files,OEM_config_files,audio}; do
+    if [ -d "$item" ]; then
+        resources+=("${item#"$ROOT"/}")
+    fi
+done
+TMP_OUT="$STAGE/$NAME"
 echo "[package] 创建 $NAME"
 tar -czf "$TMP_OUT" -C "$ROOT" \
-    --exclude=.git --exclude=node_modules --exclude=.venv \
+    --exclude=.git --exclude=node_modules --exclude=.venv --exclude=.pytest_cache --exclude=.ruff_cache \
     --exclude=__pycache__ --exclude='*.pyc' \
-    --exclude='log/*' --exclude='data/production/*' --exclude='data/results.db' \
-    --exclude='data/Firmware' --exclude='backups' \
-    --exclude='cfg/ai_config.json' --exclude='cfg/webserver.env' --exclude='cfg/idh_config.json' \
-    --exclude='cfg/mariadb.cfg' --exclude='cfg/mes.cfg' --exclude='oem_cfg_data/**/*.csv' \
+    --exclude='./log' --exclude='./data' --exclude=backups --exclude='./cfg/runtime' \
+    --exclude='./deploy/wheels' --exclude='./deploy/mediamtx_*' --exclude='./deploy/OFFLINE_README.txt' \
+    --exclude='cfg/ai_config.json*' --exclude='cfg/webserver.env*' --exclude='cfg/idh_config.json*' \
+    --exclude='cfg/storage_config.json*' --exclude='cfg/mariadb.cfg' --exclude='cfg/mes.cfg' \
+    --exclude='oem_cfg_data/*.csv' \
     --exclude='dist_offline' --exclude='dist_ota' --exclude='product_test_offline_*.tar.gz' \
-    .
+    . "${resources[@]}" "deploy/${MTX##*/}" \
+    -C "$STAGE" deploy/wheels deploy/OFFLINE_README.txt
 mv -f "$TMP_OUT" "$OUT"
 
 ls -lh "$OUT"
