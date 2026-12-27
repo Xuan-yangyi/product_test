@@ -3,10 +3,10 @@
 - 负责：代码测试员
 - 依据：`docs/rework-order-development-20261227.md` 第 10 节 + PM 13:55 四项契约裁决 + PM 14:16 产测码口径（`^[0-9A-Z]{4,32}$`、可选 `rework_of_test_code`）
 - 约束：只本地测试/本地提交，不部署、不动现场、不碰 SE9/SE13/SM13；真板用例只列清单不执行
-- 状态：第 1 批已提交 `492e4f7`（后端）+ `8a91e08`（边界测试）；契约测试 `7758c83`（30 例）。
-  `test_rework_contract.py + test_rework_core.py` → **51 passed**（7.2）；IDH 官方示例已到（15:03，**仍未部署**），
-  fixture 已按官方示例校准，新增 C-21/C-22/C-23（C-21/C-22 标记 strict xfail 等后端第 2 批），I-09 已确认。
-  第 2 批（任务表四列 + `interface_loop` 返工分支）**未开始**；R-08 未修复。
+- 状态：第 1 批已提交 `492e4f7`（后端）+ `8a91e08`（边界测试）；契约测试 `7758c83`（30 例）+ `b2e75cb`（fixture 对齐官方示例 / C-21..C-23 / 矩阵收尾）+ `fd01e41`（C-21/C-22 移除 xfail、修正 `wo_no`）。
+  `test_rework_contract.py + test_rework_core.py` → **57 passed**（7.3）；IDH 官方示例已到（15:03，**仍未部署**）；
+  C-21/C-22 后端已实现（`interface_loop_api.create_batch` ready=false 拒绝、`fill_results` 返回 `deduped`），已转 green；I-09 已确认。
+  第 2 批 loop（任务表四列 + `interface_loop` 返工分支）**进行中**；R-08 部分修复（loop 部分待后端第 2 批）。
 
 ---
 
@@ -15,7 +15,7 @@
 | 文件 | 负责人 | 内容 | 当前状态 |
 |---|---|---|---|
 | `backend/tests/rework_fixtures.py` | 代码测试员维护（后端只读） | 唯一共享 fixture 模块：常量 + `FakeIdh` + `install_fake_idh` + `rework_pending_payload` | 已随 `492e4f7` 提交；本次按 IDH 官方示例校准（ready/blocked_count/status/reason/replaced_by/allow_retest/product_model 带括号） |
-| `backend/tests/test_rework_contract.py` | 代码测试员 | 4 组 fixture 断言 + 归一化/认领/回填契约用例 + 官方示例字段断言 + C-21/C-22/C-23 | commit `7758c83`：30 passed；本次补官方示例断言与 C-21/C-22/C-23 → 34 passed + 2 xfailed（strict xfail 等第 2 批） |
+| `backend/tests/test_rework_contract.py` | 代码测试员 | 4 组 fixture 断言 + 归一化/认领/回填契约用例 + 官方示例字段断言 + C-21/C-22/C-23 | commit `fd01e41`：36 passed（C-21/C-22 已转 green，无 xfail） |
 | `backend/tests/test_rework_integration.py` | 代码测试员 | 四组合 mock 集成、同工位并发 409、outbox 补发 | 待写（依赖后端第 2 批 `interface_loop` 返工分支） |
 | `backend/tests/test_rework_core.py` | 后端开发者 | 产测码/归一化/认领/回填/OEM 字段单测 | 已随 `492e4f7` + `8a91e08` 提交（21 例） |
 | `docs/rework-test-matrix-20261227.md` | 代码测试员 | 本文件 | 本次交付 |
@@ -63,8 +63,8 @@
 | C-18 | 回填 | `test_fill_409_is_idempotent_success` | 本地 HTTP stub 返回 409 | 视为幂等成功：不抛异常，返回 `duplicate=true`、`updated=0` | `fill_results` + `_request` |
 | C-19 | 回填 | `test_fill_400_raises_non_retryable_error` | 本地 HTTP stub 返回 400 | 抛异常（不重试，交 outbox/人工核对） | 同上 |
 | C-20 | 创建校验 | （第 2 批，见 I-07） | reburn 任一 item `new_device_sn` 为空 | 拒绝建任务（400/ValueError），不落任务行 | `interface_loop_api.create_batch` / `InterfaceLoopTask.create`（待第 2 批） |
-| C-21 | 创建校验 | `test_c21_ready_false_rejects_task_creation_with_reason` | `rework_pending_payload()`（ready=false + reason） | `create_batch` 拒绝建任务（400/409，detail 含 `rework_sn_not_assigned`），不落任务行 | `interface_loop_api.create_batch`（待第 2 批；当前 strict xfail） |
-| C-22 | 回填幂等 | `test_c22_fill_200_deduped_is_success` | 本地 HTTP stub 200 + `{updated:0, deduped:1}` | 视为成功不抛异常，返回含 `deduped=1`、`updated=0` | `fill_results`（待第 2 批；当前 strict xfail） |
+| C-21 | 创建校验 | `test_c21_ready_false_rejects_task_creation_with_reason` | `rework_pending_payload()`（ready=false + reason） | `create_batch` 拒绝建任务（400/409，detail 含 `rework_sn_not_assigned`），不落任务行 | `interface_loop_api.create_batch`（已实现，green，`fd01e41`） |
+| C-22 | 回填幂等 | `test_c22_fill_200_deduped_is_success` | 本地 HTTP stub 200 + `{updated:0, deduped:1}` | 视为成功不抛异常，返回含 `deduped=1`、`updated=0` | `fill_results`（已实现，green，`fd01e41`） |
 | C-23 | 归一化 | `test_c23_product_model_with_parentheses_still_se13` | `product_model="SE13(S64-A0-A3-10)"` | `_order_is_se13` 子串匹配为 True；仍按 device-only 归一化（sn=""、sn_from_device=true、test_key=device_sn） | `_order_is_se13` / `_canonical_items` |
 
 ---
@@ -123,9 +123,9 @@
 | R-03 | P1 | `backend/services/idh_service.py:1244-1265` | `_normalize_order_data` 不输出 `order_type/allow_retest/origin_wo_nos/inherited_from_wo_no/rework_of_test_code` | 旧单默认 `production`/`false`/`[]`；返工单原样透传 | mock `_request` 返回 F1/F2 后调 `fetch_work_order` | **已修复 `492e4f7`**（C-03…C-06b green） |
 | R-04 | P1 | `backend/services/idh_service.py:880-953`（无 `claim_rework_item`） | 仅 `claim_work_order_sn_value`，passed 恒 `already_passed`；无返工认领入口 | 新增 `claim_rework_item(test_code, wo_no, line, device_sn, sn0="", task_id="", allow_retest=True)`；`allow_retest=True` 允许 passed 重测 | `hasattr(idh_service, 'claim_rework_item') is False` | **已修复 `492e4f7`**（C-07…C-14 green） |
 | R-05 | P1 | `backend/services/idh_service.py:1625-1640` | `fill_results` 在 `sn` 为空时 `continue` 跳过；payload 只发 `sn/passed/result/fail_items/test_type`，无 `device_sn/ref_sn` | SE13 无 `sn` 时按 `device_sn/ref_sn` 发出；SM13 三项都带（PM 13:55 裁决） | 调 `fill_results([{'device_sn':'DEV1','ref_sn':'DEV1','passed':True}])` 抛「结果中缺少有效 SN」 | **已修复 `492e4f7`**（C-15…C-17 green） |
-| R-06 | P1 | `backend/services/idh_service.py:343-360` | `_request` 对所有非 429 HTTP 错误统一 `RuntimeError("IDH 返回错误：...")`；409 未区分 | 409 视为幂等成功返回 `{"updated":0,"duplicate":True,...}`（PM 13:55 裁决） | 本地 HTTP stub 对 `POST .../sn` 返回 409，`fill_results` 抛 `RuntimeError` | **已修复 `492e4f7`**（C-18/C-19 green）；`deduped=1` 透出待第 2 批（C-22 strict xfail） |
+| R-06 | P1 | `backend/services/idh_service.py:343-360` | `_request` 对所有非 429 HTTP 错误统一 `RuntimeError("IDH 返回错误：...")`；409 未区分 | 409 视为幂等成功返回 `{"updated":0,"duplicate":True,...}`（PM 13:55 裁决） | 本地 HTTP stub 对 `POST .../sn` 返回 409，`fill_results` 抛 `RuntimeError` | **已修复 `492e4f7`**（C-18/C-19 green）；`deduped=1` 返回已实现（C-22 green，`fd01e41`） |
 | R-07 | P1 | `backend/services/production/oem_text.py:55-71` | `line_fields` 签名无 `preserve_identity`；SM13 分支 `default_fields(sn, sn1, mac0, mac1)` 写 SN/MAC | 增加 `preserve_identity`：SN0/MAC 留空、`DEVICE_SN` 填目标值（reburn 时填 `new_device_sn`） | `inspect.signature(line_fields)` 无 `preserve_identity` | **已修复 `492e4f7`**（`test_line_fields_preserve_identity_*` green） |
-| R-08 | P2 | `backend/services/interface_loop.py:1103-1109`、`1890-1966`；`backend/api/interface_loop_api.py:25-38` | 无 `order_type/identity_policy/flash_policy/relabel_required` 字段；`_claim_item` 固定顺序领号 | 第 2 批：任务表四列 + 返工认领 + no_flash 不重启/不清 ATFT；ready=false 拒绝、deduped=1 成功、items 透传 status/reason/replaced_by | 检查 `InterfaceLoopBatchReq` 与 `ensure_tables` 列 | **未修复**（第 2 批未开始；C-21/C-22 strict xfail 待其落地） |
+| R-08 | P2 | `backend/services/interface_loop.py:1103-1109`、`1890-1966`；`backend/api/interface_loop_api.py:25-38` | 无 `order_type/identity_policy/flash_policy/relabel_required` 字段；`_claim_item` 固定顺序领号 | 第 2 批：任务表四列 + 返工认领 + no_flash 不重启/不清 ATFT；ready=false 拒绝、deduped=1 成功、items 透传 status/reason/replaced_by | 检查 `InterfaceLoopBatchReq` 与 `ensure_tables` 列 | **部分修复**（ready=false 拒绝 + deduped 已实现，C-21/C-22 green；任务表四列 / loop 分支 / items 透传**进行中**，待后端第 2 批） |
 | R-09 | 已关闭 | `docs/rework-order-development-20261227.md` 5.2 / 6.3 / 6.10 | 已由 PM 13:55 裁决、PM 三节已同步（5.2 拆 SM13/SE13 两例，6.10 写 device-only+409，6.3 改 4–32） | — | 无需复现 | **已关闭** |
 
 > 当前无 P0：返工功能未部署、开关未开，生产流程路径未被改动。
@@ -166,6 +166,21 @@ pytest backend/tests/test_rework_contract.py backend/tests/test_rework_core.py -
 - 本次（IDH 官方示例对齐后）本地：`test_rework_contract.py + test_rework_core.py` → **55 passed, 2 xfailed**
   （新增官方示例字段断言 + C-23 green；C-21/C-22 strict xfail 待第 2 批）。
 
+### 7.3 C-21/C-22 转 green（HEAD `fd01e41`）
+
+```
+pytest backend/tests/test_rework_contract.py backend/tests/test_rework_core.py -q
+→ 57 passed（contract 36 + core 21，0 xfail）
+pytest backend/tests/test_rework_contract.py -q --runxfail -k "c21 or c22"
+→ 2 passed（复核可用执行到断言）
+```
+
+- 后端实现：`interface_loop_api.create_batch` 对 `ready=false` 抛 400「工单未就绪：reason」且不落任务行；
+  `idh_service.fill_results` 返回值增加 `deduped`（200+`deduped=1` 视为成功）。
+- 测试修正（`fd01e41`）：移除 C-21/C-22 strict xfail；C-21 的 `install_fake_idh(..., wo=...)` 改为 `wo_no=...`
+  （此前被 strict xfail 掩盖成 TypeError，断言未执行——已按 PM 15:30 流程规则复核）。
+- 流程规则：strict xfail 只用于“断言真红”；提交前用 `pytest --runxfail` 复核 xfail 用例能执行到断言。
+
 ---
 
 ## 8. 缺陷模板
@@ -193,8 +208,8 @@ pytest backend/tests/test_rework_contract.py backend/tests/test_rework_core.py -
 
 ## 9. 覆盖缺口与风险（当前）
 
-1. **第 1 批已落盘并 regression**：后端 `492e4f7` + 边界 `8a91e08`；契约 `7758c83`；R-01…R-07 已修复（见 7 节状态列）；51 passed（7.2）。产测码口径已由 PM 14:16 统一为 `^[0-9A-Z]{4,32}$`（边界 4/7/8/11/16/17/32 接受，3/33 位与非法字符拒绝）。
-2. **第 2 批未开始**：集成矩阵 I-01…I-08 依赖任务表四列 + 任务创建 API 策略字段 + `interface_loop` 返工分支，暂无法执行；C-20/C-21/C-22 待第 2 批（C-21/C-22 已按契约写好并 strict xfail）。
+1. **第 1 批已落盘并 regression**：后端 `492e4f7` + 边界 `8a91e08`；契约 `7758c83` + `b2e75cb` + `fd01e41`；R-01…R-07 已修复（见 7 节状态列）；C-21/C-22 已转 green，`test_rework_contract.py + test_rework_core.py` → 57 passed（7.3）。产测码口径已由 PM 14:16 统一为 `^[0-9A-Z]{4,32}$`（边界 4/7/8/11/16/17/32 接受，3/33 位与非法字符拒绝）。
+2. **第 2 批 loop 进行中**：`ready=false` 拒绝建任务（C-21）与 `fill_results` 返回 `deduped`（C-22）已实现并转绿；集成矩阵 I-01…I-08 依赖任务表四列 + 任务创建 API 策略字段 + `interface_loop` 返工分支，暂无法执行；C-20（reburn 缺 `new_device_sn` 拒绝）待第 2 批。
 3. **IDH 示例已到、未部署**：代码开发 15:03 给出 P1 最小响应/回填示例（本地提交 `8476f49`，未 push、未部署）；已据此校准 fixture（F2/F4/F6）并加 C-23/I-09；真机联调需部署后另开窗口。
 4. **真板冻结**：B-01…B-04 只登记不执行；reburn 依赖可牺牲板（PM 协调）。
 5. **`rework.enabled` 开关**：文档 11 节要求默认关闭；测试需加「开关关闭时返工任务被拒/不生效」用例（待后端确认开关落点后补）。
