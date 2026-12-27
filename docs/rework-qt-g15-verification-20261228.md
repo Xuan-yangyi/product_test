@@ -203,3 +203,25 @@
 - **hf5 兼容性 PASS**：候选 `f4268476` 接现网 hf5 行为（工单无 `firmware`/`firmware_prepare`、无 `/firmware/jobs`、state 无 `active_tasks`）时，不弹固件准备框、不报错、工单正常进入原流程；固件页原有标签/详情/校验/应用前置均不回归；即便工单带 hf6 `firmware` 块，404/`fw_auto_provision_disabled` 也会静默回退旧流程。
 - **风险单列（发布阻塞，与第 6 节 #1 同一项）：「候选含 hf6 UI，不能直接覆盖 hf5 现网」**。候选二进制含 `固件准备`=7、`正在准备固件`=3、`firmware/jobs`=3、`FirmwarePrepareDialog`=89，均为现网 hf5（0）没有的 hf6 代码路径；且固件页相对现网 `e5b6ab6a` 有文案/交互差异（第 4 节、9.4）。运行期虽能回退，但候选不能作为 hf5 现网覆盖包直接部署。
 - 部署路径（不部署，等平台/VO 窗口）：A. 等平台提供确切 hf5 Qt 源码快照，cherry-pick 补丁 `0001–0004`（`0005` resume 可选）+ 后端 B1 回移后重编，再对对应构建做最终独立验收；B. 等平台 hf6 GO，候选与 hf6 后端一起发布。两种都未到达，当前保持不部署、不碰板。
+
+---
+
+## 10. 发布后端范围（生产 hf5 后端没有返工代码）（2026-12-28）
+
+### 10.1 只读事实核对
+
+- 现网 SE9 `/data/product_test/backend`（`VERSION=2.2.27-hf5`）`grep -rl rework --include=*.py` = **0 个文件**；`backend/services/idh_service.py` md5 `a3d1766f5077e59bd71f7e1bf831f344`（测试员独立复核：`git show 0025e4c:backend/services/idh_service.py | md5sum` 同值）；`backend/api/interface_loop_api.py` 中 `order_type|identity_policy|flash_policy|rework` 计数 **0**。
+- `/tmp/pt_2227_hf6.tar.gz` 仅 5 个文件：`VERSION`、`backend/services/firmware_manager.py`、`backend/services/firmware_prepare.py`、`backend/api/firmware_api.py`、`qt_console/build/product-test-console`；**不含** `idh_service.py` / `interface_loop.py` / `interface_loop_api.py` 等返工后端代码。
+- 2026-12-28 04:5x 主工作区恢复后测试员复核：10 个关键文件 sha256 与事故前一致（`main_window.cpp` `36ca9c1c…`、`config_page.cpp` `d44b23f1…`、`config_page.h` `e27a69ee…`、`firmware_page.cpp` `544716cc…`、`firmware_page.h` `c4cb57aa…`、`api_client.cpp` `8024731f…`、`interface_page.cpp` `5dc6888f…`、`test_api_client.cpp` `736db435…`、`tests/CMakeLists.txt` `139bb9c8…`、`test_interface_resume.cpp` `de3989c4…`）；`git diff --stat` 24 files +1893/−211；返工 6 套件（contract/core/loop/oem_set_sn/config/test_options）**138 passed**（其中 `test_rework_test_options.py` 6 passed，后端报告里的 3 failed 未复现）；同一结论已由 VO_product_test 独立复核。
+
+### 10.2 发布范围结论
+
+1. **仅上 Qt 返工 UI 不可行**：生产 hf5 后端 0 rework，Qt 返工 UI（G1–G5/B2）单独覆盖不会工作（后端无 `order_type/identity_policy/flash_policy`、无 `rework_config`、无返工认领/回填分支）。
+2. **路径 B（hf5 源码快照重编）实际需要**：
+   - 后端返工完整范围：`reports/rework-b1-backport-20261228/optional-rework-backend-0025e4c-to-83ff749.patch`（16 文件，4353 行：`idh_api.py`、`interface_loop_api.py`、`production_api.py`、`idh_service.py`、`interface_loop.py`、`production/oem_file.py`、`production/oem_text.py`、`rework_config.py`、5 个 rework 测试、`cfg/rework_config.json.example`、`scripts/oem_clear.py`）；
+   - 再加 B1：`rework-b1-full-83ff749-to-37c1c2e.patch`（2 文件：`backend/services/idh_service.py`、`backend/tests/test_rework_core.py`；或 `0001-B1-base-2f41d6d.patch` + `0002-B1-fix-37c1c2e.patch`）；
+   - Qt：补丁 `0001–0004`（+ `0005` resume 可选）在 hf5 Qt 源码快照上重编（见第 9.5 节路径 A/B 口径）；
+   - 配置：开启 `cfg/rework_config.json`（`rework.enabled`，默认关闭 fail-closed；不开启则后端拒绝建返工任务）。
+   - 证据：`reports/rework-b1-backport-20261228/logs/tests-and-repro-hf5-rework-sim-plus-b1.log` → 132 passed + 3 复现场景 passed；`apply-check-hf5-0025e4c.log` 证明直接 apply B1 到 hf5 会因缺 `test_rework_core.py` 失败，必须先打 optional 16 文件范围。
+3. **路径 A（hf6 GO 整体发布）**：hf6 完整发布必须确认包含上述后端范围（返工 16 文件 + B1 2 文件 + `cfg/rework_config.json`）；`/tmp/pt_2227_hf6.tar.gz` overlay 包本身**不含** `idh_service`/`interface_loop`，不能假设 hf6 GO 就自带返工后端。
+4. **结论：方案 C（仅 Qt 覆盖 hf5 后端）不可行**；只 Qt 覆盖 hf5 时返工功能整体不可用。发布须走 B（hf5 源码快照 + 后端 16 文件 + B1 + Qt 补丁 + 开 `rework_config.json`）或 A（hf6 完整后端含返工范围 + Qt 候选）。
