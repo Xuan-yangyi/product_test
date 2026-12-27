@@ -19,8 +19,8 @@ import pytest
 
 from scripts import oem_clear as oc
 
-INITIAL_SN = "OLD_DEVICE_SN_0001"
-NEW_SN = "NEW_DEVICE_SN_0002"
+INITIAL_SN = "OLD_DEVICE_000001"
+NEW_SN = "NEW_DEVICE_000002"
 
 
 def _make_block(device_sn: str = INITIAL_SN, sn: str = "SN0-BOARD") -> bytes:
@@ -176,7 +176,7 @@ def test_patch_device_sn_block_only_changes_0x20_field():
 
 def test_patch_device_sn_block_rejects_bad_value():
     block = _make_block()
-    for bad in ("", "A" * 33, "BAD VALUE", "价格"):
+    for bad in ("", "A" * 18, "A" * 33, "BAD VALUE", "价格"):
         with pytest.raises(ValueError):
             oc.patch_device_sn_block(block, bad)
 

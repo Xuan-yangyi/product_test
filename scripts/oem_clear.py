@@ -562,6 +562,9 @@ def cmd_autotftp(args) -> int:
 
 DEVICE_SN_OFFSET = 0x020
 DEVICE_SN_LEN = 32
+# 板端 /usr/sbin/read_oem.sh 只按 count=17 读 DEVICE_SN；写入超过 17 字节
+# 会被回读截断，导致“写入成功但校验失败”。平台 SN 固定 17 字节。
+DEVICE_SN_VALUE_MAX = 17
 _DEVICE_SN_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
 
 
@@ -575,9 +578,10 @@ def patch_device_sn_block(block: bytes, value: str) -> tuple[bytes, dict]:
         raw = val.encode("ascii")
     except UnicodeEncodeError:
         raise ValueError(f"DEVICE_SN 必须是 ASCII: {val!r}")
-    if not val or len(raw) > DEVICE_SN_LEN or not _DEVICE_SN_RE.fullmatch(val):
+    if not val or len(raw) > DEVICE_SN_VALUE_MAX or not _DEVICE_SN_RE.fullmatch(val):
         raise ValueError(
-            f"DEVICE_SN 非法: {val!r}（1~32 位字母、数字、下划线、连字符、点）")
+            f"DEVICE_SN 非法: {val!r}（1~{DEVICE_SN_VALUE_MAX} 位字母、数字、"
+            "下划线、连字符、点；板端 read_oem.sh 只读 17 字节）")
     old_raw = bytes(block[DEVICE_SN_OFFSET:DEVICE_SN_OFFSET + DEVICE_SN_LEN])
     old_val = old_raw.split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
     new_raw = raw.ljust(DEVICE_SN_LEN, b"\x00")
@@ -752,12 +756,13 @@ def _set_device_sn_result_locked(ip: str, value: str, line: str = "SE13", *,
         raw_val = val.encode("ascii")
     except UnicodeEncodeError:
         raw_val = b""
-    if (not val or len(raw_val) > DEVICE_SN_LEN
+    if (not val or len(raw_val) > DEVICE_SN_VALUE_MAX
             or not _DEVICE_SN_RE.fullmatch(val)):
         return 2, {
             "ok": False,
             "error": (f"DEVICE_SN 非法: {val!r}"
-                      "（1~32 位字母、数字、下划线、连字符、点）"),
+                      f"（1~{DEVICE_SN_VALUE_MAX} 位字母、数字、下划线、"
+                      "连字符、点；read_oem.sh 只读 17 字节）"),
         }
 
     if dry_run:
@@ -934,7 +939,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="只改 boot1 0x020 的 DEVICE_SN（返工 reburn；先备份，失败自动 restore）")
     common(sp)
     sp.add_argument("--value", required=True,
-                    help="新的 DEVICE_SN（1~32 位字母/数字/下划线/连字符/点）")
+                    help=("新的 DEVICE_SN（1~17 位字母/数字/下划线/连字符/点；"
+                          "板端 read_oem.sh 只读 17 字节）"))
     sp.add_argument("--dry-run", action="store_true",
                     help="只打印将写入的 0x020 字段差异，不连接板卡")
     sp.add_argument("--yes", action="store_true",
