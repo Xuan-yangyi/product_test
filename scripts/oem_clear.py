@@ -49,6 +49,14 @@ OEM 区位于 eMMC boot1 的前 512 字节，布局与 /usr/sbin/read_oem.sh 一
     python3 scripts/oem_clear.py restore --ip 192.168.1.9 \
         --file backups/oem/SE13_192.168.1.9_20261226-101500.bin
 
+    # 返工 reburn（no_flash）：只改 boot1 0x020 处 32 字节 DEVICE_SN，
+    # 其余字节保持；先本地+DUT 备份，失败自动 restore —— 需 --yes
+    python3 scripts/oem_clear.py set-device-sn --ip 192.168.1.9 --line SE13 \
+        --value HQDZTE0BFABBF0281 --yes
+    # 预览（不连板）
+    python3 scripts/oem_clear.py set-device-sn --ip 192.168.1.9 --line SE13 \
+        --value HQDZTE0BFABBF0281 --dry-run
+
 设计约束：
 - 永远先备份再写；restore 会先校验文件大小正好 512 字节。
 - 写 boot1 前解锁 force_ro，写完立即重新上锁；失败也会尽力上锁。
@@ -61,8 +69,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shlex
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -549,6 +560,268 @@ def cmd_autotftp(args) -> int:
         ssh.close()
 
 
+DEVICE_SN_OFFSET = 0x020
+DEVICE_SN_LEN = 32
+_DEVICE_SN_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
+
+
+def patch_device_sn_block(block: bytes, value: str) -> tuple[bytes, dict]:
+    """只替换 512B OEM 块 0x020 起 32 字节 DEVICE_SN，其余字节逐字节保持。"""
+    if len(block) != OEM_BLOCK_SIZE:
+        raise ValueError(
+            f"OEM 块长度应为 {OEM_BLOCK_SIZE}，实际 {len(block)}")
+    val = str(value or "").strip()
+    try:
+        raw = val.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError(f"DEVICE_SN 必须是 ASCII: {val!r}")
+    if not val or len(raw) > DEVICE_SN_LEN or not _DEVICE_SN_RE.fullmatch(val):
+        raise ValueError(
+            f"DEVICE_SN 非法: {val!r}（1~32 位字母、数字、下划线、连字符、点）")
+    old_raw = bytes(block[DEVICE_SN_OFFSET:DEVICE_SN_OFFSET + DEVICE_SN_LEN])
+    old_val = old_raw.split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
+    new_raw = raw.ljust(DEVICE_SN_LEN, b"\x00")
+    patched = bytearray(block)
+    patched[DEVICE_SN_OFFSET:DEVICE_SN_OFFSET + DEVICE_SN_LEN] = new_raw
+    patched_bytes = bytes(patched)
+    diff = {
+        "offset": f"0x{DEVICE_SN_OFFSET:03x}",
+        "length": DEVICE_SN_LEN,
+        "old": old_val,
+        "new": val,
+        "changed": patched_bytes != bytes(block),
+        "new_field_hex": new_raw.hex(),
+    }
+    return patched_bytes, diff
+
+
+def _read_boot1_block(ssh: SSHClient) -> bytes:
+    """读取 boot1 前 512 字节 OEM 块（xxd 十六进制）。"""
+    out, err, code = ssh.exec_cmd(
+        "dd if=/dev/mmcblk0boot1 bs=512 count=1 2>/dev/null | "
+        "xxd -p -c 512",
+        timeout=20, sudo=True, sudo_password="linaro")
+    text = "".join((out or "").split())
+    if code != 0 or len(text) != OEM_BLOCK_SIZE * 2:
+        raise RuntimeError(
+            f"读取 boot1 512B 失败（exit={code}，"
+            f"len={len(text) // 2}B）: {(err or '')[:120]}")
+    try:
+        return bytes.fromhex(text)
+    except ValueError as e:
+        raise RuntimeError(f"boot1 数据解析失败: {e}")
+
+
+def _sftp_put_bytes(ssh: SSHClient, data: bytes, remote_path: str) -> None:
+    """把字节写到 DUT 临时文件（用于写入 patch 或本地备份回传）。"""
+    fd, tmp = tempfile.mkstemp(prefix="oem_set_sn_", suffix=".bin")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        sftp = ssh.open_sftp()
+        if not sftp:
+            raise RuntimeError("SFTP 不可用")
+        try:
+            sftp.put(tmp, remote_path)
+        finally:
+            sftp.close()
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _write_boot1_block(ssh: SSHClient, remote_path: str,
+                       timeout: int = 60) -> dict:
+    """解锁 force_ro → 把 remote_path 的 512B 写到 boot1 block0 → 上锁。"""
+    inner = (
+        "echo 0 > /sys/block/mmcblk0boot1/force_ro || exit 1; "
+        f"dd if={shlex.quote(remote_path)} of=/dev/mmcblk0boot1 "
+        f"bs={OEM_BLOCK_SIZE} count=1 conv=notrunc 2>/dev/null; rc=$?; "
+        "echo 1 > /sys/block/mmcblk0boot1/force_ro; "
+        "/usr/sbin/read_oem.sh >/dev/null 2>&1; exit $rc")
+    cmd = "flock -w 30 /tmp/oem_clear.lock -c " + shlex.quote(inner)
+    out, err, code = ssh.exec_cmd(cmd, timeout=timeout, sudo=True,
+                                  sudo_password="linaro")
+    return {"ok": code == 0, "exit": code,
+            "stdout": (out or "")[:200], "stderr": (err or "")[:200]}
+
+
+def _restore_from_backup(ssh: SSHClient, backup: dict) -> dict:
+    """回读校验失败时自动恢复：优先用 DUT 端备份，失败再上传本地备份。"""
+    expected = str((backup.get("fields") or {}).get("DEVICE_SN") or "").strip()
+    remote = str(backup.get("remote") or "")
+    local = str(backup.get("local") or "")
+    attempts = []
+    if remote:
+        r = _write_boot1_block(ssh, remote)
+        after = _read_oemconfig(ssh)
+        got = str((after.get("fields") or {}).get("DEVICE_SN") or "").strip()
+        ok = bool(r.get("ok") and after.get("ok")
+                  and (not expected or got == expected))
+        attempts.append({"source": "dut", "path": remote, "write": r,
+                         "after_device_sn": got, "ok": ok})
+        if ok:
+            return {"ok": True, "source": "dut", "path": remote,
+                    "after": after.get("fields") or {}, "attempts": attempts}
+    if local and Path(local).is_file():
+        data = Path(local).read_bytes()
+        remote_tmp = f"/tmp/oem_restore_{_now_tag()}.bin"
+        try:
+            _sftp_put_bytes(ssh, data, remote_tmp)
+            r = _write_boot1_block(ssh, remote_tmp)
+            after = _read_oemconfig(ssh)
+            got = str((after.get("fields") or {}).get("DEVICE_SN") or "").strip()
+            ok = bool(r.get("ok") and after.get("ok")
+                      and (not expected or got == expected))
+            attempts.append({"source": "local", "path": remote_tmp, "write": r,
+                             "after_device_sn": got, "ok": ok})
+            if ok:
+                return {"ok": True, "source": "local", "path": remote_tmp,
+                        "after": after.get("fields") or {},
+                        "attempts": attempts}
+        except Exception as e:
+            attempts.append({"source": "local", "ok": False, "error": str(e)})
+    return {"ok": False, "attempts": attempts}
+
+
+def cmd_set_device_sn(args) -> int:
+    """只改 boot1 0x020 的 DEVICE_SN：备份 → patch → 写回 → 回读 → 失败 restore。"""
+    value = str(getattr(args, "value", "") or "").strip()
+    line = str(getattr(args, "line", "SE13") or "SE13").upper()
+    if line not in ("SE13", "SM13"):
+        print(json.dumps({
+            "ok": False,
+            "error": f"--line 仅支持 SE13 / SM13（收到 {line}）",
+        }, ensure_ascii=False, indent=2))
+        return 2
+    try:
+        raw_val = value.encode("ascii")
+    except UnicodeEncodeError:
+        raw_val = b""
+    if (not value or len(raw_val) > DEVICE_SN_LEN
+            or not _DEVICE_SN_RE.fullmatch(value)):
+        print(json.dumps({
+            "ok": False,
+            "error": (f"DEVICE_SN 非法: {value!r}"
+                      "（1~32 位字母、数字、下划线、连字符、点）"),
+        }, ensure_ascii=False, indent=2))
+        return 2
+
+    if getattr(args, "dry_run", False):
+        # 安全约束：dry-run 不连接板卡，只打印将写入的 512B 字段差异。
+        field = raw_val.ljust(DEVICE_SN_LEN, b"\x00")
+        print(json.dumps({
+            "ok": True, "dry_run": True, "ip": args.ip, "line": line,
+            "mode": "set-device-sn",
+            "offset": f"0x{DEVICE_SN_OFFSET:03x}",
+            "length": DEVICE_SN_LEN,
+            "value": value,
+            "new_field_hex": field.hex(),
+            "note": ("dry-run：不连接板卡；仅将 boot1 0x020 起 32 字节 "
+                     f"DEVICE_SN 改为 {value}，其余字节保持"),
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if not getattr(args, "yes", False):
+        print(json.dumps({
+            "ok": False,
+            "error": ("set-device-sn 会改写 boot1 DEVICE_SN，确认后加 --yes；"
+                      "预览用 --dry-run"),
+        }, ensure_ascii=False, indent=2))
+        return 2
+
+    ssh = SSHClient()
+    try:
+        if not ssh.connect(args.ip, user=args.user, password=args.password,
+                           port=args.port, timeout=args.timeout):
+            print(json.dumps({"ok": False, "error": f"SSH 连接 {args.ip} 失败"},
+                             ensure_ascii=False, indent=2))
+            return 2
+        try:
+            before_block = _read_boot1_block(ssh)
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e)},
+                             ensure_ascii=False, indent=2))
+            return 3
+
+        # 本地 + DUT 备份；备份失败直接退出，绝不写盘
+        try:
+            backup = _backup(ssh, args.ip, line, args.remote_dir,
+                             Path(args.local_dir), lock=True)
+        except Exception as e:
+            backup = {"ok": False, "error": f"备份异常: {e}"}
+        if not backup.get("ok"):
+            print(json.dumps({
+                "ok": False,
+                "error": f"备份失败，拒绝写 boot1: {backup.get('error') or backup}",
+                "backup": backup,
+            }, ensure_ascii=False, indent=2))
+            return 4
+
+        # 以备份文件为基准做 patch（保证备份与写入基线一致，restore 可逐字节恢复）
+        base_block = before_block
+        try:
+            local_backup = str(backup.get("local") or "")
+            if local_backup and Path(local_backup).is_file():
+                raw_backup = Path(local_backup).read_bytes()
+                if len(raw_backup) == OEM_BLOCK_SIZE:
+                    base_block = raw_backup
+        except Exception:
+            pass
+        try:
+            patched, diff = patch_device_sn_block(base_block, value)
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e), "backup": backup},
+                             ensure_ascii=False, indent=2))
+            return 2
+
+        remote_tmp = f"/tmp/oem_set_device_sn_{_now_tag()}.bin"
+        try:
+            _sftp_put_bytes(ssh, patched, remote_tmp)
+        except Exception as e:
+            print(json.dumps({
+                "ok": False,
+                "error": f"上传 patched 512B 失败，未写盘: {e}",
+                "backup": backup,
+            }, ensure_ascii=False, indent=2))
+            return 5
+
+        write = _write_boot1_block(ssh, remote_tmp)
+        after = _read_oemconfig(ssh)
+        got = str((after.get("fields") or {}).get("DEVICE_SN") or "").strip()
+        ok = bool(write.get("ok") and after.get("ok") and got == value)
+        restore = None
+        restored = False
+        if not ok:
+            restore = _restore_from_backup(ssh, backup)
+            restored = bool(restore.get("ok"))
+        result = {
+            "ok": ok, "ip": args.ip, "line": line, "mode": "set-device-sn",
+            "offset": diff["offset"], "length": diff["length"],
+            "before": {"device_sn": diff["old"]},
+            "after": {"device_sn": got},
+            "diff": diff,
+            "backup": backup,
+            "write": write,
+            "restored": restored,
+            "restore": restore,
+        }
+        if not ok:
+            result["error"] = (
+                f"回读 DEVICE_SN 校验失败（期望 {value}，实际 {got or '空'}）"
+                + ("，已自动 restore 备份" if restored
+                   else "，自动 restore 失败，请人工恢复"))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if ok else 6
+    finally:
+        try:
+            ssh.close()
+        except Exception:
+            pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="CV84X6 OEM 区清除/备份/恢复")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -600,6 +873,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="置位标记（跳过自动刷机）")
     sp.add_argument("--yes", action="store_true", help="clear/set 需要确认")
     sp.set_defaults(func=cmd_autotftp)
+
+    sp = sub.add_parser(
+        "set-device-sn",
+        help="只改 boot1 0x020 的 DEVICE_SN（返工 reburn；先备份，失败自动 restore）")
+    common(sp)
+    sp.add_argument("--value", required=True,
+                    help="新的 DEVICE_SN（1~32 位字母/数字/下划线/连字符/点）")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="只打印将写入的 0x020 字段差异，不连接板卡")
+    sp.add_argument("--yes", action="store_true",
+                    help="确认改写 boot1（不加则拒绝写入）")
+    sp.set_defaults(func=cmd_set_device_sn)
     return p
 
 
