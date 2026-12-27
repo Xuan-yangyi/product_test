@@ -20,8 +20,10 @@ class SnCaptureService:
             row = SnCapture(sn=sn, image_path=image_path, score=score or 0.0,
                             captured_at=captured_at, source=source, side=side)  # v2.1 落 side
             session.add(row)
+            session.flush()
+            saved = {"id": row.id, "sn": row.sn, "image_path": row.image_path}
             session.commit()
-            return {"id": row.id, "sn": row.sn, "image_path": row.image_path}
+            return saved
         finally:
             session.close()
 

@@ -84,5 +84,12 @@ def create_db_engine():
 def create_session_factory():
     """创建数据库会话工厂"""
     engine = create_db_engine()
-    Base.metadata.create_all(engine)
+    # SQLite 的 create_all 不会为旧表补列。串行化建表/升级，避免并发首次请求互相覆盖。
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        Base.metadata.create_all(conn)
+        columns = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(sn_captures)")}
+        if columns and "side" not in columns:
+            conn.exec_driver_sql(
+                "ALTER TABLE sn_captures ADD COLUMN side VARCHAR(8) NOT NULL DEFAULT 'front'")
     return sessionmaker(bind=engine)
