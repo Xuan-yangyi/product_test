@@ -37,6 +37,7 @@ def build(tmp_path):
     for relative in ("data/results.db", "data/results.db-wal", "data/sn_captures/test.jpg",
                      "data/ai_reports/test.json", "data/ota/backup/log", "cfg/runtime/state",
                      "cfg/storage_config.json", "data/audio/test.wav", "frontend/dist/index.html",
+                     "sn_monitor/data/sn_results/sn_1.jpg", "sn_monitor/data/debug/frame.jpg",
                      "backend/requirements.txt", "oem_cfg_data/A2/fixture.csv"):
         path = project / relative
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -79,5 +80,5 @@ def test_mixed_cache_selects_only_target_and_excludes_runtime_data(build):
     assert {file for file in files if file.startswith("data/")} == {"data/audio/test.wav"}
     assert "frontend/dist/index.html" in files
     assert "deploy/OFFLINE_README.txt" in files
-    assert not any(file.startswith(("cfg/", "oem_cfg_data/")) for file in files)
+    assert not any(file.startswith(("cfg/", "oem_cfg_data/", "sn_monitor/data/")) for file in files)
     assert len(list(wheels.glob("*.whl"))) == 4  # keep other targets available

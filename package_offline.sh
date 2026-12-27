@@ -94,7 +94,7 @@ echo "[package] 创建 $NAME"
 tar -czf "$TMP_OUT" -C "$ROOT" \
     --exclude=.git --exclude=node_modules --exclude=.venv --exclude=.pytest_cache --exclude=.ruff_cache \
     --exclude=__pycache__ --exclude='*.pyc' \
-    --exclude='./log' --exclude='./data' --exclude=backups --exclude='./cfg/runtime' \
+    --exclude='./log' --exclude='./data' --exclude='./sn_monitor/data' --exclude=backups --exclude='./cfg/runtime' \
     --exclude='./deploy/wheels' --exclude='./deploy/mediamtx_*' --exclude='./deploy/OFFLINE_README.txt' \
     --exclude='cfg/ai_config.json*' --exclude='cfg/webserver.env*' --exclude='cfg/idh_config.json*' \
     --exclude='cfg/storage_config.json*' --exclude='cfg/mariadb.cfg' --exclude='cfg/mes.cfg' \
