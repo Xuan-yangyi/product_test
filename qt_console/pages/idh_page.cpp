@@ -1,11 +1,13 @@
 #include "pages/idh_page.h"
 
 #include "api_client.h"
+#include "pages/firmware_prepare_dialog.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
 #include <QApplication>
 
+#include <functional>
 #include <memory>
 #include <QCheckBox>
 #include <QClipboard>
@@ -18,6 +20,7 @@
 #include <QHeaderView>
 #include <QJsonDocument>
 #include <QJsonValue>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -570,44 +573,113 @@ void IdhPage::fetchOrder() {
             doc.object().value(QStringLiteral("data")).toObject();
         m_order = data;
         m_order.insert(QStringLiteral("test_code"), code);
-        m_importInfo = QJsonObject();
-        showOrder();
-        loadHistory();
-        emit statusMessage(
-            QStringLiteral("工单 %1，待测 %2 个 SN")
-                .arg(jstr(data, "wo_no", QStringLiteral("-")))
-                .arg(jint(data, "sn_count")),
-            false);
-        const int snCount = jint(data, "sn_count");
-        if (snCount > 0) {
-          const QJsonObject importBody{
-              {QStringLiteral("wo_no"), jstr(data, "wo_no")},
-              {QStringLiteral("test_code"), code},
-              {QStringLiteral("line"), poolLine()}};
-          api()->post(QStringLiteral("idh/import"), importBody,
-                      [this](const QJsonDocument &importDoc, bool importOk,
-                             const QString &importError) {
-                        if (!importOk) {
-                          emit statusMessage(
-                              QStringLiteral("SN 导入失败：%1")
-                                  .arg(apiError(importDoc, importError)),
-                              true);
+        auto continueOrder = [this, data, code]() {
+          m_importInfo = QJsonObject();
+          showOrder();
+          loadHistory();
+          emit statusMessage(
+              QStringLiteral("工单 %1，待测 %2 个 SN")
+                  .arg(jstr(data, "wo_no", QStringLiteral("-")))
+                  .arg(jint(data, "sn_count")),
+              false);
+          const int snCount = jint(data, "sn_count");
+          if (snCount > 0) {
+            const QJsonObject importBody{
+                {QStringLiteral("wo_no"), jstr(data, "wo_no")},
+                {QStringLiteral("test_code"), code},
+                {QStringLiteral("line"), poolLine()}};
+            api()->post(QStringLiteral("idh/import"), importBody,
+                        [this](const QJsonDocument &importDoc, bool importOk,
+                               const QString &importError) {
+                          if (!importOk) {
+                            emit statusMessage(
+                                QStringLiteral("SN 导入失败：%1")
+                                    .arg(apiError(importDoc, importError)),
+                                true);
+                            setBusy(false);
+                            openTypeDialog();
+                            return;
+                          }
+                          m_importInfo =
+                              importDoc.object()
+                                  .value(QStringLiteral("data"))
+                                  .toObject();
+                          showOrder();
                           setBusy(false);
                           openTypeDialog();
-                          return;
-                        }
-                        m_importInfo =
-                            importDoc.object()
-                                .value(QStringLiteral("data"))
-                                .toObject();
-                        showOrder();
-                        setBusy(false);
-                        openTypeDialog();
-                      });
-        } else {
-          setBusy(false);
-          openTypeDialog();
+                        });
+          } else {
+            setBusy(false);
+            openTypeDialog();
+          }
+        };
+
+        const QJsonObject fw =
+            data.value(QStringLiteral("firmware")).toObject();
+        if (fw.isEmpty()) {
+          continueOrder();
+          return;
         }
+        // P1-1：拉码成功后单独创建平台 job；flag 关闭时忽略并继续原流程。
+        auto jobBody = std::make_shared<QJsonObject>(QJsonObject{
+            {QStringLiteral("test_code"), code},
+            {QStringLiteral("wo_no"), jstr(data, "wo_no")},
+            {QStringLiteral("operator"), QStringLiteral("qt")}});
+        auto handler = std::make_shared<std::function<void(
+            const QJsonDocument &, bool, const QString &)>>();
+        *handler = [this, continueOrder, jobBody, handler](
+                       const QJsonDocument &jobDoc, bool jobOk,
+                       const QString &jobErr) {
+          if (!jobOk) {
+            const QJsonObject detail =
+                jobDoc.object().value(QStringLiteral("detail")).toObject();
+            const QString codeText =
+                detail.value(QStringLiteral("code")).toString();
+            if (codeText == QStringLiteral("fw_auto_provision_disabled") ||
+                jobErr.contains(QStringLiteral("Not Found")) ||
+                jobErr.contains(QStringLiteral("404"))) {
+              // 后端尚未部署 job API 或 flag 关闭：保持旧拉码流程。
+              continueOrder();
+              return;
+            }
+            setBusy(false);
+            showError(QStringLiteral("固件准备失败：%1")
+                          .arg(apiError(jobDoc, jobErr)));
+            return;
+          }
+          const QJsonObject job =
+              jobDoc.object().value(QStringLiteral("data")).toObject();
+          const QString jobId =
+              job.value(QStringLiteral("job_id")).toString();
+          if (jobId.isEmpty() || job.value(QStringLiteral("ready")).toBool()) {
+            continueOrder();
+            return;
+          }
+          const QJsonObject target =
+              job.value(QStringLiteral("target")).toObject();
+          QString targetText =
+              target.value(QStringLiteral("release_version")).toString();
+          if (targetText.isEmpty())
+            targetText = job.value(QStringLiteral("mode")).toString() ==
+                                 QStringLiteral("no_flash")
+                             ? QStringLiteral("不需要烧录")
+                             : QStringLiteral("当前工单固件");
+          FirmwarePrepareDialog dlg(
+              api(), jobId, targetText,
+              job.value(QStringLiteral("mode")).toString() ==
+                  QStringLiteral("no_flash"),
+              this);
+          if (dlg.exec() != QDialog::Accepted) {
+            setBusy(false);
+            if (!dlg.cancelled())
+              showError(dlg.errorText().isEmpty()
+                            ? QStringLiteral("固件准备失败，请上报产线负责人")
+                            : dlg.errorText());
+            return;
+          }
+          continueOrder();
+        };
+        api()->post(QStringLiteral("firmware/jobs"), *jobBody, *handler);
       });
 }
 
