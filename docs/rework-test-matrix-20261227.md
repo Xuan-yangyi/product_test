@@ -1,7 +1,7 @@
 # 返工单 P1 测试矩阵与缺陷模板（2026-12-27）
 
 - 负责：代码测试员
-- 依据：`docs/rework-order-development-20261227.md` 第 10 节 + PM 13:55 四项契约裁决
+- 依据：`docs/rework-order-development-20261227.md` 第 10 节 + PM 13:55 四项契约裁决 + PM 14:16 产测码口径（`^[0-9A-Z]{4,32}$`、可选 `rework_of_test_code`）
 - 约束：只本地测试/本地提交，不部署、不动现场、不碰 SE9/SE13/SM13；真板用例只列清单不执行
 - 状态：首轮 red 基线（后端第 1 批尚未落盘，git 最新 `cee8aba`）
 
@@ -38,12 +38,13 @@
 
 | # | 分组 | 用例 | 输入 / mock | 预期 | 后端落点 |
 |---|---|---|---|---|---|
-| C-01 | 产测码 | `test_normalize_test_code_accepts_8_11_16` | `AATEKHP8` / `AATEKHP8RW1` / `AATEKHP8RW123456` / `" aatekhp8rw1 "` / `AATEKHP8-RW1` | 归一化转大写去空白/连字符后接受 8–16 位 | `idh_service.normalize_test_code` |
-| C-02 | 产测码 | `test_normalize_test_code_rejects_other_lengths` | 7 位、17 位、带下划线 | `ValueError` | 同上 |
+| C-01 | 产测码 | `test_normalize_test_code_boundaries_4_8_11_16_32` | 边界值 4/8/11/16/32 位 + `" aatekhp8rw1 "` / `AATEKHP8-RW1` | 归一化转大写去空白/连字符后按 `^[0-9A-Z]{4,32}$` 接受（PM 14:16） | `idh_service.normalize_test_code` |
+| C-02 | 产测码 | `test_normalize_test_code_rejects_out_of_range_and_bad_chars` | 3 位、33 位、带下划线/特殊字符 | `ValueError` | 同上 |
 | C-03 | 归一化 | `test_normalize_legacy_production_defaults_order_type` | F1 旧单（缺省字段） | `order_type=production`、`allow_retest=false`、`origin_wo_nos=[]` | `_normalize_order_data` |
 | C-04 | 归一化 | `test_normalize_rework_se13_device_only` | F2 | 透传 `order_type/allow_retest/origin_wo_nos/inherited_from_wo_no/rework_of_test_code/sn_required`；item 保留 `source_wo_no/source_status/new_device_sn`，`sn_from_device=true`、`test_key=device_sn` | `_normalize_order_data` / `_canonical_items` |
 | C-05 | 归一化 | `test_normalize_rework_sm13_uses_sn0` | F3 | `sn=SN0`、`sn_from_device=false`、`test_key=SN0` | 同上 |
 | C-06 | 归一化 | `test_normalize_rework_reburn_keeps_new_device_sn` | F4 | 每行 `new_device_sn` 保留 | 同上 |
+| C-06b | 归一化 | `test_normalize_rework_of_test_code_present_passthrough` / `_absent_ignored` / `test_rework_of_test_code_not_used_in_claim` | 可选 `rework_of_test_code`：存在透传、缺失忽略、不参与认领 | 透传展示；不改变返工认领键 | 同上 |
 | C-07 | 认领 | `test_claim_rework_se13_by_device_sn` | F2，SE13，DEV_A | `(True, ...)`；claim 状态 `in_progress`；键=DEVICE_SN | `claim_rework_item` |
 | C-08 | 认领 | `test_claim_rework_se13_passed_allows_retest` | 先 passed，再 `allow_retest=True` 新 task | 允许重测，新 task claim `in_progress` | 同上 |
 | C-09 | 认领 | `test_claim_rework_rejects_in_use_and_defective` | 旧 task in_progress / defective | `in_use` / `defective` 拒绝 | 同上 |
@@ -81,7 +82,7 @@
 
 | # | 主题 | 必须覆盖 |
 |---|---|---|
-| U-01 | 产测码 | 8 位保留、9–16 位接受（11/16 边界）、17 位/7 位拒绝、小写/空白/连字符归一化、`^[0-9A-Z]{4,32}$` 与现有文档口径对齐 |
+| U-01 | 产测码 | 边界 4/8/11/16/32 位接受；3 位/33 位/非法字符拒绝；小写/空白/连字符归一化；`^[0-9A-Z]{4,32}$`（PM 14:16） |
 | U-02 | claim | 生产默认 `passed→already_passed`；返工 `allow_retest` 下 `passed→in_progress` 并可 `retest`；`in_use/defective` 拒绝；`failed/stopped/unknown` 允许；同单幂等；跨单冲突拒绝 |
 | U-03 | fill | SE13 省略 `sn` 键、带 `device_sn/ref_sn`；SM13 带 `sn/device_sn/ref_sn`；仅 device_sn 不丢弃；409 幂等 `duplicate=true`；400/5xx 仍抛错或入 outbox |
 | U-04 | OEM bin | keep：`SN0/MAC` 空、`DEVICE_SN=现号`；reburn：`SN0/MAC` 空、`DEVICE_SN=new_device_sn`；SE13/SM13 两线；`preserve_identity` 参数默认行为不回归原生产流程 |
@@ -108,7 +109,7 @@
 
 | 缺陷号 | 等级 | 文件:行 | 现状 | 期望 | 复现 |
 |---|---|---|---|---|---|
-| R-01 | P1 | `backend/services/idh_service.py:385-393` | `normalize_test_code` 正则 `[0-9A-Z]{8}`，11/16 位返工码抛 `ValueError("产测码为 8 位字母数字")` | 接受 8–16 位（文档 6.3 / PM 裁决） | `python -c "from backend.services import idh_service; idh_service.normalize_test_code('AATEKHP8RW1')"` |
+| R-01 | P1 | `backend/services/idh_service.py:385-393` | `normalize_test_code` 正则 `[0-9A-Z]{8}`，11/16 位返工码抛 `ValueError("产测码为 8 位字母数字")` | 按 `^[0-9A-Z]{4,32}$` 放宽（PM 14:16；生产码仍 8 位） | `python -c "from backend.services import idh_service; idh_service.normalize_test_code('AATEKHP8RW1')"` |
 | R-02 | P1 | `backend/services/idh_service.py:438-480` | `_canonical_items` 只保留 `sn/device_sn/mac0/mac1`，丢弃 `order_type/allow_retest/origin_wo_nos/new_device_sn/source_wo_no/source_status` | 透传返工字段（文档 6.2） | `_canonical_items({'order_type':'rework','sn_required':False,'items':[{'device_sn':'DEV1','new_device_sn':'NEW1'}]})` 无 `new_device_sn` |
 | R-03 | P1 | `backend/services/idh_service.py:1244-1265` | `_normalize_order_data` 不输出 `order_type/allow_retest/origin_wo_nos/inherited_from_wo_no/rework_of_test_code` | 旧单默认 `production`/`false`/`[]`；返工单原样透传 | mock `_request` 返回 F1/F2 后调 `fetch_work_order` |
 | R-04 | P1 | `backend/services/idh_service.py:880-953`（无 `claim_rework_item`） | 仅 `claim_work_order_sn_value`，passed 恒 `already_passed`；无返工认领入口 | 新增 `claim_rework_item(test_code, wo_no, line, device_sn, sn0="", task_id="", allow_retest=True)`；`allow_retest=True` 允许 passed 重测 | `hasattr(idh_service, 'claim_rework_item') is False` |
@@ -147,7 +148,7 @@
 
 ## 9. 覆盖缺口与风险（当前）
 
-1. **后端未落盘**：R-01…R-07 全部待第 1 批 commit；契约用例 C-01…C-19 当前预期 red，待 commit hash 后转 green 并留证据。
+1. **后端未落盘**：R-01…R-07 全部待第 1 批 commit；契约用例 C-01…C-19 当前预期 red，待 commit hash 后转 green 并留证据；产测码口径已由 PM 14:16 统一为 `^[0-9A-Z]{4,32}$`。
 2. **第 2 批未开始**：集成矩阵 I-01…I-08 依赖任务表四列 + `interface_loop` 返工分支，暂无法执行。
 3. **IDH 真机未联调**：代码开发端响应示例未到（429 中断），当前全部按文档 + PM 裁决 mock；真机联调需部署后另开窗口。
 4. **真板冻结**：B-01…B-04 只登记不执行；reburn 依赖可牺牲板（PM 协调）。
