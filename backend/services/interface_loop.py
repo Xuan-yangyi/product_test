@@ -193,6 +193,8 @@ def ensure_tables() -> None:
                 identity_policy TEXT DEFAULT 'keep',
                 flash_policy TEXT DEFAULT 'flash',
                 relabel_required INTEGER DEFAULT 0,
+                claim_key TEXT DEFAULT '',
+                current_ref_sn TEXT DEFAULT '',
                 created_at TEXT,
                 updated_at TEXT,
                 started_at TEXT,
@@ -218,6 +220,12 @@ def ensure_tables() -> None:
         if "relabel_required" not in cols:
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN relabel_required INTEGER DEFAULT 0")
+        if "claim_key" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN claim_key TEXT DEFAULT ''")
+        if "current_ref_sn" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN current_ref_sn TEXT DEFAULT ''")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -299,6 +307,30 @@ def backfill_interface_leases(rows: list) -> int:
         return 0
 
 
+def _boot1_set_device_sn(ip: str, value: str, line: str = "SM13") -> dict:
+    """调用 scripts/oem_clear.py set-device-sn 写 boot1 DEVICE_SN（备份+回读+失败 restore）。"""
+    import importlib.util
+    import sys
+    try:
+        from scripts import oem_clear  # type: ignore
+    except Exception:
+        path = Config.ATHENA2_ROOT / "scripts" / "oem_clear.py"
+        spec = importlib.util.spec_from_file_location("oem_clear", str(path))
+        if spec is None or spec.loader is None:
+            return {"ok": False, "error": f"无法加载 oem_clear.py: {path}"}
+        oem_clear = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("oem_clear", oem_clear)
+        spec.loader.exec_module(oem_clear)
+    local_dir = Config.ATHENA2_ROOT / "backups" / "oem"
+    rc, result = oem_clear.set_device_sn_result(
+        ip=ip, value=value, line=line, yes=True,
+        local_dir=str(local_dir))
+    result = dict(result or {})
+    result.setdefault("ok", rc == 0)
+    result["exit"] = rc
+    return result
+
+
 class InterfaceLoopTask:
     def __init__(self, manager: "InterfaceLoopManager", row: dict):
         self.manager = manager
@@ -347,7 +379,7 @@ class InterfaceLoopTask:
     # ------------------------------------------------------------ 工位互斥
     def _auto_flash(self) -> bool:
         """SM13 产测每轮都要刷机；返工 no_flash 批次一律不刷。"""
-        if str(self.cfg.get("flash_policy") or "").strip().lower() == "no_flash":
+        if self._flash_policy() == "no_flash":
             return False
         if self._line() != "SM13":
             return False
@@ -657,14 +689,16 @@ class InterfaceLoopTask:
             if not item:
                 self._log("恢复时重新生成 OEM 跳过：工单没有可用 Device SN")
                 return
-            self._update(current_device_sn=item["device_sn"])
+            self._update(current_device_sn=item["device_sn"],
+                         claim_key=str(item.get("claim_key") or ""),
+                         current_ref_sn=str(item.get("ref_device_sn") or ""))
             self._write_oem_item(item)
             self._log(f"恢复时已重新生成 OEM：Device SN={item['device_sn']}")
         except Exception as e:
             self._log(f"恢复时重新生成 OEM 失败: {e}")
 
     def _claim_status(self, device_sn: str) -> str:
-        ds = str(device_sn or "").strip()
+        ds = self._claim_key_for(device_sn)
         code = str(self.cfg.get("test_code") or "").strip()
         if not ds or not code:
             return ""
@@ -687,7 +721,7 @@ class InterfaceLoopTask:
         try:
             from . import idh_service
             idh_service.set_work_order_sn_claim(
-                code, ds, self.task_id, "burned")
+                code, self._claim_key_for(ds), self.task_id, "burned")
         except Exception as e:
             self._log(f"标记 SN {ds} 已烧录失败（停止时将按保守策略保留）: {e}")
 
@@ -771,17 +805,19 @@ class InterfaceLoopTask:
             self._reset_failed_run()
         # 恢复动作由 API 线程执行：允许本线程在 stop 标记仍存在时打开 TFTP/生成 OEM，
         # 但旧 worker 线程仍然被 _stop_requested 拦住，不能重新打开。
+        no_flash_rework = self._is_rework() and self._flash_policy() == "no_flash"
         self._tftp_allow_ident = threading.get_ident()
         try:
             # 恢复时先把本产品的 TFTP 端口打开（端口被其它产品占用会记录错误）
-            try:
-                self._ensure_tftp()
-            except Exception as e:
-                self._log(f"恢复时打开 TFTP 失败: {e}")
+            if not no_flash_rework:
+                try:
+                    self._ensure_tftp()
+                except Exception as e:
+                    self._log(f"恢复时打开 TFTP 失败: {e}")
             # 失败停止、人工停止或工位 IP 变更后恢复：重新生成 oem_<IP>.bin
             stopped = (str(self.cfg.get("status") or "") == "stopped"
                        or self._stop.is_set())
-            if failed or stopped or ip_changed:
+            if (failed or stopped or ip_changed) and not no_flash_rework:
                 self._regenerate_oem_on_resume()
         finally:
             self._tftp_allow_ident = None
@@ -817,6 +853,7 @@ class InterfaceLoopTask:
             if ds:
                 # 只有能明确确认“未烧录”才释放；已烧录/不确定一律保留。
                 keep = self._is_sn_burned(ds)
+                key = self._claim_key_for(ds)
                 if keep:
                     self._log(f"停止时保留 SN {ds} 的 claim（已烧录或无法确认未烧录）")
                 else:
@@ -824,7 +861,7 @@ class InterfaceLoopTask:
                     try:
                         from . import idh_service
                         idh_service.release_work_order_sn_claim(
-                            str(self.cfg.get("test_code") or ""), ds, self.task_id)
+                            str(self.cfg.get("test_code") or ""), key, self.task_id)
                     except Exception:
                         pass
         self._update(status="stopped", message="已停止", finished_at=_now(),
@@ -870,8 +907,8 @@ class InterfaceLoopTask:
         if ds and code:
             try:
                 from . import idh_service
-                idh_service.set_work_order_sn_claim(code, ds, self.task_id,
-                                                    "defective")
+                idh_service.set_work_order_sn_claim(
+                    code, self._claim_key_for(ds), self.task_id, "defective")
             except Exception as e:
                 self._log(f"标记 SN {ds} 不良失败: {e}")
         self.stop(release_claim=False)
@@ -1121,6 +1158,17 @@ class InterfaceLoopTask:
     def _is_rework(self) -> bool:
         return str(self.cfg.get("order_type") or "").strip().lower() == "rework"
 
+    def _identity_policy(self) -> str:
+        return str(self.cfg.get("identity_policy") or "keep").strip().lower()
+
+    def _flash_policy(self) -> str:
+        return str(self.cfg.get("flash_policy") or "flash").strip().lower()
+
+    def _claim_key_for(self, device_sn: str) -> str:
+        """claim 表里的键：SM13 返工按 SN0 认领，SE13/生产按 DEVICE_SN。"""
+        return (str(self.cfg.get("claim_key") or "").strip()
+                or str(device_sn or "").strip())
+
     def _claim_item(self):
         """返工单按板端实际 SN 认领；生产单按工单顺序领号。"""
         from . import idh_service
@@ -1148,14 +1196,32 @@ class InterfaceLoopTask:
         for item in idh_service._work_order_claim_items(code, wo):
             keys = {str(item.get("device_sn") or "").strip(),
                     str(item.get("sn") or "").strip()}
-            if (ds and ds in keys) or (sn0 and sn0 in keys):
+            new_sn_in_list = str(item.get("new_device_sn") or "").strip()
+            if ((ds and ds in keys) or (sn0 and sn0 in keys)
+                    or (ds and new_sn_in_list and ds == new_sn_in_list)):
                 item = dict(item)
-                if (str(self.cfg.get("identity_policy") or "").strip().lower()
-                        == "reburn"):
+                list_key = (str(item.get("device_sn") or "").strip()
+                            or str(item.get("sn") or "").strip())
+                # SM13 清单只给 SN0，DEVICE_SN 以板端回读为准；SE13 清单即 DEVICE_SN
+                board_dev = ds or str(item.get("device_sn") or "").strip()
+                # claim 表键必须与 claim_rework_item 解析出的键一致：
+                # SM13 优先 SN0；SE13 用清单 DEVICE_SN（reburn 回读新号时回退旧键）
+                if line != "SE13" and sn0 and sn0 in keys:
+                    claim_key = sn0
+                elif ds and ds in keys:
+                    claim_key = ds
+                else:
+                    claim_key = list_key or ds
+                item["claim_key"] = claim_key
+                item["ref_device_sn"] = list_key or board_dev
+                if self._identity_policy() == "reburn":
                     new_sn = str(item.get("new_device_sn") or "").strip()
                     if new_sn:
-                        item["ref_device_sn"] = str(item.get("device_sn") or "")
                         item["device_sn"] = new_sn
+                    elif board_dev:
+                        item["device_sn"] = board_dev
+                elif board_dev:
+                    item["device_sn"] = board_dev
                 return item
         self._log("返工认领成功但未找到对应工单条目")
         return None
@@ -1349,9 +1415,7 @@ class InterfaceLoopTask:
 
     def _write_oem_item(self, item: dict) -> None:
         """用工单 Device SN（和工单 MAC）生成 oem_<IP>.bin，不依赖设备当前 SN。"""
-        if (self._is_rework()
-                and str(self.cfg.get("flash_policy") or "").strip().lower()
-                == "no_flash"):
+        if self._is_rework() and self._flash_policy() == "no_flash":
             self._log("返工 no_flash：跳过 OEM 生成")
             return
         try:
@@ -1363,7 +1427,7 @@ class InterfaceLoopTask:
                 from .production.oem_file import write_station_oem
                 is_rework = self._is_rework()
                 device_sn = str(item.get("device_sn") or "")
-                if is_rework and str(self.cfg.get("identity_policy") or "").strip().lower() == "reburn":
+                if is_rework and self._identity_policy() == "reburn":
                     device_sn = str(item.get("new_device_sn") or device_sn)
                 written, errors = write_station_oem(
                     self._line(), str(self.cfg.get("station_ip") or ""),
@@ -1414,14 +1478,32 @@ class InterfaceLoopTask:
             return {"ok": False, "code": "exception",
                     "message": f"写入 Device SN 异常: {e}"[:200]}
 
+    def _boot1_patch_device_sn(self, item: dict) -> dict:
+        """返工 reburn + no_flash（SM13）：boot1 只改 DEVICE_SN 为新号并回读校验。"""
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        ds = str(item.get("device_sn") or "").strip()
+        if not ip or not ds:
+            return {"ok": False, "code": "missing_args",
+                    "message": "station_ip/DEVICE_SN 为空，无法写 boot1"}
+        try:
+            r = _boot1_set_device_sn(ip, ds, self._line())
+        except Exception as e:
+            return {"ok": False, "code": "exception",
+                    "message": f"boot1 写入 DEVICE_SN 异常: {e}"[:200]}
+        if not r.get("ok"):
+            return {"ok": False, "code": "boot1_patch_failed",
+                    "message": (r.get("error") or r.get("message")
+                                or "boot1 写入 DEVICE_SN 失败")[:200],
+                    "detail": r}
+        return {"ok": True, "skipped": False,
+                "message": f"boot1 已写入 DEVICE_SN={ds} 并回读校验通过"}
+
     def pregenerate_oem(self) -> None:
         """创建任务时先领取 Device SN；生产单生成 OEM 并打开 TFTP。
 
         返工 + no_flash：只认领并回填当前 SN，不生成 OEM、不开 TFTP。
         """
-        no_flash_rework = (self._is_rework()
-                           and str(self.cfg.get("flash_policy") or "").strip().lower()
-                           == "no_flash")
+        no_flash_rework = self._is_rework() and self._flash_policy() == "no_flash"
         if not no_flash_rework:
             try:
                 self._ensure_tftp()
@@ -1433,6 +1515,7 @@ class InterfaceLoopTask:
                 self._log("创建时领取 Device SN 跳过：工单没有可用号")
                 return
             self._update(current_device_sn=item["device_sn"],
+                         claim_key=str(item.get("claim_key") or ""),
                          message=f"工单 Device SN={item['device_sn']}")
             if no_flash_rework:
                 self._log("返工 no_flash：跳过 OEM 生成/TFTP")
@@ -1511,7 +1594,8 @@ class InterfaceLoopTask:
                          name=f"if-loop-identity-{self.task_id}").start()
 
     def _start_test(self, device_sn: str) -> str:
-        self._ensure_tftp()
+        if not (self._is_rework() and self._flash_policy() == "no_flash"):
+            self._ensure_tftp()
         opts = self.cfg.get("test_options") or {}
         if isinstance(opts, str):
             try:
@@ -1544,6 +1628,11 @@ class InterfaceLoopTask:
                 "test_code": self.cfg.get("test_code") or "",
                 "source": "interface_loop",
                 "serial_number": device_sn,
+                **({"device_sn": device_sn} if self._is_rework() else {}),
+                **({"ref_sn": str(self.cfg.get("current_ref_sn") or "")}
+                   if (self._is_rework()
+                       and str(self.cfg.get("current_ref_sn") or "").strip())
+                   else {}),
             },
         }
         with httpx.Client(timeout=30) as c:
@@ -1695,19 +1784,61 @@ class InterfaceLoopTask:
                     self._play_prompt(False, ["工单没有可用 SN"])
                     return
                 ds = str(item["device_sn"])
+                claim_key = str(item.get("claim_key") or "")
+                ref_sn = str(item.get("ref_device_sn") or "")
                 # OEM 只依赖工单 SN/MAC，不依赖设备当前状态；先写文件再检查设备
                 self._oem_transfer_seen = False
                 self._oem_transfer_active = False
+                no_flash_rework = (self._is_rework()
+                                   and self._flash_policy() == "no_flash")
                 self._update(current_device_sn=ds, current_step="writing_oem",
+                             claim_key=claim_key, current_ref_sn=ref_sn,
                              oem_transfer_seen=0,
-                             message=f"工单 Device SN={ds}，生成 OEM")
-                self._write_oem_item(item)
+                             message=(f"工单 Device SN={ds}，no_flash 直接测试"
+                                      if no_flash_rework
+                                      else f"工单 Device SN={ds}，生成 OEM"))
+                if not no_flash_rework:
+                    self._write_oem_item(item)
                 if self._stop.is_set() or getattr(self, "_stop_requested", False):
                     return
+                # 返工 reburn + no_flash（SM13）：boot1 只改 DEVICE_SN 为新号，
+                # 写完回读校验；失败停任务并明确报错（不刷机）。
+                if (self._is_rework() and self._identity_policy() == "reburn"
+                        and self._flash_policy() == "no_flash"
+                        and self._line() != "SE13"):
+                    self._update(current_step="writing_device_sn",
+                                 message=f"reburn no_flash：写入 boot1 DEVICE_SN={ds}")
+                    burn = self._boot1_patch_device_sn(item)
+                    if not burn.get("ok"):
+                        msg = f"boot1 写入 DEVICE_SN 失败：{burn.get('message') or burn.get('code')}"
+                        self._log(msg)
+                        self._play_prompt(False, [msg])
+                        try:
+                            from . import idh_service
+                            idh_service.set_work_order_sn_claim(
+                                str(self.cfg.get("test_code") or ""),
+                                self._claim_key_for(ds), self.task_id, "failed")
+                        except Exception:
+                            pass
+                        self._update(status="stopped", current_step="oem_failed",
+                                     last_result="fail", last_error=msg,
+                                     message=f"Device SN 写入失败，任务停止：{msg}",
+                                     finished_at=_now())
+                        try:
+                            self._release_tftp()
+                        except Exception:
+                            pass
+                        return
+                    self._log(burn.get("message") or f"boot1 已写入 DEVICE_SN={ds}")
+                    if self._stop.is_set() or getattr(self, "_stop_requested", False):
+                        return
                 # SE13：接口循环领到的 Device SN 必须写进板端 OEM 区，否则板上还是
                 # 人工烧的旧号 → 必然 oem_failed。只写 DEVICE_SN+产品字段（不动
                 # SN0/MAC），已一致则跳过，不触发 TFTP/重启/刷机。
-                if self._line() == "SE13":
+                # 返工 keep 不改身份：不烧板，只读板端 OEM 校验在清单。
+                if (self._line() == "SE13"
+                        and not (self._is_rework()
+                                 and self._identity_policy() == "keep")):
                     self._update(current_step="burning_device_sn",
                                  message=f"工单 Device SN={ds}，写入板端 OEM")
                     burn = self._burn_device_sn_on_board(item)
@@ -1718,8 +1849,8 @@ class InterfaceLoopTask:
                         try:
                             from . import idh_service
                             idh_service.set_work_order_sn_claim(
-                                str(self.cfg.get("test_code") or ""), ds,
-                                self.task_id, "failed")
+                                str(self.cfg.get("test_code") or ""),
+                                self._claim_key_for(ds), self.task_id, "failed")
                         except Exception:
                             pass
                         self._update(status="stopped", current_step="oem_failed",
@@ -1747,8 +1878,8 @@ class InterfaceLoopTask:
                     try:
                         from . import idh_service
                         idh_service.set_work_order_sn_claim(
-                            str(self.cfg.get("test_code") or ""), ds,
-                            self.task_id, "failed")
+                            str(self.cfg.get("test_code") or ""),
+                            self._claim_key_for(ds), self.task_id, "failed")
                     except Exception:
                         pass
                     self._update(status="stopped", current_step="oem_failed",
@@ -1774,9 +1905,13 @@ class InterfaceLoopTask:
                     return
                 if self._stop.is_set() or getattr(self, "_stop_requested", False):
                     return
-                self._update(current_step="device_ready",
-                             message=f"设备 SSH 已就绪，OEM 烧录完成，"
-                                     f"开始接口测试 Device SN={ds}（工单顺序）")
+                if self._is_rework() and self._flash_policy() == "no_flash":
+                    ready_msg = (f"设备 SSH 已就绪，no_flash 直接开始接口测试 "
+                                 f"Device SN={ds}")
+                else:
+                    ready_msg = (f"设备 SSH 已就绪，OEM 烧录完成，"
+                                 f"开始接口测试 Device SN={ds}（工单顺序）")
+                self._update(current_step="device_ready", message=ready_msg)
                 # OEM 烧录完成后先回传身份，测试成功/失败都不影响这次上报
                 self._upload_identity_async()
                 started = _now()
@@ -1803,8 +1938,8 @@ class InterfaceLoopTask:
                     try:
                         from . import idh_service
                         idh_service.set_work_order_sn_claim(
-                            str(self.cfg.get("test_code") or ""), ds,
-                            self.task_id, "passed")
+                            str(self.cfg.get("test_code") or ""),
+                            self._claim_key_for(ds), self.task_id, "passed")
                     except Exception as e:
                         self._log(f"标记工单 SN 通过失败: {e}")
                     self._update(last_passed_sn=ds, consecutive_failures=0,
@@ -1833,8 +1968,8 @@ class InterfaceLoopTask:
                     try:
                         from . import idh_service
                         idh_service.set_work_order_sn_claim(
-                            str(self.cfg.get("test_code") or ""), ds,
-                            self.task_id, "failed")
+                            str(self.cfg.get("test_code") or ""),
+                            self._claim_key_for(ds), self.task_id, "failed")
                     except Exception as e:
                         self._log(f"标记工单 SN 失败失败: {e}")
                     # 接口循环只跑一轮：本轮失败立即停止，不再重试/下一轮

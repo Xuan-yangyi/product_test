@@ -154,12 +154,6 @@ def create_batch(req: InterfaceLoopBatchReq):
         if flash_policy not in ("flash", "no_flash"):
             raise HTTPException(status_code=400,
                                 detail="返工单 flash_policy 必须为 flash 或 no_flash")
-        _line = ("SE13" if "SE13" in (str(req.product_model or "") + " " +
-                                      str(req.test_type or "")).upper() else "SM13")
-        if identity_policy == "reburn" and flash_policy == "no_flash" and _line == "SM13":
-            raise HTTPException(
-                status_code=400,
-                detail="SM13 reburn + no_flash（boot1 patch）将在第 3 批开放")
         if identity_policy == "reburn":
             missing = [i for i in (order_data.get("items") or [])
                        if not str(i.get("new_device_sn") or "").strip()]

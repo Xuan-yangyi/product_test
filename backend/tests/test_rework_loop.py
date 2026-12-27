@@ -146,3 +146,211 @@ def test_production_batch_request_keeps_policy_fields():
     plain = production_api.BatchTasksRequest(station_nos=[1])
     assert plain.order_type == "" and plain.identity_policy == ""
     assert plain.flash_policy == ""
+
+
+# ---------------------------------------------------------------- 第 3 批：reburn / relabel / 版本预检
+def _run_task(**cfg):
+    """构造可直接跑 _run 的最小 InterfaceLoopTask（全部 IO 走 mock）。"""
+    import threading
+    t = InterfaceLoopTask.__new__(InterfaceLoopTask)
+    t.task_id = "t-rework-run"
+    t.cfg = {
+        "station_ip": "10.0.0.9", "test_type": "sm13_interface_test",
+        "product_model": "SM13", "test_code": "AATEKHP8RW1",
+        "wo_no": "WO-RW", "max_cycles": 0, "current_cycle": 0,
+        "status": "running", "current_step": "starting",
+        "order_type": "rework", "identity_policy": "keep",
+        "flash_policy": "no_flash", "allow_retest": True,
+        "test_options": {}, "profile": "",
+    }
+    t.cfg.update(cfg)
+    t._stop = threading.Event()
+    t._pause = threading.Event()
+    t._resume = threading.Event()
+    t._resume.set()
+    t._stop_requested = False
+    t._thread = None
+    t._burned_sn = ""
+    t._oem_transfer_seen = False
+    t._oem_transfer_active = False
+    t._current_test_id = ""
+    t._tftp_op_lock = threading.RLock()
+    t._tftp_allow_ident = None
+    t.logs = []
+    t.updates = []
+    t._log = lambda msg: t.logs.append(msg)
+    t._update = lambda **kw: (t.cfg.update(kw), t.updates.append(kw))
+    t._wait_if_paused = lambda: True
+    t.refresh_station_config = lambda: False
+    t._lease_heartbeat_round = lambda: True
+    t._release_tftp = lambda: None
+    t._play_prompt = lambda ok, fails: None
+    t._upload_identity_async = lambda: None
+    t._wait_for_ssh_down = lambda: False
+    t._wait_for_ssh_up = lambda: False
+    t._check_device = lambda ds, item=None: {"sn0": "SN0", "sn1": ds}
+    t._wait_test = lambda tid: (True, [], "")
+    return t
+
+
+def test_create_batch_sm13_reburn_no_flash_allowed(monkeypatch):
+    _patch_api(monkeypatch, {
+        "order_type": "rework", "ready": True,
+        "items": [{"sn": "SN0-1", "device_sn": "", "new_device_sn": "NEW-1"}],
+        "test_options": {}, "oem_config": {},
+    })
+    res = api.create_batch(api.InterfaceLoopBatchReq(
+        station_nos=[1], test_code="AATEKHP8RW1",
+        test_type="sm13_interface_test", product_model="SM13",
+        identity_policy="reburn", flash_policy="no_flash", dry_run=True))
+    plan = res["data"]["items"][0]
+    assert plan["identity_policy"] == "reburn"
+    assert plan["flash_policy"] == "no_flash"
+
+
+def test_sm13_reburn_no_flash_boot1_patch_instead_of_flash(monkeypatch):
+    t = _run_task(identity_policy="reburn")
+    t._claim_item = lambda: {
+        "device_sn": "NEW-DEV-1", "sn": "SN0-1", "mac0": "", "mac1": "",
+        "claim_key": "SN0-1", "ref_device_sn": "SN0-1",
+        "new_device_sn": "NEW-DEV-1",
+    }
+    t._write_oem_item = lambda item: None
+    t._burn_device_sn_on_board = lambda item: (_ for _ in ()).throw(
+        AssertionError("SM13 不应走 SE13 burn"))
+    patched = []
+
+    def _patch(item):
+        patched.append(item["device_sn"])
+        return {"ok": True, "message": "boot1 ok"}
+
+    t._boot1_patch_device_sn = _patch
+    t._version_precheck_warning = lambda: ""
+    t._start_test = lambda ds: "T1"
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda *a, **k: None)
+    monkeypatch.setattr("backend.services.interface_loop._db",
+                        lambda: _FakeDb())
+
+    t._run()
+
+    assert patched == ["NEW-DEV-1"]
+    assert t.cfg["last_result"] == "pass"
+    assert not t.cfg.get("relabel_required")
+
+
+def test_sm13_keep_no_flash_skips_oem_and_burn(monkeypatch):
+    t = _run_task(identity_policy="keep")
+    t._claim_item = lambda: {
+        "device_sn": "DEV-1", "sn": "SN0-1", "mac0": "", "mac1": "",
+        "claim_key": "SN0-1", "ref_device_sn": "SN0-1",
+    }
+    t._write_oem_item = lambda item: (_ for _ in ()).throw(
+        AssertionError("no_flash 不应生成 OEM"))
+    t._boot1_patch_device_sn = lambda item: (_ for _ in ()).throw(
+        AssertionError("keep 不应写 boot1"))
+    t._burn_device_sn_on_board = lambda item: (_ for _ in ()).throw(
+        AssertionError("keep 不应烧 DEVICE_SN"))
+    t._start_test = lambda ds: "T1"
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda *a, **k: None)
+    monkeypatch.setattr("backend.services.interface_loop._db",
+                        lambda: _FakeDb())
+
+    t._run()
+
+    assert t.cfg["last_result"] == "pass"
+    assert not t.cfg.get("relabel_required")
+    assert "请重贴标签" not in str(t.cfg.get("message"))
+
+
+def test_se13_reburn_flash_burn_failure_marks_claim_and_stops(monkeypatch):
+    t = _run_task(test_type="se13_interface_test", product_model="SE13",
+                  flash_policy="flash", identity_policy="reburn")
+    t._claim_item = lambda: {
+        "device_sn": "NEW-DEV-SE13", "sn": "", "mac0": "", "mac1": "",
+        "claim_key": "OLD-DEV-SE13", "ref_device_sn": "OLD-DEV-SE13",
+    }
+    t._write_oem_item = lambda item: None
+    t._burn_device_sn_on_board = lambda item: {"ok": False, "code": "burn_failed",
+                                                "message": "SSH 失败"}
+    claims = []
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda code, ds, tid, status: claims.append((code, ds, tid, status)))
+
+    t._run()
+
+    assert t.cfg["status"] == "stopped"
+    assert t.cfg["current_step"] == "oem_failed"
+    assert t.cfg["last_result"] == "fail"
+    assert claims and claims[0][1] == "OLD-DEV-SE13"
+    assert claims[0][3] == "failed"
+
+
+def test_boot1_patch_failure_stops_task(monkeypatch):
+    t = _run_task(identity_policy="reburn")
+    t._claim_item = lambda: {
+        "device_sn": "NEW-DEV-1", "sn": "SN0-1", "mac0": "", "mac1": "",
+        "claim_key": "SN0-1", "ref_device_sn": "SN0-1",
+    }
+    t._write_oem_item = lambda item: None
+    t._boot1_patch_device_sn = lambda item: {"ok": False, "code": "boot1_patch_failed",
+                                             "message": "回读不一致"}
+    t._start_test = lambda ds: (_ for _ in ()).throw(
+        AssertionError("boot1 失败不应进入测试"))
+    claims = []
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda code, ds, tid, status: claims.append((ds, status)))
+
+    t._run()
+
+    assert t.cfg["status"] == "stopped"
+    assert t.cfg["last_result"] == "fail"
+    assert "boot1 写入 DEVICE_SN 失败" in str(t.cfg.get("message"))
+    assert claims and claims[0] == ("SN0-1", "failed")
+
+
+def test_claim_item_rework_sm13_uses_sn0_claim_key(monkeypatch):
+    class FakeOem:
+        def read_device_oem(self, ip, timeout=5, require_fields=False):
+            return {"sn0": "SN0-1", "sn1": "DEV-1"}
+
+    monkeypatch.setattr("backend.services.oem_service.get_oem_service",
+                        lambda: FakeOem())
+    calls = {}
+
+    def fake_claim(code, wo, line, ds, sn0="", task_id="", allow_retest=True):
+        calls.update(ds=ds, sn0=sn0, line=line)
+        return True, "claimed"
+
+    monkeypatch.setattr(idh_service, "claim_rework_item", fake_claim)
+    monkeypatch.setattr(idh_service, "_work_order_claim_items", lambda code, wo: [{
+        "device_sn": "", "sn": "SN0-1", "mac0": "", "mac1": "",
+        "new_device_sn": "NEW-DEV-1",
+    }])
+    t = _task(order_type="rework", identity_policy="reburn",
+              flash_policy="no_flash", test_code="AATEKHP8RW1",
+              wo_no="WO-RW", station_ip="10.0.0.9",
+              test_type="sm13_interface_test", product_model="SM13",
+              allow_retest=True)
+
+    item = t._claim_item()
+
+    assert calls["line"] == "SM13"
+    assert calls["sn0"] == "SN0-1"
+    assert item["claim_key"] == "SN0-1"
+    assert item["ref_device_sn"] == "SN0-1"
+    assert item["device_sn"] == "NEW-DEV-1"
+
+
+class _FakeDb:
+    """_run 写 interface_loop_runs 的最小连接替身。"""
+
+    def execute(self, *a, **k):
+        return self
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass

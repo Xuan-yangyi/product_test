@@ -1097,15 +1097,30 @@ def claim_rework_item(test_code: str, wo_no: str, line: str,
         return False, "missing_args"
     items = _work_order_claim_items(code, wo_no)
     keys_by_item = [(x, _claim_item_keys(x)) for x in items]
+
+    def _reburn_old_key(val: str) -> str:
+        """reburn 写后回读：板端已是 new_device_sn，仍按清单旧键 claim。"""
+        if not val:
+            return ""
+        for x, _keys in keys_by_item:
+            if str(x.get("new_device_sn") or "").strip() == val:
+                return (str(x.get("device_sn") or "").strip()
+                        or str(x.get("sn") or "").strip())
+        return ""
+
     key = ""
     if str(line or "").upper() == "SE13":
         if ds and any(ds in keys for _x, keys in keys_by_item):
             key = ds
+        elif _reburn_old_key(ds):
+            key = _reburn_old_key(ds)
     else:
         if s0 and any(s0 in keys for _x, keys in keys_by_item):
             key = s0
         elif ds and any(ds in keys for _x, keys in keys_by_item):
             key = ds
+        elif _reburn_old_key(ds):
+            key = _reburn_old_key(ds)
         elif s0:
             key = s0
     if not key:
