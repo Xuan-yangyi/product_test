@@ -938,10 +938,6 @@ async def test_c28_interface_loop_reburn_completion_schedules_auto_fill(
     assert item["ref_sn"] == fx.SN0_A
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D-REWORK-03 待后端：interface_loop.API_BASE 硬编码 8099，未支持 PT_API_BASE",
-)
 def test_c29_interface_loop_api_base_honors_pt_api_base_env():
     """隔离实例（如 :8098）的接口循环子测试必须打本实例：flow_manager.py:64 与
     ptm_client.py:194 都读取 PT_API_BASE，interface_loop 也应一致；否则子测试落到

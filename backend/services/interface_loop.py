@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -27,7 +28,8 @@ from .oem_service import get_oem_service
 
 logger = logging.getLogger(__name__)
 
-API_BASE = "http://127.0.0.1:8099/api/v1"
+API_BASE = os.environ.get(
+    "PT_API_BASE", "http://127.0.0.1:8099/api/v1").rstrip("/")
 MAX_TASKS = 10
 # 接口循环等待设备 SSH：每次连接 5s，超时后 5s 重试，累计 5 分钟判网络失败
 SSH_PROBE_TIMEOUT = 5
