@@ -3,7 +3,7 @@
 - 负责：代码测试员
 - 依据：`docs/rework-order-development-20261227.md` 第 10 节 + PM 13:55 四项契约裁决 + PM 14:16 产测码口径（`^[0-9A-Z]{4,32}$`、可选 `rework_of_test_code`）
 - 约束：只本地测试/本地提交，不部署、不动现场、不碰 SE9/SE13/SM13；真板用例只列清单不执行
-- 状态：首轮 red 基线（后端第 1 批尚未落盘，git 最新 `711990f`；产测码 regex 已在工作区修正待 commit）
+- 状态：首轮 red 基线已跑（clean HEAD `fc5f4f7` 副本：28 例 → 8 passed / 20 failed / 0 error，见 7.1）；等后端第 1 批 commit hash 后重放 WIP 做 red→green
 
 ---
 
@@ -120,6 +120,30 @@
 | R-09 | 已关闭 | `docs/rework-order-development-20261227.md` 5.2 / 6.3 / 6.10 | 已由 PM 13:55 裁决、PM 三节已同步（5.2 拆 SM13/SE13 两例，6.10 写 device-only+409，6.3 改 4–32） | — | 无需复现 |
 
 > 当前无 P0：返工功能未部署、开关未开，生产流程路径未被改动。
+
+### 7.1 首轮 red 基线实测（clean HEAD `fc5f4f7` 副本）
+
+为避免以后端未提交工作区为基线，用 `git archive HEAD` 在 `/tmp/rework-red-baseline` 解出干净副本，
+放入 `backend/tests/rework_fixtures.py` 与 WIP 版 `tests/test_rework_contract.py`（28 例，仅用冻结符号）后执行：
+
+```
+cd /tmp/rework-red-baseline/backend && python -m pytest tests/test_rework_contract.py -q
+→ 20 failed, 8 passed, 0 error
+```
+
+- 通过 8 例：6 条纯 fixture 断言（F1–F5）+ `test_normalize_test_code_rejects_out_of_range_and_bad_chars` +
+  `test_fill_400_raises_non_retryable_error`。
+- 失败 20 例（对应 R-01…R-06）：
+
+| 缺陷 | 失败用例 |
+|---|---|
+| R-01 | `test_normalize_test_code_boundaries_4_8_11_16_32`（normalize 仍 `{8}`，报「产测码为 8 位字母数字」） |
+| R-02/R-03 | `test_normalize_legacy_production_defaults_order_type`、`test_normalize_rework_se13_device_only`、`test_normalize_rework_sm13_uses_sn0`、`test_normalize_rework_reburn_keeps_new_device_sn`、`test_normalize_rework_of_test_code_present_passthrough`、`test_normalize_rework_of_test_code_absent_ignored`、`test_rework_of_test_code_not_used_in_claim` |
+| R-04 | `test_claim_rework_se13_by_device_sn`、`test_claim_rework_se13_passed_allows_retest`、`test_claim_rework_rejects_in_use_and_defective`、`test_claim_rework_rejects_sn_not_in_list`、`test_claim_rework_sm13_by_sn0`、`test_claim_rework_sm13_falls_back_to_device_sn`、`test_claim_rework_cross_order_conflict_rejected`、`test_claim_production_still_rejects_passed_by_default` |
+| R-05 | `test_fill_rework_se13_omits_sn_keeps_device_and_ref_sn`、`test_fill_rework_sm13_carries_sn_device_sn_ref_sn`、`test_fill_device_only_not_dropped_when_sn_empty` |
+| R-06 | `test_fill_409_is_idempotent_success`（`_request` 抛 `RuntimeError`，非 `duplicate=true`） |
+
+> 该 20 条失败清单保留为 green 对照；后端第 1 批 commit hash 落地后在同一 HEAD 上重放 WIP 并回填状态。
 
 ---
 
