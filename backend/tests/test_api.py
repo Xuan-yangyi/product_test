@@ -1,6 +1,7 @@
 """Comprehensive API endpoint tests — covers all 26 endpoints"""
 import pytest
-import io
+import shutil
+from pathlib import Path
 
 
 class TestHealthCheck:
@@ -11,7 +12,7 @@ class TestHealthCheck:
         assert r.status_code == 200
         data = r.json()
         assert data["status"] == "ok"
-        assert data["version"] == "2.0.0"
+        assert data["version"] == (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip()
 
 
 class TestTestTypes:
@@ -88,13 +89,15 @@ class TestDevices:
         data = r.json()
         assert "devices" in data
 
-    @pytest.mark.skip(reason="Network scan takes too long (254 IPs × 2s timeout)")
-    def test_network_devices(self, client):
-        """GET /api/v1/devices/network — 跳过：网络扫描耗时过长"""
+    def test_network_devices(self, client, mocker):
+        """只验证 API 转发，不访问实际产线。"""
+        devices = [{"ip": "192.0.2.10", "status": "online"}]
+        mocker.patch("backend.services.device_manager.DeviceManager.scan_network_devices",
+                     return_value=devices)
         r = client.get("/api/v1/devices/network")
         assert r.status_code == 200
         data = r.json()
-        assert "devices" in data
+        assert data["devices"] == devices
 
     def test_resource_pool_status(self, client):
         """GET /api/v1/resource-pool/status"""
@@ -216,6 +219,12 @@ class TestResults:
 class TestProductModelCRUD:
     """产品型号 CRUD 端到端测试"""
 
+    @pytest.fixture(autouse=True)
+    def isolate_config(self, monkeypatch, tmp_path):
+        from backend.config import Config
+        shutil.copytree(Config.CFG_DIR, tmp_path / "cfg")
+        monkeypatch.setattr(Config, "CFG_DIR", tmp_path / "cfg")
+
     def test_create_and_verify(self, client):
         """创建产品型号并验证能正确回读"""
         # 1. 创建
@@ -268,37 +277,6 @@ class TestProductModelCRUD:
         model_names = [m["model"] for m in models]
         assert product in model_names
 
-        # 4. 清理测试数据
-        from backend.config import Config
-        import configparser
-
-        # Clean ui_config.ini
-        p = configparser.ConfigParser()
-        p.optionxform = str
-        ui_path = Config.CFG_DIR / "ui_config.ini"
-        p.read(str(ui_path), encoding="utf-8")
-        p.remove_section(product)
-        p.remove_option("test_case", f"{product.lower()}_interface_test")
-        with open(ui_path, "w", encoding="utf-8") as f:
-            p.write(f)
-
-        # Clean test_case_config.ini
-        p = configparser.ConfigParser()
-        p.optionxform = str
-        tc_path = Config.CFG_DIR / "test_case_config.ini"
-        p.read(str(tc_path), encoding="utf-8")
-        section_name = f"{product}_interface_test"
-        if section_name in p:
-            p.remove_section(section_name)
-        with open(tc_path, "w", encoding="utf-8") as f:
-            p.write(f)
-
-        # Clean product cfg dir
-        import shutil
-        cfg_dir = Config.CFG_DIR / f"{product}_cfg"
-        if cfg_dir.exists():
-            shutil.rmtree(cfg_dir)
-
     def test_create_then_verify_cases(self, client):
         """创建产品型号后验证测试用例可以正确读取"""
         product = "TESTCASE"
@@ -331,26 +309,3 @@ class TestProductModelCRUD:
         cases = r.json()["cases"]
         case_names = [c["name"] for c in cases]
         assert "chip_type_check" in case_names
-
-        # 清理
-        from backend.config import Config
-        import configparser, shutil
-        p = configparser.ConfigParser()
-        p.optionxform = str
-        ui_path = Config.CFG_DIR / "ui_config.ini"
-        p.read(str(ui_path), encoding="utf-8")
-        p.remove_section(product)
-        p.remove_option("test_case", f"{product.lower()}_interface_test")
-        with open(ui_path, "w", encoding="utf-8") as f:
-            p.write(f)
-        p = configparser.ConfigParser()
-        p.optionxform = str
-        tc_path = Config.CFG_DIR / "test_case_config.ini"
-        p.read(str(tc_path), encoding="utf-8")
-        if f"{product}_interface_test" in p:
-            p.remove_section(f"{product}_interface_test")
-        with open(tc_path, "w", encoding="utf-8") as f:
-            p.write(f)
-        cfg_dir = Config.CFG_DIR / f"{product}_cfg"
-        if cfg_dir.exists():
-            shutil.rmtree(cfg_dir)

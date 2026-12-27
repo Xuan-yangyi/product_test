@@ -1,7 +1,6 @@
 """captures 上传/查询 API 单测 — 用 FastAPI TestClient + 临时 DATA_DIR"""
 import io
 from fastapi.testclient import TestClient
-from backend.config import Config
 from backend.main import app
 
 
@@ -12,8 +11,7 @@ def _png_bytes() -> bytes:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
-def test_post_capture_writes_file_and_row(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DATA_DIR", tmp_path)
+def test_post_capture_writes_file_and_row(capture_root):
     client = TestClient(app)
 
     resp = client.post("/api/v1/captures",
@@ -25,12 +23,11 @@ def test_post_capture_writes_file_and_row(tmp_path, monkeypatch):
     assert body["id"] > 0
     assert body["sn"] == "BCCC8F25062000014"
     # 文件真的落盘
-    saved = tmp_path / body["image_path"]
+    saved = capture_root / body["image_path"]
     assert saved.exists() and saved.stat().st_size > 0
 
 
-def test_post_capture_rejects_empty_sn(tmp_path, monkeypatch):
-    monkeypatch.setattr(Config, "DATA_DIR", tmp_path)
+def test_post_capture_rejects_empty_sn(capture_root):
     client = TestClient(app)
     resp = client.post("/api/v1/captures",
                        data={"sn": ""},

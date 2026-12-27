@@ -1,6 +1,6 @@
 """Serial client unit tests"""
 import pytest
-from engine.serial_client import SerialClient
+from backend.engine.serial_client import SerialClient
 
 
 class TestSerialClient:
