@@ -302,6 +302,54 @@ class TestReworkDetailWalkthrough : public QObject {
         shotDir + QStringLiteral("/task-detail-sm13-reburn-relabel0.png"));
     detail->close();
   }
+
+  // Q-01 修复后的 SE13 reburn + no_flash 真样本（B-03，独占实例 8096）：
+  // 任务 19aa0968c1e8 的 GET /api/v1/interface/loop/tasks/{id} 原始响应，
+  // relabel_required=1（SE13 标签=DEVICE_SN，reburn 必须重贴）。
+  void se13ReburnPostQ01Walkthrough() {
+    const QJsonObject fixedTask = loadFixture(
+        QStringLiteral("rework_se13_reburn_detail_fixed.json"));
+    const QJsonObject prodTask = loadFixture(
+        QStringLiteral("production_task_detail_real.json"));
+    QVERIFY2(!fixedTask.isEmpty(), "缺少 Q-01 修复后 SE13 reburn fixture");
+    QCOMPARE(fixedTask.value(QStringLiteral("relabel_required")).toInt(-1), 1);
+
+    DetailMockBackend backend(fixedTask, prodTask);
+    ApiClient api(backend.baseUrl());
+    InterfacePage page(&api);
+    page.resize(1500, 1000);
+    page.show();
+    page.activate();
+
+    QTableWidget *table = nullptr;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (table = loopTable(&page)) != nullptr && table->rowCount() >= 2, 8000);
+    QVERIFY(clickDetailForRow(&page, 0));
+    QDialog *detail = waitDialog(QStringLiteral("接口循环任务详情"));
+    QVERIFY2(detail, "修复后 SE13 返工任务详情弹窗未打开");
+    const QString taskId = fixedTask.value(QStringLiteral("id")).toString();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        detail->windowTitle().contains(taskId) &&
+            dialogText(detail).contains(QStringLiteral("请重贴标签")), 5000);
+    const QString text = dialogText(detail);
+    QVERIFY2(text.contains(QStringLiteral("order_type=<b>rework</b>")),
+             qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("identity_policy=<b>reburn</b>")),
+             qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("flash_policy=<b>no_flash</b>")),
+             qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("relabel_required=<b>1</b>")),
+             qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("重贴标签：")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("请重贴标签（新 DEVICE_SN=HQDZTE0BFABBF0201）")),
+             qPrintable(text));
+    const QString shotDir = qEnvironmentVariable(
+        "PT_REWORK_SHOT_DIR", QStringLiteral("/tmp/rework-qt-shots"));
+    QDir().mkpath(shotDir);
+    detail->grab().save(
+        shotDir + QStringLiteral("/task-detail-se13-reburn-relabel1.png"));
+    detail->close();
+  }
 };
 
 QTEST_MAIN(TestReworkDetailWalkthrough)

@@ -17,7 +17,12 @@
   `current_ref_sn=HQDZTM0BFABBG0038`（= 旧 SN/ref_sn），`current_device_sn=HQDZTM0BFABBG9038`。
   注意：生产 IDH（18021）仍是旧镜像（`/public/test/AATEKHP8RW2` 返回 404），
   这条任务的数据来自平台隔离实例 + mock IDH，**不是真 IDH 返回**；仅用于验证 Qt
-  任务详情展示字段，不代表 IDH 联调样本。SE13 reburn 样本（`relabel_required=1`）
-  待 B-03 重跑出任务后再补，不手改字段。
+  任务详情展示字段，不代表 IDH 联调样本。
 
-SE13 reburn `relabel_required=1` 的新样本待 B-03 真板任务跑出后补充。
+- `rework_se13_reburn_detail_fixed.json`：Q-01 修复后的 SE13 reburn + no_flash 真样本（B-03，独占实例 8096）——
+  任务 `19aa0968c1e8`（`WO-20261227-RW04`，`AATEKHP8RW4`，工位1-SE13，reburn + no_flash，
+  `total_pass=1`）的 GET `/api/v1/interface/loop/tasks/{id}` 原始响应。
+  `relabel_required=1`（SE13 标签=DEVICE_SN，reburn 必须重贴），`claim_key=HQDZTE0BFABBF0201`
+  （= 新 DEVICE_SN），`current_ref_sn=HQDZTE0BFABBF0200`（= 旧 DEVICE_SN），
+  `message=达到计划轮次 1；请重贴标签（新 DEVICE_SN=HQDZTE0BFABBF0201）`。
+  截图：`reports/rework-qt-shots/task-detail-se13-reburn-relabel1.png`。
