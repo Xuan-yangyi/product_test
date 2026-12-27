@@ -1502,6 +1502,15 @@ class InterfaceLoopTask:
         return {"ok": True, "skipped": False,
                 "message": f"boot1 已写入 DEVICE_SN={ds} 并回读校验通过"}
 
+    def _mark_relabel_required(self, ds: str) -> None:
+        """reburn 身份已写入板端：立即标记重贴标签，不依赖测试是否通过。"""
+        if not (self._is_rework()
+                and self._identity_policy() == "reburn"):
+            return
+        msg = f"已换号，请重贴标签（新 DEVICE_SN={ds}）"
+        self._log(msg)
+        self._update(relabel_required=1, message=msg)
+
     def _version_precheck_warning(self) -> str:
         """P2 版本预检：no_flash 且板端 bm_version 落后目标 manifest → 返回告警文本。
 
@@ -1866,6 +1875,7 @@ class InterfaceLoopTask:
                             pass
                         return
                     self._log(burn.get("message") or f"boot1 已写入 DEVICE_SN={ds}")
+                    self._mark_relabel_required(ds)
                     if self._stop.is_set() or getattr(self, "_stop_requested", False):
                         return
                 # SE13：接口循环领到的 Device SN 必须写进板端 OEM 区，否则板上还是
@@ -1902,6 +1912,7 @@ class InterfaceLoopTask:
                         self._log(f"板端 DEVICE_SN 已是 {ds}，跳过烧写")
                     else:
                         self._log(burn.get("message") or f"已写入 DEVICE_SN={ds}")
+                    self._mark_relabel_required(ds)
                     if self._stop.is_set() or getattr(self, "_stop_requested", False):
                         return
                 self._update(current_step="checking_device",
@@ -1939,6 +1950,8 @@ class InterfaceLoopTask:
                     self._log(f"设备不可用，任务暂停: {e}")
                     self._play_prompt(False, [f"设备不可用: {e}"])
                     return
+                # SM13 flash reburn：刷机后 OEM 已回读为新号，此时即需重贴标签
+                self._mark_relabel_required(ds)
                 if self._stop.is_set() or getattr(self, "_stop_requested", False):
                     return
                 if self._is_rework() and self._flash_policy() == "no_flash":
