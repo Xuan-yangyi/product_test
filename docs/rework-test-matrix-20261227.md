@@ -3,7 +3,7 @@
 - 负责：代码测试员
 - 依据：`docs/rework-order-development-20261227.md` 第 10 节 + PM 13:55 四项契约裁决 + PM 14:16 产测码口径（`^[0-9A-Z]{4,32}$`、可选 `rework_of_test_code`）
 - 约束：只本地测试/本地提交，不部署、不动现场、不碰 SE9/SE13/SM13；真板用例只列清单不执行
-- 状态：首轮 red 基线（后端第 1 批尚未落盘，git 最新 `cee8aba`）
+- 状态：首轮 red 基线（后端第 1 批尚未落盘，git 最新 `711990f`；产测码 regex 已在工作区修正待 commit）
 
 ---
 
@@ -30,7 +30,7 @@
 | F2 | rework / SE13 device-only | `fx.rework_se13_payload()` | `order_type=rework`、`allow_retest=true`、`sn_required=false`、`items[].sn=""`、`items[].device_sn` 必填、`new_device_sn=""`、11 位无连字符产测码、`origin_wo_nos` 去重且 `inherited_from_wo_no` 在其中 | `test_fixture_rework_se13_is_device_only_sn0_absent` |
 | F3 | rework / SM13 SN0 | `fx.rework_sm13_payload()` | `order_type=rework`、`allow_retest=true`、`sn_required=true`、`items[].sn=SN0`、`items[].device_sn=""`（等板端回读） | `test_fixture_rework_sm13_uses_sn0_and_device_sn_empty` |
 | F4 | rework / reburn | `fx.rework_se13_payload(reburn=True)`（SM13 reburn 同理填 `NEW_DEV_SM_*`） | 每行 `new_device_sn` 非空且 ≠ 旧 `device_sn`；旧 `device_sn` 保留追溯；`source_wo_no` 非空 | `test_fixture_rework_reburn_carries_new_device_sn` |
-| F5 | 产测码长度/格式 | 常量 `fx.PROD_CODE/RW_CODE/RW_CODE_16` | 8 / 11 / 16 位均合法；4 组 fixture 必备字段形状一致 | `test_test_code_lengths_and_format`、`test_all_fixtures_share_consistent_shapes` |
+| F5 | 产测码长度/格式 | 常量 `fx.PROD_CODE/RW_CODE/RW_CODE_16` + 边界 4/32 位 | `^[0-9A-Z]{4,32}$` 下 4/8/11/16/32 位均合法；4 组 fixture 必备字段形状一致 | `test_test_code_lengths_and_format`、`test_all_fixtures_share_consistent_shapes` |
 
 ---
 
@@ -117,7 +117,7 @@
 | R-06 | P1 | `backend/services/idh_service.py:343-360` | `_request` 对所有非 429 HTTP 错误统一 `RuntimeError("IDH 返回错误：...")`；409 未区分 | 409 视为幂等成功返回 `{"updated":0,"duplicate":True,...}`（PM 13:55 裁决） | 本地 HTTP stub 对 `POST .../sn` 返回 409，`fill_results` 抛 `RuntimeError` |
 | R-07 | P1 | `backend/services/production/oem_text.py:55-71` | `line_fields` 签名无 `preserve_identity`；SM13 分支 `default_fields(sn, sn1, mac0, mac1)` 写 SN/MAC | 增加 `preserve_identity`：SN0/MAC 留空、`DEVICE_SN` 填目标值（reburn 时填 `new_device_sn`） | `inspect.signature(line_fields)` 无 `preserve_identity` |
 | R-08 | P2 | `backend/services/interface_loop.py:1103-1109`、`1890-1966`；`backend/api/interface_loop_api.py:25-38` | 无 `order_type/identity_policy/flash_policy/relabel_required` 字段；`_claim_item` 固定顺序领号 | 第 2 批：任务表四列 + 返工认领 + no_flash 不重启/不清 ATFT | 检查 `InterfaceLoopBatchReq` 与 `ensure_tables` 列 |
-| R-09 | P2 | `docs/rework-order-development-20261227.md` 5.2 vs 6.10 | 示例带 `sn`，正文说不带 | 已由 PM 13:55 裁决（SE13 省略 `sn` 键），文档待同步 | 阅读文档两节 |
+| R-09 | 已关闭 | `docs/rework-order-development-20261227.md` 5.2 / 6.3 / 6.10 | 已由 PM 13:55 裁决、PM 三节已同步（5.2 拆 SM13/SE13 两例，6.10 写 device-only+409，6.3 改 4–32） | — | 无需复现 |
 
 > 当前无 P0：返工功能未部署、开关未开，生产流程路径未被改动。
 
