@@ -618,3 +618,25 @@ def test_auto_provision_line_allowlist():
     with pytest.raises(fp.PrepareError) as e:
         fp.start_job(order=order, operator="tester")
     assert e.value.code == "fw_auto_provision_disabled"
+
+
+def test_api_jobs_line_allowlist_blocks_sm13(client, monkeypatch):
+    _write_cfg(auto=True)
+    raw = json.loads(fm.config_path().read_text(encoding="utf-8"))
+    raw["auto_provision"] = {"enabled": True, "lines": ["SE13"]}
+    fm.config_path().write_text(json.dumps(raw), encoding="utf-8")
+    order = {"test_code": "A", "product_model": "SM13", "firmware": {}}
+    import backend.services.firmware_prepare as fpm
+    orig = fpm.idh_service.fetch_work_order
+    fpm.idh_service.fetch_work_order = lambda *a, **k: order
+    try:
+        r = client.post("/api/v1/firmware/jobs",
+                        json={"test_code": "A", "operator": "tester"})
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "fw_auto_provision_disabled"
+        r = client.post("/api/v1/firmware/prepare",
+                        json={"test_code": "A", "operator": "tester"})
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "fw_auto_provision_disabled"
+    finally:
+        fpm.idh_service.fetch_work_order = orig
