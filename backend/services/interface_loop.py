@@ -1503,9 +1503,15 @@ class InterfaceLoopTask:
                 "message": f"boot1 已写入 DEVICE_SN={ds} 并回读校验通过"}
 
     def _mark_relabel_required(self, ds: str) -> None:
-        """reburn 身份已写入板端：立即标记重贴标签，不依赖测试是否通过。"""
+        """reburn 身份已写入板端：立即标记重贴标签，不依赖测试是否通过。
+
+        只有标签印 DEVICE_SN 的产品线（SE13）需要重贴；SM13 标签是 SN0，
+        换 DEVICE_SN 不影响标签，保持 relabel_required=0。
+        """
         if not (self._is_rework()
                 and self._identity_policy() == "reburn"):
+            return
+        if self._line() != "SE13":
             return
         msg = f"已换号，请重贴标签（新 DEVICE_SN={ds}）"
         self._log(msg)

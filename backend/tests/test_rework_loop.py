@@ -267,7 +267,7 @@ def test_sm13_reburn_no_flash_boot1_patch_instead_of_flash(monkeypatch):
     assert patched == ["NEW-DEV-1"]
     assert t.cfg["last_result"] == "pass"
     # SM13 标签是 SN0，换 DEVICE_SN 不需要重贴
-    assert t.cfg["relabel_required"] == 0
+    assert t.cfg.get("relabel_required", 0) == 0
     assert "请重贴标签" not in str(t.cfg.get("message"))
     assert not any("请重贴标签" in x for x in t.logs)
 
@@ -435,14 +435,16 @@ class _FakeDb:
 
 # ---------------------------------------------------------------- relabel 置位时机
 def test_reburn_boot1_patch_success_then_test_fail_keeps_relabel(monkeypatch):
-    """SM13 reburn+no_flash：写号成功即置 relabel_required=1，测试失败也不清零。"""
-    t = _run_task(identity_policy="reburn")
+    """SE13 reburn：烧号成功即置 relabel_required=1，测试失败也不清零。"""
+    t = _run_task(identity_policy="reburn",
+                  test_type="se13_interface_test", product_model="SE13")
     t._claim_item = lambda: {
         "device_sn": "NEW-DEV-1", "sn": "SN0-1", "mac0": "", "mac1": "",
         "claim_key": "SN0-1", "ref_device_sn": "SN0-1",
     }
     t._write_oem_item = lambda item: None
-    t._boot1_patch_device_sn = lambda item: {"ok": True, "message": "boot1 ok"}
+    t._burn_device_sn_on_board = lambda item: {
+        "ok": True, "skipped": False, "message": "burned"}
     t._start_test = lambda ds: "T1"
     t._wait_test = lambda tid: (False, ["USB检查: fail"], "err")
     monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
