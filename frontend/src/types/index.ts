@@ -2,7 +2,7 @@
 export type TestType = 'se9_interface' | 'se9_aging' | 'evb_interface' | 'evb_aging' | 'mac_check'
 
 /** 测试状态 */
-export type TestStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'stopped'
+export type TestStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'stopped' | 'interrupted'
 
 /** 单步测试结果 */
 export type StepResult = 'pass' | 'fail' | 'skip' | 'running' | 'pending'

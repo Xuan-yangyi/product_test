@@ -38,7 +38,7 @@ def test_flow_forwards_task_options(production):
     manager._fill_idh.assert_called_once_with(flow, {"status": "completed"}, passed=True)
 
 
-@pytest.mark.parametrize("reason", ["abort", "timeout", "start_error", "poll_error", "stopped"])
+@pytest.mark.parametrize("reason", ["abort", "timeout", "start_error", "poll_error", "stopped", "interrupted"])
 def test_incomplete_flow_does_not_report_failed_board(production, reason):
     manager, flow, client = production
     if reason == "abort":
@@ -50,12 +50,12 @@ def test_incomplete_flow_does_not_report_failed_board(production, reason):
     elif reason == "poll_error":
         client.get.side_effect = RuntimeError("disconnected")
     else:
-        client.get.return_value.json.return_value = {"status": "stopped"}
+        client.get.return_value.json.return_value = {"status": reason}
     assert not manager._testing(flow, {})
     manager._fill_idh.assert_not_called()
     assert flow["status"] == ("aborted" if reason == "abort" else "failed")
     stops = [call for call in client.post.call_args_list if call.args[0].endswith("/T1/stop")]
-    assert len(stops) == (0 if reason == "stopped" else 1)
+    assert len(stops) == (0 if reason in ("stopped", "interrupted") else 1)
 
 
 def _abort_at_start(client, flow, url):

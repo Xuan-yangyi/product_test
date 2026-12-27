@@ -27,6 +27,9 @@ class TestExecutor:
 
     def __init__(self, max_workers: int = 10):
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        # 老化监控会占用工作线程数天，不与短命令共享队列。
+        self._monitors = ThreadPoolExecutor(max_workers=32, thread_name_prefix="aging")
+        self._submitted: Dict[str, set] = {}
         # 自动检查阶段的并发度。1 = 完全退回串行（现场回退开关，无需改代码）
         try:
             self._workers = max(1, int(os.environ.get("TEST_PARALLEL_WORKERS", "2")))
@@ -97,13 +100,15 @@ class TestExecutor:
             if not context.get("_has_failure"):
                 terminal = "completed"
         except asyncio.CancelledError:
+            # 用户停止走 stop()。服务退出取消协程时允许下次接回老化监控。
+            terminal = "interrupted"
             stop.set()
             raise
         except Exception:
             logger.exception("测试执行异常 [%s]", test_id)
         finally:
             old = state["status"]
-            state["status"] = "stopped" if stop.is_set() else terminal
+            state["status"] = "stopped" if stop.is_set() and terminal != "interrupted" else terminal
             try:
                 await self._notify("on_status_change", test_id, old, state["status"])
             finally:
@@ -227,8 +232,6 @@ class TestExecutor:
 
     async def _execute_step(self, step: TestStep, context: dict, test_id: str) -> Optional[bool]:
         """在线程池中执行单个步骤，None 表示人工跳过。"""
-        loop = asyncio.get_event_loop()
-
         # 检查是否需要交互
         if hasattr(step, 'interaction') and step.interaction:
             interaction_result = await self._request_interaction(
@@ -242,11 +245,8 @@ class TestExecutor:
                 return None
             context["interaction_value"] = interaction_result.get("value")
 
-        future = loop.run_in_executor(
-            self._executor,
-            step.execute,
-            context,
-        )
+        if self._stops[test_id].is_set():
+            return False
         # 步骤超时：超时置该步失败，由调用方停止后续（required 步骤会失败退出）
         timeout = getattr(step, "timeout", None) or 3600
         try:
@@ -255,15 +255,40 @@ class TestExecutor:
             timeout = 3600.0
         if timeout <= 0:
             timeout = 3600.0
+        pool = self._monitors if step.name == "monitor_aging" else self._executor
+        job = pool.submit(step.execute, context)
+        jobs = self._submitted.setdefault(test_id, set())
+        jobs.add(job)
+        future = asyncio.wrap_future(job)
         try:
-            result = await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
-            context.setdefault("_step_details", {})[step.name] = f"步骤执行超时 ({timeout}s)"
-            logger.error(f"步骤 [{step.name}] 执行超时 ({timeout}s)")
-            await self._notify("on_log", test_id, "ERROR", step.name,
-                               f"步骤执行超时 ({timeout}s)")
-            return False
+            # wait 不取消底层 Future，区分等待超时与命令自身抛出的 TimeoutError。
+            done, _ = await asyncio.wait([future], timeout=timeout)
+            if not done:
+                job.cancel()
+                detail = f"步骤执行超时 ({timeout}s)"
+                context.setdefault("_step_details", {})[step.name] = detail
+                logger.error("步骤 [%s] %s", step.name, detail)
+                await self._notify("on_log", test_id, "ERROR", step.name, detail)
+                return False
+            if future.cancelled():
+                return False
+            result = future.result()
+        except asyncio.CancelledError:
+            # 在等待线程返回之前通知长时监控退出，避免关闭服务时等待数天。
+            self._stops[test_id].set()
+            raise
+        finally:
+            # Python 无法中止已进入同步设备 I/O 的线程。排队任务立即取消，已发出
+            # 的命令等待其自身 I/O 超时或返回后才能继续、关闭连接或复用设备。
+            if not future.done():
+                job.cancel()
+                await asyncio.gather(future, return_exceptions=True)
+            jobs.discard(job)
+            if not jobs:
+                self._submitted.pop(test_id, None)
 
+        if self._stops[test_id].is_set():
+            return False
         # 步骤自查「无法自动判定」（如 HDMI 屏幕相机不可达 / 抓帧失败）时返回哨兵，
         # 这里转成一次人工确认 —— 复用前端已有的 confirm 弹窗，不引入新交互。
         if isinstance(result, dict) and result.get("_manual_confirm"):
@@ -279,6 +304,8 @@ class TestExecutor:
     async def _request_interaction(self, test_id: str, step_name: str,
                                    message: str, dialog_type: str, timeout: int) -> dict:
         """请求人工交互"""
+        if self._stops[test_id].is_set():
+            return {"action": "cancel", "value": None}
         future = asyncio.get_event_loop().create_future()
         self._interaction_futures[test_id] = future
 
@@ -305,6 +332,8 @@ class TestExecutor:
     def stop(self, test_id: str):
         """停止测试（同时唤醒暂停等待，保证暂停中也能退出）"""
         self._stops.setdefault(test_id, threading.Event()).set()
+        for job in self._submitted.get(test_id, ()):
+            job.cancel()
         self.resolve_interaction(test_id, {"action": "cancel", "value": None})
         pause_event = self._pause_events.get(test_id)
         if pause_event is not None:
@@ -346,4 +375,7 @@ class TestExecutor:
 
     def shutdown(self):
         """关闭执行器"""
+        for test_id in list(self._submitted):
+            self.stop(test_id)
         self._executor.shutdown(wait=True)
+        self._monitors.shutdown(wait=True)

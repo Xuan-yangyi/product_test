@@ -12,6 +12,7 @@ class TestStatus(str, Enum):
     completed = "completed"
     failed = "failed"
     stopped = "stopped"
+    interrupted = "interrupted"
 
 
 class StepResult(str, Enum):

@@ -198,8 +198,8 @@ class TestManager:
         except asyncio.CancelledError:
             # 被取消也算终态，避免内存中一直停留在 running
             task = self._tests.get(test_id)
-            if task and task.get("status") not in ("completed", "failed", "stopped"):
-                task["status"] = "stopped"
+            if task and task.get("status") not in ("completed", "failed", "stopped", "interrupted"):
+                task["status"] = "interrupted"
                 task["finished_at"] = datetime.now()
                 self.result_service.save_test_result(task)
             return
@@ -287,7 +287,7 @@ class TestManager:
             nonlocal last_ts, last_line, initialized
             while True:
                 task = self._tests.get(test_id)
-                if not task or task.get("status") in ("completed", "failed", "stopped"):
+                if not task or task.get("status") in ("completed", "failed", "stopped", "interrupted"):
                     logger.info(f"[{test_id}] syslog 监控线程退出")
                     break
 
@@ -470,7 +470,7 @@ class TestManager:
     async def stop_test(self, test_id: str):
         """停止活跃任务。删除集群等重复清理不能覆盖已完成的记录。"""
         task = self._tests.get(test_id)
-        if not task or task["status"] in ("completed", "failed", "stopped"):
+        if not task or task["status"] in ("completed", "failed", "stopped", "interrupted"):
             return
         if test_id in self._tasks:
             self.executor.stop(test_id)
@@ -604,6 +604,8 @@ class TestManager:
 
     async def _on_status_change(self, test_id, old_status, new_status):
         if test_id in self._tests:
+            if new_status == "interrupted" and self._tests[test_id]["status"] == "stopped":
+                new_status = "stopped"
             self._tests[test_id]["status"] = new_status
         from ..api.ws import broadcast_to_test
         change = {"old": old_status, "new": new_status}
@@ -611,7 +613,7 @@ class TestManager:
         task = self._tests.get(test_id, {})
         if not task:
             return
-        if new_status not in ("completed", "failed", "stopped"):
+        if new_status not in ("completed", "failed", "stopped", "interrupted"):
             self.result_service.save_test_result(task)
             await broadcast_to_test(test_id, "status_change", change)
             return
@@ -643,7 +645,7 @@ class TestManager:
         # 终态广播后前端立即查询详情，计数和持久化必须先完成。
         await broadcast_to_test(test_id, "status_change", change)
         # 生产流程带任务级工单自行回填。停止的任务不上传结果或重连设备。
-        if new_status != "stopped" and (task.get("params") or {}).get("source") != "production":
+        if new_status in ("completed", "failed") and (task.get("params") or {}).get("source") != "production":
             from .idh_service import auto_fill_on_complete
             asyncio.create_task(asyncio.to_thread(auto_fill_on_complete, self._clean_task(task)))
 

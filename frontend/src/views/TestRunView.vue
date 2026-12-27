@@ -136,7 +136,7 @@ function receive({ type, data }: WSMessage) {
     }
   } else if (type === 'status_change') {
     testInfo.value.status = data.new
-    if (['stopped', 'completed', 'failed'].includes(data.new)) interactionRequest.value = null
+    if (['stopped', 'completed', 'failed', 'interrupted'].includes(data.new)) interactionRequest.value = null
     if (data.new === 'completed') ElMessage.success('测试完成')
     if (data.new === 'failed') ElMessage.error('测试失败')
   } else if (type === 'interaction') {

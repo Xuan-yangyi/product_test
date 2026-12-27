@@ -97,6 +97,36 @@ async def test_aging_restore_requires_recorded_launch(manager):
     assert not manager._tasks
 
 
+async def test_event_loop_shutdown_interrupts_monitor_without_marking_operator_stop(manager):
+    clusters = ClusterManager(manager)
+    cluster = await clusters.create_cluster("sm13_aging_test", "SM13", [{"ip": "192.0.2.5"}])
+    cid = cluster["cluster_id"]
+    tid = cluster["sub_tests"][0]["test_id"]
+    loop = asyncio.get_running_loop()
+    monitoring = asyncio.Event()
+
+    def monitor(ctx):
+        loop.call_soon_threadsafe(monitoring.set)
+        assert ctx["_stop_event"].wait(3)
+        return False
+
+    manager.config_service.build_test_steps.return_value = [
+        Step("run_aging_test", "launch", lambda ctx: True),
+        Step("monitor_aging", "watch", monitor)]
+    await clusters.start_cluster(cid)
+    task = manager._tasks[tid]
+    await asyncio.wait_for(monitoring.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(task), 1)
+    assert manager.result_service.get_test_detail(tid)["status"] == "interrupted"
+    assert not manager.executor._submitted
+    manager._tests.clear()
+    restored = ClusterManager(manager)
+    assert restored.get_cluster_status(cid)["status"] == "interrupted"
+    assert restored.get_cluster(cid)["sub_tests"][0]["monitor_source"] == tid
+
+
 async def test_failed_start_is_not_reported_as_running(manager, mocker):
     clusters = ClusterManager(manager)
     cluster = await clusters.create_cluster("sm13_interface_test", "SM13", [{"ip": "192.0.2.5"}])

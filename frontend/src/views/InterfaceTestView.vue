@@ -791,6 +791,12 @@ async function autoRunDevice(dev: any, session: number) {
   autoClusterId = cid
   const detail = await waitClusterDone(cid, session)
   if (!autoActive(session)) return
+  if (detail.status === 'interrupted') {
+    autoClusterId = ''
+    stopAutoMode('测试中断，请核对设备后在集群卡片中处理')
+    ElMessage.warning('测试中断，自动模式已暂停，请核对设备')
+    return
+  }
 
   autoResult.value = buildAutoResult(detail, dev, autoOemInfo)
   autoResultVisible.value = true
@@ -814,7 +820,7 @@ async function waitClusterDone(id: string, session: number): Promise<any> {
     try {
       const d: any = await http.get(`/tests/cluster/${id}`, { silent: true } as any)
       errors = 0
-      if (['completed', 'failed', 'stopped'].includes(d.status)) return d
+      if (['completed', 'failed', 'stopped', 'interrupted'].includes(d.status)) return d
     } catch (e) {
       errors++
       if (errors >= 5) {

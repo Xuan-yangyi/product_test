@@ -71,7 +71,7 @@ class ResultService:
             if task.get("extra_info"):
                 record.extra_info = task.get("extra_info")
 
-            if task.get("status") in ("completed", "failed", "stopped"):
+            if task.get("status") in ("completed", "failed", "stopped", "interrupted"):
                 record.finished_at = task.get("finished_at", datetime.now())
 
             # 计算耗时

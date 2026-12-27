@@ -167,3 +167,103 @@ async def test_stop_interrupts_real_aging_monitor(executor, monkeypatch, tmp_pat
     executor.stop("aging")
     await asyncio.wait_for(task, 2)
     assert executor.get_status("aging")["status"] == "stopped"
+
+
+async def test_stop_cancels_command_waiting_for_a_worker():
+    engine = Executor(max_workers=1)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    commands = []
+
+    def busy(context):
+        loop.call_soon_threadsafe(started.set)
+        return release.wait(3)
+
+    def queued(context):
+        commands.append("started")
+        return True
+
+    busy_task = asyncio.create_task(engine.run("busy", [Step("usb_check", "a", busy)], {}))
+    await asyncio.wait_for(started.wait(), 2)
+    queued_task = asyncio.create_task(engine.run("queued", [Step("burn_oem", "b", queued)], {}))
+    try:
+        await asyncio.sleep(0)
+        assert engine.get_status("queued")["current_step"] == 1
+        engine.stop("queued")
+        await asyncio.wait_for(asyncio.shield(queued_task), 0.5)
+    finally:
+        release.set()
+        await asyncio.gather(busy_task, queued_task)
+        engine.shutdown()
+    assert commands == []
+    assert engine.get_status("queued")["status"] == "stopped"
+
+
+async def test_monitor_cannot_exhaust_short_command_capacity():
+    engine = Executor(max_workers=1)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def monitor(context):
+        loop.call_soon_threadsafe(started.set)
+        return release.wait(3)
+
+    task = asyncio.create_task(engine.run("aging", [Step("monitor_aging", "a", monitor)], {}))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await engine.run("short", [Step("check", "b", lambda ctx: True, timeout=0.3)], {})
+        assert engine.get_status("short")["status"] == "completed"
+    finally:
+        release.set()
+        await task
+        engine.shutdown()
+
+
+async def test_timeout_does_not_release_or_reuse_device_while_command_runs(executor):
+    expired = asyncio.Event()
+    release = threading.Event()
+    events = []
+
+    async def on_log(tid, level, source, message):
+        if "执行超时" in message:
+            expired.set()
+
+    async def status_change(tid, old, state):
+        events.append(state)
+
+    def slow(context):
+        release.wait(3)
+        events.append("exited")
+        return True
+
+    executor.register_callbacks("test", {"on_status_change": status_change, "on_log": on_log})
+    steps = [Step("usb_check", "slow", slow, timeout=0.1, required=False),
+             Step("remove_test_files", "cleanup", lambda ctx: events.append("cleanup") or True)]
+    task = asyncio.create_task(executor.run("test", steps, {}))
+    try:
+        await asyncio.wait_for(expired.wait(), 2)
+        await asyncio.sleep(0.05)
+        assert events == ["running"]
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 2)
+    assert events == ["running", "exited", "cleanup", "failed"]
+    assert executor.get_status("test")["results"][0]["result"] == "fail"
+
+
+async def test_stop_during_camera_check_cannot_open_a_late_dialog(executor):
+    dialogs = []
+
+    async def on_interaction(*args):
+        dialogs.append(args)
+        executor.resolve_interaction("camera", {"action": "confirm"})
+
+    def camera(context):
+        context["_stop_event"].set()
+        return {"_manual_confirm": True}
+
+    executor.register_callbacks("camera", {"on_interaction_required": on_interaction})
+    await executor.run("camera", [Step("camera", "camera", camera)], {})
+    assert not dialogs

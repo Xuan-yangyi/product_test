@@ -1252,7 +1252,7 @@ class FlowManager:
                 prog["last_result"] = res
                 prog["last_message"] = msg
             flow["progress"] = prog
-            if status in ("completed", "failed", "stopped"):
+            if status in ("completed", "failed", "stopped", "interrupted"):
                 return final
 
     def _testing(self, flow: dict, cfg: dict) -> bool:
@@ -1291,6 +1291,8 @@ class FlowManager:
                 if r.status_code != 200:
                     raise RuntimeError(f"启动接口测试失败 HTTP {r.status_code}: {r.text[:300]}")
                 status = final["status"]
+                if status == "interrupted":
+                    raise RuntimeError("接口测试已中断")
                 if status == "stopped" or self._should_stop(flow):
                     raise RuntimeError("接口测试已停止")
                 failed_cases = [
