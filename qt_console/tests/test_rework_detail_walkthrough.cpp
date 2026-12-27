@@ -259,7 +259,9 @@ class TestReworkDetailWalkthrough : public QObject {
   }
 
   // Q-01 修复后的新样本（Round 4A：SM13 reburn + flash，relabel_required=0）：
-  // 真任务 48cb42547ba8 取自 2026-12-27 19:20 的 18100 平台只读响应。
+  // 任务 48cb42547ba8 取自 2026-12-27 19:20 的 18100 平台只读响应；
+  // 该任务由平台隔离实例 + mock IDH 驱动（生产 IDH 18021 仍为旧镜像），
+  // 仅验证 Qt 详情展示，不代表真 IDH 返回。
   void sm13ReburnPostQ01Walkthrough() {
     const QJsonObject fixedTask = loadFixture(
         QStringLiteral("rework_sm13_reburn_detail_fixed.json"));
