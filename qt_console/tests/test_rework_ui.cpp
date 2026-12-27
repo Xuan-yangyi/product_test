@@ -9,7 +9,9 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QTableWidget>
 #include <QTcpServer>
 #include <QTimer>
 #include <QTcpSocket>
@@ -173,6 +175,11 @@ class TestReworkUi : public QObject {
         {QStringLiteral("allow_retest"), true},
         {QStringLiteral("sn_required"), false},
         {QStringLiteral("sn_count"), 1},
+        {QStringLiteral("sn_total"), 1},
+        {QStringLiteral("ready"), true},
+        {QStringLiteral("blocked_count"), 0},
+        {QStringLiteral("inherited_from_wo_no"),
+         QStringLiteral("HQSN20261226001-ZB")},
         {QStringLiteral("origin_wo_nos"),
          QJsonArray{QStringLiteral("HQSN20261226001-ZB"),
                     QStringLiteral("HQSN20261226002-ZB")}},
@@ -187,7 +194,25 @@ class TestReworkUi : public QObject {
              {QStringLiteral("new_device_sn"),
               QStringLiteral("HQDZTE0BFABBF0281")},
              {QStringLiteral("source_wo_no"),
-              QStringLiteral("HQSN20261226001-ZB")}}}}};
+              QStringLiteral("HQSN20261226001-ZB")},
+             {QStringLiteral("source_status"), QStringLiteral("passed")},
+             {QStringLiteral("identity_policy"), QStringLiteral("reburn")},
+             {QStringLiteral("claim_identity"),
+              QStringLiteral("HQDZTE0BFABBF0281")},
+             {QStringLiteral("status"), QStringLiteral("ready")},
+             {QStringLiteral("reason"), QString("")}}}}};
+  }
+
+  static QJsonObject pendingReworkOrder() {
+    QJsonObject order = reworkOrder();
+    order.insert(QStringLiteral("ready"), false);
+    order.insert(QStringLiteral("reason"),
+                 QStringLiteral("rework_sn_not_assigned"));
+    order.insert(QStringLiteral("sn_total"), 0);
+    order.insert(QStringLiteral("sn_count"), 0);
+    order.insert(QStringLiteral("items"), QJsonArray());
+    order.insert(QStringLiteral("sn_list"), QJsonArray());
+    return order;
   }
 
   static QJsonObject productionOrder() {
@@ -239,6 +264,9 @@ class TestReworkUi : public QObject {
     QString identityValue;
     QString flashValue;
     QString shotDir;
+    bool confirmShown = false;
+    QString confirmText;
+    bool confirmAccepted = true;
     QComboBox *identityCombo = nullptr;
     QComboBox *flashCombo = nullptr;
 
@@ -252,6 +280,31 @@ class TestReworkUi : public QObject {
     }
 
     void tick() {
+      // 返工确认弹窗（工位选择之后、真正创建前）
+      for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (!w->isVisible() || !w->isWindow()) continue;
+        if (!w->windowTitle().contains(QStringLiteral("确认创建返工任务")))
+          continue;
+        if (confirmShown) return;
+        confirmShown = true;
+        if (auto *box = qobject_cast<QMessageBox *>(w))
+          confirmText = box->text() + QLatin1Char('\n') + box->informativeText();
+        else
+          confirmText = w->windowTitle();
+        if (confirmAccepted) {
+          for (QPushButton *b : w->findChildren<QPushButton *>()) {
+            if (b->text().contains(QStringLiteral("确认创建")) ||
+                b->text().contains(QStringLiteral("OK"))) {
+              b->click();
+              return;
+            }
+          }
+          if (auto *box = qobject_cast<QMessageBox *>(w)) box->accept();
+        } else {
+          if (auto *box = qobject_cast<QMessageBox *>(w)) box->reject();
+        }
+        return;
+      }
       QWidget *modal = visibleDialog(QStringLiteral("选择"));
       if (!modal) return;
       const QString title = modal->windowTitle();
@@ -353,9 +406,17 @@ class TestReworkUi : public QObject {
     QPushButton *fetch = buttonWithText(page, QStringLiteral("获取工单"));
     QVERIFY(fetch);
     fetch->click();
-    QTRY_VERIFY_WITH_TIMEOUT(backend->batchBodies.size() > before, 8000);
-    QVERIFY2(pilot.typeHandled, "未弹出/处理测试类型对话框");
-    QVERIFY2(pilot.stationHandled, "未弹出/处理工位对话框");
+    if (rework) {
+      // 返工单：获取工单后不再弹“选择测试类型”，直接进工位选择；创建前有确认弹窗
+      QTRY_VERIFY_WITH_TIMEOUT(backend->batchBodies.size() > before, 8000);
+      QVERIFY2(!pilot.typeHandled, "返工单不应再弹测试类型对话框");
+      QVERIFY2(pilot.stationHandled, "未弹出/处理工位对话框");
+      QVERIFY2(pilot.confirmShown, "返工单创建前应弹出确认弹窗");
+    } else {
+      QTRY_VERIFY_WITH_TIMEOUT(backend->batchBodies.size() > before, 8000);
+      QVERIFY2(pilot.typeHandled, "未弹出/处理测试类型对话框");
+      QVERIFY2(pilot.stationHandled, "未弹出/处理工位对话框");
+    }
     timer.stop();
 
     auto *card = page->findChild<QWidget *>("reworkCard");
@@ -376,13 +437,17 @@ class TestReworkUi : public QObject {
       QVERIFY2(pilot.hintHasRelabel, "换号提示应包含「重贴标签」");
       QVERIFY2(pilot.hintHasNoFlash,
                "no_flash 提示应说明不更新固件、按板端现有版本测试");
-      QVERIFY2(pilot.reworkTypeLocked,
-               "返工单测试类型弹窗应仅允许接口循环（其余按钮禁用）");
-      QVERIFY(pilot.reworkTypeHasInterfaceLoop);
-      QVERIFY2(pilot.productionEntryDisabled,
-               "返工单「生产测试」入口应被禁用");
-      QVERIFY2(pilot.productionEntryMarkedUnavailable,
-               "返工单「生产测试」按钮应标注返工单不可用");
+      // 确认弹窗内容：产测码 / 工单号 / SN 数 / 身份 / 固件 / 新 DEVICE_SN
+      QVERIFY2(pilot.confirmText.contains(QStringLiteral("AATEKHP8RW1")),
+               qPrintable(pilot.confirmText));
+      QVERIFY2(pilot.confirmText.contains(QStringLiteral("HQSN20261227001-RW")),
+               qPrintable(pilot.confirmText));
+      QVERIFY2(pilot.confirmText.contains(QStringLiteral("reburn")),
+               qPrintable(pilot.confirmText));
+      QVERIFY2(pilot.confirmText.contains(QStringLiteral("no_flash")),
+               qPrintable(pilot.confirmText));
+      QVERIFY2(pilot.confirmText.contains(QStringLiteral("HQDZTE0BFABBF0281")),
+               qPrintable(pilot.confirmText));
       QVERIFY(card->isVisible());
       QVERIFY(identity->isVisible());
       QVERIFY(flash->isVisible());
@@ -419,7 +484,7 @@ class TestReworkUi : public QObject {
     QLineEdit *input = page.findChild<QLineEdit *>("idhCodeInput");
     QVERIFY(input);
     QCOMPARE(input->maxLength(), 32);
-    QVERIFY(input->placeholderText().contains(QStringLiteral("8–12")));
+    QVERIFY(input->placeholderText().contains(QStringLiteral("4–32")));
     QVERIFY(input->placeholderText().contains(QStringLiteral("AATEKHP8RW1")));
 
     const QString shotDir = qEnvironmentVariable(
@@ -433,6 +498,157 @@ class TestReworkUi : public QObject {
     backend.orderData = reworkOrder();
     runFlow(&page, input, &backend, QStringLiteral("AATEKHP8RW1"), true,
             shotDir);
+  }
+
+  void reworkReadyFalseBlocksCreate() {
+    MockBackend backend;
+    ApiClient api(backend.baseUrl());
+    IdhPage page(&api);
+    page.resize(1500, 1200);
+    page.show();
+    page.activate();
+    QTest::qWait(200);
+
+    QLineEdit *input = page.findChild<QLineEdit *>("idhCodeInput");
+    QVERIFY(input);
+    backend.orderData = pendingReworkOrder();
+    const int before = backend.batchBodies.size();
+    input->setText(QStringLiteral("AATEKHP8RW9"));
+    QPushButton *fetch = buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("获取工单"));
+    QVERIFY(fetch);
+    fetch->click();
+    QTest::qWait(400);
+
+    // 未就绪：不弹工位/确认弹窗、不创建任务；就绪条显示 reason；按钮禁用
+    QCOMPARE(backend.batchBodies.size(), before);
+    auto *readyLabel = page.findChild<QLabel *>("reworkReadyLabel");
+    QVERIFY(readyLabel);
+    QVERIFY2(readyLabel->text().contains(QStringLiteral("ready=false")),
+             qPrintable(readyLabel->text()));
+    QVERIFY2(readyLabel->text().contains(QStringLiteral("rework_sn_not_assigned")),
+             qPrintable(readyLabel->text()));
+    QVERIFY2(readyLabel->text().contains(QStringLiteral("blocked_count=0")),
+             qPrintable(readyLabel->text()));
+    QVERIFY2(readyLabel->text().contains(QStringLiteral("sn_total=0")),
+             qPrintable(readyLabel->text()));
+    auto *typeButton = buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("选择测试类型"));
+    QVERIFY(typeButton);
+    QVERIFY2(!typeButton->isEnabled(), "ready=false 时应禁用「选择测试类型」");
+  }
+
+  void reworkSnTableAndPolicyWarning() {
+    MockBackend backend;
+    ApiClient api(backend.baseUrl());
+    IdhPage page(&api);
+    page.resize(1500, 1200);
+    page.show();
+    page.activate();
+    QTest::qWait(200);
+
+    QLineEdit *input = page.findChild<QLineEdit *>("idhCodeInput");
+    QVERIFY(input);
+    backend.orderData = reworkOrder();
+    input->setText(QStringLiteral("AATEKHP8RW1"));
+    QPushButton *fetch = buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("获取工单"));
+    QVERIFY(fetch);
+    // 只需加载工单，不进入工位弹窗：用定时器关闭弹窗
+    QTimer closer;
+    closer.setInterval(30);
+    connect(&closer, &QTimer::timeout, &closer, [&]() {
+      for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (w->isVisible() && w->isWindow() &&
+            w->windowTitle().contains(QStringLiteral("选择接口循环测试工位"))) {
+          if (auto *d = qobject_cast<QDialog *>(w)) d->reject();
+        }
+      }
+    });
+    closer.start();
+    fetch->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        page.findChild<QWidget *>("reworkCard")->isVisible(), 5000);
+    QTest::qWait(200);
+    closer.stop();
+
+    // G2 返工 SN 表 9 列：新 DEVICE_SN / 来源单 / source_status /
+    // identity_policy / claim_identity / 状态·原因
+    QTableWidget *snTable = nullptr;
+    for (QTableWidget *t : page.findChildren<QTableWidget *>()) {
+      if (t->objectName() == QStringLiteral("reworkSnTable")) snTable = t;
+    }
+    QVERIFY(snTable);
+    QCOMPARE(snTable->columnCount(), 9);
+    QVERIFY(snTable->item(0, 3) &&
+            snTable->item(0, 3)->text() == QStringLiteral("HQDZTE0BFABBF0281"));
+    QVERIFY(snTable->item(0, 4) &&
+            snTable->item(0, 4)->text() == QStringLiteral("HQSN20261226001-ZB"));
+    QVERIFY(snTable->item(0, 5) &&
+            snTable->item(0, 5)->text() == QStringLiteral("passed"));
+    QVERIFY(snTable->item(0, 6) &&
+            snTable->item(0, 6)->text() == QStringLiteral("reburn"));
+    QVERIFY(snTable->item(0, 7) &&
+            snTable->item(0, 7)->text() == QStringLiteral("HQDZTE0BFABBF0281"));
+    QVERIFY(snTable->item(0, 8) &&
+            snTable->item(0, 8)->text().contains(QStringLiteral("ready")));
+
+    // 就绪条 + 继承自
+    auto *readyLabel = page.findChild<QLabel *>("reworkReadyLabel");
+    QVERIFY(readyLabel);
+    QVERIFY2(readyLabel->text().contains(QStringLiteral("ready=true")),
+             qPrintable(readyLabel->text()));
+    QVERIFY2(readyLabel->text().contains(QStringLiteral("继承自：HQSN20261226001-ZB")),
+             qPrintable(readyLabel->text()));
+
+    // 策略与清单 identity_policy 不一致：黄色警告，不自动改
+    auto *identity = page.findChild<QComboBox *>("identityPolicyCombo");
+    QVERIFY(identity);
+    identity->setCurrentIndex(identity->findData(QStringLiteral("keep")));
+    auto *warn = page.findChild<QLabel *>("reworkPolicyWarnLabel");
+    QVERIFY(warn);
+    QVERIFY2(warn->isVisible(), "策略不一致应显示黄色警告");
+    QVERIFY2(warn->text().contains(QStringLiteral("不一致")),
+             qPrintable(warn->text()));
+    QCOMPARE(identity->currentData().toString(), QStringLiteral("keep"));
+
+    // B2：返工禁用「回填结果」并提示自动回填
+    QPushButton *fill = nullptr;
+    for (QPushButton *b : page.findChildren<QPushButton *>()) {
+      if (b->text() == QStringLiteral("回填结果")) fill = b;
+    }
+    QVERIFY(fill);
+    QVERIFY2(!fill->isEnabled(), "返工单应禁用「回填结果」");
+    QVERIFY2(fill->toolTip().contains(QStringLiteral("自动回填")),
+             qPrintable(fill->toolTip()));
+  }
+
+  void reworkConfirmCancelNoCreate() {
+    MockBackend backend;
+    ApiClient api(backend.baseUrl());
+    IdhPage page(&api);
+    page.resize(1500, 1200);
+    page.show();
+    page.activate();
+    QTest::qWait(200);
+    backend.orderData = reworkOrder();
+    QLineEdit *input = page.findChild<QLineEdit *>("idhCodeInput");
+    QVERIFY(input);
+    input->setText(QStringLiteral("AATEKHP8RW1"));
+
+    AutoPilot pilot;
+    pilot.page = &page;
+    pilot.rework = true;
+    pilot.confirmAccepted = false;
+    QTimer timer;
+    timer.setInterval(30);
+    connect(&timer, &QTimer::timeout, &timer, [&pilot]() { pilot.tick(); });
+    timer.start();
+    const int before = backend.batchBodies.size();
+    QPushButton *fetch = buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("获取工单"));
+    QVERIFY(fetch);
+    fetch->click();
+    QTRY_VERIFY_WITH_TIMEOUT(pilot.confirmShown, 8000);
+    QTest::qWait(400);
+    timer.stop();
+    QCOMPARE(backend.batchBodies.size(), before);
   }
 
   void relabelFieldPreference() {

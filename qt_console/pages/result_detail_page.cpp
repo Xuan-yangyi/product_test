@@ -149,10 +149,16 @@ ResultDetailPage::ResultDetailPage(ApiClient *api, QWidget *parent)
   };
   m_testIdValue = makeValue(QStringLiteral("-"));
   m_testTypeValue = makeValue(QStringLiteral("-"));
+  m_testCodeValue = makeValue(QStringLiteral("-"));
+  m_woNoValue = makeValue(QStringLiteral("-"));
   m_productValue = makeValue(QStringLiteral("-"));
   m_serialValue = makeValue(QStringLiteral("-"));
+  m_deviceSnValue = makeValue(QStringLiteral("-"));
+  m_refSnValue = makeValue(QStringLiteral("-"));
+  m_claimKeyValue = makeValue(QStringLiteral("-"));
   m_boardSnValue = makeValue(QStringLiteral("-"));
   m_deviceIpValue = makeValue(QStringLiteral("-"));
+  m_stopReasonValue = makeValue(QStringLiteral("-"));
   m_countsValue = makeValue(QStringLiteral("0 / 0 / 0"));
   m_durationValue = makeValue(QStringLiteral("-"));
   m_createdValue = makeValue(QStringLiteral("-"));
@@ -168,11 +174,19 @@ ResultDetailPage::ResultDetailPage(ApiClient *api, QWidget *parent)
 
   form->addRow(mutedLabel(QStringLiteral("测试 ID")), m_testIdValue);
   form->addRow(mutedLabel(QStringLiteral("测试类型")), m_testTypeValue);
+  form->addRow(mutedLabel(QStringLiteral("产测码")), m_testCodeValue);
+  form->addRow(mutedLabel(QStringLiteral("工单号")), m_woNoValue);
   form->addRow(mutedLabel(QStringLiteral("产品型号")), m_productValue);
   form->addRow(mutedLabel(QStringLiteral("序列号")), m_serialValue);
+  form->addRow(mutedLabel(QStringLiteral("Device SN")), m_deviceSnValue);
+  form->addRow(mutedLabel(QStringLiteral("原 DEVICE_SN（ref_sn）")),
+               m_refSnValue);
+  form->addRow(mutedLabel(QStringLiteral("认领键（claim_key）")),
+               m_claimKeyValue);
   form->addRow(mutedLabel(QStringLiteral("主板 SN")), m_boardSnValue);
   form->addRow(mutedLabel(QStringLiteral("设备 IP")), m_deviceIpValue);
   form->addRow(mutedLabel(QStringLiteral("状态")), statusHost);
+  form->addRow(mutedLabel(QStringLiteral("停止原因")), m_stopReasonValue);
   form->addRow(mutedLabel(QStringLiteral("通过/失败/跳过")), m_countsValue);
   form->addRow(mutedLabel(QStringLiteral("耗时")), m_durationValue);
   form->addRow(mutedLabel(QStringLiteral("创建时间")), m_createdValue);
@@ -184,6 +198,17 @@ ResultDetailPage::ResultDetailPage(ApiClient *api, QWidget *parent)
         return host;
       }());
   content->addWidget(m_overviewCard);
+
+  m_skipAlert = new QLabel(container);
+  m_skipAlert->setObjectName(QStringLiteral("skipAlert"));
+  m_skipAlert->setWordWrap(true);
+  m_skipAlert->setTextFormat(Qt::RichText);
+  m_skipAlert->setStyleSheet(QStringLiteral(
+      "color:%1; background-color: rgba(230,162,60,0.12);"
+      " border: 1px solid %1; border-radius: 4px; padding: 8px;")
+      .arg(QString::fromLatin1(Theme::Warning)));
+  m_skipAlert->hide();
+  content->addWidget(m_skipAlert);
 
   // ---------------- 步骤 ----------------
   m_stepsCard = new Card(QStringLiteral("步骤结果"), container);
@@ -304,6 +329,7 @@ void ResultDetailPage::showError(const QString &text) {
   m_empty->setText(text);
   m_empty->show();
   m_overviewCard->hide();
+  if (m_skipAlert) m_skipAlert->hide();
   m_stepsCard->hide();
   m_logCard->hide();
 }
@@ -344,10 +370,38 @@ void ResultDetailPage::applyDetail(const QJsonObject &detail) {
 
   m_testIdValue->setText(text("test_id"));
   m_testTypeValue->setText(text("test_type"));
+  m_testCodeValue->setText(text("test_code"));
+  m_woNoValue->setText(text("wo_no"));
   m_productValue->setText(text("product_model"));
   m_serialValue->setText(text("serial_number"));
+  m_deviceSnValue->setText(text("device_sn"));
+  const QJsonObject params =
+      detail.value(QStringLiteral("params")).toObject();
+  auto paramText = [&params](const char *key) {
+    const QString value =
+        params.value(QString::fromLatin1(key)).toString().trimmed();
+    return value.isEmpty() ? QStringLiteral("-") : value;
+  };
+  m_refSnValue->setText(paramText("ref_sn"));
+  m_claimKeyValue->setText(paramText("claim_key"));
   m_boardSnValue->setText(text("board_sn"));
   m_deviceIpValue->setText(text("device_ip"));
+  const QString stopReason =
+      detail.value(QStringLiteral("stop_reason")).toString().trimmed();
+  QString stopReasonText = QStringLiteral("-");
+  if (!stopReason.isEmpty()) {
+    if (stopReason == QStringLiteral("aborted"))
+      stopReasonText = QStringLiteral("人工停止");
+    else if (stopReason == QStringLiteral("timeout"))
+      stopReasonText = QStringLiteral("超时");
+    else if (stopReason == QStringLiteral("stopped"))
+      stopReasonText = QStringLiteral("已停止");
+    else if (stopReason == QStringLiteral("interrupted"))
+      stopReasonText = QStringLiteral("平台重启中断");
+    else
+      stopReasonText = stopReason;
+  }
+  m_stopReasonValue->setText(stopReasonText);
 
   const BadgeSpec badge = badgeFor(
       detail.value(QStringLiteral("status")).toString());
@@ -367,6 +421,33 @@ void ResultDetailPage::applyDetail(const QJsonObject &detail) {
 
   const QJsonArray steps =
       detail.value(QStringLiteral("steps")).toArray();
+  QStringList skipped;
+  for (const QJsonValue &value : steps) {
+    const QJsonObject step = value.toObject();
+    if (step.value(QStringLiteral("result")).toString() !=
+        QStringLiteral("skip"))
+      continue;
+    QString label = step.value(QStringLiteral("step_label")).toString();
+    if (label.isEmpty())
+      label = step.value(QStringLiteral("step_name")).toString();
+    const QString msg = step.value(QStringLiteral("message")).toString();
+    skipped << QStringLiteral("%1：%2")
+                   .arg(label.toHtmlEscaped(),
+                        msg.isEmpty() ? QStringLiteral("未验证")
+                                      : msg.toHtmlEscaped());
+  }
+  if (m_skipAlert) {
+    if (skipped.isEmpty()) {
+      m_skipAlert->clear();
+      m_skipAlert->hide();
+    } else {
+      m_skipAlert->setText(
+          QStringLiteral("<b>本次测试有 %1 项跳过（未验证）</b><br/>%2")
+              .arg(skipped.size())
+              .arg(skipped.join(QStringLiteral("<br/>"))));
+      m_skipAlert->show();
+    }
+  }
   m_stepsTable->setRowCountSafe(steps.size());
   m_stepsCard->setTitle(
       QStringLiteral("步骤结果 (%1)").arg(steps.size()));

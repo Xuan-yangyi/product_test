@@ -152,13 +152,32 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
   };
 
   m_serial = new QLineEdit(filterCard);
+  m_serial->setObjectName(QStringLiteral("resultsSerialFilter"));
   m_serial->setPlaceholderText(QStringLiteral("SN"));
   m_serial->setClearButtonEnabled(true);
   addField(0, 0, QStringLiteral("序列号"), m_serial);
 
+  m_testCode = new QLineEdit(filterCard);
+  m_testCode->setObjectName(QStringLiteral("resultsTestCodeFilter"));
+  m_testCode->setPlaceholderText(QStringLiteral("4–32 位产测码"));
+  m_testCode->setClearButtonEnabled(true);
+  addField(0, 1, QStringLiteral("产测码"), m_testCode);
+
+  m_woNo = new QLineEdit(filterCard);
+  m_woNo->setObjectName(QStringLiteral("resultsWoNoFilter"));
+  m_woNo->setPlaceholderText(QStringLiteral("工单号"));
+  m_woNo->setClearButtonEnabled(true);
+  addField(0, 2, QStringLiteral("工单号"), m_woNo);
+
+  m_deviceSn = new QLineEdit(filterCard);
+  m_deviceSn->setObjectName(QStringLiteral("resultsDeviceSnFilter"));
+  m_deviceSn->setPlaceholderText(QStringLiteral("DEVICE_SN"));
+  m_deviceSn->setClearButtonEnabled(true);
+  addField(0, 3, QStringLiteral("Device SN"), m_deviceSn);
+
   m_testType = new QComboBox(filterCard);
   m_testType->addItem(QStringLiteral("全部"), QString());
-  addField(0, 1, QStringLiteral("测试类型"), m_testType);
+  addField(1, 0, QStringLiteral("测试类型"), m_testType);
 
   m_status = new QComboBox(filterCard);
   m_status->addItem(QStringLiteral("全部"), QString());
@@ -167,7 +186,7 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
   m_status->addItem(QStringLiteral("运行中"), QStringLiteral("running"));
   m_status->addItem(QStringLiteral("已中断"), QStringLiteral("interrupted"));
   m_status->addItem(QStringLiteral("已停止"), QStringLiteral("stopped"));
-  addField(0, 2, QStringLiteral("状态"), m_status);
+  addField(1, 1, QStringLiteral("状态"), m_status);
 
   m_batch = new QComboBox(filterCard);
   m_batch->setEditable(true);
@@ -176,7 +195,7 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
   if (m_batch->lineEdit())
     m_batch->lineEdit()->setPlaceholderText(
         QStringLiteral("IDH-工单号 / LOCAL-*"));
-  addField(0, 3, QStringLiteral("批次"), m_batch);
+  addField(1, 2, QStringLiteral("批次"), m_batch);
 
   auto *range = new QWidget(filterCard);
   auto *rangeLayout = new QHBoxLayout(range);
@@ -197,8 +216,8 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
   rangeLayout->addWidget(m_startDate);
   rangeLayout->addWidget(mutedLabel(QStringLiteral("至")));
   rangeLayout->addWidget(m_endDate);
-  grid->addWidget(mutedLabel(QStringLiteral("日期范围")), 1, 0);
-  grid->addWidget(range, 1, 1, 1, 3);
+  grid->addWidget(mutedLabel(QStringLiteral("日期范围")), 2, 0);
+  grid->addWidget(range, 2, 1, 1, 3);
 
   auto *buttons = new QWidget(filterCard);
   auto *buttonLayout = new QHBoxLayout(buttons);
@@ -209,7 +228,7 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
   m_exportButton = new QPushButton(QStringLiteral("导出 CSV"), buttons);
   buttonLayout->addWidget(m_queryButton);
   buttonLayout->addWidget(m_exportButton);
-  grid->addWidget(buttons, 1, 5, 1, 3, Qt::AlignRight);
+  grid->addWidget(buttons, 2, 5, 1, 3, Qt::AlignRight);
 
   grid->setColumnStretch(1, 1);
   grid->setColumnStretch(3, 1);
@@ -241,6 +260,9 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
                        QStringLiteral("测试类型"),
                        QStringLiteral("产品型号"),
                        QStringLiteral("序列号"),
+                       QStringLiteral("产测码"),
+                       QStringLiteral("工单号"),
+                       QStringLiteral("Device SN"),
                        QStringLiteral("批次"),
                        QStringLiteral("状态"),
                        QStringLiteral("通过/失败"),
@@ -252,8 +274,8 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
   header->setStretchLastSection(false);
   // Fixed narrow columns, stretch the text columns so the table fits a
   // 1280-wide window as well as 1920/2560.
-  const int fixedWidths[11] = {52, 0, 0, 100, 0, 0, 90, 110, 100, 0, 90};
-  for (int i = 0; i < 11; ++i) {
+  const int fixedWidths[14] = {52, 0, 0, 100, 0, 100, 150, 150, 0, 90, 110, 100, 0, 90};
+  for (int i = 0; i < 14; ++i) {
     if (fixedWidths[i] > 0)
       m_table->setColumnWidth(i, fixedWidths[i]);
     else
@@ -305,6 +327,12 @@ ResultsPage::ResultsPage(ApiClient *api, QWidget *parent)
     fetchResults();
   });
   connect(m_serial, &QLineEdit::returnPressed, m_queryButton,
+          &QPushButton::click);
+  connect(m_testCode, &QLineEdit::returnPressed, m_queryButton,
+          &QPushButton::click);
+  connect(m_woNo, &QLineEdit::returnPressed, m_queryButton,
+          &QPushButton::click);
+  connect(m_deviceSn, &QLineEdit::returnPressed, m_queryButton,
           &QPushButton::click);
   if (m_batch->lineEdit()) {
     connect(m_batch->lineEdit(), &QLineEdit::returnPressed, m_queryButton,
@@ -399,6 +427,15 @@ QString ResultsPage::buildQuery(bool forExport) const {
   const QString serial = m_serial->text().trimmed();
   if (!serial.isEmpty())
     query.addQueryItem(QStringLiteral("serial_number"), serial);
+  const QString testCode = m_testCode->text().trimmed().toUpper();
+  if (!testCode.isEmpty())
+    query.addQueryItem(QStringLiteral("test_code"), testCode);
+  const QString woNo = m_woNo->text().trimmed();
+  if (!woNo.isEmpty())
+    query.addQueryItem(QStringLiteral("wo_no"), woNo);
+  const QString deviceSn = m_deviceSn->text().trimmed();
+  if (!deviceSn.isEmpty())
+    query.addQueryItem(QStringLiteral("device_sn"), deviceSn);
   const QString testType = m_testType->currentData().toString();
   if (!testType.isEmpty())
     query.addQueryItem(QStringLiteral("test_type"), testType);
@@ -512,6 +549,23 @@ void ResultsPage::populateTable(const QJsonArray &items) {
         row, 4,
         new QTableWidgetItem(
             item.value(QStringLiteral("serial_number")).toString()));
+    // G4 返工追溯列：产测码 / 工单号 / Device SN（与 web TestResultsView 一致）
+    const QString testCode =
+        item.value(QStringLiteral("test_code")).toString();
+    const QString woNo = item.value(QStringLiteral("wo_no")).toString();
+    const QString deviceSn =
+        item.value(QStringLiteral("device_sn")).toString();
+    m_table->setItem(
+        row, 5,
+        new QTableWidgetItem(testCode.isEmpty() ? QStringLiteral("-")
+                                                : testCode));
+    m_table->setItem(
+        row, 6,
+        new QTableWidgetItem(woNo.isEmpty() ? QStringLiteral("-") : woNo));
+    m_table->setItem(
+        row, 7,
+        new QTableWidgetItem(deviceSn.isEmpty() ? QStringLiteral("-")
+                                                : deviceSn));
 
     const QString batch = item.value(QStringLiteral("batch")).toString();
     auto *batchItem = new QTableWidgetItem(
@@ -519,11 +573,11 @@ void ResultsPage::populateTable(const QJsonArray &items) {
     if (batch.startsWith(QStringLiteral("IDH-")))
       batchItem->setForeground(QBrush(QColor(QString::fromLatin1(
           Theme::Warning))));
-    m_table->setItem(row, 5, batchItem);
+    m_table->setItem(row, 8, batchItem);
 
     const BadgeSpec badge = badgeFor(
         item.value(QStringLiteral("status")).toString());
-    m_table->setCellWidget(row, 6, centeredTag(badge, m_table));
+    m_table->setCellWidget(row, 9, centeredTag(badge, m_table));
 
     const int passed = item.value(QStringLiteral("passed")).toInt();
     const int failed = item.value(QStringLiteral("failed")).toInt();
@@ -540,14 +594,14 @@ void ResultsPage::populateTable(const QJsonArray &items) {
             .arg(failed),
         countsHost);
     countsLayout->addWidget(counts);
-    m_table->setCellWidget(row, 7, countsHost);
+    m_table->setCellWidget(row, 10, countsHost);
 
     m_table->setItem(
-        row, 8,
+        row, 11,
         new QTableWidgetItem(formatDuration(
             item.value(QStringLiteral("duration_seconds")).toDouble())));
     m_table->setItem(
-        row, 9,
+        row, 12,
         new QTableWidgetItem(formatDateTime(
             item.value(QStringLiteral("created_at")).toString())));
 
@@ -563,7 +617,7 @@ void ResultsPage::populateTable(const QJsonArray &items) {
       params.insert(QStringLiteral("id"), testId);
       emit navigate(Route::ResultDetail, params);
     });
-    m_table->setCellWidget(row, 10, actionHost);
+    m_table->setCellWidget(row, 13, actionHost);
   }
 }
 

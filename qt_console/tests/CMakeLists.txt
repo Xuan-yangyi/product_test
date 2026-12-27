@@ -57,3 +57,36 @@ target_link_libraries(test_rework_detail_walkthrough PRIVATE Qt5::Widgets Qt5::N
 add_test(NAME test_rework_detail_walkthrough COMMAND test_rework_detail_walkthrough)
 set_tests_properties(test_rework_detail_walkthrough PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_rework_results_ui
+    test_rework_results_ui.cpp
+    ../api_client.cpp
+    ../pages/results_page.cpp
+    ../pages/result_detail_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_rework_results_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_rework_results_ui PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_rework_results_ui COMMAND test_rework_results_ui)
+set_tests_properties(test_rework_results_ui PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_rework_walkthrough
+    test_rework_walkthrough.cpp
+    ../api_client.cpp
+    ../pages/idh_page.cpp
+    ../pages/interface_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/dialogs.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_rework_walkthrough PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_rework_walkthrough PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_rework_walkthrough COMMAND test_rework_walkthrough)
+set_tests_properties(test_rework_walkthrough PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

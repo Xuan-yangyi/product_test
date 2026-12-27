@@ -115,6 +115,51 @@ QString resultText(const QJsonObject &result) {
   return parts.join(QStringLiteral(" · "));
 }
 
+bool jsonFlag(const QJsonObject &object, const char *key, bool fallback) {
+  const QJsonValue value = object.value(QString::fromLatin1(key));
+  if (value.isUndefined() || value.isNull()) return fallback;
+  if (value.isBool()) return value.toBool();
+  if (value.isDouble()) return value.toInt() != 0;
+  const QString text = value.toString().trimmed().toLower();
+  if (text == QStringLiteral("true") || text == QStringLiteral("1") ||
+      text == QStringLiteral("yes"))
+    return true;
+  if (text == QStringLiteral("false") || text == QStringLiteral("0") ||
+      text == QStringLiteral("no"))
+    return false;
+  return fallback;
+}
+
+QString orderReasonLabel(const QString &reason) {
+  const QString key = reason.trimmed();
+  if (key.isEmpty()) return QString();
+  if (key == QStringLiteral("rework_sn_not_assigned"))
+    return QStringLiteral("返工单尚未下发 SN（rework_sn_not_assigned）");
+  return key;
+}
+
+QString reworkItemStatusText(const QJsonObject &entry) {
+  QStringList parts;
+  const QString status = jstr(entry, "status").trimmed();
+  const QString reason = jstr(entry, "reason").trimmed();
+  const QString replacedBy = jstr(entry, "replaced_by").trimmed();
+  if (!status.isEmpty()) parts << status;
+  if (!reason.isEmpty()) parts << reason;
+  if (!replacedBy.isEmpty())
+    parts << QStringLiteral("replaced_by=%1").arg(replacedBy);
+  return parts.isEmpty() ? QStringLiteral("-")
+                         : parts.join(QStringLiteral(" · "));
+}
+
+QString reworkItemPolicy(const QJsonObject &entry) {
+  const QString policy = jstr(entry, "identity_policy").trimmed();
+  if (!policy.isEmpty()) return policy;
+  const QString action = jstr(entry, "action").trimmed();
+  if (action == QStringLiteral("reburn")) return QStringLiteral("reburn");
+  if (action == QStringLiteral("retest")) return QStringLiteral("keep");
+  return QStringLiteral("-");
+}
+
 }  // namespace
 
 IdhPage::IdhPage(ApiClient *api, QWidget *parent) : PageWidget(api, parent) {
@@ -137,8 +182,11 @@ void IdhPage::buildUi() {
   auto *layout = new QVBoxLayout(content);
   layout->setContentsMargins(0, 0, 4, 0);
   layout->setSpacing(16);
-  layout->addWidget(buildCodeCard());
-  layout->addWidget(buildHistoryCard());
+  m_contentLayout = layout;
+  m_codeCard = buildCodeCard();
+  m_historyCard = buildHistoryCard();
+  layout->addWidget(m_codeCard);
+  layout->addWidget(m_historyCard);
   layout->addWidget(buildOrderCard());
   layout->addWidget(buildReworkCard());
   layout->addStretch(1);
@@ -156,7 +204,7 @@ Card *IdhPage::buildCodeCard() {
   m_codeInput = new QLineEdit(row);
   m_codeInput->setObjectName(QStringLiteral("idhCodeInput"));
   m_codeInput->setMaxLength(32);
-  m_codeInput->setPlaceholderText(QStringLiteral("请输入产测码（8–12 位，返工码如 AATEKHP8RW1）"));
+  m_codeInput->setPlaceholderText(QStringLiteral("请输入产测码（4–32 位，返工码如 AATEKHP8RW1）"));
   m_codeInput->setFixedWidth(260);
   layout->addWidget(m_codeInput);
   m_fetchButton = new QPushButton(QStringLiteral("获取工单"), row);
@@ -229,6 +277,11 @@ Card *IdhPage::buildOrderCard() {
   m_historyResultButton = new QPushButton(QStringLiteral("历史结果"), head);
   m_typeButton = new QPushButton(QStringLiteral("选择测试类型"), head);
   m_typeButton->setObjectName(QStringLiteral("primary"));
+  m_fillHint = mutedLabel(QString(), head);
+  m_fillHint->setObjectName(QStringLiteral("reworkFillHint"));
+  m_fillHint->setWordWrap(true);
+  m_fillHint->hide();
+  headLayout->addWidget(m_fillHint);
   headLayout->addWidget(m_fillButton);
   headLayout->addWidget(m_historyResultButton);
   headLayout->addWidget(m_typeButton);
@@ -271,6 +324,7 @@ Card *IdhPage::buildOrderCard() {
   m_orderCard->addWidget(snHead);
 
   m_snTable = new DataTable(m_orderCard);
+  m_snTable->setObjectName(QStringLiteral("reworkSnTable"));
   m_snTable->setHeaders({QStringLiteral("#"), QStringLiteral("SN"),
                          QStringLiteral("Device SN"), QStringLiteral("MAC0"),
                          QStringLiteral("MAC1")});
@@ -294,7 +348,16 @@ Card *IdhPage::buildOrderCard() {
 Card *IdhPage::buildReworkCard() {
   m_reworkCard = new Card(QStringLiteral("返工批次策略"), this);
   m_reworkCard->setObjectName(QStringLiteral("reworkCard"));
+  m_reworkCard->setStyleSheet(QStringLiteral(
+      "QFrame#reworkCard { background-color:#0f3460; border:1px solid #e6a23c;"
+      " border-radius:4px; }"));
   m_reworkCard->hide();
+
+  m_reworkReady = new QLabel(m_reworkCard);
+  m_reworkReady->setObjectName(QStringLiteral("reworkReadyLabel"));
+  m_reworkReady->setWordWrap(true);
+  m_reworkReady->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  m_reworkCard->addWidget(m_reworkReady);
 
   m_reworkInfo = mutedLabel(QString(), m_reworkCard);
   m_reworkInfo->setWordWrap(true);
@@ -325,6 +388,14 @@ Card *IdhPage::buildReworkCard() {
   m_reworkHint->setObjectName(QStringLiteral("reworkHintLabel"));
   m_reworkHint->setWordWrap(true);
   m_reworkCard->addWidget(m_reworkHint);
+
+  m_reworkWarn = new QLabel(m_reworkCard);
+  m_reworkWarn->setObjectName(QStringLiteral("reworkPolicyWarnLabel"));
+  m_reworkWarn->setWordWrap(true);
+  m_reworkWarn->setStyleSheet(
+      QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Warning)));
+  m_reworkWarn->hide();
+  m_reworkCard->addWidget(m_reworkWarn);
   connect(m_identityPolicy, QOverload<int>::of(&QComboBox::currentIndexChanged),
           this, [this](int) { updateReworkUi(); });
   connect(m_flashPolicy, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -338,6 +409,73 @@ bool IdhPage::isReworkOrder() const {
   if (!orderType.isEmpty()) return orderType == QStringLiteral("rework");
   return !jstr(m_order, "rework_of_test_code").isEmpty() ||
          !m_order.value(QStringLiteral("origin_wo_nos")).toArray().isEmpty();
+}
+
+bool IdhPage::isOrderReady() const {
+  if (m_order.isEmpty()) return true;
+  // 旧生产单没有 ready 字段；返工单按契约透传 ready=false/reason。
+  if (!isReworkOrder()) return true;
+  return jsonFlag(m_order, "ready", true);
+}
+
+QString IdhPage::orderReasonText() const {
+  return orderReasonLabel(jstr(m_order, "reason"));
+}
+
+void IdhPage::configureSnTable(bool rework) {
+  if (!m_snTable || m_snTableRework == rework) return;
+  m_snTableRework = rework;
+  m_snTable->setColumnCount(0);
+  if (rework) {
+    m_snTable->setHeaders({QStringLiteral("#"), QStringLiteral("SN"),
+                           QStringLiteral("Device SN"),
+                           QStringLiteral("新 DEVICE_SN(reburn)"),
+                           QStringLiteral("来源单"),
+                           QStringLiteral("来源状态"),
+                           QStringLiteral("身份策略"),
+                           QStringLiteral("认领键"),
+                           QStringLiteral("状态·原因")});
+    m_snTable->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::Stretch);
+    m_snTable->horizontalHeader()->setSectionResizeMode(
+        3, QHeaderView::Stretch);
+    m_snTable->horizontalHeader()->setSectionResizeMode(
+        8, QHeaderView::Stretch);
+    m_snTable->setColumnWidth(0, 36);
+    m_snTable->setColumnWidth(1, 120);
+    m_snTable->setColumnWidth(4, 150);
+    m_snTable->setColumnWidth(5, 90);
+    m_snTable->setColumnWidth(6, 90);
+    m_snTable->setColumnWidth(7, 140);
+  } else {
+    m_snTable->setHeaders({QStringLiteral("#"), QStringLiteral("SN"),
+                           QStringLiteral("Device SN"), QStringLiteral("MAC0"),
+                           QStringLiteral("MAC1")});
+    m_snTable->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::Stretch);
+    m_snTable->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::Stretch);
+    m_snTable->setColumnWidth(0, 50);
+    m_snTable->setColumnWidth(3, 160);
+    m_snTable->setColumnWidth(4, 160);
+  }
+}
+
+void IdhPage::repositionReworkCard(bool rework) {
+  if (!m_contentLayout || !m_reworkCard) return;
+  if (rework == m_reworkAtTop) return;
+  m_reworkAtTop = rework;
+  m_contentLayout->removeWidget(m_reworkCard);
+  int index = m_contentLayout->indexOf(m_codeCard);
+  if (index < 0) index = 0;
+  if (rework) {
+    // 识别为返工后把“返工批次策略”卡上移到产测码卡下方并高亮
+    m_contentLayout->insertWidget(index + 1, m_reworkCard);
+  } else {
+    const int orderIndex = m_contentLayout->indexOf(m_orderCard);
+    m_contentLayout->insertWidget(orderIndex >= 0 ? orderIndex + 1 : 3,
+                                  m_reworkCard);
+  }
 }
 
 QString IdhPage::identityPolicy() const {
@@ -357,10 +495,20 @@ void IdhPage::updateReworkUi() {
   const bool rework = isReworkOrder();
   if (!rework) {
     m_reworkCard->hide();
+    repositionReworkCard(false);
+    if (m_fillButton) {
+      m_fillButton->setEnabled(true);
+      m_fillButton->setToolTip(QString());
+    }
+    if (m_fillHint) m_fillHint->hide();
+    if (m_typeButton) m_typeButton->setEnabled(!m_busy);
     return;
   }
-  QStringList parts;
-  parts << QStringLiteral("订单类型：返工（rework）");
+  repositionReworkCard(true);
+
+  // G1 返工就绪状态条：ready / reason / blocked_count / sn_total / sn_count /
+  // origin_wo_nos / inherited_from_wo_no；ready=false 禁用“选择测试类型”。
+  const bool ready = isOrderReady();
   QStringList origins;
   for (const QJsonValue &value :
        m_order.value(QStringLiteral("origin_wo_nos")).toArray()) {
@@ -371,13 +519,65 @@ void IdhPage::updateReworkUi() {
     const QString single = jstr(m_order, "origin_wo_no");
     if (!single.isEmpty()) origins << single;
   }
+  const QString inherited = jstr(m_order, "inherited_from_wo_no");
+  const int snCount = jint(m_order, "sn_count");
+  const int snTotal = m_order.contains(QStringLiteral("sn_total"))
+                          ? jint(m_order, "sn_total")
+                          : snCount;
+  const int blocked = jint(m_order, "blocked_count");
+  const QString reason = orderReasonText();
+  QStringList readyParts;
+  readyParts << (ready ? QStringLiteral("就绪：ready=true")
+                       : QStringLiteral("未就绪：ready=false"));
+  if (!ready && !reason.isEmpty())
+    readyParts << QStringLiteral("原因：%1").arg(reason);
+  readyParts << QStringLiteral("blocked_count=%1").arg(blocked);
+  readyParts << QStringLiteral("sn_total=%1 / sn_count=%2")
+                    .arg(snTotal)
+                    .arg(snCount);
+  if (!origins.isEmpty())
+    readyParts << QStringLiteral("来源生产单：%1")
+                      .arg(origins.join(QStringLiteral("、")));
+  if (!inherited.isEmpty())
+    readyParts << QStringLiteral("继承自：%1").arg(inherited);
+  if (m_reworkReady) {
+    QString escaped;
+    for (QString &part : readyParts) part = part.toHtmlEscaped();
+    escaped = readyParts.join(QStringLiteral(" ｜ "));
+    m_reworkReady->setTextFormat(Qt::RichText);
+    m_reworkReady->setText(
+        (ready ? QStringLiteral("<b>返工单就绪</b> ｜ ")
+               : QStringLiteral("<b>返工单未就绪（不能创建任务）</b> ｜ ")) +
+        escaped);
+    m_reworkReady->setStyleSheet(
+        QStringLiteral("color:%1;")
+            .arg(QString::fromLatin1(ready ? Theme::Success : Theme::Danger)));
+  }
+
+  QStringList parts;
+  parts << QStringLiteral("订单类型：返工（rework）");
   if (!origins.isEmpty())
     parts << QStringLiteral("来源生产单：%1")
                  .arg(origins.join(QStringLiteral("、")));
   const QString reworkOf = jstr(m_order, "rework_of_test_code");
   if (!reworkOf.isEmpty())
     parts << QStringLiteral("原产测码：%1").arg(reworkOf);
+  parts << QStringLiteral("仅支持接口循环测试");
   m_reworkInfo->setText(parts.join(QStringLiteral(" ｜ ")));
+
+  if (m_typeButton) m_typeButton->setEnabled(ready && !m_busy);
+  if (m_fillButton) {
+    // B2：返工 no_flash 不建 OEM 绑定，手动回填会 400；返工结果由
+    // auto_fill_on_complete 自动回填，补传走 outbox。
+    m_fillButton->setEnabled(false);
+    m_fillButton->setToolTip(QStringLiteral(
+        "返工结果测试完成自动回填，补传用 outbox"));
+  }
+  if (m_fillHint) {
+    m_fillHint->setText(QStringLiteral(
+        "返工单：测试完成自动回填，补传用 outbox（手动回填已禁用）"));
+    m_fillHint->show();
+  }
 
   if (m_identityPolicy)
     m_identityPolicy->setEnabled(true);
@@ -414,6 +614,27 @@ void IdhPage::updateReworkUi() {
       if (noFlash)
         hint += QStringLiteral("\n不更新固件，将按板端现有版本测试（no_flash）。");
       m_reworkHint->setText(hint);
+    }
+  }
+  // 所选批次身份与清单 items[].identity_policy 不一致：黄色警告，不自动改
+  if (m_reworkWarn) {
+    QStringList mismatch;
+    const QJsonArray rows = m_order.value(QStringLiteral("items")).toArray();
+    for (int i = 0; i < rows.size(); ++i) {
+      const QString itemPolicy =
+          jstr(rows.at(i).toObject(), "identity_policy").trimmed().toLower();
+      if (!itemPolicy.isEmpty() &&
+          itemPolicy != identityPolicy())
+        mismatch << QStringLiteral("第 %1 条=%2").arg(i + 1).arg(itemPolicy);
+    }
+    if (!mismatch.isEmpty()) {
+      m_reworkWarn->setText(
+          QStringLiteral("注意：所选批次身份 %1 与清单 identity_policy 不一致（%2）")
+              .arg(identityPolicy(), mismatch.join(QStringLiteral("、"))));
+      m_reworkWarn->show();
+    } else {
+      m_reworkWarn->clear();
+      m_reworkWarn->hide();
     }
   }
   m_reworkCard->show();
@@ -573,11 +794,33 @@ void IdhPage::fetchOrder() {
         m_importInfo = QJsonObject();
         showOrder();
         loadHistory();
+        const bool reworkOrder = isReworkOrder();
+        const bool ready = isOrderReady();
+        const QString reason = orderReasonText();
         emit statusMessage(
-            QStringLiteral("工单 %1，待测 %2 个 SN")
-                .arg(jstr(data, "wo_no", QStringLiteral("-")))
-                .arg(jint(data, "sn_count")),
-            false);
+            reworkOrder && !ready
+                ? QStringLiteral("工单 %1 未就绪：%2")
+                      .arg(jstr(data, "wo_no", QStringLiteral("-")),
+                           reason.isEmpty() ? QStringLiteral("ready=false")
+                                            : reason)
+                : QStringLiteral("工单 %1，待测 %2 个 SN")
+                      .arg(jstr(data, "wo_no", QStringLiteral("-")))
+                      .arg(jint(data, "sn_count")),
+            reworkOrder && !ready);
+        // 返工单就绪校验：ready=false（如 rework_sn_not_assigned）时禁用
+        // “选择测试类型”，不导入号池、不弹类型/工位弹窗，不等后端 400。
+        if (reworkOrder && !ready) {
+          setBusy(false);
+          updateReworkUi();
+          return;
+        }
+        // 返工单只有接口循环：获取工单后不再弹“选择测试类型”，直接进工位选择。
+        if (reworkOrder) {
+          m_testKind = QStringLiteral("interface_loop");
+          setBusy(false);
+          openStationDialog(m_testKind);
+          return;
+        }
         const int snCount = jint(data, "sn_count");
         if (snCount > 0) {
           const QJsonObject importBody{
@@ -654,6 +897,8 @@ void IdhPage::showOrder() {
       rows.append(QJsonObject{{QStringLiteral("sn"), value.toString()}});
     }
   }
+  const bool rework = isReworkOrder();
+  configureSnTable(rework);
   m_snHead->setText(
       QStringLiteral("SN / MAC（%1）%2")
           .arg(rows.size())
@@ -664,6 +909,20 @@ void IdhPage::showOrder() {
   m_snTable->setRowCountSafe(rows.size());
   for (int row = 0; row < rows.size(); ++row) {
     const QJsonObject entry = rows.at(row).toObject();
+    if (rework) {
+      // G2 返工 SN 表：SN / Device SN / 新 DEVICE_SN(reburn) / 来源单 /
+      // source_status / identity_policy / claim_identity / 状态·原因
+      m_snTable->setItem(row, 0, item(QString::number(row + 1), true));
+      m_snTable->setItem(row, 1, item(snDisplay(entry)));
+      m_snTable->setItem(row, 2, item(jstr(entry, "device_sn")));
+      m_snTable->setItem(row, 3, item(jstr(entry, "new_device_sn")));
+      m_snTable->setItem(row, 4, item(jstr(entry, "source_wo_no")));
+      m_snTable->setItem(row, 5, item(jstr(entry, "source_status")));
+      m_snTable->setItem(row, 6, item(reworkItemPolicy(entry)));
+      m_snTable->setItem(row, 7, item(jstr(entry, "claim_identity")));
+      m_snTable->setItem(row, 8, item(reworkItemStatusText(entry)));
+      continue;
+    }
     m_snTable->setItem(row, 0, item(QString::number(row + 1), true));
     m_snTable->setItem(row, 1, item(snDisplay(entry)));
     m_snTable->setItem(row, 2, item(jstr(entry, "device_sn")));
@@ -1048,6 +1307,14 @@ void IdhPage::openStationDialog(const QString &kind) {
       &dialog);
   tip->setWordWrap(true);
   layout->addWidget(tip);
+  if (isReworkOrder()) {
+    auto *reworkTip = mutedLabel(
+        QStringLiteral("返工单仅支持接口循环测试（order_type=rework）。"),
+        &dialog);
+    reworkTip->setObjectName(QStringLiteral("reworkStationHint"));
+    reworkTip->setWordWrap(true);
+    layout->addWidget(reworkTip);
+  }
 
   auto *listHost = new QWidget(&dialog);
   auto *listLayout = new QVBoxLayout(listHost);
@@ -1115,12 +1382,64 @@ void IdhPage::openStationDialog(const QString &kind) {
   createTasks();
 }
 
+bool IdhPage::confirmReworkCreate() {
+  const QJsonArray items = m_order.value(QStringLiteral("items")).toArray();
+  const int snCount = items.isEmpty()
+                          ? jint(m_order, "sn_count")
+                          : items.size();
+  const QString identity = identityPolicy();
+  const QString flash = flashPolicy();
+  QStringList lines;
+  lines << QStringLiteral("确认创建返工接口循环任务？");
+  lines << QString();
+  lines << QStringLiteral("产测码：%1").arg(orderCode());
+  lines << QStringLiteral("工单号：%1")
+               .arg(jstr(m_order, "wo_no", QStringLiteral("-")));
+  lines << QStringLiteral("SN 数：%1").arg(snCount);
+  lines << QStringLiteral("批次身份：%1").arg(identity);
+  lines << QStringLiteral("批次固件：%1").arg(flash);
+  if (identity == QStringLiteral("reburn")) {
+    QStringList newSns;
+    for (int i = 0; i < items.size(); ++i) {
+      const QString newSn =
+          jstr(items.at(i).toObject(), "new_device_sn").trimmed();
+      if (newSn.isEmpty()) {
+        showError(QStringLiteral("换号（reburn）缺少 new_device_sn，已拦截创建（第 %1 条）")
+                      .arg(i + 1));
+        return false;
+      }
+      newSns << newSn;
+    }
+    lines << QStringLiteral("新 DEVICE_SN：%1")
+                 .arg(newSns.isEmpty() ? QStringLiteral("-")
+                                       : newSns.join(QStringLiteral("、")));
+  }
+  lines << QString();
+  lines << QStringLiteral("返工单仅支持接口循环测试。");
+  QMessageBox box(this);
+  box.setWindowTitle(QStringLiteral("确认创建返工任务"));
+  box.setIcon(QMessageBox::Question);
+  box.setText(lines.join(QLatin1Char('\n')));
+  QPushButton *ok = box.addButton(QStringLiteral("确认创建"),
+                                  QMessageBox::AcceptRole);
+  box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+  box.exec();
+  return box.clickedButton() == ok;
+}
+
 void IdhPage::createTasks() {
   if (m_order.isEmpty()) {
     showError(QStringLiteral("请先获取工单"));
     return;
   }
   if (isReworkOrder()) {
+    if (!isOrderReady()) {
+      const QString reason = orderReasonText();
+      showError(QStringLiteral("工单未就绪：%1")
+                    .arg(reason.isEmpty() ? QStringLiteral("ready=false")
+                                          : reason));
+      return;
+    }
     if (m_testKind == QStringLiteral("production") ||
         m_testKind == QStringLiteral("aging")) {
       showError(QStringLiteral("返工单请使用接口循环"));
@@ -1297,6 +1616,12 @@ void IdhPage::createTasks() {
                 }
 
                 if (kind == QStringLiteral("interface_loop")) {
+                  // 创建前确认弹窗（返工单）：放在工位选择之后、真正建任务前，
+                  // 避免重复弹窗；取消则直接返回不建任务。
+                  if (isReworkOrder() && !confirmReworkCreate()) {
+                    setBusy(false);
+                    return;
+                  }
                   QJsonArray stationNos;
                   for (const QJsonObject &station : rows)
                     stationNos.append(jint(station, "no"));
@@ -1353,8 +1678,14 @@ void IdhPage::createTasks() {
                           message += QStringLiteral("，失败 %1 个")
                                          .arg(errors.size());
                         emit statusMessage(message, !errors.isEmpty());
-                        if (!items.isEmpty())
-                          emit navigate(Route::InterfaceTest, {});
+                        if (!items.isEmpty()) {
+                          const QString firstId =
+                              items.first().toObject().value(QStringLiteral("id")).toString();
+                          QJsonObject params;
+                          if (!firstId.isEmpty())
+                            params.insert(QStringLiteral("task_id"), firstId);
+                          emit navigate(Route::InterfaceTest, params);
+                        }
                       });
                   return;
                 }
@@ -1554,6 +1885,12 @@ void IdhPage::loadSavedOrder(const QString &testCode) {
 
 void IdhPage::fillResults() {
   if (m_order.isEmpty()) return;
+  if (isReworkOrder()) {
+    // B2：返工 no_flash 不建 OEM 绑定，手动回填会 400；结果自动回填。
+    emit statusMessage(
+        QStringLiteral("返工单测试完成自动回填，补传用 outbox"), false);
+    return;
+  }
   api()->post(
       QStringLiteral("idh/fill"),
       QJsonObject{{QStringLiteral("wo_no"), jstr(m_order, "wo_no")},
@@ -1596,7 +1933,8 @@ void IdhPage::copySns() {
 void IdhPage::setBusy(bool busy) {
   m_busy = busy;
   if (m_fetchButton) m_fetchButton->setEnabled(!busy);
-  if (m_typeButton) m_typeButton->setEnabled(!busy);
+  if (m_typeButton)
+    m_typeButton->setEnabled(!busy && (!isReworkOrder() || isOrderReady()));
   if (m_fetchButton)
     m_fetchButton->setText(busy ? QStringLiteral("处理中…")
                                 : QStringLiteral("获取工单"));
