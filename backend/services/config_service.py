@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import List, Dict
 from ..config import Config
-from ..models.test_case import TestCaseConfig
+from ..engine.script_runner import ScriptRunner, product_for_test
 
 logger = logging.getLogger(__name__)
 
@@ -31,19 +31,6 @@ TEST_TYPE_TO_SECTION = {
     "se13_aging_test": "SE13_aging_test",
     "sm13_interface_test": "SM13_interface_test",
     "sm13_aging_test": "SM13_aging_test",
-}
-
-# 测试类型 → 脚本子目录映射
-TEST_TYPE_TO_CFG_SUBDIR = {
-    "se9_interface_test": "SE9_cfg",
-    "se9_aging_test": "SE9_cfg",
-    "se9_mac_check": "SE9_cfg",
-    "evb_interface_test": "EVB_cfg",
-    "evb_aging_test": "EVB_cfg",
-    "se13_interface_test": "SE13_cfg",
-    "se13_aging_test": "SE13_cfg",
-    "sm13_interface_test": "SM13_cfg",
-    "sm13_aging_test": "SM13_cfg",
 }
 
 
@@ -178,12 +165,12 @@ class ConfigService:
         EVB → EVB_cfg/script_cmd_cfg.ini
         """
         if test_type:
-            subdir = TEST_TYPE_TO_CFG_SUBDIR.get(test_type, "SE9_cfg")
+            subdir = f"{product_for_test(test_type)}_cfg"
             cfg_path = Config.CFG_DIR / subdir / "script_cmd_cfg.ini"
         else:
             cfg_path = Config.CFG_DIR / "script_cmd_cfg.ini"
 
-        parser = configparser.ConfigParser()
+        parser = configparser.ConfigParser(interpolation=None)
         if cfg_path.exists():
             parser.read(str(cfg_path), encoding="utf-8")
 
@@ -198,7 +185,7 @@ class ConfigService:
         根据测试类型从对应的子目录读取 fw_version_cfg.ini。
         """
         if test_type:
-            subdir = TEST_TYPE_TO_CFG_SUBDIR.get(test_type, "SE9_cfg")
+            subdir = f"{product_for_test(test_type)}_cfg"
             cfg_path = Config.CFG_DIR / subdir / "fw_version_cfg.ini"
         else:
             cfg_path = Config.CFG_DIR / "fw_version_cfg.ini"
@@ -219,7 +206,6 @@ class ConfigService:
         这是核心方法，将配置文件中的用例定义转化为可执行的步骤序列。
         """
         from ..models.test_case import TestStep
-        from ..engine.script_runner import ScriptRunner
         from ..engine.device_ops import DeviceOps
         import logging
         logger = logging.getLogger(__name__)
@@ -261,18 +247,10 @@ class ConfigService:
         enabled_cases = [c for c in test_cases if c["enabled"]]
 
         # 如果启用了任何需要脚本的测试项，自动注入 upload_test_files 作为前置步骤
-        has_script = False
-        has_upload = False
-        from ..engine.script_runner import CASE_TO_SECTION, TEST_TYPE_TO_DATA_SUBDIR
-        data_dir_name = TEST_TYPE_TO_DATA_SUBDIR.get(test_type, "SE9_test_files")
-        for c in enabled_cases:
-            if c["name"] == "upload_test_files":
-                has_upload = True
-            section = CASE_TO_SECTION.get(c["name"], c["name"])
-            # 检查是否是需要 cd 到 /data/xxx 执行的脚本测试
-            if section not in ("chip_type_check", "firmware_version_check",
-                               "ddr_size_check", "check_inter_flag"):
-                has_script = True
+        data_dir_name = script_runner.data_dir
+        has_upload = any(c["name"] == "upload_test_files" for c in enabled_cases)
+        commands = [(script_runner.get_case(c["name"]) or {}).get("cmd", "") for c in enabled_cases]
+        has_script = any(cmd.startswith("./") or f"/data/{data_dir_name}/" in cmd for cmd in commands)
         # 确保清理类步骤始终在最后执行（清理在所有测试完成后）
         for _rm_name in ("remove_aging_files", "remove_test_files"):
             rm_idx = None
@@ -1102,17 +1080,7 @@ class ConfigService:
                             _push_log("上传测试文件失败: 无 SSH 连接")
                             return False
 
-                        local_dir = _Config_up.DATA_DIR / {
-                            "se9_interface_test": "SE9_test_files",
-                            "se9_aging_test": "SE9_test_files",
-                            "se9_mac_check": "SE9_test_files",
-                            "evb_interface_test": "EVB_test_files",
-                            "evb_aging_test": "EVB_test_files",
-                            "se13_interface_test": "SE13_test_files",
-                            "se13_aging_test": "SE13_test_files",
-                            "sm13_interface_test": "SM13_test_files",
-                            "sm13_aging_test": "SM13_test_files",
-                        }.get(context.get("test_type", ""), "SE9_test_files")
+                        local_dir = _Config_up.DATA_DIR / data_dir_name
                         if not local_dir.exists():
                             _push_log(f"上传测试文件失败: 本地目录不存在 {local_dir}")
                             return False
@@ -1121,18 +1089,7 @@ class ConfigService:
                         try:
                             # 创建远程目录
                             # 根据 test_type 确定 DUT 上测试文件目录
-                            _test_type = context.get("test_type", "")
-                            _remote_dir = {
-                                "se9_interface_test": "/data/SE9_test_files",
-                                "se9_aging_test": "/data/SE9_test_files",
-                                "se9_mac_check": "/data/SE9_test_files",
-                                "evb_interface_test": "/data/EVB_test_files",
-                                "evb_aging_test": "/data/EVB_test_files",
-                                "se13_interface_test": "/data/SE13_test_files",
-                                "se13_aging_test": "/data/SE13_test_files",
-                                "sm13_interface_test": "/data/SM13_test_files",
-                                "sm13_aging_test": "/data/SM13_test_files",
-                            }.get(_test_type, "/data/SE9_test_files")
+                            _remote_dir = f"/data/{data_dir_name}"
                             ssh.exec_cmd(f"mkdir -p {_remote_dir}", timeout=10,
                                         sudo=True, sudo_password="linaro")
                             ssh.exec_cmd(f"chown linaro:linaro {_remote_dir}", timeout=10,
@@ -1276,18 +1233,7 @@ class ConfigService:
 
                         _push_log("清理设备上的测试文件...")
                         try:
-                            _test_type_rm = context.get("test_type", "")
-                            _remote_dir_rm = {
-                                "se9_interface_test": "/data/SE9_test_files",
-                                "se9_aging_test": "/data/SE9_test_files",
-                                "se9_mac_check": "/data/SE9_test_files",
-                                "evb_interface_test": "/data/EVB_test_files",
-                                "evb_aging_test": "/data/EVB_test_files",
-                                "se13_interface_test": "/data/SE13_test_files",
-                                "se13_aging_test": "/data/SE13_test_files",
-                                "sm13_interface_test": "/data/SM13_test_files",
-                                "sm13_aging_test": "/data/SM13_test_files",
-                            }.get(_test_type_rm, "/data/SE9_test_files")
+                            _remote_dir_rm = f"/data/{data_dir_name}"
                             ssh.exec_cmd(f"rm -rf {_remote_dir_rm}", timeout=10,
                                         sudo=True, sudo_password="linaro")
                             _push_log("测试文件清理完成")
@@ -1452,10 +1398,7 @@ class ConfigService:
                                 detail = "; ".join(lines[-3:])
                             else:
                                 detail = "(无输出，可能是硬件未连接或脚本立即退出)"
-                            try:
-                                context.setdefault("_step_details", {})[name] = detail
-                            except Exception:
-                                pass
+                            context.setdefault("_step_details", {})[case_name] = detail
                             _push_log(f"失败: {label} — {detail}")
                         return ok
                     return execute
@@ -1464,7 +1407,8 @@ class ConfigService:
                     name=name,
                     label=case["label"],
                     execute=make_execute(name, script_runner),
-                    timeout=30,
+                    # 通道按 INI 超时，外层另留返回输出和写日志的时间。
+                    timeout=(script_runner.get_case(name) or {}).get("timeout", 30) + 5,
                     required=False,
                 )
             if step is not None:
@@ -1661,7 +1605,7 @@ class ConfigService:
             items: {key: value} 字典
             comment: 可选注释（仅新建 section 时添加）
         """
-        parser = configparser.ConfigParser()
+        parser = configparser.ConfigParser(interpolation=None)
         parser.optionxform = str
         if filepath.exists():
             parser.read(str(filepath), encoding="utf-8")
@@ -1725,12 +1669,7 @@ class ConfigService:
         evb_aging_test → EVB
         se10_interface_test → SE10
         """
-        # 已知映射优先
-        if test_type_key in TEST_TYPE_TO_CFG_SUBDIR:
-            return TEST_TYPE_TO_CFG_SUBDIR[test_type_key].replace("_cfg", "")
-        # 通用规则：取第一个下划线前的部分，转大写
-        parts = test_type_key.split("_", 1)
-        return parts[0].upper()
+        return product_for_test(test_type_key)
 
     def _read_ini(self, filename: str) -> configparser.ConfigParser:
         parser = configparser.ConfigParser()
