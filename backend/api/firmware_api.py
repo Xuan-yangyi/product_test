@@ -217,6 +217,7 @@ class PrepareReq(BaseModel):
 @router.post("/prepare")
 def post_prepare(req: PrepareReq):
     """P1-1：按工单 firmware 块准备 TFTP 根；不创建测试任务。"""
+    # 全局关闭时快速拒绝；按线白名单在 prepare/start_job 解析 line 后再判。
     if not firmware_manager.auto_provision_enabled():
         raise HTTPException(
             status_code=409,
@@ -241,6 +242,7 @@ def post_prepare(req: PrepareReq):
 @router.post("/jobs")
 def create_job(req: PrepareReq):
     """P1-1 job 化：拉码成功后单独调用，平台异步准备固件。"""
+    # 全局关闭时快速拒绝；按线白名单在 prepare/start_job 解析 line 后再判。
     if not firmware_manager.auto_provision_enabled():
         raise HTTPException(
             status_code=409,

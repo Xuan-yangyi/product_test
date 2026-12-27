@@ -556,7 +556,8 @@ def _rollback_applied(line: str, applied_result: dict) -> None:
 
 def prepare(test_code: str = "", wo_no: str = "", operator: str = "",
             allow_attested: bool = False, reason: str = "",
-            order: Optional[dict] = None, progress=None) -> dict:
+            order: Optional[dict] = None, progress=None,
+            enforce_auto_gate: bool = False) -> dict:
     """同步准备一条产线的 TFTP 根；成功返回 prepared_*，失败抛 PrepareError。"""
     _notify(progress, "checking")
     code = str(test_code or "").strip().upper()
@@ -587,6 +588,10 @@ def prepare(test_code: str = "", wo_no: str = "", operator: str = "",
         raise PrepareError("fw_target_not_allowed",
                            "mode=no_flash 不能带 target", status_code=400)
     line = _parse_order_line(order, firmware, target)
+    if enforce_auto_gate and not fm.auto_provision_enabled(line):
+        raise PrepareError(
+            "fw_auto_provision_disabled",
+            f"{line} 未启用固件自动准备", status_code=409)
     policy_source = "order"
     default_item = None
     if not mode:
