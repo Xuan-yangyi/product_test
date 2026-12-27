@@ -127,9 +127,11 @@ def auto_provision_enabled(line: str = "") -> bool:
     if not bool(ap.get("enabled", False)):
         return False
     lines = ap.get("lines")
-    if line and isinstance(lines, list) and lines:
+    if line:
         wanted = str(line).strip().upper()
-        return any(str(x).strip().upper() == wanted for x in lines)
+        if isinstance(lines, list) and lines:
+            return any(str(x).strip().upper() == wanted for x in lines)
+        return wanted == "SE13"  # 未配置白名单时只放 SE13（灰度默认）
     return True
 
 
