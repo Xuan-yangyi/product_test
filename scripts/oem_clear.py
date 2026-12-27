@@ -692,6 +692,52 @@ def set_device_sn_result(ip: str, value: str, line: str = "SE13", *,
                          port: int = 22, timeout: int = 10,
                          local_dir=None, remote_dir: str = "",
                          ) -> tuple[int, dict]:
+    """主机侧串行化包装：同一台产测主机上只允许一个 set-device-sn 在跑。
+
+    并发写同一块板会导致“写入后回读被另一个进程 restore 覆盖”的假失败
+    （2026-12-27 SM13 实测）。锁覆盖 backup→write→readback→restore 全程。
+    """
+    import fcntl as _fcntl
+    import time as _time
+    lock_path = "/tmp/oem_clear_host.lock"
+    try:
+        fh = open(lock_path, "w")
+    except Exception as e:
+        return 2, {"ok": False, "error": f"无法创建主机锁 {lock_path}: {e}"}
+    acquired = False
+    try:
+        deadline = _time.time() + 60
+        while _time.time() < deadline:
+            try:
+                _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                _time.sleep(0.5)
+            except OSError:
+                _time.sleep(0.5)
+        if not acquired:
+            return 2, {"ok": False,
+                       "error": "另一个 set-device-sn 正在执行，60s 内未获得锁"}
+        return _set_device_sn_result_locked(
+            ip, value, line, yes=yes, dry_run=dry_run, user=user,
+            password=password, port=port, timeout=timeout,
+            local_dir=local_dir, remote_dir=remote_dir)
+    finally:
+        if acquired:
+            try:
+                _fcntl.flock(fh, _fcntl.LOCK_UN)
+            except Exception:
+                pass
+        fh.close()
+
+
+def _set_device_sn_result_locked(ip: str, value: str, line: str = "SE13", *,
+                         yes: bool = False, dry_run: bool = False,
+                         user: str = "linaro", password: str = "linaro",
+                         port: int = 22, timeout: int = 10,
+                         local_dir=None, remote_dir: str = "",
+                         ) -> tuple[int, dict]:
     """执行 set-device-sn，返回 (exit_code, result_dict)，不打印。
 
     流程：读 512B boot1 → 本地+DUT 备份 → 只改 0x020 起 32 字节 DEVICE_SN
