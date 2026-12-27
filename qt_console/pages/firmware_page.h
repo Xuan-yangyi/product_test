@@ -10,6 +10,9 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QTableWidget;
+class QDialog;
+class QTimer;
+class QWidget;
 
 // 固件升级页（对齐 web /firmware）：
 // 池列表（identity 徽标/原因/已应用）、校验/背书/应用、烧录配置、清理。
@@ -24,6 +27,11 @@ class FirmwarePage : public PageWidget {
 
  private:
   QString lineId() const;
+  QString applyBlockedReason(const QString &version) const;
+  void applyLine(ProductLine line, bool reload);
+  void setSupported(bool supported);
+  void refreshDetailButton();
+  void showPackageDetail();
   void load();
   void loadFeature();
   void renderState(const QJsonObject &state);
@@ -32,23 +40,37 @@ class FirmwarePage : public PageWidget {
   void applyVersion(const QString &version);
   void saveConfig();
   void cleanRoot();
+  void openUsbImport();
+  void openRemoteImport();
   void setBusy(bool busy);
   void showDetail(const QJsonObject &doc, const QString &fallback,
                   bool ok);
 
   QComboBox *m_line = nullptr;
-  QCheckBox *m_feature = nullptr;
+  bool m_featureEnabled = true;
   QLabel *m_status = nullptr;
+  QLabel *m_unsupported = nullptr;
+  QLabel *m_hint = nullptr;
+  QLabel *m_flashHint = nullptr;
   QTableWidget *m_table = nullptr;
+  QWidget *m_advanced = nullptr;
+  QPushButton *m_advancedToggle = nullptr;
   QCheckBox *m_flash = nullptr;
   QComboBox *m_version = nullptr;
   QCheckBox *m_allow = nullptr;
-  QLineEdit *m_reason = nullptr;
+  QLineEdit *m_reason = nullptr;  // 仅用于弹窗内部
   QLineEdit *m_operator = nullptr;
+  QCheckBox *m_operatorEdit = nullptr;
   QPushButton *m_refresh = nullptr;
+  QPushButton *m_detail = nullptr;
+  QPushButton *m_attest = nullptr;
   QPushButton *m_save = nullptr;
   QPushButton *m_clean = nullptr;
+  QPushButton *m_usbImport = nullptr;
+  QPushButton *m_remoteImport = nullptr;
   QJsonObject m_state;
+  ProductLine m_productLine = ProductLine::SM13;
+  bool m_supported = true;
   bool m_active = false;
   bool m_busy = false;
 };

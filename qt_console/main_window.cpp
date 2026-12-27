@@ -117,9 +117,14 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
     route = Route::InterfaceTest;
   }
   // 「软件升级」不是独立页：打开配置管理并切到 OTA tab。
-  const bool softwareTab = (route == Route::Software);
-  const Route navRoute = softwareTab ? Route::Software : route;
-  if (softwareTab) route = Route::Config;
+  if (route == Route::Software) {
+    if (auto *cfg = qobject_cast<ConfigPage *>(
+            m_pages.value(static_cast<int>(Route::Config))))
+      cfg->showOtaDialog();
+    m_nav->setCurrent(Route::Software);
+    return;
+  }
+  const Route navRoute = route;
   auto *page = m_pages.value(static_cast<int>(route));
   if (!page) return;
 
@@ -132,9 +137,6 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
   m_stack->setCurrentWidget(page);
   m_nav->setCurrent(navRoute);
   page->activate();
-  if (softwareTab) {
-    if (auto *cfg = qobject_cast<ConfigPage *>(page)) cfg->showOtaTab();
-  }
   saveSession();
 }
 
