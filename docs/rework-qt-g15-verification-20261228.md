@@ -154,3 +154,52 @@
 1. 本报告第 1–7 节对候选 `f4268476` / `ca8b565b` 的功能结论保留不变；`f0b9daa`（hf5-sim）**不作为发布候选、不作为“hf5 等价”验收对象**，仅作“无 prepare 时四 UI commit 可编可跑”的诊断证明。
 2. 现网等价固件页的源码基线目前不在仓库（`57b2f8f` 已提交固件页更旧、主工作区未提交 P1-1 也不是）；待平台提供确切 hf5 源码快照，或 hf6 GO 后，再对对应构建做最终独立验收。
 3. 当前不部署、不碰板；`qt-final-wt` 工作区卫生已由 QT 补齐登记（`1744f10` 固件页 5 文件、`cb493e2` resume 剩余 4 文件），`.git status` 已干净。
+
+---
+
+## 9. hf5 后端兼容补测：候选 f4268476 在 hf5 mock 下不弹准备框、不报错、固件页不回归（2026-12-28）
+
+按 VO_product_test 补充要求（候选含 hf6 固件准备 UI，现网为 hf5 后端），用等价 mock 复核候选 `f4268476`（源码 `qt-final-wt` HEAD `1e143d7`）在 hf5 行为下的运行结果。
+
+### 9.1 hf5 后端事实核对（只读）
+
+- 现网 hf5 包 `/tmp/pt2227hf5_r4/`（`VERSION=2.2.27-hf5`）`backend/api/firmware_api.py` 路由：`/state`、`/pool`、`/pool/resolve`、`/logs`、`/feature`、`/config`、`/prepare`、`/prepare/{id}`、`/prepare/{id}/release`、`/apply`、`/clean`、`/share`、`/import/*`（含 `/import/jobs/{job_id}`）；**没有 `/firmware/jobs`、`/firmware/jobs/{id}`、`/firmware/jobs/{id}/cancel`**。
+- 基树 `e6021d9:backend/api/idh_api.py` 无 `firmware_prepare` 接线（0 处）；I-09 真机 hf5 订单样本 `step2f_public_src.json` / `step4_public_rw1.json` / `step4_public_rw2.json` 的 `firmware` 字段均为 `null`。
+- hf5 `/state` 在 API 层补 `active_tasks`（`firmware_manager.state()` 本身无该字段）；探针额外用**不带 `active_tasks`** 的 state 形状验证了更旧形状也兼容。
+- 候选 `firmware_page.cpp` 只调用 hf5 既有路由（`firmware/feature`、`firmware/state`、`firmware/apply`、`firmware/config`、`firmware/clean`、`firmware/import/*`）；其中 `job_id` 两处（1199/1309 行）是 `firmware/import/jobs/%1` 导入任务轮询，与 prepare 无关。
+- 候选 `idh_page.cpp::fetchOrder`：`data.value("firmware").toObject()` 为空（hf5 返回 `firmware:null`）→ 直接 `continueOrder()`，不发 `firmware/jobs`；若工单带 hf6 `firmware` 块而 `/firmware/jobs` 返回 404 或 409 `fw_auto_provision_disabled` → 回退 `continueOrder()`，不报错。
+
+### 9.2 独立探针新增 2 项（候选源码，10 passed）
+
+探针源码归档 `reports/rework-qt-verify-20261228/independent-probe.cpp`；日志 `reports/rework-qt-verify-20261228/hf5-compat/logs/independent-probe-hf5.log` → **10 passed, 0 failed**（原 8 项 + 新增 2 项）。
+
+| # | 走查点 | 断言 | 结果 |
+|---|---|---|---|
+| P7 | hf5 mock 工单无 prepare + 固件页 | mock：`idh/work-order` 返回生产单且 `firmware:null`/`firmware_ver:null`；`POST firmware/jobs` 恒 404；`firmware/state` 为 hf5 形状（无 `active_tasks`，池 3 行 ok/attested/unknown）。断言：`firmware/jobs` POST 次数=0；全程无 `固件准备`/`正在准备固件`/`等待固件` 弹窗；正常弹出 `选择测试类型`；`statusMessage(error=true)` 为空；生产单 SN 表 5 列 1 行；固件页 3 行标签 `可自动匹配`/`人工确认可用`/`未校验（请先点校验）`、状态 `已刷新`；`flash_enabled=false` 时首行「应用」禁用且 tooltip 含 `未允许烧录`；「查看详情」含 `状态：可自动匹配` 与 `版本清单：SE13_V2.4.0_20261221 / b001 / 2026-12-21 10:00:00`；「校验」走 hf5 既有 `firmware/apply`(dry_run) 弹 `校验完成`（`结果：可用`/`MD5：通过`/`文件数：12`）；刷新为 `flash_enabled=true` 且绑定版本后「应用」可点、tooltip 为空（缺 `active_tasks` 不误判为有运行中任务） | PASS |
+| P8 | hf6 工单 + hf5 无 job 路由/开关关闭回退 | 返工单带 `firmware` 块，两变体：`firmware/jobs` 404 `Not Found`；409 `detail.code=fw_auto_provision_disabled`。断言：`firmware/jobs` POST=1 后回退，正常进入 `选择接口循环测试工位` 弹窗；无报错；无准备类弹窗；返工 SN 表 9 列 1 行 | PASS |
+
+截图（`reports/rework-qt-verify-20261228/hf5-compat/shots/`）：`idh-page-hf5-mock-no-prepare.png`、`firmware-page-hf5-mock.png`（`flash_enabled=false`）、`firmware-page-hf5-mock-flash-on.png`、`firmware-page.png`。
+
+### 9.3 同一探针对 hf5-sim 源码（诊断，仅作无 prepare 路径证明）
+
+用同一探针对 `qt-hf5-wt`（`f0b9daa`，`PT_HF5_SIM=1`，hf6 工单也要求 `firmware/jobs` POST=0）复跑：10 passed（`hf5-compat/logs/independent-probe-hf5sim.log`），4 张截图与候选逐字节相同（`hf5-compat/shots-hf5sim/`）。另从自建 x86 构建（`/tmp/qt-hf5-probe-build`，`product-test-console` sha `f97f05dd…` = 交付 `ui-x86-hf5-sim`）复跑 8 套件：`test_theme 5`、`test_api_client 7`、`test_nav_menu 4 passed/1 failed`（基线既有）、`test_interface_resume 4`、`test_rework_ui 8`、`test_rework_detail_walkthrough 5`、`test_rework_results_ui 4`、`test_rework_walkthrough 5`（`hf5-compat/logs/hf5sim-tests-rerun.log`），29/29 走查截图与交付 `shots-hf5-sim/` 逐字节一致。按第 8 节口径，hf5-sim **仅作诊断变体，不作发布候选/等价基线**。
+
+### 9.4 字符串对比（UTF-16LE 计数，`hf5-compat/logs/firmware-string-compare-hf5sim.txt`）
+
+| 关键串 | 现网 e5b6ab | 候选 f4268476 | hf5-sim f9426699 |
+|---|---|---|---|
+| `固件准备` / `正在准备固件` | 0 / 0 | **7 / 3** | 0 / 0 |
+| `firmware/jobs` | 0 | **3** | 0 |
+| `FirmwarePrepareDialog`（UTF-8） | 0 | **89** | 0 |
+| `job_id`（含 `firmware/import/jobs` 导入 job） | 2 | 3 | 2 |
+| `可自动匹配` / `人工确认可用` / `未校验（请先点校验）` | 2 / 3 / 1 | 2 / 5 / 1 | 2 / 5 / 1 |
+| `管理 ▾` / `产线设置 ▾` | 4 / 0 | 0 / 4 | 0 / 4 |
+| `允许本线烧录固件` / `允许使用未验证固件` | 0 / 0 | 7 / 6 | 7 / 6 |
+| `返工单就绪` / `version_warning` / `固件版本告警` / `提高计划轮次` | 0 / 0 / 0 / 0 | 1 / 3 / 2 / 2 | 1 / 3 / 2 / 2 |
+| `新 DEVICE_SN` / `请重贴标签` | 5 / 2 | 9 / 4 | 9 / 4 |
+
+### 9.5 结论与风险单列
+
+- **hf5 兼容性 PASS**：候选 `f4268476` 接现网 hf5 行为（工单无 `firmware`/`firmware_prepare`、无 `/firmware/jobs`、state 无 `active_tasks`）时，不弹固件准备框、不报错、工单正常进入原流程；固件页原有标签/详情/校验/应用前置均不回归；即便工单带 hf6 `firmware` 块，404/`fw_auto_provision_disabled` 也会静默回退旧流程。
+- **风险单列（发布阻塞，与第 6 节 #1 同一项）：「候选含 hf6 UI，不能直接覆盖 hf5 现网」**。候选二进制含 `固件准备`=7、`正在准备固件`=3、`firmware/jobs`=3、`FirmwarePrepareDialog`=89，均为现网 hf5（0）没有的 hf6 代码路径；且固件页相对现网 `e5b6ab6a` 有文案/交互差异（第 4 节、9.4）。运行期虽能回退，但候选不能作为 hf5 现网覆盖包直接部署。
+- 部署路径（不部署，等平台/VO 窗口）：A. 等平台提供确切 hf5 Qt 源码快照，cherry-pick 补丁 `0001–0004`（`0005` resume 可选）+ 后端 B1 回移后重编，再对对应构建做最终独立验收；B. 等平台 hf6 GO，候选与 hf6 后端一起发布。两种都未到达，当前保持不部署、不碰板。
