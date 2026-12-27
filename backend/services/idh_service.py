@@ -2616,6 +2616,7 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
     test_type 含 aging 的走老化接口，其余走接口测试接口。
     """
     log_url = ""
+    id_sn = ""
     try:
         cfg = _load()
         _p = task.get("params") or {}
@@ -2635,6 +2636,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                 logger.warning(f"IDH 身份回传异常（忽略）: {_e}")
         else:
             identity_item = None
+        # SM13 的 sn 应是设备回读的 SN0；reburn 后 serial_number 已是新 DEVICE_SN
+        id_sn = str((identity_item or {}).get("sn") or "").strip()
         if not (cfg.get("enabled") and cfg.get("auto_fill")):
             return None
         if not (cfg.get("base_url") and code):
@@ -2740,6 +2743,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         ref_sn = str(task.get("ref_sn") or _p.get("ref_sn") or "").strip()
         if rework or ref_sn:
             # 返工回填：SE13 device-only 由 fill_results 省略 sn；SM13 带 sn/device_sn/ref_sn
+            if id_sn:
+                fill_item["sn"] = id_sn
             fill_item["device_sn"] = dev_sn or sn
             fill_item["ref_sn"] = ref_sn or sn
         res = fill_results([fill_item], wo, code, test_type=test_type)
@@ -2766,7 +2771,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                       else "interface")
             q_fails = ([] if task.get("status") == "completed"
                        else _task_fail_items(task))
-            q_sn = (task.get("serial_number") or task.get("board_sn") or "").strip()
+            q_sn = (id_sn or task.get("serial_number")
+                    or task.get("board_sn") or "").strip()
             q_dev = str(_p.get("device_sn") or q_sn).strip()
             q_rework = _is_rework_test_code(q_code)
             q_ref = str(task.get("ref_sn") or _p.get("ref_sn") or "").strip()

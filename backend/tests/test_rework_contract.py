@@ -935,7 +935,8 @@ async def test_c28_interface_loop_reburn_completion_schedules_auto_fill(
     assert len(calls) == 1
     item = calls[0]["body"]["results"][0]
     assert item["passed"] is True
-    assert item["sn"] == fx.NEW_DEV_SM_A
+    # SM13 的 sn 必须是设备回读的 SN0，device_sn 才是 reburn 新号
+    assert item["sn"] == fx.SN0_A
     assert item["device_sn"] == fx.NEW_DEV_SM_A
     assert item["ref_sn"] == fx.SN0_A
 
