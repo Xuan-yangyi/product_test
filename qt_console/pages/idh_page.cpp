@@ -139,6 +139,7 @@ void IdhPage::buildUi() {
   layout->addWidget(buildCodeCard());
   layout->addWidget(buildHistoryCard());
   layout->addWidget(buildOrderCard());
+  layout->addWidget(buildReworkCard());
   layout->addStretch(1);
   scroll->setWidget(content);
   root->addWidget(scroll, 1);
@@ -152,8 +153,9 @@ Card *IdhPage::buildCodeCard() {
   layout->setSpacing(12);
   layout->addWidget(new QLabel(QStringLiteral("产测码"), row));
   m_codeInput = new QLineEdit(row);
-  m_codeInput->setMaxLength(8);
-  m_codeInput->setPlaceholderText(QStringLiteral("请输入 8 位产测码"));
+  m_codeInput->setObjectName(QStringLiteral("idhCodeInput"));
+  m_codeInput->setMaxLength(32);
+  m_codeInput->setPlaceholderText(QStringLiteral("请输入产测码（8–12 位，返工码如 AATEKHP8RW1）"));
   m_codeInput->setFixedWidth(260);
   layout->addWidget(m_codeInput);
   m_fetchButton = new QPushButton(QStringLiteral("获取工单"), row);
@@ -286,6 +288,122 @@ Card *IdhPage::buildOrderCard() {
     openHistoryDetail(orderCode());
   });
   return m_orderCard;
+}
+
+Card *IdhPage::buildReworkCard() {
+  m_reworkCard = new Card(QStringLiteral("返工批次策略"), this);
+  m_reworkCard->setObjectName(QStringLiteral("reworkCard"));
+  m_reworkCard->hide();
+
+  m_reworkInfo = mutedLabel(QString(), m_reworkCard);
+  m_reworkInfo->setWordWrap(true);
+  m_reworkCard->addWidget(m_reworkInfo);
+
+  auto *row = new QWidget(m_reworkCard);
+  auto *layout = new QHBoxLayout(row);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(12);
+  layout->addWidget(new QLabel(QStringLiteral("批次身份"), row));
+  m_identityPolicy = new QComboBox(row);
+  m_identityPolicy->setObjectName(QStringLiteral("identityPolicyCombo"));
+  m_identityPolicy->addItem(QStringLiteral("保号（keep）"), QStringLiteral("keep"));
+  m_identityPolicy->addItem(QStringLiteral("换号（reburn）"), QStringLiteral("reburn"));
+  layout->addWidget(m_identityPolicy);
+  layout->addWidget(new QLabel(QStringLiteral("批次固件"), row));
+  m_flashPolicy = new QComboBox(row);
+  m_flashPolicy->setObjectName(QStringLiteral("flashPolicyCombo"));
+  m_flashPolicy->addItem(QStringLiteral("刷固件（flash）"), QStringLiteral("flash"));
+  m_flashPolicy->addItem(QStringLiteral("不刷固件（no_flash）"),
+                         QStringLiteral("no_flash"));
+  m_flashPolicy->setCurrentIndex(1);  // 默认不刷，避免返工误刷机
+  layout->addWidget(m_flashPolicy);
+  layout->addStretch(1);
+  m_reworkCard->addWidget(row);
+
+  m_reworkHint = mutedLabel(QString(), m_reworkCard);
+  m_reworkHint->setObjectName(QStringLiteral("reworkHintLabel"));
+  m_reworkHint->setWordWrap(true);
+  m_reworkCard->addWidget(m_reworkHint);
+  connect(m_identityPolicy, QOverload<int>::of(&QComboBox::currentIndexChanged),
+          this, [this](int) { updateReworkUi(); });
+  return m_reworkCard;
+}
+
+bool IdhPage::isReworkOrder() const {
+  const QString orderType =
+      jstr(m_order, "order_type").trimmed().toLower();
+  if (!orderType.isEmpty()) return orderType == QStringLiteral("rework");
+  return !jstr(m_order, "rework_of_test_code").isEmpty() ||
+         !m_order.value(QStringLiteral("origin_wo_nos")).toArray().isEmpty();
+}
+
+QString IdhPage::identityPolicy() const {
+  return m_identityPolicy
+             ? m_identityPolicy->currentData().toString()
+             : QStringLiteral("keep");
+}
+
+QString IdhPage::flashPolicy() const {
+  return m_flashPolicy
+             ? m_flashPolicy->currentData().toString()
+             : QStringLiteral("no_flash");
+}
+
+void IdhPage::updateReworkUi() {
+  if (!m_reworkCard) return;
+  const bool rework = isReworkOrder();
+  if (!rework) {
+    m_reworkCard->hide();
+    return;
+  }
+  QStringList parts;
+  parts << QStringLiteral("订单类型：返工（rework）");
+  QStringList origins;
+  for (const QJsonValue &value :
+       m_order.value(QStringLiteral("origin_wo_nos")).toArray()) {
+    const QString text = value.toString();
+    if (!text.isEmpty()) origins << text;
+  }
+  if (origins.isEmpty()) {
+    const QString single = jstr(m_order, "origin_wo_no");
+    if (!single.isEmpty()) origins << single;
+  }
+  if (!origins.isEmpty())
+    parts << QStringLiteral("来源生产单：%1")
+                 .arg(origins.join(QStringLiteral("、")));
+  const QString reworkOf = jstr(m_order, "rework_of_test_code");
+  if (!reworkOf.isEmpty())
+    parts << QStringLiteral("原产测码：%1").arg(reworkOf);
+  m_reworkInfo->setText(parts.join(QStringLiteral(" ｜ ")));
+
+  if (m_identityPolicy)
+    m_identityPolicy->setEnabled(true);
+  const bool reburn = identityPolicy() == QStringLiteral("reburn");
+  if (m_flashPolicy) {
+    // 决策 D7：SM13 reburn 必须刷机（OEM 在 boot1）；SE13 可 no_flash。
+    const QString line = inferLine();
+    const bool se13 = line == QStringLiteral("SE13") ||
+                      line == QStringLiteral("X2");
+    if (reburn && !se13) {
+      const int index = m_flashPolicy->findData(QStringLiteral("flash"));
+      if (index >= 0) m_flashPolicy->setCurrentIndex(index);
+      m_flashPolicy->setEnabled(false);
+      m_reworkHint->setText(QStringLiteral(
+          "换号（reburn）+ 刷固件：新 DEVICE_SN 写入 OEM；SM13 标签=SN0，"
+          "无需重贴标签。"));
+    } else if (reburn) {
+      m_flashPolicy->setEnabled(true);
+      m_reworkHint->setText(QStringLiteral(
+          "换号（reburn）：只写新 DEVICE_SN，SN0/MAC 不变；SE13 标签=DEVICE_SN，"
+          "完成后必须重贴标签（新 DEVICE_SN 见任务详情）。"));
+    } else {
+      m_flashPolicy->setEnabled(true);
+      m_reworkHint->setText(QStringLiteral(
+          "保号（keep）：不写 OEM，按清单校验板端 DEVICE_SN 后直接测试；"
+          "允许已 PASS 的 SN 重测。"));
+    }
+  }
+  m_reworkCard->show();
 }
 
 void IdhPage::addInfoRow(QGridLayout *grid, int row, int column,
@@ -540,12 +658,14 @@ void IdhPage::showOrder() {
     m_snTable->setItem(row, 4, item(macDisplay(entry, "mac1")));
   }
   m_snTable->setUpdatesEnabled(true);
+  updateReworkUi();
 }
 
 void IdhPage::clearOrder() {
   m_order = QJsonObject();
   m_importInfo = QJsonObject();
   if (m_orderCard) m_orderCard->hide();
+  updateReworkUi();
 }
 
 QString IdhPage::orderCode() const {
@@ -975,6 +1095,38 @@ void IdhPage::createTasks() {
     showError(QStringLiteral("请先获取工单"));
     return;
   }
+  if (isReworkOrder()) {
+    const QString identity = identityPolicy();
+    const QString flash = flashPolicy();
+    if (identity != QStringLiteral("keep") &&
+        identity != QStringLiteral("reburn")) {
+      showError(QStringLiteral("返工批次身份非法：%1").arg(identity));
+      return;
+    }
+    if (flash != QStringLiteral("flash") &&
+        flash != QStringLiteral("no_flash")) {
+      showError(QStringLiteral("返工批次固件策略非法：%1").arg(flash));
+      return;
+    }
+    if (identity == QStringLiteral("reburn")) {
+      const QJsonArray rows = m_order.value(QStringLiteral("items")).toArray();
+      for (int i = 0; i < rows.size(); ++i) {
+        const QJsonObject row = rows.at(i).toObject();
+        if (jstr(row, "new_device_sn").trimmed().isEmpty()) {
+          showError(QStringLiteral("换号（reburn）要求清单第 %1 条带 new_device_sn")
+                        .arg(i + 1));
+          return;
+        }
+      }
+      const QString line = inferLine();
+      const bool se13 = line == QStringLiteral("SE13") ||
+                        line == QStringLiteral("X2");
+      if (!se13 && flash != QStringLiteral("flash")) {
+        showError(QStringLiteral("SM13 换号（reburn）必须刷固件（flash）"));
+        return;
+      }
+    }
+  }
   QVector<QJsonObject> rows;
   for (const QJsonValue &value : m_stations) {
     const QJsonObject station = value.toObject();
@@ -1084,6 +1236,13 @@ void IdhPage::createTasks() {
                             "file")},
                       {QStringLiteral("profile"), profileForOrder()},
                       {QStringLiteral("test_type"), testType}};
+                  if (isReworkOrder()) {
+                    body.insert(QStringLiteral("order_type"),
+                                QStringLiteral("rework"));
+                    body.insert(QStringLiteral("identity_policy"),
+                                identityPolicy());
+                    body.insert(QStringLiteral("flash_policy"), flashPolicy());
+                  }
                   api()->post(
                       QStringLiteral("production/loop/tasks/batch"), body,
                       [this](const QJsonDocument &doc, bool ok,
@@ -1133,6 +1292,13 @@ void IdhPage::createTasks() {
                       {QStringLiteral("max_consecutive_failures"), 3},
                       {QStringLiteral("sn_same_wait_seconds"), 30},
                       {QStringLiteral("sn_same_retries"), 3}};
+                  if (isReworkOrder()) {
+                    body.insert(QStringLiteral("order_type"),
+                                QStringLiteral("rework"));
+                    body.insert(QStringLiteral("identity_policy"),
+                                identityPolicy());
+                    body.insert(QStringLiteral("flash_policy"), flashPolicy());
+                  }
                   api()->post(
                       QStringLiteral("interface/loop/tasks/batch"), body,
                       [this](const QJsonDocument &doc, bool ok,

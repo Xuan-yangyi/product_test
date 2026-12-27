@@ -11,6 +11,7 @@ class ApiClient;
 class Card;
 class DataTable;
 class QCheckBox;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -33,6 +34,11 @@ class IdhPage : public PageWidget {
   Card *buildCodeCard();
   Card *buildHistoryCard();
   Card *buildOrderCard();
+  Card *buildReworkCard();
+  void updateReworkUi();
+  bool isReworkOrder() const;
+  QString identityPolicy() const;
+  QString flashPolicy() const;
 
   void loadStations();
   void loadProdConfig();
@@ -93,6 +99,13 @@ class IdhPage : public PageWidget {
   QPushButton *m_fillButton = nullptr;
   QPushButton *m_historyResultButton = nullptr;
   QPushButton *m_typeButton = nullptr;
+
+  // 返工批次策略（仅 order_type=rework 时显示）
+  Card *m_reworkCard = nullptr;
+  QLabel *m_reworkInfo = nullptr;
+  QComboBox *m_identityPolicy = nullptr;
+  QComboBox *m_flashPolicy = nullptr;
+  QLabel *m_reworkHint = nullptr;
 
   // 数据
   QJsonObject m_order;

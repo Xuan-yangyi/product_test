@@ -2496,6 +2496,40 @@ void ProductionPage::renderStatusCard() {
     if (!lastResult.isEmpty()) {
       summary += QStringLiteral(" ｜ 最近结果 <b>%1</b>").arg(html(lastResult));
     }
+    // 返工批次字段（仅返工任务有值；生产任务保持原界面不变）
+    const QString orderType = jstr(task, "order_type");
+    if (orderType == QStringLiteral("rework")) {
+      QString identity = jstr(task, "identity_policy");
+      QString flash = jstr(task, "flash_policy");
+      if (identity == QStringLiteral("keep")) identity = QStringLiteral("保号（keep）");
+      else if (identity == QStringLiteral("reburn")) identity = QStringLiteral("换号（reburn）");
+      if (flash == QStringLiteral("flash")) flash = QStringLiteral("刷固件（flash）");
+      else if (flash == QStringLiteral("no_flash")) flash = QStringLiteral("不刷固件（no_flash）");
+      // relabel_required 后端为 INTEGER 0/1，也兼容 bool / 字符串
+      const QJsonValue relabelValue = task.value(QStringLiteral("relabel_required"));
+      const bool relabel = relabelValue.isBool()
+                               ? relabelValue.toBool()
+                               : (relabelValue.isDouble()
+                                      ? relabelValue.toInt() != 0
+                                      : relabelValue.toString().trimmed() ==
+                                            QStringLiteral("1"));
+      summary += QStringLiteral(
+                     "<br/>返工 ｜ 订单类型 <b>rework</b> ｜ 身份 <b>%1</b> ｜ 固件 <b>%2</b>"
+                     " ｜ 重贴标签 <b>%3</b>")
+                     .arg(html(identity.isEmpty() ? QStringLiteral("-") : identity),
+                          html(flash.isEmpty() ? QStringLiteral("-") : flash),
+                          relabel ? QStringLiteral("需要") : QStringLiteral("不需要"));
+      if (relabel) {
+        QString newSn = jstr(task, "new_device_sn");
+        if (newSn.isEmpty()) newSn = jstr(task, "relabel_device_sn");
+        if (newSn.isEmpty()) newSn = jstr(task, "current_device_sn");
+        if (newSn.isEmpty()) newSn = jstr(task, "last_passed_sn");
+        summary += QStringLiteral(
+            "<br/><span style=\"color:%1\"><b>请重贴标签（新 DEVICE_SN=%2）</b></span>")
+                       .arg(QString::fromLatin1(Theme::Warning),
+                            html(newSn.isEmpty() ? QStringLiteral("-") : newSn));
+      }
+    }
     const QString message = jstr(task, "message");
     if (!message.isEmpty()) {
       summary += QStringLiteral("<br/>消息：%1").arg(html(message));

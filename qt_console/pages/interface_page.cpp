@@ -920,6 +920,12 @@ void InterfacePage::showLoopTest() {
   auto *summary = new QLabel(QStringLiteral("加载中…"), dialog);
   summary->setWordWrap(true);
   layout->addWidget(summary);
+  // 返工任务详情（仅 order_type=rework 时显示；生产任务保持原样）
+  auto *reworkLabel = new QLabel(dialog);
+  reworkLabel->setWordWrap(true);
+  reworkLabel->setTextFormat(Qt::RichText);
+  reworkLabel->hide();
+  layout->addWidget(reworkLabel);
   auto *text = new QPlainTextEdit(dialog);
   text->setReadOnly(true);
   layout->addWidget(text, 1);
@@ -932,10 +938,11 @@ void InterfacePage::showLoopTest() {
 
   QPointer<QDialog> dialogGuard(dialog);
   QPointer<QLabel> summaryGuard(summary);
+  QPointer<QLabel> reworkGuard(reworkLabel);
   QPointer<QPlainTextEdit> textGuard(text);
   api()->get(
       QStringLiteral("interface/loop/tasks/") + id,
-      [this, dialogGuard, summaryGuard, textGuard](const QJsonDocument &doc, bool ok,
+      [this, dialogGuard, summaryGuard, reworkGuard, textGuard](const QJsonDocument &doc, bool ok,
                                              const QString &error) {
         if (!dialogGuard || !summaryGuard || !textGuard) return;
         if (!ok) {
@@ -954,6 +961,74 @@ void InterfacePage::showLoopTest() {
                      QString::number(data.value(QStringLiteral("current_cycle")).toInt()),
                      QString::number(data.value(QStringLiteral("total_pass")).toInt()),
                      QString::number(data.value(QStringLiteral("total_fail")).toInt())));
+        if (reworkGuard) {
+          const QString orderType =
+              data.value(QStringLiteral("order_type")).toString().trimmed().toLower();
+          if (orderType == QStringLiteral("rework")) {
+            const QString rawIdentity =
+                data.value(QStringLiteral("identity_policy")).toString().trimmed().toLower();
+            const QString rawFlash =
+                data.value(QStringLiteral("flash_policy")).toString().trimmed().toLower();
+            const QString identityLabel =
+                rawIdentity == QStringLiteral("keep")
+                    ? QStringLiteral("保号（keep）")
+                    : rawIdentity == QStringLiteral("reburn")
+                          ? QStringLiteral("换号（reburn）")
+                          : (rawIdentity.isEmpty() ? QStringLiteral("-")
+                                                   : rawIdentity.toHtmlEscaped());
+            const QString flashLabel =
+                rawFlash == QStringLiteral("flash")
+                    ? QStringLiteral("刷固件（flash）")
+                    : rawFlash == QStringLiteral("no_flash")
+                          ? QStringLiteral("不刷固件（no_flash）")
+                          : (rawFlash.isEmpty() ? QStringLiteral("-")
+                                                : rawFlash.toHtmlEscaped());
+            const QJsonValue relabelValue =
+                data.value(QStringLiteral("relabel_required"));
+            const bool relabel = relabelValue.isBool()
+                                     ? relabelValue.toBool()
+                                     : (relabelValue.isDouble()
+                                            ? relabelValue.toInt() != 0
+                                            : relabelValue.toString().trimmed() ==
+                                                  QStringLiteral("1"));
+            QStringList parts;
+            parts << QStringLiteral("order_type=<b>rework</b>（返工单）");
+            parts << QStringLiteral("identity_policy=<b>%1</b>（%2）")
+                         .arg(rawIdentity.isEmpty() ? QStringLiteral("-")
+                                                    : rawIdentity.toHtmlEscaped(),
+                              identityLabel);
+            parts << QStringLiteral("flash_policy=<b>%1</b>（%2）")
+                         .arg(rawFlash.isEmpty() ? QStringLiteral("-")
+                                                 : rawFlash.toHtmlEscaped(),
+                              flashLabel);
+            parts << QStringLiteral("relabel_required=<b>%1</b>（重贴标签：%2）")
+                         .arg(relabel ? QStringLiteral("1") : QStringLiteral("0"))
+                         .arg(relabel
+                                  ? QStringLiteral(
+                                        "<span style=\"color:%1\"><b>需要</b></span>")
+                                        .arg(QString::fromLatin1(Theme::Warning))
+                                  : QStringLiteral("不需要"));
+            QString newSn = data.value(QStringLiteral("new_device_sn")).toString();
+            if (newSn.isEmpty())
+              newSn = data.value(QStringLiteral("relabel_device_sn")).toString();
+            if (newSn.isEmpty())
+              newSn = data.value(QStringLiteral("current_device_sn")).toString();
+            if (newSn.isEmpty())
+              newSn = data.value(QStringLiteral("last_passed_sn")).toString();
+            QString htmlText = parts.join(QStringLiteral(" ｜ "));
+            if (relabel) {
+              htmlText += QStringLiteral(
+                  "<br/><span style=\"color:%1\"><b>请重贴标签（新 DEVICE_SN=%2）</b></span>")
+                  .arg(QString::fromLatin1(Theme::Warning),
+                       newSn.isEmpty() ? QStringLiteral("-") : newSn.toHtmlEscaped());
+            }
+            reworkGuard->setText(htmlText);
+            reworkGuard->show();
+          } else {
+            reworkGuard->clear();
+            reworkGuard->hide();
+          }
+        }
         QStringList lines;
         lines << QStringLiteral("说明: %1")
                      .arg(data.value(QStringLiteral("message")).toString());

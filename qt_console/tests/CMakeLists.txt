@@ -24,3 +24,18 @@ target_link_libraries(test_nav_menu PRIVATE Qt5::Widgets Qt5::Test)
 add_test(NAME test_nav_menu COMMAND test_nav_menu)
 set_tests_properties(test_nav_menu PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_rework_ui
+    test_rework_ui.cpp
+    ../api_client.cpp
+    ../pages/idh_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_rework_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_rework_ui PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_rework_ui COMMAND test_rework_ui)
+set_tests_properties(test_rework_ui PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
