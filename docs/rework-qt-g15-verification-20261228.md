@@ -129,3 +129,28 @@
 - 固件页字符串对比：`reports/rework-qt-verify-20261228/logs/firmware-string-compare.txt`
 - 固件页截图：`reports/rework-qt-verify-20261228/shots/firmware-page.png`
 - 候选自带产物：`reports/rework-qt-candidate-20261228/`（README/DEPLOY_ROLLBACK/shots/logs/bin）
+
+---
+
+## 8. 补充更正：hf5-sim（f0b9daa）不是 hf5 现网等价，不能作为发布走查对象（2026-12-28）
+
+按 VO_product_test 更正口径，测试员独立用 UTF-16LE 字节复核了三份二进制与源码树（`/tmp/console_progress_p1/product-test-console`、`reports/rework-qt-candidate-20261228/bin/product-test-console-bmcv-hf5-sim`、`.../product-test-console-bmcv`）：
+
+| 字符串（UTF-16LE 计数） | 现网 e5b6ab | hf5-sim f9426699 | 候选 BMCV f4268476 |
+|---|---|---|---|
+| `管理员已确认` | 1 | 0 | 0 |
+| `不可用（请联系管理员）` | 1 | 0 | 0 |
+| `产线设置` | 0 | 17 | 17 |
+| `上料前已确认` | 0 | 1 | 1 |
+| `允许本线烧录固件` | 0 | 7 | 7 |
+| `可自动匹配` | 2 | 2 | 2 |
+| `人工确认可用` | 3 | 5 | 5 |
+| `固件准备` | 0 | **0** | 7 |
+| `firmware/jobs` | 0 | 0 | 3 |
+
+源码树核对：`57b2f8f` 与 hf5-sim 的 `32a6051` 中 `firmware_page.cpp` 的 `可自动匹配`/`人工确认可用`/`管理员已确认` 均为 0/0/0；`f0b9daa` 为 2/5/0 且 `产线设置` 17（含主工作区未提交的固件页 P1-1 5 文件）。`f0b9daa` 仅可证明：以 `57b2f8f` 为基、`git revert cf35714` 后四个 UI commit + resume 修复可编可跑，且无 `固件准备`/`firmware/jobs`/`firmware_prepare` 活路径（该三串 hf5-sim 均为 0），但**其固件页仍不是现网 e5b6ab 等价**（现网 `管理员已确认`/`不可用（请联系管理员）`/`管理 ▾` 文案在 hf5-sim 与候选中均不存在）。
+
+结论与边界：
+1. 本报告第 1–7 节对候选 `f4268476` / `ca8b565b` 的功能结论保留不变；`f0b9daa`（hf5-sim）**不作为发布候选、不作为“hf5 等价”验收对象**，仅作“无 prepare 时四 UI commit 可编可跑”的诊断证明。
+2. 现网等价固件页的源码基线目前不在仓库（`57b2f8f` 已提交固件页更旧、主工作区未提交 P1-1 也不是）；待平台提供确切 hf5 源码快照，或 hf6 GO 后，再对对应构建做最终独立验收。
+3. 当前不部署、不碰板；`qt-final-wt` 工作区卫生已由 QT 补齐登记（`1744f10` 固件页 5 文件、`cb493e2` resume 剩余 4 文件），`.git status` 已干净。
