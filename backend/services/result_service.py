@@ -4,9 +4,10 @@
 """
 import logging
 import traceback
-from datetime import datetime
-from typing import List, Optional
-from pathlib import Path
+from datetime import datetime, timedelta
+from typing import Optional
+
+from sqlalchemy import bindparam, func, text
 from ..models.db_models import TestRecord, StepResult, create_session_factory
 
 logger = logging.getLogger(__name__)
@@ -119,68 +120,61 @@ class ResultService:
         finally:
             session.close()
 
+    @staticmethod
+    def _has_batches(session):
+        columns = {r[1] for r in session.execute(text("PRAGMA table_info(oem_bindings)"))}
+        return {"test_id", "batch"} <= columns
+
+    def _filtered(self, session, filters):
+        query = session.query(TestRecord)
+        for key in ("test_id", "test_type", "status", "product_model", "device_ip", "cluster_id"):
+            if filters.get(key):
+                query = query.filter(getattr(TestRecord, key) == filters[key])
+        if filters.get("serial_number"):
+            query = query.filter(TestRecord.serial_number.like(f"%{filters['serial_number']}%"))
+        if filters.get("start_date"):
+            query = query.filter(TestRecord.created_at >= _as_datetime(filters["start_date"]))
+        if filters.get("end_date"):
+            raw = filters["end_date"]
+            end = _as_datetime(raw)
+            if isinstance(raw, str) and len(raw.strip()) == 10:
+                # 日期选择器按自然日筛选，次日 00:00 为开区间上界。
+                if end.date() < datetime.max.date():
+                    query = query.filter(TestRecord.created_at < end + timedelta(days=1))
+            else:
+                query = query.filter(TestRecord.created_at <= end)
+        batch = (filters.get("batch") or "").strip()
+        if batch:
+            if not self._has_batches(session):
+                return query.filter(False)
+            query = query.filter(text(
+                "web_test_records.test_id IN (SELECT test_id FROM oem_bindings "
+                "WHERE batch = :batch AND test_id != '')")).params(batch=batch)
+        return query
+
     def query_results(self, filters: dict) -> dict:
-        """查询测试结果 — 支持多条件筛选和分页"""
+        """查询测试结果，按时间和主键稳定倒序分页。"""
         if not self._session_factory:
             return {"total": 0, "page": 1, "page_size": 20, "items": []}
 
         session = self._session_factory()
         try:
-            query = session.query(TestRecord)
-
-            if filters.get("test_id"):
-                query = query.filter(TestRecord.test_id == filters["test_id"])
-            if filters.get("serial_number"):
-                query = query.filter(TestRecord.serial_number.like(f"%{filters['serial_number']}%"))
-            if filters.get("test_type"):
-                query = query.filter(TestRecord.test_type == filters["test_type"])
-            if filters.get("status"):
-                query = query.filter(TestRecord.status == filters["status"])
-            if filters.get("product_model"):
-                query = query.filter(TestRecord.product_model == filters["product_model"])
-            if filters.get("device_ip"):
-                query = query.filter(TestRecord.device_ip == filters["device_ip"])
-            if filters.get("cluster_id"):
-                query = query.filter(TestRecord.cluster_id == filters["cluster_id"])
-            if filters.get("start_date"):
-                query = query.filter(TestRecord.created_at >= filters["start_date"])
-            if filters.get("end_date"):
-                query = query.filter(TestRecord.created_at <= filters["end_date"])
-
-            # 按 OEM 烧录批次过滤：用子查询避免大批次触发 SQLite 变量上限
-            batch = (filters.get("batch") or "").strip()
-            if batch:
-                from sqlalchemy import text as _text
-                query = query.filter(_text(
-                    "test_id IN (SELECT test_id FROM oem_bindings "
-                    "WHERE batch = :_batch AND test_id IS NOT NULL AND test_id != '')"
-                )).params(_batch=batch)
-
+            query = self._filtered(session, filters)
             total = query.count()
             page = int(filters.get("page", 1))
             page_size = int(filters.get("page_size", 20))
-            items = query.order_by(TestRecord.created_at.desc()) \
-                .offset((page - 1) * page_size).limit(page_size).all()
-
+            items = (query.order_by(TestRecord.created_at.desc(), TestRecord.id.desc())
+                     .offset((page - 1) * page_size).limit(page_size).all())
             rows = [_record_to_dict(r) for r in items]
-            # 附上烧录批次，便于把调试记录与正式生产记录分开看
-            if rows:
-                from ..config import Config as _Cfg2
-                import sqlite3 as _sq2
-                _db2 = _Cfg2.DATA_DIR / "results.db"
-                _map = {}
-                if _db2.exists():
-                    _marks = ",".join("?" for _ in rows)
-                    _con2 = _sq2.connect(str(_db2), timeout=10)
-                    try:
-                        for r in _con2.execute(
-                                f"SELECT test_id, batch FROM oem_bindings "
-                                f"WHERE test_id IN ({_marks})", [r["test_id"] for r in rows]):
-                            _map[r[0]] = r[1] or ""
-                    finally:
-                        _con2.close()
-                for r in rows:
-                    r["batch"] = _map.get(r["test_id"], "")
+            batches = {}
+            if rows and self._has_batches(session):
+                sql = text("SELECT test_id, batch FROM oem_bindings WHERE test_id IN :ids").bindparams(
+                    bindparam("ids", expanding=True))
+                for start in range(0, len(rows), 500):
+                    ids = [r["test_id"] for r in rows[start:start + 500]]
+                    batches.update(session.execute(sql, {"ids": ids}).all())
+            for row in rows:
+                row["batch"] = filters.get("batch") or batches.get(row["test_id"]) or ""
 
             return {
                 "total": total,
@@ -223,83 +217,41 @@ class ResultService:
 
     def get_statistics(self, filters: dict = None) -> dict:
         """获取统计信息"""
-        if not self._session_factory:
-            return {"total": 0, "completed": 0, "failed": 0, "running": 0}
+        counts = {}
+        if self._session_factory:
+            with self._session_factory() as session:
+                query = self._filtered(session, filters or {})
+                counts = dict(query.with_entities(TestRecord.status, func.count())
+                              .group_by(TestRecord.status).all())
+        total = sum(counts.values())
+        completed = counts.get("completed", 0)
+        return {
+            "total": total,
+            "completed": completed,
+            "failed": counts.get("failed", 0),
+            "running": counts.get("running", 0),
+            "stopped": counts.get("stopped", 0),
+            "pass_rate": round(completed / total * 100, 1) if total else 0,
+        }
 
-        session = self._session_factory()
-        try:
-            query = session.query(TestRecord)
-            if filters:
-                if filters.get("start_date"):
-                    query = query.filter(TestRecord.created_at >= filters["start_date"])
-                if filters.get("end_date"):
-                    query = query.filter(TestRecord.created_at <= filters["end_date"])
-
-            total = query.count()
-            completed = query.filter(TestRecord.status == "completed").count()
-            failed = query.filter(TestRecord.status == "failed").count()
-            running = query.filter(TestRecord.status == "running").count()
-            stopped = query.filter(TestRecord.status == "stopped").count()
-
-            return {
-                "total": total,
-                "completed": completed,
-                "failed": failed,
-                "running": running,
-                "stopped": stopped,
-                "pass_rate": round(completed / total * 100, 1) if total > 0 else 0,
-            }
-        finally:
-            session.close()
-
-    def export_csv(self, filters: dict = None) -> str:
-        """导出测试结果为 CSV 字符串
-
-        Args:
-            filters: 同 query_results 的筛选条件
-
-        Returns:
-            CSV 格式字符串（含表头）
-        """
+    def export_csv(self, filters: dict = None, limit: int = 50000) -> str:
+        """只查询需要导出的行，逐批写入，避免复制整个结果集及查询未导出的批次字段。"""
         import csv
         import io
 
-        # 获取全部数据（不分页）
-        all_filters = dict(filters or {})
-        all_filters["page"] = 1
-        all_filters["page_size"] = 100000  # 大量数据
-        result = self.query_results(all_filters)
-        items = result.get("items", [])
-
+        fields = ("test_id", "test_type", "product_model", "serial_number",
+                  "board_sn", "device_ip", "status", "passed", "failed",
+                  "skipped", "total_steps", "duration_seconds", "created_at", "finished_at")
         output = io.StringIO()
-        writer = csv.writer(output)
-
-        # 表头
-        writer.writerow([
-            "test_id", "test_type", "product_model", "serial_number",
-            "board_sn", "device_ip", "status", "passed", "failed",
-            "skipped", "total_steps", "duration_seconds",
-            "created_at", "finished_at",
-        ])
-
-        for item in items:
-            writer.writerow([
-                item.get("test_id", ""),
-                item.get("test_type", ""),
-                item.get("product_model", ""),
-                item.get("serial_number", ""),
-                item.get("board_sn", ""),
-                item.get("device_ip", ""),
-                item.get("status", ""),
-                item.get("passed", 0),
-                item.get("failed", 0),
-                item.get("skipped", 0),
-                item.get("total_steps", 0),
-                item.get("duration_seconds", 0),
-                item.get("created_at", ""),
-                item.get("finished_at", ""),
-            ])
-
+        writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        if self._session_factory:
+            with self._session_factory() as session:
+                query = self._filtered(session, filters or {})
+                rows = (query.order_by(TestRecord.created_at.desc(), TestRecord.id.desc())
+                        .limit(limit).yield_per(500))
+                for row in rows:
+                    writer.writerow(_record_to_dict(row))
         return output.getvalue()
 
     def clean_stale_running_records(self, active_test_ids: set) -> int:
@@ -341,23 +293,10 @@ class ResultService:
             session.close()
 
 
-def _parse_datetime(value) -> Optional[datetime]:
-    """解析日期字符串为 datetime 对象"""
-    if not value:
-        return None
+def _as_datetime(value) -> datetime:
     if isinstance(value, datetime):
         return value
-    try:
-        # 尝试常见格式: "2026-09-06 16:36:51.953727"
-        return datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        pass
-    try:
-        # ISO 格式: "2026-09-06T16:36:51"
-        return datetime.fromisoformat(str(value)[:19])
-    except ValueError:
-        pass
-    return None
+    return datetime.fromisoformat(str(value).strip())
 
 
 def _record_to_dict(r: TestRecord) -> dict:

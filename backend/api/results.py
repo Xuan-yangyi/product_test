@@ -1,5 +1,5 @@
 """测试结果 API"""
-import csv
+from datetime import datetime
 import os
 from fastapi import APIRouter, Depends, Query, HTTPException
 from fastapi.responses import StreamingResponse
@@ -57,8 +57,7 @@ def get_result_service() -> ResultService:
     return _result_service
 
 
-@router.get("/results")
-def query_results(
+def _result_filters(
     serial_number: Optional[str] = Query(None),
     test_type: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
@@ -67,23 +66,29 @@ def query_results(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     batch: Optional[str] = Query(None),
+):
+    for key, value in (("start_date", start_date), ("end_date", end_date)):
+        if value:
+            try:
+                datetime.fromisoformat(value.strip())
+            except ValueError as e:
+                raise HTTPException(422, detail=f"{key} 日期或时间无效") from e
+    return {
+        "serial_number": serial_number, "test_type": test_type, "status": status,
+        "device_ip": device_ip, "cluster_id": cluster_id, "batch": batch,
+        "start_date": start_date, "end_date": end_date,
+    }
+
+
+@router.get("/results")
+def query_results(
+    filters: dict = Depends(_result_filters),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     rs: ResultService = Depends(get_result_service),
 ):
     """查询测试结果"""
-    filters = {
-        "serial_number": serial_number,
-        "test_type": test_type,
-        "status": status,
-        "device_ip": device_ip,
-        "cluster_id": cluster_id,
-        "start_date": start_date,
-        "end_date": end_date,
-        "batch": batch,
-        "page": page,
-        "page_size": page_size,
-    }
+    filters.update(page=page, page_size=page_size)
     return rs.query_results(filters)
 
 
@@ -149,17 +154,9 @@ def get_test_syslog(test_id: str):
 
 
 @router.get("/results/statistics")
-def get_statistics(
-    start_date: Optional[str] = Query(None),
-    end_date: Optional[str] = Query(None),
-    rs: ResultService = Depends(get_result_service),
-):
-    """获取测试结果统计"""
-    filters = {}
-    if start_date:
-        filters["start_date"] = start_date
-    if end_date:
-        filters["end_date"] = end_date
+def get_statistics(filters: dict = Depends(_result_filters),
+                   rs: ResultService = Depends(get_result_service)):
+    """按列表筛选条件获取测试结果统计。"""
     return rs.get_statistics(filters)
 
 
@@ -173,34 +170,10 @@ def get_test_result(test_id: str, rs: ResultService = Depends(get_result_service
 
 
 @router.get("/results/export/csv")
-def export_results_csv(
-    test_type: Optional[str] = Query(None),
-    status: Optional[str] = Query(None),
-    serial_number: Optional[str] = Query(None),
-    batch: Optional[str] = Query(None),
-    start_date: Optional[str] = Query(None),
-    end_date: Optional[str] = Query(None),
-    rs: ResultService = Depends(get_result_service),
-):
-    """导出测试结果为 CSV 文件"""
-    filters = {
-        "test_type": test_type,
-        "status": status,
-        "serial_number": serial_number,
-        "batch": batch,
-        "start_date": start_date,
-        "end_date": end_date,
-    }
-    csv_content = rs.export_csv(filters)
-    # 限制导出行数，避免一次导出把内存/响应撑爆
-    reader = csv.reader(io.StringIO(csv_content))
-    out = io.StringIO()
-    writer = csv.writer(out)
-    for idx, row in enumerate(reader):
-        if idx > _MAX_EXPORT_ROWS:  # 前 _MAX_EXPORT_ROWS 行数据 + 1 行表头
-            break
-        writer.writerow(row)
-    csv_content = out.getvalue()
+def export_results_csv(filters: dict = Depends(_result_filters),
+                       rs: ResultService = Depends(get_result_service)):
+    """导出测试结果为 CSV 文件。"""
+    csv_content = rs.export_csv(filters, limit=_MAX_EXPORT_ROWS)
     return StreamingResponse(
         io.BytesIO(csv_content.encode("utf-8-sig")),
         media_type="text/csv",
