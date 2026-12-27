@@ -133,6 +133,14 @@ def create_batch(req: InterfaceLoopBatchReq):
                 logger.info(
                     "接口循环任务测试项按工单平台刷新: %s 项启用",
                     sum(1 for v in platform_opts.values() if v))
+        except idh_service.IdhHttpError as e:
+            if e.status_code == 410:
+                raise HTTPException(status_code=410,
+                                    detail=idh_service.ORDER_CANCELLED_MESSAGE)
+            if e.status_code == 404:
+                raise HTTPException(status_code=404,
+                                    detail=idh_service.ORDER_NOT_FOUND_MESSAGE)
+            logger.warning("创建接口循环任务时刷新工单测试项失败，使用本地选项: %s", e)
         except Exception as e:
             logger.warning("创建接口循环任务时刷新工单测试项失败，使用本地选项: %s", e)
     if order_ready is False:
@@ -183,6 +191,12 @@ def create_batch(req: InterfaceLoopBatchReq):
             opts = idh_service.get_batch_test_options(req.wo_no or req.test_code)
         except Exception:
             opts = {}
+    if order_type == "rework" and not opts:
+        # 返工单的 test_items 往往只是可用目录；没有明确勾选时不能默认全量，
+        # 也不能建一个 0 项的空任务。要求现场/平台先给出选择。
+        raise HTTPException(
+            status_code=400,
+            detail="返工单没有已勾选的测试项：请先选择测试项再建任务（不会默认跑全量）")
 
     profile = _profile_for_product(req.product_model, req.profile)
     plan = []

@@ -111,12 +111,25 @@ def set_config(req: ConfigReq):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+def _idh_http_exception(e: idh_service.IdhHttpError) -> HTTPException:
+    if e.status_code == 410:
+        return HTTPException(status_code=410, detail={
+            "code": "order_cancelled",
+            "message": idh_service.ORDER_CANCELLED_MESSAGE})
+    if e.status_code == 404:
+        return HTTPException(status_code=404, detail={
+            "code": "order_not_found",
+            "message": idh_service.ORDER_NOT_FOUND_MESSAGE})
+    return HTTPException(status_code=502, detail=str(e))
+
 @router.post("/work-order")
 def work_order(req: WorkOrderReq):
     """拉取工单信息与待测 SN（不导入号池）。"""
     try:
         data = idh_service.fetch_work_order(req.wo_no, req.test_code)
         return {"code": 0, "message": "success", "data": data}
+    except idh_service.IdhHttpError as e:
+        raise _idh_http_exception(e)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
@@ -145,6 +158,8 @@ def create_test_task(req: WorkOrderReq):
         data = idh_service.create_test_task(req.test_code)
         return {"code": 0, "message": data.get("task_message") or "success",
                 "data": data}
+    except idh_service.IdhHttpError as e:
+        raise _idh_http_exception(e)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
@@ -157,6 +172,8 @@ def import_sns(req: WorkOrderReq):
     try:
         return {"code": 0, "message": "success",
                 "data": idh_service.import_work_order_sns(req.wo_no, req.test_code, req.line)}
+    except idh_service.IdhHttpError as e:
+        raise _idh_http_exception(e)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:

@@ -58,6 +58,10 @@ class IdhRateLimitedError(RuntimeError):
         self.retry_after = max(0.0, float(retry_after or 0.0))
 
 
+ORDER_CANCELLED_MESSAGE = "工单已取消，产测码已失效"
+ORDER_NOT_FOUND_MESSAGE = "工单不存在，产测码无效"
+
+
 class IdhHttpError(RuntimeError):
     """IDH HTTP 非 2xx 错误；status_code 供调用方区分 409 幂等 / 400 非重试。"""
 
@@ -360,6 +364,8 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
             raise IdhRateLimitedError(
                 f"IDH 平台限流（HTTP 429），约 {max(1, int(retry_after))}s 后重试",
                 retry_after=retry_after)
+        if e.code == 410:
+            raise IdhHttpError(ORDER_CANCELLED_MESSAGE, status_code=410)
         try:
             err = json.loads(raw)
         except Exception:
@@ -1639,8 +1645,24 @@ def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
     data["wo_id"] = str(data.get("wo_id") or "")
     data["wo_no"] = str(data.get("wo_no") or wo or "")
     data["test_items"] = data.get("test_items") or []
-    data["test_options"] = _canonical_test_options(
-        data.get("test_items") or data.get("test_options"))
+    # 平台下发口径：
+    # - 显式 test_options 是“已勾选结果”，优先级最高；
+    # - test_items 只有条目带 enabled/value 时才是勾选结果，否则是可用目录；
+    # - 生产单沿用历史口径（目录即默认全量）；
+    # - 返工单的目录不能默认全选，否则接口循环会跑全部测试项
+    #   （I-09 keep 首轮 stopped 的根因）。
+    raw_opts = data.get("test_options")
+    catalog = data["test_items"]
+    if raw_opts:
+        opts_source = raw_opts
+    elif any(isinstance(i, dict) and ("enabled" in i or "value" in i)
+             for i in catalog):
+        opts_source = catalog
+    elif order_type == "production":
+        opts_source = catalog
+    else:
+        opts_source = {}
+    data["test_options"] = _canonical_test_options(opts_source)
     data["batch_key"] = str(data.get("wo_no") or wo or code)
     try:
         save_batch_options(data["batch_key"], data["test_options"])

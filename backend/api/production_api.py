@@ -660,6 +660,14 @@ def create_loop_tasks_batch(req: BatchTasksRequest):
             from ..services import idh_service
             order = idh_service.fetch_work_order(req.wo_no, req.test_code)
             platform_opts = order.get("test_options") or {}
+        except idh_service.IdhHttpError as e:
+            if e.status_code == 410:
+                raise HTTPException(status_code=410,
+                                    detail=idh_service.ORDER_CANCELLED_MESSAGE)
+            if e.status_code == 404:
+                raise HTTPException(status_code=404,
+                                    detail=idh_service.ORDER_NOT_FOUND_MESSAGE)
+            logger.warning("创建生产循环任务时刷新工单测试项失败，使用本地选项: %s", e)
         except Exception as e:
             logger.warning("创建生产循环任务时刷新工单测试项失败，使用本地选项: %s", e)
     if platform_opts:
