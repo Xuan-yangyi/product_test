@@ -234,6 +234,8 @@ class TestReworkUi : public QObject {
     bool hintHasNoFlash = false;
     bool reworkTypeLocked = false;
     bool reworkTypeHasInterfaceLoop = false;
+    bool productionEntryDisabled = false;
+    bool productionEntryMarkedUnavailable = false;
     QString identityValue;
     QString flashValue;
     QString shotDir;
@@ -279,6 +281,11 @@ class TestReworkUi : public QObject {
             if (QString::fromUtf8(k.name) == QStringLiteral("接口循环测试") &&
                 btn->isEnabled())
               loopEnabled = true;
+            if (QString::fromUtf8(k.name) == QStringLiteral("生产测试")) {
+              productionEntryDisabled = !btn->isEnabled();
+              productionEntryMarkedUnavailable =
+                  btn->text().contains(QStringLiteral("返工单不可用"));
+            }
           }
           reworkTypeLocked = locked;
           reworkTypeHasInterfaceLoop = loopEnabled;
@@ -372,6 +379,10 @@ class TestReworkUi : public QObject {
       QVERIFY2(pilot.reworkTypeLocked,
                "返工单测试类型弹窗应仅允许接口循环（其余按钮禁用）");
       QVERIFY(pilot.reworkTypeHasInterfaceLoop);
+      QVERIFY2(pilot.productionEntryDisabled,
+               "返工单「生产测试」入口应被禁用");
+      QVERIFY2(pilot.productionEntryMarkedUnavailable,
+               "返工单「生产测试」按钮应标注返工单不可用");
       QVERIFY(card->isVisible());
       QVERIFY(identity->isVisible());
       QVERIFY(flash->isVisible());
