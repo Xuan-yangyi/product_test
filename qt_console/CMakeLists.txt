@@ -45,7 +45,6 @@ add_executable(product-test-console
     pages/product_model_page.cpp
     pages/ai_report_page.cpp
     pages/firmware_page.cpp
-    pages/firmware_prepare_dialog.cpp
     video/bmcv_video_source.cpp
 )
 
