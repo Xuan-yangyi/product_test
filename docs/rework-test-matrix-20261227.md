@@ -3,10 +3,10 @@
 - 负责：代码测试员
 - 依据：`docs/rework-order-development-20261227.md` 第 10 节 + PM 13:55 四项契约裁决 + PM 14:16 产测码口径（`^[0-9A-Z]{4,32}$`、可选 `rework_of_test_code`）
 - 约束：只本地测试/本地提交，不部署、不动现场、不碰 SE9/SE13/SM13；真板用例只列清单不执行
-- 状态：第 1 批已提交 `492e4f7`（后端）+ `8a91e08`（边界测试）；契约测试 `7758c83`（30 例）+ `b2e75cb`（fixture 对齐官方示例 / C-21..C-23 / 矩阵收尾）+ `fd01e41`（C-21/C-22 移除 xfail、修正 `wo_no`）。
-  `test_rework_contract.py + test_rework_core.py` → **57 passed**（7.3）；IDH 官方示例已到（15:03，**仍未部署**）；
-  C-21/C-22 后端已实现（`interface_loop_api.create_batch` ready=false 拒绝、`fill_results` 返回 `deduped`），已转 green；I-09 已确认。
-  第 2 批 loop（任务表四列 + `interface_loop` 返工分支）**进行中**；R-08 部分修复（loop 部分待后端第 2 批）。
+- 状态：第 1 批 `492e4f7`（后端）+ `8a91e08`（边界）；第 2 批 `549b2d4`（loop 返工分支）+ `91050a9`（items 状态透传/ready/deduped）；第 3 批 `e9f2f32`（production 400 guard）+ `89f4309`（`scripts/oem_clear.py set-device-sn`）+ Qt `0f7de8d`/`42b0b6f`（返工单仅接口循环、relabel 提示、UI 用例）。
+  契约/单测：`test_rework_contract.py` 36 + `test_rework_core.py` 25 + `test_rework_loop.py` 7 + `test_rework_oem_set_sn.py` 7 → **75 passed**（7.3/7.4）；IDH 官方示例已到（15:03，**仍未部署**）。
+  第 3 批收尾中：`set-device-sn` green、Qt green；loop 接线（`claim_key`/SM13 回读）与 `relabel_required` 运行期置位 **in progress**。
+  PM 16:11 裁决：I-10 由后端单测覆盖、I-01 核心由 `test_rework_loop.py` 覆盖（不再强制新建 `test_rework_integration.py`）；I-02/I-05 待真板/联调。
 
 ---
 
@@ -16,8 +16,10 @@
 |---|---|---|---|
 | `backend/tests/rework_fixtures.py` | 代码测试员维护（后端只读） | 唯一共享 fixture 模块：常量 + `FakeIdh` + `install_fake_idh` + `rework_pending_payload` | 已随 `492e4f7` 提交；本次按 IDH 官方示例校准（ready/blocked_count/status/reason/replaced_by/allow_retest/product_model 带括号） |
 | `backend/tests/test_rework_contract.py` | 代码测试员 | 4 组 fixture 断言 + 归一化/认领/回填契约用例 + 官方示例字段断言 + C-21/C-22/C-23 | commit `fd01e41`：36 passed（C-21/C-22 已转 green，无 xfail） |
-| `backend/tests/test_rework_integration.py` | 代码测试员 | 四组合 mock 集成、同工位并发 409、outbox 补发 | 待写（依赖后端第 2 批 `interface_loop` 返工分支） |
-| `backend/tests/test_rework_core.py` | 后端开发者 | 产测码/归一化/认领/回填/OEM 字段单测 | 已随 `492e4f7` + `8a91e08` 提交（21 例） |
+| `backend/tests/test_rework_integration.py` | 代码测试员 | 四组合 mock 集成、同工位并发 409、outbox 补发 | 按 PM 16:11 裁决不再强制新建：I-01 核心由 `test_rework_loop.py` 覆盖、I-10 由后端单测覆盖；I-02/I-05 待真板/联调 |
+| `backend/tests/test_rework_loop.py` | 后端开发者 | 返工 loop 分支单测（no_flash、认领、策略透传、reburn 校验、production guard） | `549b2d4` + `e9f2f32`，7 passed（7.4） |
+| `backend/tests/test_rework_oem_set_sn.py` | 后端开发者 | `oem_clear.py set-device-sn` 单测（mock ssh，7 例） | `89f4309`，7 passed（7.4） |
+| `backend/tests/test_rework_core.py` | 后端开发者 | 产测码/归一化/认领/回填/OEM 字段单测 | `492e4f7` + `8a91e08` + `91050a9`，25 passed |
 | `docs/rework-test-matrix-20261227.md` | 代码测试员 | 本文件 | 本次交付 |
 
 共享 fixture API 冻结（不得自造不存在的符号）：
@@ -62,28 +64,31 @@
 | C-17 | 回填 | `test_fill_device_only_not_dropped_when_sn_empty` | 仅 `device_sn/ref_sn`，无 `sn` | 不被“sn 为空就跳过”丢弃，仍发出 1 次请求 | 同上 |
 | C-18 | 回填 | `test_fill_409_is_idempotent_success` | 本地 HTTP stub 返回 409 | 视为幂等成功：不抛异常，返回 `duplicate=true`、`updated=0` | `fill_results` + `_request` |
 | C-19 | 回填 | `test_fill_400_raises_non_retryable_error` | 本地 HTTP stub 返回 400 | 抛异常（不重试，交 outbox/人工核对） | 同上 |
-| C-20 | 创建校验 | （第 2 批，见 I-07） | reburn 任一 item `new_device_sn` 为空 | 拒绝建任务（400/ValueError），不落任务行 | `interface_loop_api.create_batch` / `InterfaceLoopTask.create`（待第 2 批） |
+| C-20 | 创建校验 | `test_create_batch_reburn_missing_new_device_sn_rejected`（后端 `test_rework_loop.py`） | reburn 任一 item `new_device_sn` 为空 | 拒绝建任务（400，detail 含 `new_device_sn`），不落任务行 | `interface_loop_api.create_batch`（已实现，green，`549b2d4`） |
 | C-21 | 创建校验 | `test_c21_ready_false_rejects_task_creation_with_reason` | `rework_pending_payload()`（ready=false + reason） | `create_batch` 拒绝建任务（400/409，detail 含 `rework_sn_not_assigned`），不落任务行 | `interface_loop_api.create_batch`（已实现，green，`fd01e41`） |
 | C-22 | 回填幂等 | `test_c22_fill_200_deduped_is_success` | 本地 HTTP stub 200 + `{updated:0, deduped:1}` | 视为成功不抛异常，返回含 `deduped=1`、`updated=0` | `fill_results`（已实现，green，`fd01e41`） |
 | C-23 | 归一化 | `test_c23_product_model_with_parentheses_still_se13` | `product_model="SE13(S64-A0-A3-10)"` | `_order_is_se13` 子串匹配为 True；仍按 device-only 归一化（sn=""、sn_from_device=true、test_key=device_sn） | `_order_is_se13` / `_canonical_items` |
 
 ---
 
-## 4. 集成矩阵（`test_rework_integration.py`，待后端第 2 批）
+## 4. 集成矩阵（范围按 PM 16:11 裁决调整）
 
 任务创建参数：`order_type`、`identity_policy`（keep/reburn）、`flash_policy`（flash/no_flash）；同工位按 `station_ip` 409。
 
-| # | 组合 | 产品线 | 认领/身份 | 固件 | 预期行为（mock） | 关键校验点 |
-|---|---|---|---|---|---|---|
-| I-01 | keep + no_flash | SE13 | `claim_rework_item` 按 DEVICE_SN 命中；**不写 OEM**；读板端 OEM 校验 DEVICE_SN 在清单 | 不重启、不起 reboot 驱动、不清 ATFT、不开 TFTP 刷机 | 直接进入测试（12 步） | claim 状态流转；无 `_burn_device_sn_on_board` 调用；`flash_policy=no_flash` 时 `_auto_flash()` 不触发；回填省略 `sn` |
-| I-02 | keep + flash | SM13 | 按 SN0 认领；OEM bin `SN0/MAC` 空、`DEVICE_SN=板上现号`（keep） | 清 ATFT → TFTP root 切 SM13 → 重启 → U-Boot 全量刷 | 刷机后 OEM 校验通过 → 测试（19 步） | OEM bin 解析：`SN=""`、`MAC0/MAC1` 零、`DEVICE_SN` 为原号；`relabel_required=0` |
-| I-03 | reburn + no_flash | SE13（可牺牲板） | 目标 DEVICE_SN = `items[].new_device_sn`；走 `oem_clear.py set-device-sn` 改 boot1（备份→只改 0x20→回读校验→失败 restore） | 不刷机 | 测试键 = 新 DEVICE_SN；旧号保留追溯 | `relabel_required=1`（任务消息提示重贴标签）；回填 `device_sn=新号`、`ref_sn=清单旧号`（以 PM 口径为准）；`source_wo_no` 透传 |
-| I-04 | reburn + flash | SM13 / SE13 | OEM bin `SN0/MAC` 空、`DEVICE_SN=new_device_sn` | 同 I-02 刷机路径 | 刷机后回读新号 → 测试 | OEM bin 解析 `DEVICE_SN==new_device_sn`；SE13 `relabel_required=1`；SM13 不重贴 |
-| I-05 | 并发 409 | 任意 | 同 `station_ip` 已有 running/pausing/paused 任务时再建返工任务 | — | HTTP 409，detail 含占用任务 id 与状态；不替换在跑任务 | 复现现有 `test_station_occupied_guard.py` 路径；返工与生产任务互斥维度均为 `station_ip`（`station_no` 仅展示） |
-| I-06 | IDH 不可达 | 任意 | `_request` 抛连接错误 | — | 结果入 outbox，任务不阻塞结束；`flush_outbox(force=True)` 补发成功 | `idh_outbox` 行出现且最终 `sent` |
-| I-07 | 创建校验 | reburn 缺 `new_device_sn` | 返工单 reburn 任一 item `new_device_sn` 为空 | — | 创建任务被拒绝（400/ValueError），不落任务行 | 校验在 `create_batch`/`InterfaceLoopTask.create` |
-| I-08 | 版本预检告警 | no_flash + 版本落后 | 板端 `bm_version` 落后目标版本 | — | 任务告警不阻塞（warning） | 日志/state warning 含版本差异 |
-| I-09 | 跨系统回填（已确认） | 任意 | SE13 返工回填省略 `sn`，只带 `device_sn/ref_sn` | — | IDH 用 `sn`/`device_sn`/`ref_sn` 任一命中返工清单（reburn 可用 `new_device_sn`），不得 400 | 按 IDH 官方示例（15:03）：未知号整批 400；幂等键 `(rework_wo_id, identity_key, test_type, test_id)`，同 test_id 重发返回 200+`deduped=1`；真机联调待部署后实测 |
+> PM 16:11 裁决：不再强制新建 `test_rework_integration.py`。I-01 核心行为由 `test_rework_loop.py` 覆盖、真正的端到端归 B-01 真板；I-10（production guard）由后端单测覆盖；I-02/I-05 待真板/联调。
+
+| # | 组合 | 产品线 | 认领/身份 | 固件 | 预期行为（mock） | 关键校验点 | 状态 |
+|---|---|---|---|---|---|---|---|
+| I-01 | keep + no_flash | SE13 | `claim_rework_item` 按 DEVICE_SN 命中；**不写 OEM**；读板端 OEM 校验 DEVICE_SN 在清单 | 不重启、不起 reboot 驱动、不清 ATFT、不开 TFTP 刷机 | 直接进入测试（12 步） | claim 状态流转；`flash_policy=no_flash` 时 `_auto_flash()` 不触发；回填省略 `sn` | **由单测覆盖**（`test_rework_loop.py`：`test_auto_flash_false_when_no_flash`、`test_claim_item_rework_claims_by_board_device_sn`、`test_create_batch_dry_run_carries_rework_policies`；端到端归 B-01 真板） |
+| I-02 | keep + flash | SM13 | 按 SN0 认领；OEM bin `SN0/MAC` 空、`DEVICE_SN=板上现号`（keep） | 清 ATFT → TFTP root 切 SM13 → 重启 → U-Boot 全量刷 | 刷机后 OEM 校验通过 → 测试（19 步） | OEM bin 解析：`SN=""`、`MAC0/MAC1` 零、`DEVICE_SN` 为原号；`relabel_required=0` | **待真板/联调**（SM13 需烧机；第 3 批 loop 接线 `claim_key`/板端 DEVICE_SN 回读进行中） |
+| I-03 | reburn + no_flash | SE13（可牺牲板） | 目标 DEVICE_SN = `items[].new_device_sn`；走 `oem_clear.py set-device-sn` 改 boot1（备份→只改 0x20→回读校验→失败 restore） | 不刷机 | 测试键 = 新 DEVICE_SN；旧号保留追溯 | `relabel_required=1`（任务消息提示重贴标签）；回填 `device_sn=新号`、`ref_sn=清单旧号`；`source_wo_no` 透传 | **部分**：`set-device-sn` 单测 7 例 green（`89f4309`，见 7.4）；loop 接线 + relabel 置位 in progress；真板归 B-03 |
+| I-04 | reburn + flash | SM13 / SE13 | OEM bin `SN0/MAC` 空、`DEVICE_SN=new_device_sn` | 同 I-02 刷机路径 | 刷机后回读新号 → 测试 | OEM bin 解析 `DEVICE_SN==new_device_sn`；SE13 `relabel_required=1`；SM13 不重贴 | **待真板/联调**（归 B-04） |
+| I-05 | 并发 409 | 任意 | 同 `station_ip` 已有 running/pausing/paused 任务时再建返工任务 | — | HTTP 409，detail 含占用任务 id 与状态；不替换在跑任务 | 复现现有 `test_station_occupied_guard.py` 路径；返工与生产任务互斥维度均为 `station_ip`（`station_no` 仅展示） | **待真板/联调**（既有 `test_station_occupied_guard.py` 覆盖 manager 层拒绝；API 层 409 联调待第 3 批） |
+| I-06 | IDH 不可达 | 任意 | `_request` 抛连接错误 | — | 结果入 outbox，任务不阻塞结束；`flush_outbox(force=True)` 补发成功 | `idh_outbox` 行出现且最终 `sent` | 已由 `test_rework_core.py::test_auto_fill_failure_outbox_flush_keeps_device_and_ref_sn` 覆盖（ref_sn/device_sn 保留） |
+| I-07 | 创建校验 | reburn 缺 `new_device_sn` | 返工单 reburn 任一 item `new_device_sn` 为空 | — | 创建任务被拒绝（400/ValueError），不落任务行 | 校验在 `create_batch`/`InterfaceLoopTask.create` | **已覆盖**：`test_rework_loop.py::test_create_batch_reburn_missing_new_device_sn_rejected`（green，`549b2d4`） |
+| I-08 | 版本预检告警 | no_flash + 版本落后 | 板端 `bm_version` 落后目标版本 | — | 任务告警不阻塞（warning） | 日志/state warning 含版本差异 | **in progress**（第 3 批 `version_warning` 列已加，运行期逻辑待后端） |
+| I-09 | 跨系统回填（已确认） | 任意 | SE13 返工回填省略 `sn`，只带 `device_sn/ref_sn` | — | IDH 用 `sn`/`device_sn`/`ref_sn` 任一命中返工清单（reburn 可用 `new_device_sn`），不得 400 | 按 IDH 官方示例（15:03）：未知号整批 400；幂等键 `(rework_wo_id, identity_key, test_type, test_id)`，同 test_id 重发返回 200+`deduped=1`；真机联调待部署后实测 | 契约已确认；真机联调待 IDH 部署 |
+| I-10 | 跨接口 guard | 任意 | `POST /api/v1/production/loop/tasks/batch` 带 `order_type=rework` | — | 400「返工单请使用接口循环（interface_loop）」，不落任务、不查工位；不带 `order_type` 的生产单行为不变 | `BatchTasksRequest` 必须接住三个策略字段（防 Pydantic 静默丢弃） | **后端已覆盖**：`test_rework_loop.py::test_production_batch_rejects_rework_order` + `test_production_batch_request_keeps_policy_fields`（green，`e9f2f32`） |
 
 ---
 
@@ -125,7 +130,7 @@
 | R-05 | P1 | `backend/services/idh_service.py:1625-1640` | `fill_results` 在 `sn` 为空时 `continue` 跳过；payload 只发 `sn/passed/result/fail_items/test_type`，无 `device_sn/ref_sn` | SE13 无 `sn` 时按 `device_sn/ref_sn` 发出；SM13 三项都带（PM 13:55 裁决） | 调 `fill_results([{'device_sn':'DEV1','ref_sn':'DEV1','passed':True}])` 抛「结果中缺少有效 SN」 | **已修复 `492e4f7`**（C-15…C-17 green） |
 | R-06 | P1 | `backend/services/idh_service.py:343-360` | `_request` 对所有非 429 HTTP 错误统一 `RuntimeError("IDH 返回错误：...")`；409 未区分 | 409 视为幂等成功返回 `{"updated":0,"duplicate":True,...}`（PM 13:55 裁决） | 本地 HTTP stub 对 `POST .../sn` 返回 409，`fill_results` 抛 `RuntimeError` | **已修复 `492e4f7`**（C-18/C-19 green）；`deduped=1` 返回已实现（C-22 green，`fd01e41`） |
 | R-07 | P1 | `backend/services/production/oem_text.py:55-71` | `line_fields` 签名无 `preserve_identity`；SM13 分支 `default_fields(sn, sn1, mac0, mac1)` 写 SN/MAC | 增加 `preserve_identity`：SN0/MAC 留空、`DEVICE_SN` 填目标值（reburn 时填 `new_device_sn`） | `inspect.signature(line_fields)` 无 `preserve_identity` | **已修复 `492e4f7`**（`test_line_fields_preserve_identity_*` green） |
-| R-08 | P2 | `backend/services/interface_loop.py:1103-1109`、`1890-1966`；`backend/api/interface_loop_api.py:25-38` | 无 `order_type/identity_policy/flash_policy/relabel_required` 字段；`_claim_item` 固定顺序领号 | 第 2 批：任务表四列 + 返工认领 + no_flash 不重启/不清 ATFT；ready=false 拒绝、deduped=1 成功、items 透传 status/reason/replaced_by | 检查 `InterfaceLoopBatchReq` 与 `ensure_tables` 列 | **部分修复**（ready=false 拒绝 + deduped 已实现，C-21/C-22 green；任务表四列 / loop 分支 / items 透传**进行中**，待后端第 2 批） |
+| R-08 | P2 | `backend/services/interface_loop.py:1103-1109`、`1890-1966`；`backend/api/interface_loop_api.py:25-38` | 无 `order_type/identity_policy/flash_policy/relabel_required` 字段；`_claim_item` 固定顺序领号 | 第 2 批：任务表四列 + 返工认领 + no_flash 不重启/不清 ATFT；ready=false 拒绝、deduped=1 成功、items 透传 status/reason/replaced_by | 检查 `InterfaceLoopBatchReq` 与 `ensure_tables` 列 | **已修复 `549b2d4` + `91050a9` + `e9f2f32`**（loop 分支 7 例 green）；`relabel_required` 运行期置位与 `claim_key`/SM13 回读 in progress（第 3 批） |
 | R-09 | 已关闭 | `docs/rework-order-development-20261227.md` 5.2 / 6.3 / 6.10 | 已由 PM 13:55 裁决、PM 三节已同步（5.2 拆 SM13/SE13 两例，6.10 写 device-only+409，6.3 改 4–32） | — | 无需复现 | **已关闭** |
 
 > 当前无 P0：返工功能未部署、开关未开，生产流程路径未被改动。
@@ -181,6 +186,21 @@ pytest backend/tests/test_rework_contract.py -q --runxfail -k "c21 or c22"
   （此前被 strict xfail 掩盖成 TypeError，断言未执行——已按 PM 15:30 流程规则复核）。
 - 流程规则：strict xfail 只用于“断言真红”；提交前用 `pytest --runxfail` 复核 xfail 用例能执行到断言。
 
+### 7.4 第 2/3 批 green 回归（HEAD `42b0b6f`，含 `549b2d4` + `91050a9` + `e9f2f32` + `89f4309`）
+
+```
+pytest backend/tests/test_rework_contract.py backend/tests/test_rework_core.py \
+       backend/tests/test_rework_loop.py backend/tests/test_rework_oem_set_sn.py -q
+→ 75 passed（contract 36 + core 25 + loop 7 + oem_set_sn 7）
+```
+
+- 第 2 批 `549b2d4`：`interface_loop_tasks` 四列 + 策略透传 + `ready=false` 拒绝 + reburn 缺 `new_device_sn` 拒绝 + `_claim_item` 返工认领 + `no_flash` 不刷/不开 TFTP（`test_rework_loop.py` 5 例 → 后扩到 7 例）；
+- 第 2 批 `91050a9`：items `status/reason/replaced_by/allow_retest` 透传、`get_work_order_snapshot`、`ready/reason/blocked_count`、`fill_results` 返回 `deduped`（`test_rework_core.py` 25 例）；
+- 第 3 批 `e9f2f32`：production 循环显式拒绝 `order_type=rework`（400「返工单请使用接口循环」），`test_rework_loop.py` 2 例（I-10 green）；
+- 第 3 批 `89f4309`：`scripts/oem_clear.py set-device-sn`（只改 0x20 DEVICE_SN，备份→写→回读校验→失败自动 restore，`--dry-run` 不连板），`test_rework_oem_set_sn.py` 7 例（I-03 的 boot1 写入单测覆盖）；
+- Qt：`0f7de8d`（返工单仅接口循环、relabel 优先 `new_device_sn`、no_flash 提示）+ `42b0b6f`（UI 用例，生产入口禁用断言）；
+- 仍 in progress（第 3 批）：loop 接线 `claim_key` / SM13 板端 DEVICE_SN 回读、`relabel_required` 运行期置位、`version_warning` 版本预检运行期逻辑。
+
 ---
 
 ## 8. 缺陷模板
@@ -208,10 +228,10 @@ pytest backend/tests/test_rework_contract.py -q --runxfail -k "c21 or c22"
 
 ## 9. 覆盖缺口与风险（当前）
 
-1. **第 1 批已落盘并 regression**：后端 `492e4f7` + 边界 `8a91e08`；契约 `7758c83` + `b2e75cb` + `fd01e41`；R-01…R-07 已修复（见 7 节状态列）；C-21/C-22 已转 green，`test_rework_contract.py + test_rework_core.py` → 57 passed（7.3）。产测码口径已由 PM 14:16 统一为 `^[0-9A-Z]{4,32}$`（边界 4/7/8/11/16/17/32 接受，3/33 位与非法字符拒绝）。
-2. **第 2 批 loop 进行中**：`ready=false` 拒绝建任务（C-21）与 `fill_results` 返回 `deduped`（C-22）已实现并转绿；集成矩阵 I-01…I-08 依赖任务表四列 + 任务创建 API 策略字段 + `interface_loop` 返工分支，暂无法执行；C-20（reburn 缺 `new_device_sn` 拒绝）待第 2 批。
+1. **第 1/2 批已落盘并回归**：第 1 批 `492e4f7` + `8a91e08` + 契约 `7758c83`/`b2e75cb`/`fd01e41`；第 2 批 `549b2d4` + `91050a9`；R-01…R-08 已修复；C-20/C-21/C-22 green；四套 rework 测试 **75 passed**（7.4）。产测码口径 `^[0-9A-Z]{4,32}$`。
+2. **第 3 批收尾中**：`e9f2f32`（production 400 guard，I-10 green）、`89f4309`（`set-device-sn` 单测 7 例 green）、Qt `0f7de8d`/`42b0b6f` green；loop 接线（`claim_key`/SM13 板端 DEVICE_SN 回读）、`relabel_required` 运行期置位、`version_warning` 版本预检 in progress。
 3. **IDH 示例已到、未部署**：代码开发 15:03 给出 P1 最小响应/回填示例（本地提交 `8476f49`，未 push、未部署）；已据此校准 fixture（F2/F4/F6）并加 C-23/I-09；真机联调需部署后另开窗口。
-4. **真板冻结**：B-01…B-04 只登记不执行；reburn 依赖可牺牲板（PM 协调）。
+4. **真板冻结**：B-01…B-04 只登记不执行；reburn 依赖可牺牲板（PM 协调）。I-02（SM13 keep+flash）、I-05（同工位 API 409）按 PM 16:11 裁决标“待真板/联调”。
 5. **`rework.enabled` 开关**：文档 11 节要求默认关闭；测试需加「开关关闭时返工任务被拒/不生效」用例（待后端确认开关落点后补）。
 6. **并发 409 维度**：按 PM 裁决只按 `station_ip`；`station_no` 不参与，矩阵 I-05 已按此写。
-7. **IDH 官方示例新增字段的平台透传**（`items[].status/reason/replaced_by`、order `ready/reason/blocked_count`）归第 2 批；fixture 已带上，平台侧透传断言随第 2 批补。
+7. **IDH 官方示例新增字段的平台透传**（`items[].status/reason/replaced_by`、order `ready/reason/blocked_count`）已在 `91050a9` 落地并由 `test_rework_core.py` 覆盖。
