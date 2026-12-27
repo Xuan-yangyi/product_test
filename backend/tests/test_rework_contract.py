@@ -959,3 +959,65 @@ def test_c29_interface_loop_api_base_honors_pt_api_base_env():
     assert out.stdout.strip().splitlines()[-1] == "http://127.0.0.1:8098/api/v1"
 
 
+def test_c30_sm13_reburn_fill_sn_falls_back_to_snapshot_sn0(
+        monkeypatch, mocker, tmp_path):
+    """C-30（D-REWORK-04 / 8b9a322）：身份回传缺失（identity_item 为空）时，
+    SM13 reburn 自动回填的 sn 从工单快照按 new_device_sn/ref_sn 取 SN0，
+    device_sn 仍为新号、ref_sn 为旧号。"""
+    payload = fx.rework_sm13_payload(reburn=True)
+    fake = _mock_order(monkeypatch, mocker, tmp_path, payload,
+                       line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    mocker.patch.object(idh_service, "upload_device_identity",
+                        return_value={"ok": False, "item": None})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    task = {
+        "test_id": "t-c30", "status": "completed",
+        "test_type": "sm13_interface_test", "product_model": "SM13",
+        "serial_number": fx.NEW_DEV_SM_A,
+        "params": {"wo_no": WO_SM13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_ip": "10.0.0.10",
+                   "device_sn": fx.NEW_DEV_SM_A, "ref_sn": fx.SN0_A},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    res = idh_service.auto_fill_on_complete(task)
+    assert res and res["updated"] == 1
+    calls = fake.fill_calls()
+    assert len(calls) == 1
+    item = calls[0]["body"]["results"][0]
+    assert item["sn"] == fx.SN0_A
+    assert item["device_sn"] == fx.NEW_DEV_SM_A
+    assert item["ref_sn"] == fx.SN0_A
+    assert item["passed"] is True
+
+
+def test_c31_se13_reburn_fill_omits_sn_even_when_identity_missing(
+        monkeypatch, mocker, tmp_path):
+    """C-31（D-REWORK-04 / 8b9a322 回归）：SE13 device-only reburn 在身份回传
+    缺失（identity_item 为空）时，快照兜底取到的 sn 仍为 ""，fill_results 必须
+    省略 sn 键，只带 device_sn=新号、ref_sn=旧号。"""
+    payload = fx.rework_se13_payload(reburn=True)
+    fake = _mock_order(monkeypatch, mocker, tmp_path, payload,
+                       line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    mocker.patch.object(idh_service, "upload_device_identity",
+                        return_value={"ok": False, "item": None})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    task = {
+        "test_id": "t-c31", "status": "completed",
+        "test_type": "se13_interface_test", "product_model": "SE13",
+        "serial_number": fx.NEW_DEV_A,
+        "params": {"wo_no": WO_SE13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_ip": "10.0.0.9",
+                   "device_sn": fx.NEW_DEV_A, "ref_sn": fx.DEV_A},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    res = idh_service.auto_fill_on_complete(task)
+    assert res and res["updated"] == 1
+    calls = fake.fill_calls()
+    assert len(calls) == 1
+    item = calls[0]["body"]["results"][0]
+    assert "sn" not in item
+    assert item["device_sn"] == fx.NEW_DEV_A
+    assert item["ref_sn"] == fx.DEV_A
+    assert item["passed"] is True
