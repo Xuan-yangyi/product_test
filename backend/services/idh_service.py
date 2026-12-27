@@ -2618,7 +2618,23 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         if not sn:
             logger.info("IDH 自动回填跳过：测试记录中无 SN")
             return None
-        if (not _sn_in_work_order(sn, cfg, wo or code)
+        _p0 = task.get("params") or {}
+        ref_sn0 = str(task.get("ref_sn") or _p0.get("ref_sn") or "").strip()
+        rework_new_sn_ok = False
+        if ref_sn0 and ref_sn0 != sn:
+            # 返工 reburn：测试用的是 new_device_sn，工单清单里只有旧号，
+            # 必须按 (旧号 -> 新号) 的替换关系放行回填。
+            snap0 = get_work_order_snapshot(code, wo)
+            for _it in (snap0.get("items") or []):
+                if not isinstance(_it, dict):
+                    continue
+                if (str(_it.get("new_device_sn") or "").strip() == sn
+                        and ref_sn0 in (str(_it.get("device_sn") or "").strip(),
+                                        str(_it.get("sn") or "").strip())):
+                    rework_new_sn_ok = True
+                    break
+        if (not rework_new_sn_ok
+                and not _sn_in_work_order(sn, cfg, wo or code)
                 and not _sn_in_interface_claims(sn, code)):
             logger.info(f"IDH 自动回填跳过：SN {sn} 不属于工单 {wo or code} 的烧录批次")
             return None

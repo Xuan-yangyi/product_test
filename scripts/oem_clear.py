@@ -703,7 +703,9 @@ def set_device_sn_result(ip: str, value: str, line: str = "SE13", *,
     """
     import fcntl as _fcntl
     import time as _time
-    lock_path = "/tmp/oem_clear_host.lock"
+    lock_path = os.environ.get("OEM_CLEAR_LOCK") or (
+        "/data/product_test/data/oem_clear.lock" if os.geteuid() == 0
+        else "/tmp/oem_clear_host.lock")
     try:
         fh = open(lock_path, "w")
     except Exception as e:
