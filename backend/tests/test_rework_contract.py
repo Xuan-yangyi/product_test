@@ -1021,3 +1021,130 @@ def test_c31_se13_reburn_fill_omits_sn_even_when_identity_missing(
     assert item["device_sn"] == fx.NEW_DEV_A
     assert item["ref_sn"] == fx.DEV_A
     assert item["passed"] is True
+
+
+# ---------------------------------------------------------------- C-32 / C-33 / C-34
+# 后端 code review（PM 18:52 批准修复）三缺陷：D-REWORK-05/06/07。
+@pytest.mark.xfail(
+    strict=True,
+    reason="D-REWORK-05 待后端：跨返工单冲突只探本单 identity_key/claim_identity，reburn 新号落库后漏检",
+)
+def test_c32_cross_rework_order_conflict_detected_after_reburn_claim(
+        monkeypatch, mocker, tmp_path):
+    """D-REWORK-05：A 单 reburn 按新号落 claim 后，B 单同旧号 keep 或换新号 reburn
+    都必须被跨单冲突拒绝（in_use）。"""
+    p_rw1 = fx.rework_se13_payload(code="AATEKHP8RW1", reburn=True)
+    p_keep = fx.rework_se13_payload(code="AATEKHP8RW3")
+    p_rw2 = fx.rework_se13_payload(code="AATEKHP8RW2", reburn=True)
+    p_rw2["items"][0]["new_device_sn"] = "HQDZTE0BFABBF0289"
+    p_rw2["items"][0]["claim_identity"] = "HQDZTE0BFABBF0289"
+    p_rw2["items"][0]["replaced_by"] = "HQDZTE0BFABBF0289"
+    fake = fx.FakeIdh(order_payloads={
+        "AATEKHP8RW1": p_rw1, "AATEKHP8RW3": p_keep, "AATEKHP8RW2": p_rw2})
+    _install(monkeypatch, mocker, tmp_path, fake,
+             line="SE13", code="AATEKHP8RW1", wo=WO_SE13)
+    for code in ("AATEKHP8RW1", "AATEKHP8RW3", "AATEKHP8RW2"):
+        idh_service.fetch_work_order("", code)
+    assert idh_service.claim_rework_item(
+        "AATEKHP8RW1", WO_SE13, "SE13", fx.DEV_A, task_id="t-rw1")[0] is True
+    ok_keep, reason_keep = idh_service.claim_rework_item(
+        "AATEKHP8RW3", WO_SE13, "SE13", fx.DEV_A, task_id="t-keep")
+    assert (ok_keep, reason_keep) == (False, "in_use")
+    ok_rw2, reason_rw2 = idh_service.claim_rework_item(
+        "AATEKHP8RW2", WO_SE13, "SE13", fx.DEV_A, task_id="t-rw2")
+    assert (ok_rw2, reason_rw2) == (False, "in_use")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="D-REWORK-06 待后端：keep 时板端 DEVICE_SN != SN0，auto_fill 归属 guard 三路都不命中被跳过",
+)
+def test_c33_keep_auto_fill_not_skipped_when_sn0_differs_from_device_sn(
+        monkeypatch, mocker, tmp_path):
+    """D-REWORK-06：SM13 keep 清单 sn=SN0_A、板端 DEVICE_SN=...0038（!= SN0）时，
+    auto_fill_on_complete 不得因“SN 不属于工单”跳过；回填 sn=SN0_A、
+    device_sn=板端 DEVICE_SN、ref_sn=SN0_A。"""
+    fake = _mock_order(monkeypatch, mocker, tmp_path,
+                       fx.rework_sm13_payload(),
+                       line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    board_dev = "HQDZTM0BFABBG0038"
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SM13, "SM13", device_sn=board_dev, sn0=fx.SN0_A,
+        task_id="t-keep")[0] is True
+    mocker.patch.object(idh_service, "upload_device_identity", return_value={
+        "ok": True, "item": {"sn": fx.SN0_A, "device_sn": board_dev}})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    task = {
+        "test_id": "t-keep", "status": "completed",
+        "test_type": "sm13_interface_test", "product_model": "SM13",
+        "serial_number": board_dev,
+        "params": {"wo_no": WO_SM13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_ip": "10.0.0.10",
+                   "device_sn": board_dev, "ref_sn": fx.SN0_A},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    res = idh_service.auto_fill_on_complete(task)
+    assert res and res["updated"] == 1
+    calls = fake.fill_calls()
+    assert len(calls) == 1
+    item = calls[0]["body"]["results"][0]
+    assert item["sn"] == fx.SN0_A
+    assert item["device_sn"] == board_dev
+    assert item["ref_sn"] == fx.SN0_A
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="D-REWORK-07 待后端：offline 入队用 SN0、直连成功 supersede_pending 用新号，pending 不作废",
+)
+def test_c34_direct_fill_supersedes_pending_outbox_with_same_sn_key(
+        monkeypatch, mocker, tmp_path):
+    """D-REWORK-07：SM13 reburn 断网失败入 outbox（sn=SN0_A）后恢复直连成功，
+    同一次结果对应的 pending 行必须被作废（superseded），避免后续 flush 重复回填。"""
+    import sqlite3
+    fake = _mock_order(monkeypatch, mocker, tmp_path,
+                       fx.rework_sm13_payload(reburn=True),
+                       line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SM13, "SM13", device_sn="HQDZTM0BFABBG0038",
+        sn0=fx.SN0_A, task_id="t-07")
+    mocker.patch.object(idh_service, "upload_device_identity", return_value={
+        "ok": True, "item": {"sn": fx.SN0_A, "device_sn": fx.NEW_DEV_SM_A}})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    task = {
+        "test_id": "t-07", "status": "completed",
+        "test_type": "sm13_interface_test", "product_model": "SM13",
+        "serial_number": fx.NEW_DEV_SM_A,
+        "params": {"wo_no": WO_SM13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_ip": "10.0.0.10",
+                   "device_sn": fx.NEW_DEV_SM_A, "ref_sn": fx.SN0_A},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+
+    def _offline(*a, **k):
+        raise RuntimeError("无法连接 IDH 平台：offline")
+
+    monkeypatch.setattr(idh_service, "_request", _offline)
+    assert idh_service.auto_fill_on_complete(task) is None
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        rows = con.execute(
+            "SELECT sn, status FROM idh_outbox WHERE test_id=?",
+            ("t-07",)).fetchall()
+    finally:
+        con.close()
+    assert rows == [(fx.SN0_A, "pending")]
+
+    monkeypatch.setattr(idh_service, "_request", fake.request)
+    res = idh_service.auto_fill_on_complete(task)
+    assert res and res["updated"] == 1
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        rows2 = con.execute(
+            "SELECT sn, status FROM idh_outbox WHERE test_id=?",
+            ("t-07",)).fetchall()
+    finally:
+        con.close()
+    assert rows2 == [(fx.SN0_A, "superseded")]
