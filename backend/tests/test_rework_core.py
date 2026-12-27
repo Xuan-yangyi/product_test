@@ -362,3 +362,50 @@ def test_line_fields_se13_preserve_target_device_sn():
     assert parsed["MAC0"] == "000000000000"
     assert parsed["DEVICE_SN"] == fx.NEW_DEV_A
     assert parsed["PRODUCT"] == "SE13"
+
+
+# ---------------------------------------------------------------- 第 2 批：items 状态透传 / ready / deduped
+def test_canonical_items_passes_through_status_reason_replaced_by(monkeypatch, mocker, tmp_path):
+    payload = fx.rework_se13_payload(reburn=True)
+    _install(monkeypatch, mocker, tmp_path, payload)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    it = data["items"][0]
+    assert it["status"] == "ready"
+    assert it["reason"] == ""
+    assert it["replaced_by"] == fx.NEW_DEV_A
+    assert it["identity_policy"] == "reburn"
+    assert it["allow_retest"] is True
+
+
+def test_normalize_ready_false_passthrough(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_pending_payload())
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["order_type"] == "rework"
+    assert data["ready"] is False
+    assert data["reason"] == fx.REWORK_SN_NOT_ASSIGNED
+    assert data["sn_total"] == 0
+    assert data["items"] == []
+    snap = idh_service.get_work_order_snapshot(fx.RW_CODE)
+    assert snap.get("ready") is False
+    assert snap.get("reason") == fx.REWORK_SN_NOT_ASSIGNED
+
+
+def test_fill_returns_deduped_count(monkeypatch, mocker, tmp_path):
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    fake.fill_response = {"code": 0, "message": "ok",
+                          "data": {"updated": 0, "deduped": 1}}
+    res = idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A)],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    assert res["deduped"] == 1
+    assert res["updated"] == 0
+
+
+def test_work_order_claim_items_carries_rework_fields(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    items = idh_service._work_order_claim_items(fx.RW_CODE, WO_SE13)
+    assert items[0]["new_device_sn"] == fx.NEW_DEV_A
+    assert items[0]["status"] == "ready"
+    assert items[0]["replaced_by"] == fx.NEW_DEV_A

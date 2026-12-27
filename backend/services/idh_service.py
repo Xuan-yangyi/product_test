@@ -476,11 +476,14 @@ def _canonical_items(data: dict) -> List[dict]:
             device_sn = str(x.get("device_sn") or "").strip()
             item = {k: str(x.get(k) or "").strip()
                     for k in ("sn", "device_sn", "mac0", "mac1")}
-            # 返工单透传：来源/策略/新号（旧生产单没有这些字段，保持原样）
+            # 返工单透传：来源/策略/新号/条目状态（旧生产单没有这些字段，保持原样）
             for k in ("source_wo_no", "source_wo_id", "source_status",
-                      "identity_policy", "action", "new_device_sn"):
-                if x.get(k) is not None:
+                      "identity_policy", "action", "new_device_sn",
+                      "status", "reason", "replaced_by"):
+                if k in x:
                     item[k] = str(x.get(k) or "").strip()
+            if "allow_retest" in x:
+                item["allow_retest"] = bool(x.get("allow_retest"))
         else:
             continue
         # 老数据只有 SN 时，用 SN 当 Device SN 兜底（identity 接口要求 device_sn）；
@@ -848,6 +851,35 @@ def _result_state(status: str, result: str = "") -> str:
     return s.upper() if s else ""
 
 
+def get_work_order_snapshot(test_code: str, wo_no: str = "") -> dict:
+    """读取本地工单快照 payload（test_code 优先，其次 wo_no）；没有返回 {}。"""
+    try:
+        code = normalize_test_code(test_code or "") if test_code else ""
+    except Exception:
+        code = ""
+    if not code and not wo_no:
+        return {}
+    con = _results_db()
+    try:
+        _ensure_work_orders_table(con)
+        row = None
+        if code:
+            row = con.execute(
+                "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+                (code,)).fetchone()
+        if not row and wo_no:
+            row = con.execute(
+                "SELECT payload_json FROM idh_work_orders WHERE wo_no=? "
+                "ORDER BY updated_at DESC LIMIT 1", (str(wo_no).strip(),)).fetchone()
+        if not row:
+            return {}
+        return json.loads(row["payload_json"] or "{}")
+    except Exception:
+        return {}
+    finally:
+        con.close()
+
+
 def _work_order_claim_items(test_code: str, wo_no: str = "") -> list[dict]:
     """按工单快照的原始顺序返回待测 Device SN（用于接口循环顺序取号）。"""
     code = normalize_test_code(test_code)
@@ -878,12 +910,19 @@ def _work_order_claim_items(test_code: str, wo_no: str = "") -> list[dict]:
         if not ds or ds in seen:
             continue
         seen.add(ds)
-        out.append({
+        row = {
             "device_sn": ds,
             "sn": str(item.get("sn") or ds).strip(),
             "mac0": str(item.get("mac0") or "").strip(),
             "mac1": str(item.get("mac1") or "").strip(),
-        })
+        }
+        # 返工条目附加字段：供 claim_rework_item / 接口循环按策略识别
+        for k in ("new_device_sn", "source_wo_no", "source_status",
+                  "identity_policy", "action", "status", "reason",
+                  "replaced_by"):
+            if k in item:
+                row[k] = str(item.get(k) or "").strip()
+        out.append(row)
     return out
 
 
@@ -1418,6 +1457,17 @@ def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
     for key in ("sn_required", "mac_required"):
         if key in data and data[key] is not None:
             data[key] = bool(data[key])
+    # 返工单 readiness：ready=false（如 rework_sn_not_assigned）必须透传到创建接口
+    if "ready" in data and data.get("ready") is not None:
+        data["ready"] = bool(data.get("ready"))
+    elif order_type == "rework":
+        data["ready"] = bool(data["items"])
+    data["reason"] = str(data.get("reason") or "").strip()
+    if "blocked_count" in data:
+        try:
+            data["blocked_count"] = int(data.get("blocked_count") or 0)
+        except (TypeError, ValueError):
+            data["blocked_count"] = 0
     # 内部任务/号段/回填按测试键（SN 优先）工作；界面展示仍用 items[].sn
     data["sn_list"] = [_test_key(i) for i in data["items"]]
     data["sn_count"] = len(data["items"])
@@ -1880,6 +1930,7 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
         logger.warning(f"保存回填历史失败（忽略）: {e}")
     d = res.get("data") or {}
     return {"updated": d.get("updated", len(items)),
+            "deduped": int(d.get("deduped") or 0),
             "wo_id": d.get("wo_id", ""), "wo_no": d.get("wo_no", ""),
             "test_code": d.get("test_code", ""),
             "message": res.get("message") or "回填成功"}
