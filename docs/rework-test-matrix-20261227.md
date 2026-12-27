@@ -3,8 +3,8 @@
 - 负责：代码测试员
 - 依据：`docs/rework-order-development-20261227.md` 第 10 节 + PM 13:55 四项契约裁决 + PM 14:16 产测码口径（`^[0-9A-Z]{4,32}$`、可选 `rework_of_test_code`）+ IDH 最终示例（17:00，IDH 855bd03/857bd03：`items[].identity_key`/`items[].claim_identity`/顶层 `rework_of_test_code_source`）
 - 约束：只本地测试/本地提交，不部署、不动现场、不碰 SE9/SE13/SM13；真板用例只列清单不执行（Round 1–3 为 PM 执行，测试员只读验收）
-- 状态：第 1 批 `492e4f7`（后端）+ `8a91e08`（边界）；第 2 批 `549b2d4` + `91050a9`；第 3 批 `e9f2f32`（production 400 guard）+ `89f4309` + `6745cc9`（`scripts/oem_clear.py set-device-sn`）+ `041ea4a`（boot1 patch 接线/claim_key）+ `3c12ac9` + `271d732` + `729d2fe`（relabel 置位/提示）+ `ff9c9a9`（版本预检）+ `1157f4a`（主机侧串行锁）+ `493b7df`（DEVICE_SN 最长 17 字节）+ `62b9847`（reburn 自动回填放行 + root 主机锁）+ `58af56b`（主机锁按 uid 隔离可降级 + 平台侧 new_device_sn ≤17 校验）+ `9f5c86b`（Q-01：relabel 仅 SE13 置位）+ `4ba272e`（interface_loop.API_BASE 支持 PT_API_BASE）+ Qt `0f7de8d`/`42b0b6f`/`f11d76c`/`5a28f83`/`309e553`。
-  契约/单测：`test_rework_contract.py` 41 passed + 1 xfailed（C-26 等后端 claim_identity；C-29 已随 `4ba272e` 转 green）+ `test_rework_core.py` 26 + `test_rework_loop.py` 20 + `test_rework_oem_set_sn.py` 13 → **100 passed, 1 xfailed**（7.7）；IDH 最终示例已到（17:00，**仍未部署**）。
+- 状态：第 1 批 `492e4f7`（后端）+ `8a91e08`（边界）；第 2 批 `549b2d4` + `91050a9`；第 3 批 `e9f2f32`（production 400 guard）+ `89f4309` + `6745cc9`（`scripts/oem_clear.py set-device-sn`）+ `041ea4a`（boot1 patch 接线/claim_key）+ `3c12ac9` + `271d732` + `729d2fe`（relabel 置位/提示）+ `ff9c9a9`（版本预检）+ `1157f4a`（主机侧串行锁）+ `493b7df`（DEVICE_SN 最长 17 字节）+ `62b9847`（reburn 自动回填放行 + root 主机锁）+ `58af56b`（主机锁按 uid 隔离可降级 + 平台侧 new_device_sn ≤17 校验）+ `9f5c86b`（Q-01：relabel 仅 SE13 置位）+ `4ba272e`（interface_loop.API_BASE 支持 PT_API_BASE）+ `5befd22`（claim_identity 对齐 IDH 最终示例，C-26 去 xfail 转 green）+ Qt `0f7de8d`/`42b0b6f`/`f11d76c`/`5a28f83`/`309e553`。
+  契约/单测：`test_rework_contract.py` 42 passed + `test_rework_core.py` 26 + `test_rework_loop.py` 20 + `test_rework_oem_set_sn.py` 13 → **101 passed, 0 xfailed**（7.8）；IDH 最终示例已到（17:00，**仍未部署**）。
   上板调试：Round 1 PASS（SM13 `set-device-sn` patch→回读→restore）；Round 2 PASS（SM13 keep+no_flash，task `ba054f3fbb2c`）；Round 3 功能通过、回填待复验（SM13 reburn+no_flash，task `0c3865e46060`：boot1 0038→9038、SN0/MAC 不变、1/1 PASS、relabel=1 为修复前历史行为；D-REWORK-01/02 已修 `62b9847`，D-REWORK-03 已修 `4ba272e`）；B-01 green，B-03 部分通过，B-02/B-04 待定；真板冻结，等独占窗口。
   PM 16:11 裁决：I-10 由后端单测覆盖、I-01 核心由 `test_rework_loop.py` 覆盖（不再强制新建 `test_rework_integration.py`）；I-02/I-05 待真板/联调。
 
@@ -15,7 +15,7 @@
 | 文件 | 负责人 | 内容 | 当前状态 |
 |---|---|---|---|
 | `backend/tests/rework_fixtures.py` | 代码测试员维护（后端只读） | 唯一共享 fixture 模块：常量 + `FakeIdh` + `install_fake_idh` + `rework_pending_payload` | 已随 `492e4f7` 提交；按 IDH 官方示例（15:03）校准 ready/blocked_count/status/reason/replaced_by/allow_retest/product_model 带括号；本次按 IDH 最终示例（17:00）补 `items[].identity_key`/`items[].claim_identity` 与顶层 `rework_of_test_code_source="explicit"`（SE13 device-only / SM13 / reburn 三组） |
-| `backend/tests/test_rework_contract.py` | 代码测试员 | 4 组 fixture 断言 + 归一化/认领/回填契约用例 + 官方示例字段断言 + C-21/C-22/C-23 + C-24/C-25/C-26 + C-27（Q-01 relabel）+ C-28（接口循环 reburn 完成自动调度回填）+ C-29（`PT_API_BASE`，`4ba272e` 后已转 green） | 本次：**41 passed + 1 xfailed**（C-26 仍 strict xfail 等 claim_identity；C-29 随 `4ba272e` 转 green；`--runxfail` 确认 C-26 为断言真红）；C-28 覆盖 `_start_test` 参数 → TestManager completed → `auto_fill_on_complete` → mock 回填新号/旧号 |
+| `backend/tests/test_rework_contract.py` | 代码测试员 | 4 组 fixture 断言 + 归一化/认领/回填契约用例 + 官方示例字段断言 + C-21/C-22/C-23 + C-24/C-25/C-26 + C-27（Q-01 relabel）+ C-28（接口循环 reburn 完成自动调度回填）+ C-29（`PT_API_BASE`） | **42 passed, 0 xfailed**（C-29 随 `4ba272e` 转 green；C-26 随 `5befd22` 去 xfail 转 green）；C-28 覆盖 `_start_test` 参数 → TestManager completed → `auto_fill_on_complete` → mock 回填新号/旧号 |
 | `backend/tests/test_rework_integration.py` | 代码测试员 | 四组合 mock 集成、同工位并发 409、outbox 补发 | 按 PM 16:11 裁决不再强制新建：I-01 核心由 `test_rework_loop.py` 覆盖、I-10 由后端单测覆盖；I-02/I-05 待真板/联调 |
 | `backend/tests/test_rework_loop.py` | 后端开发者 | 返工 loop 分支单测（no_flash、认领、策略透传、reburn 校验、production guard、boot1 patch、relabel、版本预检、claim_key） | `549b2d4` + `e9f2f32` + 第 3 批接线 + `9f5c86b`，20 passed（7.6） |
 | `backend/tests/test_rework_oem_set_sn.py` | 后端开发者 | `oem_clear.py set-device-sn` 单测（mock ssh，含主机锁 per-uid/0666/EACCES 降级/竞争超时） | `89f4309` + `493b7df` + `1157f4a` + `58af56b`，13 passed（7.6） |
@@ -70,7 +70,7 @@
 | C-23 | 归一化 | `test_c23_product_model_with_parentheses_still_se13` | `product_model="SE13(S64-A0-A3-10)"` | `_order_is_se13` 子串匹配为 True；仍按 device-only 归一化（sn=""、sn_from_device=true、test_key=device_sn） | `_order_is_se13` / `_canonical_items` |
 | C-24 | IDH 最终示例 | `test_c24_identity_key_prefers_device_sn` | F2/F3/F4 + SM13 reburn；断言 `rework_of_test_code_source=="explicit"` | `identity_key = device_sn 优先，否则 sn`：SE13 `sn=""` → `identity_key=device_sn`（旧号）；SM13 `device_sn=""` → `identity_key=sn`（SN0） | fixture 对齐 IDH 855bd03/857bd03 |
 | C-25 | IDH 最终示例 | `test_c25_claim_identity_reburn_new_sn_keep_identity_key` | F2/F3（keep）与 F4/SM13 reburn | reburn：`claim_identity == new_device_sn == replaced_by` 且 ≠ `identity_key`；keep：`claim_identity == identity_key` | 同上 |
-| C-26 | 认领口径 | `test_c26_claim_key_uses_claim_identity` | SM13 reburn（板端 SN0=SN0_A）/ SE13 reburn（板端 DEVICE_SN=DEV_A）/ SM13 keep | `_claim_item` 用 `identity_key` 匹配板子，但 `claim_key` 用 `claim_identity`（reburn=新号、keep=旧号），`ref_device_sn` 记录旧号；claim 表键为新号 | **strict xfail**：等后端 claim_identity 对齐提交（PM 17:07 任务）；`--runxfail` 实测为断言红 `claim_key=旧号` 而非 TypeError；提交后去 xfail |
+| C-26 | 认领口径 | `test_c26_claim_key_uses_claim_identity` | SM13 reburn（板端 SN0=SN0_A）/ SE13 reburn（板端 DEVICE_SN=DEV_A）/ SM13 keep（各用独立产测码） | `_claim_item` 用 `identity_key` 匹配板子，但 `claim_key` 用 `claim_identity`（reburn=新号、keep=旧号），`ref_device_sn` 记录旧号；claim 表键为新号 | **已修复 `5befd22`**（green；去 xfail）；修复前 `--runxfail` 实测断言红 `claim_key=旧号 != 新号`（非 TypeError） |
 | C-27 | relabel 口径（Q-01） | `test_c27_relabel_required_only_se13_reburn` | SE13 reburn / SM13 reburn / SE13 keep / SM13 keep 调 `_mark_relabel_required` | 仅 SE13 reburn 置 `relabel_required=1` 且 message 含“请重贴标签（新 DEVICE_SN=…）”；SM13 reburn（标签=SN0）与所有 keep 保持 0/未置位 | `interface_loop._mark_relabel_required`（已实现，green，`9f5c86b`；矩阵 Q-01 已关闭） |
 | C-28 | 自动回填调度 | `test_c28_interface_loop_reburn_completion_schedules_auto_fill` | SM13 reburn；`_start_test` 下发 params → `TestManager.create_test` → `_on_status_change(completed)` → `auto_fill_on_complete` → FakeIdh | `_start_test` params 含 `source=interface_loop`、`serial_number=device_sn=新号`、`ref_sn=旧号`；交 `auto_fill_on_complete` 的 task `status=completed`、`params.source=interface_loop`、`serial_number=新号`、`params.ref_sn=旧号`；mock 收到 `POST .../sn`，`sn/device_sn=新号`、`ref_sn=旧号`、`passed=true` | `interface_loop._start_test` + `test_manager._on_status_change` + `idh_service.auto_fill_on_complete`（green） |
 | C-29 | 实例隔离 | `test_c29_interface_loop_api_base_honors_pt_api_base_env` | `PT_API_BASE=http://127.0.0.1:8098/api/v1` 子进程导入 `interface_loop` | `interface_loop.API_BASE` 读 `PT_API_BASE`（与 `flow_manager.py:64`/`ptm_client.py:194` 一致，缺省 8099）；隔离实例子测试打本实例，不再落到 8099 | **已修复 `4ba272e`**（green；去 xfail） |
@@ -252,12 +252,12 @@ pytest backend/tests/test_rework_contract.py -q --runxfail -k "c24 or c25 or c26
   `items[].identity_key`（device_sn 优先否则 sn：SE13=`device_sn`、SM13=`sn`）、
   `items[].claim_identity`（reburn=`new_device_sn`、keep=`identity_key`）、
   顶层 `rework_of_test_code_source="explicit"`；生产单 fixture 不变。
-- **新增契约用例**：C-24 `identity_key` 优先级（SE13 `sn=""` → device_sn；SM13 → SN0）；C-25 reburn `claim_identity=new_device_sn` / keep `claim_identity=identity_key`（SE13 + SM13 各一例）；C-26 平台 `_claim_item` 的 `claim_key` 用 `claim_identity`、板子匹配仍用 `identity_key`、`ref_device_sn` 记旧号（strict xfail，等后端 claim_identity 对齐提交后去 xfail）；C-27（Q-01）`_mark_relabel_required` 仅 SE13 reburn 置 `relabel_required=1`，SM13 reburn 与 keep 不置位。
+- **新增契约用例**：C-24 `identity_key` 优先级（SE13 `sn=""` → device_sn；SM13 → SN0）；C-25 reburn `claim_identity=new_device_sn` / keep `claim_identity=identity_key`（SE13 + SM13 各一例）；C-26 平台 `_claim_item` 的 `claim_key` 用 `claim_identity`、板子匹配仍用 `identity_key`、`ref_device_sn` 记旧号（当时 strict xfail；已随 `5befd22` 去 xfail 转 green，见 7.8）；C-27（Q-01）`_mark_relabel_required` 仅 SE13 reburn 置 `relabel_required=1`，SM13 reburn 与 keep 不置位。
 - **`62b9847`**：reburn 新号自动回填放行（D-REWORK-02）+ root 主机锁路径（D-REWORK-01）；测试员探针确认 SM13/SE13 reburn 新号 + `ref_sn` 旧号自动回填通过、payload `device_sn=新号`/`ref_sn=旧号`；该 commit 未附单测。
 - **`58af56b`**：主机锁按 uid 隔离 + EACCES 降级 DUT flock；平台侧 create_batch/claim_rework_item 校验 reburn `new_device_sn ≤17` 字节（17 通过 / 18 拒绝；纠正此前 16 字节误判）。
 - **`9f5c86b`（Q-01）**：`_mark_relabel_required` 仅 SE13 置位；SM13 reburn 保持 0；Round 3 真板 SM13 `relabel_required=1` 记录为修复前历史证据（矩阵 C-27 覆盖新口径；Qt fixture 已标历史样本 `5a28f83`/`309e553`）。
 - **真板 Round 2/3**：见第 6 节；B-01 SM13 keep+no_flash PASS（task `ba054f3fbb2c`）；B-03 SM13 reburn+no_flash 功能通过、回填待复验（task `0c3865e46060`，D-REWORK-02 修复后待 Round 4 复验）；D-REWORK-01/02 与 P2 流程风险已记入第 7 节。
-- **待后端**：claim_identity 对齐（PM 17:07 任务：`claim_rework_item` 可选 `claim_identity`、`_claim_item` 读取、claim/burn/claim_key 用新号）；提交后去 C-26 xfail 并复跑四套。
+- **claim_identity 对齐**：已由后端 `5befd22` 完成（items 透传 `identity_key`/`claim_identity`；匹配旧号、claim/burn/claim_key 用 `claim_identity`；SE13 只按 DEVICE_SN 匹配）；C-26 去 xfail 转 green，见 7.8。
 - **待复验/待测**：reburn 自动回填（Round 4 独占窗口）、flash 路径（B-02/B-04）、SE13 真板、IDH 部署后的真机联调（I-09）。
 
 ### 7.7 自动回填调度调查 + 实例隔离缺陷（HEAD `208c3ef` + `4ba272e`）
@@ -278,6 +278,26 @@ pytest backend/tests/test_rework_contract.py -q --runxfail -k "c26"
   - 修复：`4ba272e` 已改 `API_BASE = os.environ.get("PT_API_BASE", "http://127.0.0.1:8099/api/v1").rstrip("/")`（与 `flow_manager.API_BASE` 同款）；C-29 去 xfail 转 green；待隔离实例 Round 4 复验 auto_fill。
 - **C-29**：修复前 `PT_API_BASE=http://127.0.0.1:8098/api/v1` 时 `interface_loop.API_BASE` 为 8099（`--runxfail` 断言红）；`4ba272e` 后读取 env，转 green。
 - 说明：C-28 用 `rework_sm13_payload(reburn=True)`；`fetch_work_order` 会就地归一化 payload（`items` 被替换，不再含 `identity_key/claim_identity`），故 `_loop_start_task` 回退用 `sn/device_sn` 取旧号；`_on_status_change` 依赖的 SSH/导出已 mock（`_restore_netplan_backup=AsyncMock`、`result_export.save_test_result`、`upload_device_identity`、`upload_test_log`），不连真板/不发网络。
+
+### 7.8 claim_identity 对齐 green 回归（HEAD `5befd22`）
+
+```
+pytest backend/tests/test_rework_contract.py backend/tests/test_rework_core.py \
+       backend/tests/test_rework_loop.py backend/tests/test_rework_oem_set_sn.py -q
+→ 101 passed, 0 xfailed（contract 42 + core 26 + loop 20 + oem_set_sn 13）
+pytest backend/tests/test_rework_contract.py -q
+→ 42 passed（C-26 去 xfail 转 green）
+```
+
+- **`5befd22`（claim_identity 对齐 IDH 最终示例）**：
+  - `_canonical_items` 与 `_work_order_claim_items` 透传 `identity_key` / `claim_identity`；
+  - `claim_work_order_sn_value` 增加 `claim_key`：成员校验用旧 `identity_key`，claim 表用 `claim_identity`；
+  - `claim_rework_item`：匹配板子用旧号 `identity_key`，claim/burn 用 `claim_identity`（reburn=新号）；跨返工单冲突同时检查旧号/新号；
+  - `interface_loop._claim_item`：`claim_key=claim_identity`、`ref_device_sn=identity_key`、`device_sn=新号`（reburn）；SE13 只按 DEVICE_SN 匹配（避免同库 SM13 快照按 sn0 误命中）；
+  - C-26 去 strict xfail，SE13/SM13 keep/reburn 单测覆盖（`test_rework_core.py` / `test_rework_loop.py` 同步调整）。
+- **C-26 测试隔离修正**：SE13 reburn 与 SM13 keep 子用例改用独立产测码（`AATEKHP8RW2`/`AATEKHP8RW3`），避免同一 `results.db` 里同 `test_code` 快照合并后按 `sn0` 误命中 SM13 条目（真实环境一码一单）。
+- **验证**：四套 rework 101 passed / 0 xfailed；后端全量自报 778 passed / 1 skipped（`5befd22`）。
+- **下一步**：隔离实例复跑 Round 3（确认 SM13 reburn `relabel=0` + 自动回填）→ 独占窗口下 Round 4 / flash 路径（B-02/B-04）→ IDH 部署后真机联调（I-09）。
 
 ---
 
@@ -307,12 +327,12 @@ pytest backend/tests/test_rework_contract.py -q --runxfail -k "c26"
 ## 9. 覆盖缺口与风险（当前）
 
 0. **真板 Round 1–3 暴露的缺陷已修/待复验**：R-10 `493b7df` + `58af56b`（DEVICE_SN ≤17 字节，oem_clear 与平台 create/claim 双侧校验）；R-11 `1157f4a` + `58af56b`（主机侧串行锁，per-uid + 可降级）；D-REWORK-01 `62b9847` + `58af56b`（root 主机锁路径）；D-REWORK-02 `62b9847`（reburn 新号自动回填放行，测试员 C-28 覆盖调度链）；D-REWORK-03 `4ba272e`（`interface_loop.API_BASE` 读 `PT_API_BASE`，隔离实例子测试不再落到 8099；C-29 已转 green）；Q-01 `9f5c86b`（relabel 仅 SE13）；R-12 P2 环境/顺序污染（非返工）；P2-流程-01 单会话窗口（流程）。
-1. **第 1/2 批已落盘并回归**：第 1 批 `492e4f7` + `8a91e08` + 契约 `7758c83`/`b2e75cb`/`fd01e41`；第 2 批 `549b2d4` + `91050a9`；R-01…R-08 已修复；C-20/C-21/C-22 green；四套 rework 测试第 2 批末 **75 passed**（7.4），第 3 批收尾后 **87 passed**（7.5），IDH 最终示例对齐 + Q-01 后 **98 passed + 1 xfailed**（7.6），自动回填调度调查 + C-28/C-29 后 **100 passed + 1 xfailed**（7.7，C-29 已随 `4ba272e` 转 green）。产测码口径 `^[0-9A-Z]{4,32}$`。
-2. **第 3 批 + 真板修复已落盘并回归**：`e9f2f32`（production 400 guard，I-10 green）、`89f4309` + `6745cc9` + `1157f4a` + `493b7df`（`set-device-sn` 单测 13 例 green；串行锁；DEVICE_SN 最长 17 字节）、`041ea4a`（boot1 patch 接线/claim_key）、`3c12ac9` + `271d732` + `729d2fe` + `9f5c86b`（relabel 置位时机/提示/Q-01）、`ff9c9a9`（版本预检告警）、`62b9847`（reburn 自动回填放行 + root 主机锁）、`58af56b`（主机锁按 uid 可降级 + 平台侧 new_device_sn ≤17）、Qt `0f7de8d`/`42b0b6f`/`f11d76c`/`5a28f83`/`309e553`；四套 rework 测试 **98 passed + 1 xfailed**（7.6）；自动回填调度调查 + C-28/C-29 + `4ba272e` 后 **100 passed + 1 xfailed**（7.7）。
+1. **第 1/2 批已落盘并回归**：第 1 批 `492e4f7` + `8a91e08` + 契约 `7758c83`/`b2e75cb`/`fd01e41`；第 2 批 `549b2d4` + `91050a9`；R-01…R-08 已修复；C-20/C-21/C-22 green；四套 rework 测试第 2 批末 **75 passed**（7.4），第 3 批收尾后 **87 passed**（7.5），IDH 最终示例对齐 + Q-01 后 **98 passed + 1 xfailed**（7.6），自动回填调度调查 + C-28/C-29 后 **100 passed + 1 xfailed**（7.7，C-29 已随 `4ba272e` 转 green），`claim_identity` 对齐后 **101 passed / 0 xfailed**（7.8）。产测码口径 `^[0-9A-Z]{4,32}$`。
+2. **第 3 批 + 真板修复已落盘并回归**：`e9f2f32`（production 400 guard，I-10 green）、`89f4309` + `6745cc9` + `1157f4a` + `493b7df`（`set-device-sn` 单测 13 例 green；串行锁；DEVICE_SN 最长 17 字节）、`041ea4a`（boot1 patch 接线/claim_key）、`3c12ac9` + `271d732` + `729d2fe` + `9f5c86b`（relabel 置位时机/提示/Q-01）、`ff9c9a9`（版本预检告警）、`62b9847`（reburn 自动回填放行 + root 主机锁）、`58af56b`（主机锁按 uid 可降级 + 平台侧 new_device_sn ≤17）、Qt `0f7de8d`/`42b0b6f`/`f11d76c`/`5a28f83`/`309e553`、`4ba272e`（API_BASE 支持 `PT_API_BASE`）、`5befd22`（claim_identity 对齐）；四套 rework 测试 **98 passed + 1 xfailed**（7.6）；自动回填调度调查 + C-28/C-29 + `4ba272e` 后 **100 passed + 1 xfailed**（7.7）；`claim_identity` 对齐 + `5befd22` 后 **101 passed / 0 xfailed**（7.8）。
 3. **上板调试**：Round 1 PASS（SM13 `set-device-sn`）；Round 2 PASS（SM13 keep+no_flash，task `ba054f3fbb2c`，B-01 green）；Round 3 功能通过、回填待复验（SM13 reburn+no_flash，task `0c3865e46060`，boot1 0038→9038、SN0/MAC 不变、1/1 PASS、relabel=1 为修复前历史行为、自动回填被守卫跳过 → D-REWORK-02 已修）；B-03 部分通过，B-02/B-04（flash 路径）待定；真板冻结，等 PM 单会话窗口做 Round 4 复验。
-4. **IDH 最终示例已到、未部署**：代码开发 15:03 最小示例 + 17:00 最终示例（IDH 855bd03/857bd03：`items[].identity_key`/`items[].claim_identity`/顶层 `rework_of_test_code_source`；未 push、未部署）；fixture 已按最终示例更新（F2/F3/F4 + C-24/C-25），C-26 等后端 claim_identity 对齐提交后去 xfail；Q-01 relabel 口径见 C-27；真机联调需部署后另开窗口。
+4. **IDH 最终示例已到、未部署**：代码开发 15:03 最小示例 + 17:00 最终示例（IDH 855bd03/857bd03：`items[].identity_key`/`items[].claim_identity`/顶层 `rework_of_test_code_source`；未 push、未部署）；fixture 已按最终示例更新（F2/F3/F4 + C-24/C-25），平台侧 claim_identity 对齐已由 `5befd22` 完成（C-26 转 green，见 7.8）；Q-01 relabel 口径见 C-27；真机联调需部署后另开窗口。
 5. **真板状态**：B-01 green（SM13）、B-03 部分通过；B-02/B-04 待定；I-02（SM13 keep+flash）、I-05（同工位 API 409）按 PM 16:11 裁决标“待真板/联调”；P2-流程-01 要求单会话独占窗口。
 6. **`rework.enabled` 开关**：文档 11 节要求默认关闭；测试需加「开关关闭时返工任务被拒/不生效」用例（待后端确认开关落点后补）。
 7. **并发 409 维度**：按 PM 裁决只按 `station_ip`；`station_no` 不参与，矩阵 I-05 已按此写。
-8. **IDH 官方示例新增字段的平台透传**（`items[].status/reason/replaced_by`、order `ready/reason/blocked_count`）已在 `91050a9` 落地并由 `test_rework_core.py` 覆盖；**最终示例新增 `identity_key`/`claim_identity`/`rework_of_test_code_source`** 的 fixture 断言见 C-24/C-25；平台侧 claim/burn/claim_key 改用 `claim_identity` 见 C-26（待后端提交）。
-9. **缺口**：`auto_fill_on_complete` reburn 放行（`62b9847`）无后端单测（测试员 C-28 已覆盖接口循环 reburn 完成→自动调度→回填链）；D-REWORK-03 已修 `4ba272e`（C-29 green），隔离实例 Round 4 自动回填待真板复验；flash 路径（I-02/I-04/B-02/B-04）与 SE13 真板未测；IDH 部署后真机联调（I-09）未做；`rework.enabled` 开关用例未补；C-26 仍 strict xfail 等后端 `claim_identity` 对齐。
+8. **IDH 官方示例新增字段的平台透传**（`items[].status/reason/replaced_by`、order `ready/reason/blocked_count`）已在 `91050a9` 落地并由 `test_rework_core.py` 覆盖；**最终示例新增 `identity_key`/`claim_identity`/`rework_of_test_code_source`** 的 fixture 断言见 C-24/C-25；平台侧 claim/burn/claim_key 改用 `claim_identity` 已由 `5befd22` 实现（C-26 转 green）。
+9. **缺口**：`auto_fill_on_complete` reburn 放行（`62b9847`）无后端单测（测试员 C-28 已覆盖接口循环 reburn 完成→自动调度→回填链）；D-REWORK-03 已修 `4ba272e`（C-29 green），隔离实例 Round 4 自动回填待真板复验；flash 路径（I-02/I-04/B-02/B-04）与 SE13 真板未测；IDH 部署后真机联调（I-09）未做；`rework.enabled` 开关用例未补。C-26 已随 `5befd22` 转 green（见 7.8），四套 rework 测试 101 passed / 0 xfailed。
