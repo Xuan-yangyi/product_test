@@ -757,6 +757,14 @@ def test_c26_claim_key_uses_claim_identity(monkeypatch, mocker, tmp_path):
     assert item2["ref_device_sn"] == fx.DEV_A
 
     # --- keep：claim_identity=identity_key → claim_key 与旧号一致
+    # 先清掉前面 SM13 reburn 的 claim，避免跨单冲突（C-32 另行覆盖）
+    import sqlite3 as _sqlite3
+    _con = _sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        _con.execute("DELETE FROM interface_loop_sn_claims")
+        _con.commit()
+    finally:
+        _con.close()
     code_keep = "AATEKHP8RW3"
     _seed(monkeypatch, mocker, tmp_path,
           fx.rework_sm13_payload(code=code_keep),
@@ -1025,10 +1033,6 @@ def test_c31_se13_reburn_fill_omits_sn_even_when_identity_missing(
 
 # ---------------------------------------------------------------- C-32 / C-33 / C-34
 # 后端 code review（PM 18:52 批准修复）三缺陷：D-REWORK-05/06/07。
-@pytest.mark.xfail(
-    strict=True,
-    reason="D-REWORK-05 待后端：跨返工单冲突只探本单 identity_key/claim_identity，reburn 新号落库后漏检",
-)
 def test_c32_cross_rework_order_conflict_detected_after_reburn_claim(
         monkeypatch, mocker, tmp_path):
     """D-REWORK-05：A 单 reburn 按新号落 claim 后，B 单同旧号 keep 或换新号 reburn
@@ -1055,10 +1059,6 @@ def test_c32_cross_rework_order_conflict_detected_after_reburn_claim(
     assert (ok_rw2, reason_rw2) == (False, "in_use")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D-REWORK-06 待后端：keep 时板端 DEVICE_SN != SN0，auto_fill 归属 guard 三路都不命中被跳过",
-)
 def test_c33_keep_auto_fill_not_skipped_when_sn0_differs_from_device_sn(
         monkeypatch, mocker, tmp_path):
     """D-REWORK-06：SM13 keep 清单 sn=SN0_A、板端 DEVICE_SN=...0038（!= SN0）时，
@@ -1094,10 +1094,6 @@ def test_c33_keep_auto_fill_not_skipped_when_sn0_differs_from_device_sn(
     assert item["ref_sn"] == fx.SN0_A
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="D-REWORK-07 待后端：offline 入队用 SN0、直连成功 supersede_pending 用新号，pending 不作废",
-)
 def test_c34_direct_fill_supersedes_pending_outbox_with_same_sn_key(
         monkeypatch, mocker, tmp_path):
     """D-REWORK-07：SM13 reburn 断网失败入 outbox（sn=SN0_A）后恢复直连成功，

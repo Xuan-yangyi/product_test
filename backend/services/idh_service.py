@@ -971,6 +971,9 @@ def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
     allow_retest=True（返工单）时，已有 passed 记录的 SN 允许重测并转回
     in_progress；默认 False 保持生产路径语义（passed 仍拒绝）。
     match_sn=True（返工 SM13 按 SN0 认领）时同时用 items[].sn 匹配。
+    claim_key：认领表（interface_loop_sn_claims.device_sn）的落库键；返工
+    reburn 传 claim_identity（新号），成员校验仍用传入的旧 identity_key；
+    默认空串表示与 device_sn 相同（生产路径行为不变）。
     返回 (ok, reason)；reason=not_in_work_order/already_passed/in_use/defective 等。
     """
     code = normalize_test_code(test_code)
@@ -1090,6 +1093,41 @@ def _is_rework_test_code(test_code: str) -> bool:
         return False
 
 
+def _rework_claim_identity_aliases(test_code: str, claimed_sn: str) -> set[str]:
+    """把返工单 claim 行的键映射回该条目的全部身份键（跨返工单冲突用）。
+
+    claim 表按 claim_identity 落库：reburn 条目的键是新号，keep 是旧号；
+    为兼容旧数据同时接受 identity_key/device_sn/sn/new_device_sn。
+    """
+    aliases = {str(claimed_sn or "").strip()}
+    aliases.discard("")
+    try:
+        snap = get_work_order_snapshot(test_code, "")
+    except Exception:
+        snap = {}
+    for it in (snap.get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        item_keys = set()
+        for k in ("device_sn", "sn", "identity_key", "claim_identity",
+                  "new_device_sn"):
+            v = str(it.get(k) or "").strip()
+            if v:
+                item_keys.add(v)
+        ik = (str(it.get("identity_key") or "").strip()
+              or str(it.get("device_sn") or "").strip()
+              or str(it.get("sn") or "").strip())
+        if not ik:
+            continue
+        item_keys.add(ik)
+        ci = (str(it.get("claim_identity") or "").strip()
+              or str(it.get("new_device_sn") or "").strip() or ik)
+        item_keys.add(ci)
+        if aliases & item_keys:
+            aliases |= item_keys
+    return aliases
+
+
 def claim_rework_item(test_code: str, wo_no: str, line: str,
                       device_sn: str, sn0: str = "", task_id: str = "",
                       allow_retest: bool = True) -> tuple[bool, str]:
@@ -1152,21 +1190,37 @@ def claim_rework_item(test_code: str, wo_no: str, line: str,
         claim_identity = (str((matched or {}).get("new_device_sn") or "").strip()
                           or identity_key)
 
-    # 跨返工单冲突：旧号与新号都检查（进行中/已烧录/已通过）
+    # 跨返工单冲突：其他返工单的 claim 行可能按 claim_identity(新号)落库，
+    # 需按各自快照映射回 identity_key，再与本次旧号/新号比对。
     try:
         con = _results_db()
         try:
             _ensure_claim_table(con)
-            for probe in dict.fromkeys((identity_key, claim_identity)):
-                rows = con.execute(
-                    "SELECT test_code,status FROM interface_loop_sn_claims "
-                    "WHERE device_sn=? AND test_code<>? AND status IN "
-                    "('in_progress','burned','passed')", (probe, code)).fetchall()
-                for other in rows:
-                    if _is_rework_test_code(other["test_code"]):
-                        return False, "in_use"
+            rows = con.execute(
+                "SELECT test_code,device_sn FROM interface_loop_sn_claims "
+                "WHERE test_code<>? AND status IN "
+                "('in_progress','burned','passed')", (code,)).fetchall()
         finally:
             con.close()
+        for other in rows:
+            other_code = str(other["test_code"] or "")
+            if not _is_rework_test_code(other_code):
+                continue
+            other_claim = str(other["device_sn"] or "").strip()
+            other_identity = ""
+            for _it in _work_order_claim_items(other_code, ""):
+                _keys = {str(_it.get(k) or "").strip() for k in
+                         ("device_sn", "sn", "identity_key",
+                          "new_device_sn", "claim_identity")}
+                if other_claim and other_claim in _keys:
+                    other_identity = (str(_it.get("identity_key") or "").strip()
+                                      or str(_it.get("device_sn") or "").strip()
+                                      or str(_it.get("sn") or "").strip())
+                    break
+            if not other_identity:
+                other_identity = other_claim
+            if other_identity and other_identity in (identity_key, claim_identity):
+                return False, "in_use"
     except Exception:
         pass
     # SE13 只按 DEVICE_SN 匹配；SM13 可能用 SN0 命中（item.device_sn 与 SN0 不同）
@@ -2665,6 +2719,11 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                                         str(_it.get("sn") or "").strip())):
                     rework_new_sn_ok = True
                     break
+            # keep：板端 DEVICE_SN 可能与清单 SN0 不同，用旧号 claim/identity 放行
+            if not rework_new_sn_ok and (
+                    _sn_in_interface_claims(ref_sn0, code)
+                    or _sn_in_work_order(ref_sn0, cfg, wo or code)):
+                rework_new_sn_ok = True
         if (not rework_new_sn_ok
                 and not _sn_in_work_order(sn, cfg, wo or code)
                 and not _sn_in_interface_claims(sn, code)):
@@ -2767,7 +2826,7 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         # 直连成功：只作废同一测试任务的旧结果，不能按 SN 无差别作废。
         # 同一 SN 可能先有 identity（绑定冲突/重试）或其它 test_type（interface/aging）
         # 的待回传记录，那些仍需要补传；同时也要保留别的 test_id 的记录。
-        supersede_pending(sn, test_id=task.get("test_id", ""),
+        supersede_pending(id_sn or sn, test_id=task.get("test_id", ""),
                           test_type=test_type, wo_no=wo, test_code=code)
         logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
         # 单台回填默认不释放（会把还没测的号一起删掉），仅在显式开启时执行
