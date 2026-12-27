@@ -767,3 +767,45 @@ def test_c26_claim_key_uses_claim_identity(monkeypatch, mocker, tmp_path):
     assert item3["ref_device_sn"] == fx.SN0_A
 
 
+# ---------------------------------------------------------------- C-27 (Q-01)
+def _relabel_task(payload, *, line):
+    from backend.services.interface_loop import InterfaceLoopTask
+    t = InterfaceLoopTask.__new__(InterfaceLoopTask)
+    t.task_id = f"t-q01-{line.lower()}"
+    t.cfg = {
+        "order_type": payload.get("order_type", "rework"),
+        "identity_policy": payload["items"][0]["identity_policy"],
+        "flash_policy": "no_flash",
+        "test_code": payload["test_code"],
+        "wo_no": payload["wo_no"],
+        "station_ip": "10.0.0.9",
+        "test_type": f"{line.lower()}_interface_test",
+        "product_model": line,
+        "allow_retest": True,
+    }
+    t._log = lambda *a, **k: None
+    t._update = lambda **kw: t.cfg.update(kw)
+    return t
+
+
+def test_c27_relabel_required_only_se13_reburn():
+    """Q-01（9f5c86b）：“标签印什么就重贴什么”——仅 SE13 reburn 置 relabel=1；
+    SM13 reburn（标签=SN0）与 keep 均不置位。"""
+    se13 = _relabel_task(fx.rework_se13_payload(reburn=True), line="SE13")
+    se13._mark_relabel_required(fx.NEW_DEV_A)
+    assert int(se13.cfg.get("relabel_required") or 0) == 1
+    assert "请重贴标签" in str(se13.cfg.get("message"))
+    assert fx.NEW_DEV_A in str(se13.cfg.get("message"))
+
+    sm13 = _relabel_task(fx.rework_sm13_payload(reburn=True), line="SM13")
+    sm13._mark_relabel_required(fx.NEW_DEV_SM_A)
+    assert not sm13.cfg.get("relabel_required")
+    assert "请重贴标签" not in str(sm13.cfg.get("message"))
+
+    for payload, line in ((fx.rework_se13_payload(), "SE13"),
+                          (fx.rework_sm13_payload(), "SM13")):
+        t = _relabel_task(payload, line=line)
+        t._mark_relabel_required(fx.DEV_A)
+        assert not t.cfg.get("relabel_required")
+
+
