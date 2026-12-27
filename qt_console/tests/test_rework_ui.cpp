@@ -714,6 +714,11 @@ class TestReworkUi : public QObject {
             for (int c = 0; c < t->columnCount(); ++c) {
               if (t->item(0, c)) historyText += t->item(0, c)->text() + QLatin1Char('|');
             }
+            const QString shotDir = qEnvironmentVariable(
+                "PT_REWORK_SHOT_DIR", QStringLiteral("/tmp/rework-qt-shots"));
+            QDir().mkpath(shotDir);
+            w->grab().save(shotDir +
+                           QStringLiteral("/history-detail-rework-b1.png"));
             if (auto *d = qobject_cast<QDialog *>(w)) d->accept();
             return;
           }
