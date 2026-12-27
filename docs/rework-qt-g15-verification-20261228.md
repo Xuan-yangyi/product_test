@@ -236,3 +236,4 @@
   - `GET /api/public/test/929603` 仍公开可达（HTTP 200），实测 `order_type=rework, ready=false, reason=test_items_missing, sn_total=sn_count=288, wo_no=WO-20261215-009`（老单 shipped，自有 288 条 `wo_sn`）；按码取单仍能拿到 288 个 SN 清单。
   - 两码 `ready=false` 均无法正常建返工任务，但按码取单仍能拿到整批 SN 清单，是发布前最直接的误操作面；**发布前均不得使用；临时下线/拦截须 VO_product2 批准**，测试员不操作生产数据。
 - **老返工单口径与当前派发状态**：老返工单 5 张 = **3 张 `test_code` 为空**（`WO-20261208-002`、`WO-20261210-001`、`WO-20261210-002`，不可按码取单）+ **2 张有码公开可达**（`973192RW1` / `WO-20261208-001` 与 `929603` / `WO-20261215-009`）。当前 `rework_test_record=0`、无 `RW*` 产测码关联的 `production_test_task` 在派发（`production_test_task` 6 条均为 HQSN 生产单）。
+- **风险边界补充（2026-12-28 只读盘点）**：实际残余风险是「两码的 SN 清单可能被平台导入/UI 造成混淆」，**不会真正建测试任务**——973192RW1（200 SNs）与 929603（288 SNs）均 `ready=false`；IDH `POST /public/test/{code}/task` 在 `ready=false` 时按代码路径返回 400（未实测 POST）；`production_test_task` / `rework_test_record` 均为 0，平台 `results.db` 两码 0 行。**VO_product2 05:07 已裁定维持冻结（方案 B：只读监控、不动数据、不批下线）**。
