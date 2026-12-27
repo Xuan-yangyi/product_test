@@ -35,6 +35,8 @@ class InterfaceLoopBatchReq(BaseModel):
     sn_same_wait_seconds: int = 30
     sn_same_retries: int = 3
     test_timeout: int = 3600
+    identity_policy: str = ""      # rework: keep | reburn
+    flash_policy: str = ""         # rework: flash | no_flash
     dry_run: bool = False
 
 
@@ -114,10 +116,16 @@ def create_batch(req: InterfaceLoopBatchReq):
     # 仍会把已删除的项，例如 drive_check，带进新任务）。
     platform_opts = {}
     platform_oem = {}
+    order_ready = None
+    order_reason = ""
+    order_data = {}
     if req.wo_no or req.test_code:
         try:
             from ..services import idh_service
             order = idh_service.fetch_work_order(req.wo_no, req.test_code)
+            order_data = order or {}
+            order_ready = order.get("ready")
+            order_reason = str(order.get("reason") or "").strip()
             platform_opts = order.get("test_options") or {}
             platform_oem = order.get("oem_config") or {}
             if platform_opts:
@@ -126,6 +134,39 @@ def create_batch(req: InterfaceLoopBatchReq):
                     sum(1 for v in platform_opts.values() if v))
         except Exception as e:
             logger.warning("创建接口循环任务时刷新工单测试项失败，使用本地选项: %s", e)
+    if order_ready is False:
+        # 返工单未下发 SN 等未就绪状态：拒绝建任务并透出原因
+        raise HTTPException(
+            status_code=400,
+            detail=f"工单未就绪：{order_reason or 'unknown'}")
+
+    order_type = str(order_data.get("order_type") or "production").strip().lower()
+    if order_type not in ("production", "rework"):
+        order_type = "production"
+    identity_policy = str(req.identity_policy or "").strip().lower()
+    flash_policy = str(req.flash_policy or "").strip().lower()
+    if order_type == "rework":
+        identity_policy = identity_policy or "keep"
+        flash_policy = flash_policy or "flash"
+        if identity_policy not in ("keep", "reburn"):
+            raise HTTPException(status_code=400,
+                                detail="返工单 identity_policy 必须为 keep 或 reburn")
+        if flash_policy not in ("flash", "no_flash"):
+            raise HTTPException(status_code=400,
+                                detail="返工单 flash_policy 必须为 flash 或 no_flash")
+        _line = ("SE13" if "SE13" in (str(req.product_model or "") + " " +
+                                      str(req.test_type or "")).upper() else "SM13")
+        if identity_policy == "reburn" and flash_policy == "no_flash" and _line == "SM13":
+            raise HTTPException(
+                status_code=400,
+                detail="SM13 reburn + no_flash（boot1 patch）将在第 3 批开放")
+        if identity_policy == "reburn":
+            missing = [i for i in (order_data.get("items") or [])
+                       if not str(i.get("new_device_sn") or "").strip()]
+            if missing:
+                raise HTTPException(
+                    status_code=400,
+                    detail="reburn 返工单存在缺少 new_device_sn 的条目")
     if platform_opts:
         opts = platform_opts
     elif not opts and (req.wo_no or req.test_code):
@@ -157,6 +198,9 @@ def create_batch(req: InterfaceLoopBatchReq):
             "product_model": req.product_model,
             "test_options": opts if isinstance(opts, dict) else {},
             "oem_config": platform_oem if isinstance(platform_oem, dict) else {},
+            "order_type": order_type,
+            "identity_policy": identity_policy,
+            "flash_policy": flash_policy,
             "max_cycles": req.max_cycles,
             "max_consecutive_failures": req.max_consecutive_failures,
             "sn_same_wait_seconds": req.sn_same_wait_seconds,

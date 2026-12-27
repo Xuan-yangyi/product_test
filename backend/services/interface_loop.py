@@ -189,6 +189,10 @@ def ensure_tables() -> None:
                 consecutive_failures INTEGER DEFAULT 0,
                 last_result TEXT,
                 last_error TEXT,
+                order_type TEXT DEFAULT 'production',
+                identity_policy TEXT DEFAULT 'keep',
+                flash_policy TEXT DEFAULT 'flash',
+                relabel_required INTEGER DEFAULT 0,
                 created_at TEXT,
                 updated_at TEXT,
                 started_at TEXT,
@@ -202,6 +206,18 @@ def ensure_tables() -> None:
         if "oem_transfer_seen" not in cols:
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN oem_transfer_seen INTEGER DEFAULT 0")
+        if "order_type" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN order_type TEXT DEFAULT 'production'")
+        if "identity_policy" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN identity_policy TEXT DEFAULT 'keep'")
+        if "flash_policy" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN flash_policy TEXT DEFAULT 'flash'")
+        if "relabel_required" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN relabel_required INTEGER DEFAULT 0")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -330,7 +346,9 @@ class InterfaceLoopTask:
 
     # ------------------------------------------------------------ 工位互斥
     def _auto_flash(self) -> bool:
-        """SM13 产测每轮都要刷机：任务启动时清 ATFT，并等待重启刷机。"""
+        """SM13 产测每轮都要刷机；返工 no_flash 批次一律不刷。"""
+        if str(self.cfg.get("flash_policy") or "").strip().lower() == "no_flash":
+            return False
         if self._line() != "SM13":
             return False
         try:
@@ -1100,13 +1118,47 @@ class InterfaceLoopTask:
             srv.stop()
             self._log("接口循环结束，TFTP 已关闭")
 
+    def _is_rework(self) -> bool:
+        return str(self.cfg.get("order_type") or "").strip().lower() == "rework"
+
     def _claim_item(self):
-        """从产测码工单中按顺序原子领取下一个 Device SN。"""
+        """返工单按板端实际 SN 认领；生产单按工单顺序领号。"""
         from . import idh_service
-        return idh_service.claim_next_work_order_sn(
-            str(self.cfg.get("test_code") or ""),
-            str(self.cfg.get("wo_no") or ""),
-            self.task_id)
+        code = str(self.cfg.get("test_code") or "")
+        wo = str(self.cfg.get("wo_no") or "")
+        if not self._is_rework():
+            return idh_service.claim_next_work_order_sn(code, wo, self.task_id)
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        line = self._line()
+        try:
+            from .oem_service import get_oem_service
+            oem = get_oem_service().read_device_oem(
+                ip, timeout=5, require_fields=False)
+            ds = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+            sn0 = str(oem.get("sn0") or "").strip()
+        except Exception as e:
+            self._log(f"返工认领读取板端 OEM 失败: {e}")
+            return None
+        ok, reason = idh_service.claim_rework_item(
+            code, wo, line, ds, sn0=sn0, task_id=self.task_id,
+            allow_retest=bool(self.cfg.get("allow_retest", True)))
+        if not ok:
+            self._log(f"返工认领失败: {reason}（device_sn={ds or '-'} sn0={sn0 or '-'}）")
+            return None
+        for item in idh_service._work_order_claim_items(code, wo):
+            keys = {str(item.get("device_sn") or "").strip(),
+                    str(item.get("sn") or "").strip()}
+            if (ds and ds in keys) or (sn0 and sn0 in keys):
+                item = dict(item)
+                if (str(self.cfg.get("identity_policy") or "").strip().lower()
+                        == "reburn"):
+                    new_sn = str(item.get("new_device_sn") or "").strip()
+                    if new_sn:
+                        item["ref_device_sn"] = str(item.get("device_sn") or "")
+                        item["device_sn"] = new_sn
+                return item
+        self._log("返工认领成功但未找到对应工单条目")
+        return None
 
     def _mark_oem_data_sent(self) -> bool:
         """标记“已有 DATA 包真实发出”；返回是否需要把该状态写入 DB。"""
@@ -1297,6 +1349,11 @@ class InterfaceLoopTask:
 
     def _write_oem_item(self, item: dict) -> None:
         """用工单 Device SN（和工单 MAC）生成 oem_<IP>.bin，不依赖设备当前 SN。"""
+        if (self._is_rework()
+                and str(self.cfg.get("flash_policy") or "").strip().lower()
+                == "no_flash"):
+            self._log("返工 no_flash：跳过 OEM 生成")
+            return
         try:
             with self._tftp_op_lock:
                 if not self._tftp_allowed():
@@ -1304,11 +1361,16 @@ class InterfaceLoopTask:
                     return
                 self._ensure_tftp()
                 from .production.oem_file import write_station_oem
+                is_rework = self._is_rework()
+                device_sn = str(item.get("device_sn") or "")
+                if is_rework and str(self.cfg.get("identity_policy") or "").strip().lower() == "reburn":
+                    device_sn = str(item.get("new_device_sn") or device_sn)
                 written, errors = write_station_oem(
                     self._line(), str(self.cfg.get("station_ip") or ""),
-                    str(item.get("sn") or ""), str(item.get("device_sn") or ""),
+                    str(item.get("sn") or ""), device_sn,
                     str(item.get("mac0") or ""), str(item.get("mac1") or ""),
-                    self._product_fields())
+                    self._product_fields(),
+                    preserve_identity=is_rework)
                 if written:
                     self._log("已生成 OEM: " + ", ".join(written))
                 for err in errors:
@@ -1353,11 +1415,18 @@ class InterfaceLoopTask:
                     "message": f"写入 Device SN 异常: {e}"[:200]}
 
     def pregenerate_oem(self) -> None:
-        """创建任务时先从工单按序领取 Device SN，生成 OEM 并打开 TFTP。"""
-        try:
-            self._ensure_tftp()
-        except Exception as e:
-            self._log(f"接口循环打开 TFTP 失败: {e}")
+        """创建任务时先领取 Device SN；生产单生成 OEM 并打开 TFTP。
+
+        返工 + no_flash：只认领并回填当前 SN，不生成 OEM、不开 TFTP。
+        """
+        no_flash_rework = (self._is_rework()
+                           and str(self.cfg.get("flash_policy") or "").strip().lower()
+                           == "no_flash")
+        if not no_flash_rework:
+            try:
+                self._ensure_tftp()
+            except Exception as e:
+                self._log(f"接口循环打开 TFTP 失败: {e}")
         try:
             item = self._claim_item()
             if not item:
@@ -1365,6 +1434,9 @@ class InterfaceLoopTask:
                 return
             self._update(current_device_sn=item["device_sn"],
                          message=f"工单 Device SN={item['device_sn']}")
+            if no_flash_rework:
+                self._log("返工 no_flash：跳过 OEM 生成/TFTP")
+                return
             self._write_oem_item(item)
         except Exception as e:
             self._log(f"创建时领取 Device SN/预生成 OEM 失败: {e}")
@@ -1931,6 +2003,9 @@ class InterfaceLoopManager:
                     "product_model": str(cfg.get("product_model") or ""),
                     "test_options": json.dumps(cfg.get("test_options") or {}, ensure_ascii=False),
                     "oem_config": json.dumps(cfg.get("oem_config") or {}, ensure_ascii=False),
+                    "order_type": str(cfg.get("order_type") or "production"),
+                    "identity_policy": str(cfg.get("identity_policy") or "keep"),
+                    "flash_policy": str(cfg.get("flash_policy") or "flash"),
                     "max_cycles": int(cfg.get("max_cycles") or 0),
                     "max_consecutive_failures": max(1, int(cfg.get("max_consecutive_failures") or 3)),
                     "sn_same_wait_seconds": max(1, int(cfg.get("sn_same_wait_seconds") or 30)),
