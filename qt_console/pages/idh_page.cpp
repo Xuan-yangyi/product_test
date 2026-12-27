@@ -6,6 +6,7 @@
 #include "ui/widgets.h"
 
 #include <QApplication>
+#include <QDebug>
 
 #include <functional>
 #include <memory>
@@ -312,6 +313,12 @@ Card *IdhPage::buildOrderCard() {
   m_oemConfig = mutedLabel(QString(), m_orderCard);
   m_oemConfig->setWordWrap(true);
   m_orderCard->addWidget(m_oemConfig);
+
+  m_fwPrepareNote = mutedLabel(QString(), m_orderCard);
+  m_fwPrepareNote->setObjectName(QStringLiteral("fwPrepareNote"));
+  m_fwPrepareNote->setWordWrap(true);
+  m_fwPrepareNote->hide();
+  m_orderCard->addWidget(m_fwPrepareNote);
 
   auto *snHead = new QWidget(m_orderCard);
   auto *snLayout = new QHBoxLayout(snHead);
@@ -772,6 +779,15 @@ void IdhPage::setHistoryState(const QString &text, bool error) {
           .arg(QString::fromLatin1(error ? Theme::Danger : Theme::Info)));
 }
 
+void IdhPage::setFwPrepareNote(const QString &text, bool error) {
+  if (!m_fwPrepareNote) return;
+  m_fwPrepareNote->setText(text);
+  m_fwPrepareNote->setStyleSheet(
+      QStringLiteral("color:%1;")
+          .arg(QString::fromLatin1(error ? Theme::Danger : Theme::Info)));
+  m_fwPrepareNote->setVisible(!text.isEmpty());
+}
+
 void IdhPage::fetchOrder() {
   const QString code = m_codeInput->text().trimmed().toUpper();
   if (code.isEmpty()) {
@@ -889,11 +905,21 @@ void IdhPage::fetchOrder() {
             if (codeText == QStringLiteral("fw_auto_provision_disabled") ||
                 jobErr.contains(QStringLiteral("Not Found")) ||
                 jobErr.contains(QStringLiteral("404"))) {
-              // 后端尚未部署 job API 或 flag 关闭：保持旧拉码流程。
+              // 后端尚未部署 job API 或 flag 关闭：保持旧拉码流程，但显式
+              // 告知操作员当前走的是旧流程，不能静默降级。
+              setFwPrepareNote(
+                  QStringLiteral("固件准备：旧流程（job 未启用）"));
+              qWarning().noquote()
+                  << "firmware prepare job unavailable; fallback to legacy pull"
+                  << "code=" << codeText << "error=" << jobErr;
               continueOrder();
               return;
             }
             setBusy(false);
+            setFwPrepareNote(
+                QStringLiteral("固件准备失败：%1")
+                    .arg(apiError(jobDoc, jobErr)),
+                true);
             showError(QStringLiteral("固件准备失败：%1")
                           .arg(apiError(jobDoc, jobErr)));
             return;
@@ -903,6 +929,8 @@ void IdhPage::fetchOrder() {
           const QString jobId =
               job.value(QStringLiteral("job_id")).toString();
           if (jobId.isEmpty() || job.value(QStringLiteral("ready")).toBool()) {
+            setFwPrepareNote(
+                QStringLiteral("固件准备：已就绪（跳过）"));
             continueOrder();
             return;
           }
@@ -922,12 +950,18 @@ void IdhPage::fetchOrder() {
               this);
           if (dlg.exec() != QDialog::Accepted) {
             setBusy(false);
-            if (!dlg.cancelled())
-              showError(dlg.errorText().isEmpty()
-                            ? QStringLiteral("固件准备失败，请上报产线负责人")
-                            : dlg.errorText());
+            if (!dlg.cancelled()) {
+              const QString text =
+                  dlg.errorText().isEmpty()
+                      ? QStringLiteral("固件准备失败，请上报产线负责人")
+                      : dlg.errorText();
+              setFwPrepareNote(
+                  QStringLiteral("固件准备失败：%1").arg(text), true);
+              showError(text);
+            }
             return;
           }
+          setFwPrepareNote(QStringLiteral("固件准备：完成"));
           continueOrder();
         };
         api()->post(QStringLiteral("firmware/jobs"), *jobBody, *handler);
@@ -1016,6 +1050,10 @@ void IdhPage::showOrder() {
 void IdhPage::clearOrder() {
   m_order = QJsonObject();
   m_importInfo = QJsonObject();
+  if (m_fwPrepareNote) {
+    m_fwPrepareNote->clear();
+    m_fwPrepareNote->hide();
+  }
   if (m_orderCard) m_orderCard->hide();
   updateReworkUi();
 }

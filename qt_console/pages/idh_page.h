@@ -73,6 +73,7 @@ class IdhPage : public PageWidget {
 
   void setBusy(bool busy);
   void setHistoryState(const QString &text, bool error = false);
+  void setFwPrepareNote(const QString &text, bool error = false);
   void addInfoRow(class QGridLayout *grid, int row, int column,
                   const QString &label, QLabel **valueOut);
   void showError(const QString &text);
@@ -99,6 +100,7 @@ class IdhPage : public PageWidget {
   QLabel *m_infoFirmware = nullptr;
   QLabel *m_infoImport = nullptr;
   QLabel *m_oemConfig = nullptr;
+  QLabel *m_fwPrepareNote = nullptr;
   QLabel *m_fillHint = nullptr;
   QLabel *m_snHead = nullptr;
   DataTable *m_snTable = nullptr;
