@@ -907,7 +907,7 @@ async function onInteractionResponse(action: string, value?: string) {
   currentInteraction.value = null
   if (!req) return
   try {
-    await testApi.sendInteraction(req.test_id, { action, value })
+    await testApi.sendInteraction(req.test_id, { action, value, request_id: req.request_id })
   } catch (e) {}
   setTimeout(pollInteractions, 500)
 }

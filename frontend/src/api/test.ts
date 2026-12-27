@@ -26,7 +26,7 @@ export const testApi = {
   getTest: (id: string) => http.get(`/tests/${id}`),
   listTests: () => http.get('/tests'),
 
-  sendInteraction: (id: string, data: { action: string; value?: string }) =>
+  sendInteraction: (id: string, data: { action: string; value?: string; request_id?: string }) =>
     http.post(`/tests/${id}/interact`, data),
 
   getResults: (params: Record<string, any>) => http.get('/results', { params }),

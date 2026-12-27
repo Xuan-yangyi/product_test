@@ -1000,7 +1000,7 @@ async function onTaskInteraction(action: string, value?: string) {
   currentInteraction.value = null
   if (!req) return
   try {
-    await http.post(`/tests/${req.test_id}/interact`, { action, value })
+    await http.post(`/tests/${req.test_id}/interact`, { action, value, request_id: req.request_id })
   } catch (e: any) {
     ElMessage.error(e?.message || '人工确认提交失败')
   }

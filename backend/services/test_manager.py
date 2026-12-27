@@ -505,6 +505,9 @@ class TestManager:
 
     async def resolve_interaction(self, test_id: str, response: dict):
         """解析交互响应"""
+        pending = self._pending_interactions.get(test_id)
+        if not pending or (response.get("request_id") and response["request_id"] != pending["request_id"]):
+            raise ValueError("人工检查已结束或已切换到下一项，请刷新")
         self._pending_interactions.pop(test_id, None)
         self.executor.resolve_interaction(test_id, response)
 
@@ -520,6 +523,7 @@ class TestManager:
             result["current_step"] = exec_status["current_step"]
             result["steps"] = exec_status.get("results", [])
         result["current_step_name"] = task.get("_current_step_name", "")
+        result["pending_interaction"] = self._pending_interactions.get(test_id)
         return result
 
     def _clean_task(self, task: dict) -> dict:
@@ -584,6 +588,7 @@ class TestManager:
         from ..api.ws import broadcast_to_test
         await broadcast_to_test(test_id, "step_update", {
             "step_index": step_index,
+            "step_name": step_name,
             "result": result,
             "step_label": message,
             "duration_ms": duration,
@@ -601,16 +606,14 @@ class TestManager:
         if test_id in self._tests:
             self._tests[test_id]["status"] = new_status
         from ..api.ws import broadcast_to_test
-        await broadcast_to_test(test_id, "status_change", {
-            "old": old_status,
-            "new": new_status,
-        })
+        change = {"old": old_status, "new": new_status}
         # 保存到 SQLite（running 状态也需要持久化，以便测试结果页面显示运行中的测试）
         task = self._tests.get(test_id, {})
         if not task:
             return
         if new_status not in ("completed", "failed", "stopped"):
             self.result_service.save_test_result(task)
+            await broadcast_to_test(test_id, "status_change", change)
             return
         self._pending_interactions.pop(test_id, None)
         try:
@@ -637,6 +640,8 @@ class TestManager:
         finally:
             self._release_resources(task, task.pop("_context", {}))
 
+        # 终态广播后前端立即查询详情，计数和持久化必须先完成。
+        await broadcast_to_test(test_id, "status_change", change)
         # 生产流程带任务级工单自行回填。停止的任务不上传结果或重连设备。
         if new_status != "stopped" and (task.get("params") or {}).get("source") != "production":
             from .idh_service import auto_fill_on_complete
@@ -667,6 +672,7 @@ class TestManager:
         """记录待人工确认请求，并推送 WebSocket（前端会轮询/推送后弹窗）"""
         payload = {
             "test_id": test_id,
+            "request_id": uuid.uuid4().hex,
             "step_name": step_name,
             "message": message,
             "dialog_type": dialog_type,

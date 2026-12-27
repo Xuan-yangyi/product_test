@@ -210,3 +210,52 @@ async def test_expired_interaction_is_not_returned(manager):
     await manager._tasks[tid]
     assert manager.get_pending_interactions() == []
     assert manager.get_test(tid)["status"] == "failed"
+
+
+async def test_stale_interaction_cannot_resolve_next_step(manager):
+    manager.config_service.build_test_steps.return_value = [
+        Step(name, name, lambda ctx: True, interaction={"message": name}) for name in ("led", "hdmi")]
+    task = await manager.create_test("sm13_interface_test", "SM13")
+    tid = task["test_id"]
+    await manager.start_test(tid)
+    runner = manager._tasks[tid]
+
+    async def pending():
+        for _ in range(100):
+            if manager.get_pending_interactions():
+                snapshot = Info(**manager._clean_task(manager.get_test(tid)))
+                return snapshot.pending_interaction["request_id"]
+            await asyncio.sleep(0.01)
+        pytest.fail("人工检查请求未到达")
+
+    try:
+        first = await pending()
+        await manager.resolve_interaction(tid, {"action": "confirm", "request_id": first})
+        second = await pending()
+        assert first != second
+        with pytest.raises(ValueError):
+            await manager.resolve_interaction(tid, {"action": "confirm", "request_id": first})
+        assert await pending() == second
+        # 旧客户端未带 request_id 仍可回答当前请求。
+        await manager.resolve_interaction(tid, {"action": "skip"})
+        await asyncio.wait_for(runner, 2)
+        assert task["passed"] == 1 and task["skipped"] == 1
+    finally:
+        await manager.stop_test(tid)
+        await runner
+
+
+async def test_terminal_counts_visible_before_websocket_notification(manager, monkeypatch):
+    from backend.api import ws
+
+    counts = []
+
+    async def observe(tid, typ, payload):
+        if typ == "status_change" and payload["new"] == "completed":
+            counts.append(manager.get_test(tid).get("passed"))
+
+    monkeypatch.setattr(ws, "broadcast_to_test", observe)
+    task = await manager.create_test("sm13_interface_test", "SM13")
+    await manager.start_test(task["test_id"])
+    await manager._tasks[task["test_id"]]
+    assert counts == [1]

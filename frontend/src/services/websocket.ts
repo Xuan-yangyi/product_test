@@ -5,54 +5,52 @@ export interface WSMessage {
   data: Record<string, any>
 }
 
-const MAX_MESSAGES = 500
-
-export function useWebSocket(testId: string) {
-  const ws = ref<WebSocket | null>(null)
+export function useWebSocket(testId: string, receive: (message: WSMessage) => void) {
   const connected = ref(false)
-  const messages = ref<WSMessage[]>([])
+  let socket: WebSocket | null = null
+  let retry: number | undefined
+  let failures = 0
 
-  const connect = () => {
+  function connect() {
+    if (socket) return
+    window.clearTimeout(retry)
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${protocol}//${location.host}/ws/v1/tests/${testId}`
-
-    ws.value = new WebSocket(url)
-
-    ws.value.onopen = () => {
+    const current = new WebSocket(`${protocol}//${location.host}/ws/v1/tests/${testId}`)
+    socket = current
+    current.onopen = () => {
+      if (socket !== current) return
+      failures = 0
       connected.value = true
-      ws.value?.send(JSON.stringify({
+      current.send(JSON.stringify({
         type: 'subscribe',
         topics: ['log', 'progress', 'interaction', 'status'],
       }))
     }
-
-    ws.value.onmessage = (event) => {
-      const msg: WSMessage = JSON.parse(event.data)
-      messages.value.push(msg)
-      if (messages.value.length > MAX_MESSAGES) {
-        messages.value.shift()
+    current.onmessage = event => {
+      if (socket !== current) return
+      let message: WSMessage
+      try {
+        message = JSON.parse(event.data)
+      } catch {
+        return
       }
+      if (message?.type === 'subscribed' || message?.data) receive(message)
     }
-
-    ws.value.onclose = () => {
+    current.onclose = () => {
+      if (socket !== current) return
+      socket = null
       connected.value = false
-    }
-
-    ws.value.onerror = (err) => {
-      console.error('WebSocket error:', err)
-      connected.value = false
+      if (failures < 4) retry = window.setTimeout(connect, 1000 * 2 ** failures++)
     }
   }
 
-  const disconnect = () => {
-    ws.value?.close()
-    ws.value = null
+  function disconnect() {
+    window.clearTimeout(retry)
+    const current = socket
+    socket = null
     connected.value = false
+    current?.close()
   }
 
-  const send = (type: string, data: Record<string, any> = {}) => {
-    ws.value?.send(JSON.stringify({ type, ...data }))
-  }
-
-  return { ws, connected, messages, connect, disconnect, send }
+  return { connected, connect, disconnect }
 }

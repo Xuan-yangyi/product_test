@@ -12,6 +12,7 @@
         </div>
       </div>
       <div class="run-actions">
+        <el-button v-if="!connected" size="small" @click="connect">重连实时日志</el-button>
         <el-button
           v-if="testInfo?.status === 'running'"
           type="warning"
@@ -53,13 +54,13 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, reactive, watch } from 'vue'
+import { ref, onMounted, onUnmounted, reactive } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import TestProgress from '@/components/TestProgress.vue'
 import LogViewer from '@/components/LogViewer.vue'
 import InteractDialog from '@/components/InteractDialog.vue'
-import { useWebSocket } from '@/services/websocket'
+import { useWebSocket, type WSMessage } from '@/services/websocket'
 import { testApi } from '@/api/test'
 
 const route = useRoute()
@@ -74,88 +75,103 @@ const logs = reactive<Array<{
 }>>([])
 const interactionRequest = ref<any>(null)
 
-const { connected, messages, connect, disconnect } = useWebSocket(testId)
+const { connected, connect, disconnect } = useWebSocket(testId, receive)
+const MAX_LOGS = 500
+let revision = 0
+let snapshot = 0
 
-// Track how many messages we've already processed to avoid duplicates
-let processedCount = 0
-
-onMounted(async () => {
-  connect()
+async function refresh() {
+  const request = ++snapshot
+  const before = revision
   try {
-    const res: any = await testApi.getTest(testId)
-    testInfo.value = res
-  } catch (e) {}
+    const data: any = await testApi.getTest(testId)
+    if (request !== snapshot) return
+    // 等待 HTTP 时收到的新进度和人工确认优先，避免旧快照覆盖实时事件。
+    if (before !== revision) {
+      const steps = testInfo.value.steps || []
+      testInfo.value = { ...data, ...testInfo.value }
+      for (const step of data.steps || []) {
+        if (!steps.some((s: any) => s.step_index === step.step_index)) steps.push(step)
+      }
+      testInfo.value.steps = steps.sort((a: any, b: any) => a.step_index - b.step_index)
+    } else {
+      testInfo.value = data
+      if (data.pending_interaction?.request_id !== interactionRequest.value?.request_id) {
+        interactionRequest.value = data.pending_interaction || null
+      }
+    }
+  } catch { /* 全局请求拦截器展示错误 */ }
+}
+
+onMounted(() => {
+  connect()
+  refresh()
 })
 
 onUnmounted(() => {
+  snapshot++
   disconnect()
 })
 
-watch(messages, (msgs) => {
-  // Only process new messages
-  for (let i = processedCount; i < msgs.length; i++) {
-    const msg = msgs[i]
-    switch (msg.type) {
-      case 'log':
-        logs.push(msg.data as any)
-        break
-      case 'step_update':
-        if (testInfo.value) {
-          const steps = testInfo.value.steps || []
-          const idx = steps.findIndex((s: any) => s.step_index === msg.data.step_index)
-          if (idx >= 0) {
-            steps[idx] = { ...steps[idx], ...msg.data }
-          } else {
-            steps.push(msg.data)
-          }
-          testInfo.value.steps = [...steps]
-          // 更新 current_step
-          if (msg.data.step_index !== undefined) {
-            testInfo.value.current_step = msg.data.step_index + 1
-          }
-        }
-        break
-      case 'status_change':
-        if (testInfo.value) {
-          testInfo.value.status = msg.data.new
-          if (msg.data.new === 'completed') {
-            ElMessage.success('测试完成')
-          } else if (msg.data.new === 'failed') {
-            ElMessage.error('测试失败')
-          }
-        }
-        break
-      case 'interaction':
-        interactionRequest.value = msg.data
-        break
-      case 'subscribed':
-        break
-    }
+function receive({ type, data }: WSMessage) {
+  if (type === 'subscribed') {
+    refresh()
+    return
   }
-  processedCount = msgs.length
-}, { deep: true })
+  if (type === 'log') {
+    logs.push(data as typeof logs[number])
+    if (logs.length > MAX_LOGS) logs.shift()
+    return
+  }
+  revision++
+  if (type === 'step_update') {
+    const steps = testInfo.value.steps ||= []
+    const idx = steps.findIndex((s: any) => s.step_index === data.step_index)
+    if (idx >= 0) steps[idx] = { ...steps[idx], ...data }
+    else steps.push({ step_label: data.step_name, ...data })
+    steps.sort((a: any, b: any) => a.step_index - b.step_index)
+    testInfo.value.current_step = Math.max(testInfo.value.current_step || 0, data.step_index + 1)
+    if (data.result !== 'running' && interactionRequest.value?.step_name === data.step_name) {
+      interactionRequest.value = null
+    }
+  } else if (type === 'status_change') {
+    testInfo.value.status = data.new
+    if (['stopped', 'completed', 'failed'].includes(data.new)) interactionRequest.value = null
+    if (data.new === 'completed') ElMessage.success('测试完成')
+    if (data.new === 'failed') ElMessage.error('测试失败')
+  } else if (type === 'interaction') {
+    interactionRequest.value = data
+  }
+}
 
 async function handlePause() {
   await testApi.pauseTest(testId)
-  testInfo.value.status = 'paused'
+  if (testInfo.value.status === 'running') testInfo.value.status = 'paused'
 }
 
 async function handleResume() {
   await testApi.resumeTest(testId)
-  testInfo.value.status = 'running'
+  if (testInfo.value.status === 'paused') testInfo.value.status = 'running'
 }
 
 async function handleStop() {
   try {
     await ElMessageBox.confirm('确定要停止测试吗？', '确认', { type: 'warning' })
     await testApi.stopTest(testId)
-    testInfo.value.status = 'stopped'
+    await refresh()
   } catch (e) {}
 }
 
 async function handleInteraction(action: string, value?: string) {
-  await testApi.sendInteraction(testId, { action, value })
+  const pending = interactionRequest.value
+  if (!pending) return
+  revision++
   interactionRequest.value = null
+  try {
+    await testApi.sendInteraction(testId, { action, value, request_id: pending.request_id })
+  } catch {
+    await refresh()
+  }
 }
 </script>
 

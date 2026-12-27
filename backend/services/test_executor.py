@@ -161,7 +161,7 @@ class TestExecutor:
         await self._notify("on_log", test_id, "INFO", step.name,
                            f"[{i+1}/{total}] 开始执行: {step.label}")
         start = time.monotonic()
-        skip = step.name == "set_interface_flag" and context.get("_has_failure")
+        skip = step.name in ("set_interface_flag", "set_aging_flag") and context.get("_has_failure")
         try:
             if self._stops[test_id].is_set():
                 return False
@@ -176,9 +176,12 @@ class TestExecutor:
         if self._stops[test_id].is_set():
             return False
         detail = (context.get("_step_details") or {}).get(step.name, "")
-        entry = self._make_result_entry(i, step, result, duration, detail)
+        entry = self._make_result_entry(i, step, bool(result), duration, detail)
         if skip:
-            entry.update(result=StepResultEnum.skip.value, message="存在失败测试项，跳过设置接口标志")
+            entry.update(result=StepResultEnum.skip.value, message=f"存在失败测试项，跳过{step.label}")
+        elif result is None:
+            skip = True
+            entry.update(result=StepResultEnum.skip.value, message=f"人工跳过{step.label}")
         elif not result:
             context["_has_failure"] = True
         # 轮询与回调立即可见，且乱序完成时仍按步骤号显示。
@@ -222,8 +225,8 @@ class TestExecutor:
                 await asyncio.gather(*running, return_exceptions=True)
         return failed
 
-    async def _execute_step(self, step: TestStep, context: dict, test_id: str) -> bool:
-        """在线程池中执行单个步骤"""
+    async def _execute_step(self, step: TestStep, context: dict, test_id: str) -> Optional[bool]:
+        """在线程池中执行单个步骤，None 表示人工跳过。"""
         loop = asyncio.get_event_loop()
 
         # 检查是否需要交互
@@ -236,7 +239,7 @@ class TestExecutor:
             if interaction_result["action"] == "cancel":
                 return False
             if interaction_result["action"] == "skip":
-                return True  # 跳过但标记为通过
+                return None
             context["interaction_value"] = interaction_result.get("value")
 
         future = loop.run_in_executor(
@@ -270,7 +273,7 @@ class TestExecutor:
                 test_id, step.name, msg, "confirm", int(result.get("timeout", 900)))
             action = (ir or {}).get("action")
             context["interaction_value"] = (ir or {}).get("value")
-            return action != "cancel"
+            return None if action == "skip" else action == "confirm"
         return bool(result)
 
     async def _request_interaction(self, test_id: str, step_name: str,

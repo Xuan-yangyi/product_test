@@ -78,7 +78,10 @@ async def resume_test(test_id: str, tm: TestManager = Depends(get_test_manager))
 async def resolve_interaction(test_id: str, resp: InteractionResponse,
                               tm: TestManager = Depends(get_test_manager)):
     """响应交互请求"""
-    await tm.resolve_interaction(test_id, resp.model_dump())
+    try:
+        await tm.resolve_interaction(test_id, resp.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     return {"status": "ok"}
 
 
