@@ -257,6 +257,49 @@ class TestReworkDetailWalkthrough : public QObject {
                             QStringLiteral("/task-detail-production-real-json.png"));
     prodDetail->close();
   }
+
+  // Q-01 修复后的新样本（Round 4A：SM13 reburn + flash，relabel_required=0）：
+  // 真任务 48cb42547ba8 取自 2026-12-27 19:20 的 18100 平台只读响应。
+  void sm13ReburnPostQ01Walkthrough() {
+    const QJsonObject fixedTask = loadFixture(
+        QStringLiteral("rework_sm13_reburn_detail_fixed.json"));
+    const QJsonObject prodTask = loadFixture(
+        QStringLiteral("production_task_detail_real.json"));
+    QVERIFY2(!fixedTask.isEmpty(), "缺少 Q-01 修复后 SM13 reburn fixture");
+    QCOMPARE(fixedTask.value(QStringLiteral("relabel_required")).toInt(-1), 0);
+
+    DetailMockBackend backend(fixedTask, prodTask);
+    ApiClient api(backend.baseUrl());
+    InterfacePage page(&api);
+    page.resize(1500, 1000);
+    page.show();
+    page.activate();
+
+    QTableWidget *table = nullptr;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (table = loopTable(&page)) != nullptr && table->rowCount() >= 2, 8000);
+    QVERIFY(clickDetailForRow(&page, 0));
+    QDialog *detail = waitDialog(QStringLiteral("接口循环任务详情"));
+    QVERIFY2(detail, "修复后 SM13 返工任务详情弹窗未打开");
+    const QString taskId = fixedTask.value(QStringLiteral("id")).toString();
+    QTRY_VERIFY_WITH_TIMEOUT(detail->windowTitle().contains(taskId), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        dialogText(detail).contains(QStringLiteral("relabel_required")), 5000);
+    const QString text = dialogText(detail);
+    // Q-01 裁决：SM13 标签=SN0，reburn 不重贴标签
+    QVERIFY2(text.contains(QStringLiteral("relabel_required=<b>0</b>")),
+             qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("重贴标签：不需要")), qPrintable(text));
+    QVERIFY2(!text.contains(QStringLiteral("请重贴标签")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("flash_policy=<b>flash</b>")),
+             qPrintable(text));
+    const QString shotDir = qEnvironmentVariable(
+        "PT_REWORK_SHOT_DIR", QStringLiteral("/tmp/rework-qt-shots"));
+    QDir().mkpath(shotDir);
+    detail->grab().save(
+        shotDir + QStringLiteral("/task-detail-sm13-reburn-relabel0.png"));
+    detail->close();
+  }
 };
 
 QTEST_MAIN(TestReworkDetailWalkthrough)
