@@ -686,79 +686,78 @@ def _restore_from_backup(ssh: SSHClient, backup: dict) -> dict:
     return {"ok": False, "attempts": attempts}
 
 
-def cmd_set_device_sn(args) -> int:
-    """只改 boot1 0x020 的 DEVICE_SN：备份 → patch → 写回 → 回读 → 失败 restore。"""
-    value = str(getattr(args, "value", "") or "").strip()
-    line = str(getattr(args, "line", "SE13") or "SE13").upper()
+def set_device_sn_result(ip: str, value: str, line: str = "SE13", *,
+                         yes: bool = False, dry_run: bool = False,
+                         user: str = "linaro", password: str = "linaro",
+                         port: int = 22, timeout: int = 10,
+                         local_dir=None, remote_dir: str = "",
+                         ) -> tuple[int, dict]:
+    """执行 set-device-sn，返回 (exit_code, result_dict)，不打印。
+
+    流程：读 512B boot1 → 本地+DUT 备份 → 只改 0x020 起 32 字节 DEVICE_SN
+    → 解锁 force_ro 写 block0 → 上锁 → read_oem.sh 回读校验 → 失败自动 restore。
+    """
+    val = str(value or "").strip()
+    line = str(line or "SE13").upper()
     if line not in ("SE13", "SM13"):
-        print(json.dumps({
-            "ok": False,
-            "error": f"--line 仅支持 SE13 / SM13（收到 {line}）",
-        }, ensure_ascii=False, indent=2))
-        return 2
+        return 2, {"ok": False,
+                   "error": f"--line 仅支持 SE13 / SM13（收到 {line}）"}
     try:
-        raw_val = value.encode("ascii")
+        raw_val = val.encode("ascii")
     except UnicodeEncodeError:
         raw_val = b""
-    if (not value or len(raw_val) > DEVICE_SN_LEN
-            or not _DEVICE_SN_RE.fullmatch(value)):
-        print(json.dumps({
+    if (not val or len(raw_val) > DEVICE_SN_LEN
+            or not _DEVICE_SN_RE.fullmatch(val)):
+        return 2, {
             "ok": False,
-            "error": (f"DEVICE_SN 非法: {value!r}"
+            "error": (f"DEVICE_SN 非法: {val!r}"
                       "（1~32 位字母、数字、下划线、连字符、点）"),
-        }, ensure_ascii=False, indent=2))
-        return 2
+        }
 
-    if getattr(args, "dry_run", False):
+    if dry_run:
         # 安全约束：dry-run 不连接板卡，只打印将写入的 512B 字段差异。
         field = raw_val.ljust(DEVICE_SN_LEN, b"\x00")
-        print(json.dumps({
-            "ok": True, "dry_run": True, "ip": args.ip, "line": line,
+        return 0, {
+            "ok": True, "dry_run": True, "ip": ip, "line": line,
             "mode": "set-device-sn",
             "offset": f"0x{DEVICE_SN_OFFSET:03x}",
             "length": DEVICE_SN_LEN,
-            "value": value,
+            "value": val,
             "new_field_hex": field.hex(),
             "note": ("dry-run：不连接板卡；仅将 boot1 0x020 起 32 字节 "
-                     f"DEVICE_SN 改为 {value}，其余字节保持"),
-        }, ensure_ascii=False, indent=2))
-        return 0
+                     f"DEVICE_SN 改为 {val}，其余字节保持"),
+        }
 
-    if not getattr(args, "yes", False):
-        print(json.dumps({
+    if not yes:
+        return 2, {
             "ok": False,
             "error": ("set-device-sn 会改写 boot1 DEVICE_SN，确认后加 --yes；"
                       "预览用 --dry-run"),
-        }, ensure_ascii=False, indent=2))
-        return 2
+        }
 
+    local_path = Path(local_dir) if local_dir else BACKUP_DIR_LOCAL
+    remote_path = str(remote_dir or BACKUP_DIR_DEVICE)
     ssh = SSHClient()
     try:
-        if not ssh.connect(args.ip, user=args.user, password=args.password,
-                           port=args.port, timeout=args.timeout):
-            print(json.dumps({"ok": False, "error": f"SSH 连接 {args.ip} 失败"},
-                             ensure_ascii=False, indent=2))
-            return 2
+        if not ssh.connect(ip, user=user, password=password,
+                           port=port, timeout=timeout):
+            return 2, {"ok": False, "error": f"SSH 连接 {ip} 失败"}
         try:
             before_block = _read_boot1_block(ssh)
         except Exception as e:
-            print(json.dumps({"ok": False, "error": str(e)},
-                             ensure_ascii=False, indent=2))
-            return 3
+            return 3, {"ok": False, "error": str(e)}
 
         # 本地 + DUT 备份；备份失败直接退出，绝不写盘
         try:
-            backup = _backup(ssh, args.ip, line, args.remote_dir,
-                             Path(args.local_dir), lock=True)
+            backup = _backup(ssh, ip, line, remote_path, local_path, lock=True)
         except Exception as e:
             backup = {"ok": False, "error": f"备份异常: {e}"}
         if not backup.get("ok"):
-            print(json.dumps({
+            return 4, {
                 "ok": False,
                 "error": f"备份失败，拒绝写 boot1: {backup.get('error') or backup}",
                 "backup": backup,
-            }, ensure_ascii=False, indent=2))
-            return 4
+            }
 
         # 以备份文件为基准做 patch（保证备份与写入基线一致，restore 可逐字节恢复）
         base_block = before_block
@@ -771,34 +770,31 @@ def cmd_set_device_sn(args) -> int:
         except Exception:
             pass
         try:
-            patched, diff = patch_device_sn_block(base_block, value)
+            patched, diff = patch_device_sn_block(base_block, val)
         except Exception as e:
-            print(json.dumps({"ok": False, "error": str(e), "backup": backup},
-                             ensure_ascii=False, indent=2))
-            return 2
+            return 2, {"ok": False, "error": str(e), "backup": backup}
 
         remote_tmp = f"/tmp/oem_set_device_sn_{_now_tag()}.bin"
         try:
             _sftp_put_bytes(ssh, patched, remote_tmp)
         except Exception as e:
-            print(json.dumps({
+            return 5, {
                 "ok": False,
                 "error": f"上传 patched 512B 失败，未写盘: {e}",
                 "backup": backup,
-            }, ensure_ascii=False, indent=2))
-            return 5
+            }
 
         write = _write_boot1_block(ssh, remote_tmp)
         after = _read_oemconfig(ssh)
         got = str((after.get("fields") or {}).get("DEVICE_SN") or "").strip()
-        ok = bool(write.get("ok") and after.get("ok") and got == value)
+        ok = bool(write.get("ok") and after.get("ok") and got == val)
         restore = None
         restored = False
         if not ok:
             restore = _restore_from_backup(ssh, backup)
             restored = bool(restore.get("ok"))
         result = {
-            "ok": ok, "ip": args.ip, "line": line, "mode": "set-device-sn",
+            "ok": ok, "ip": ip, "line": line, "mode": "set-device-sn",
             "offset": diff["offset"], "length": diff["length"],
             "before": {"device_sn": diff["old"]},
             "after": {"device_sn": got},
@@ -810,16 +806,29 @@ def cmd_set_device_sn(args) -> int:
         }
         if not ok:
             result["error"] = (
-                f"回读 DEVICE_SN 校验失败（期望 {value}，实际 {got or '空'}）"
+                f"回读 DEVICE_SN 校验失败（期望 {val}，实际 {got or '空'}）"
                 + ("，已自动 restore 备份" if restored
                    else "，自动 restore 失败，请人工恢复"))
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0 if ok else 6
+        return (0 if ok else 6), result
     finally:
         try:
             ssh.close()
         except Exception:
             pass
+
+
+def cmd_set_device_sn(args) -> int:
+    """CLI 包装：只改 boot1 0x020 的 DEVICE_SN。"""
+    rc, result = set_device_sn_result(
+        ip=args.ip, value=getattr(args, "value", ""),
+        line=getattr(args, "line", "SE13"),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        user=args.user, password=args.password, port=args.port,
+        timeout=args.timeout, local_dir=args.local_dir,
+        remote_dir=args.remote_dir)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return rc
 
 
 def build_parser() -> argparse.ArgumentParser:
