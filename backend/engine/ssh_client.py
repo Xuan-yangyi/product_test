@@ -94,11 +94,12 @@ class SSHClient:
             logger.warning(f"SSH 自动重连 {self.ip} 失败: {e}")
             return False
 
-    def exec_cmd(self, cmd: str, timeout: int = 30, sudo: bool = False, sudo_password: str = "") -> tuple:
+    def exec_cmd(self, cmd: str, timeout: int = 30, sudo: bool = False, sudo_password: str = "",
+                 *, raw_stdout: bool = False) -> tuple:
         """执行命令
 
         Returns:
-            (stdout: str, stderr: str, exit_code: int)
+            (stdout, stderr, exit_code)，raw_stdout 用于按字节偏移读取日志。
         """
         if not self.is_connected and not self._try_reconnect():
             raise RuntimeError(f"SSH 未连接到 {self.ip}")
@@ -120,9 +121,9 @@ class SSHClient:
                     logger.error(f"SSH 命令执行超时({timeout}s) [{self.ip}]: {cmd[:120]}")
                     return "", f"命令执行超时({timeout}s)", -1
                 exit_code = channel.recv_exit_status()
-                stdout_str = stdout.read().decode(errors="ignore")
+                output = stdout.read()
                 stderr_str = stderr.read().decode(errors="ignore")
-                return stdout_str, stderr_str, exit_code
+                return output if raw_stdout else output.decode(errors="ignore"), stderr_str, exit_code
             except Exception as e:
                 logger.error(f"SSH 执行命令失败 [{self.ip}]: {e}")
                 # 连接已断：重连一次后重试（仅重试一次）

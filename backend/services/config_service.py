@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Dict
 from ..config import Config
 from ..engine.script_runner import ScriptRunner, product_for_test
+from .aging_log import AgingLogReader, log_size
 
 logger = logging.getLogger(__name__)
 
@@ -677,7 +678,7 @@ class ConfigService:
                             # 管道只作用于第一条命令。必须用 sh -c '...' 把整段包起来，
                             # 否则 kill/pkill 以 linaro 身份运行，杀不掉 root 的老化进程。
                             _kill_inner = (
-                                "cd /data/cv84x6_soc_aging 2>/dev/null; "
+                                "cd /data/cv84x6_soc_aging 2>/dev/null || exit 1; "
                                 "if [ -f .aging.pid ]; then "
                                 "kill -TERM $(cat .aging.pid) 2>/dev/null; sleep 3; "
                                 "kill -9 $(cat .aging.pid) 2>/dev/null; rm -f .aging.pid; "
@@ -694,23 +695,29 @@ class ConfigService:
                             except Exception:
                                 pass
 
+                            # cd 和日志初始化属于前台 shell，不能被后面的 & 一并放入后台。
+                            log_start = 0
                             cmd = (
-                                f"sh -c 'cd /data/cv84x6_soc_aging && "
+                                "sh -c 'cd /data/cv84x6_soc_aging || exit 1; "
+                                "test -x ./cv84x6_soc_aging || exit 1; : > /data/aging.log || exit 1; "
                                 f"nohup ./cv84x6_soc_aging --aging_time {_aging_time} "
-                                f"--chip cv84x6 --chip_mode soc "
-                                f"> /data/aging.log 2>&1 & echo $! > .aging.pid; echo AGING_STARTED'"
+                                "--chip cv84x6 --chip_mode soc >> /data/aging.log 2>&1 & "
+                                "pid=$!; echo $pid > .aging.pid && kill -0 $pid && echo AGING_STARTED'"
                             )
                         else:
+                            # aging.sh 可能追加日志，启动前记录边界，避免跳过快速返回的结果。
+                            log_start = log_size(ssh)
                             cmd = (
-                                f"sh -c 'cd /data/soc_aging && "
+                                "sh -c 'cd /data/soc_aging || exit 1; test -x ./aging.sh || exit 1; "
                                 f"nohup ./aging.sh --chip_type {chip_type} "
                                 f"--loop {loop} --reboot {reboot} "
-                                f"> /dev/null 2>&1 & echo AGING_STARTED'"
+                                "> /dev/null 2>&1 & pid=$!; kill -0 $pid && echo AGING_STARTED'"
                             )
                         stdout, stderr, code = ssh.exec_cmd(
                             cmd, timeout=30, sudo=True, sudo_password="linaro"
                         )
-                        if "AGING_STARTED" in stdout:
+                        if code == 0 and "AGING_STARTED" in stdout.splitlines():
+                            context["_aging_log_start"] = log_start
                             _push_syslog("老化测试已成功启动，等待日志输出...")
                             return True
                         _push_syslog(f"老化测试启动失败: {stderr[:200]}")
@@ -721,7 +728,7 @@ class ConfigService:
                     name=name,
                     label=case["label"],
                     execute=make_run_aging(name),
-                    timeout=30,
+                    timeout=80,  # 版本查询、清理旧实例和启动各有独立超时
                     required=True,
                 )
             elif name == "monitor_aging":
@@ -752,7 +759,6 @@ class ConfigService:
 
                         # 本地日志文件路径
                         aging_log_file = str(Config.LOG_DIR / f"aging_{test_id}.log")
-                        syslog_file = str(Config.LOG_DIR / f"syslog_{test_id}.log")
                         os.makedirs(os.path.dirname(aging_log_file), exist_ok=True)
 
                         on_log = context.get("_on_log_callback")
@@ -764,91 +770,11 @@ class ConfigService:
 
                         logger.info(f"开始监控日志: aging={aging_log_file}")
 
-                        aging_pos = 0
-                        prev_aging_pos = -1
+                        reader = AgingLogReader(ssh, context.get("_aging_log_start"))
                         idle_count = 0
-                        max_idle = 120  # 10 分钟无新日志视为异常
-                        start_time = time.time()
+                        max_idle = 120  # 10 分钟无新日志时检查连接
+                        start_time = time.monotonic()
                         max_duration = 86400 * 3  # 最长 3 天
-
-                        # 跳到 /data/aging.log 当前末尾，跳过旧测试的残留日志
-                        # 注意：不能使用 < 重定向，因为在 sudo 模式下
-                        # cmd 会被包装为 echo 'linaro' | sudo -S {cmd}，
-                        # < 重定向会应用到 echo 而非 wc
-                        try:
-                            chk, _, _ = ssh.exec_cmd(
-                                "stat -c%s /data/aging.log 2>/dev/null || echo 0", timeout=5,
-                                sudo=True, sudo_password="linaro"
-                            )
-                            remote_size = int(chk.strip())
-                            if remote_size > 0:
-                                aging_pos = remote_size
-                                if on_log:
-                                    on_log(test_id, "INFO", "aging",
-                                           f"跳过旧日志 {remote_size} 字节，从末尾开始监控")
-                        except (ValueError, Exception):
-                            pass
-
-                        def read_remote_log(remote_path, last_pos, source, local_file, sudo=False):
-                            """读取远程日志增量，返回 (new_pos, has_pass, has_fail)"""
-                            if sudo:
-                                stdout, stderr, code = ssh.exec_cmd(
-                                    f"tail -c +{last_pos + 1} {remote_path} 2>/dev/null || echo ''",
-                                    timeout=10, sudo=True, sudo_password="linaro"
-                                )
-                            else:
-                                stdout, stderr, code = ssh.exec_cmd(
-                                    f"tail -c +{last_pos + 1} {remote_path} 2>/dev/null || echo ''",
-                                    timeout=10
-                                )
-                            new_content = stdout
-                            new_pos = last_pos
-                            has_pass = False
-                            has_fail = False
-
-                            if new_content and new_content.strip():
-                                lines = new_content.split("\n")
-                                for line in lines:
-                                    if not line.strip():
-                                        continue
-                                    ts = datetime.now().isoformat()
-                                    try:
-                                        with open(local_file, "a") as f:
-                                            f.write(f"[{ts}] {line}\n")
-                                    except Exception:
-                                        pass
-                                    if on_log:
-                                        on_log(test_id, "INFO", source, line)
-                                    new_pos += len(line.encode()) + 1
-
-                                    if source == "aging":
-                                        # SE9: AGING_PASS_TEST / AGING_REBOOT_PASS
-                                        # SE13: AGING_PASS_ALL / AGING_FAIL:
-                                        if ("AGING_PASS_TEST" in line or "AGING_REBOOT_PASS" in line
-                                                or "AGING_PASS_ALL" in line):
-                                            has_pass = True
-                                        # 注意：模块级 AGING_FAIL_<MODULE> 不算整体失败，只认最终 "AGING_FAIL:"
-                                        if ("AGING_FAIL_TEST" in line or "AGING_REBOOT_FAIL" in line
-                                                or "AGING_FAIL:" in line):
-                                            has_fail = True
-
-                            return new_pos, has_pass, has_fail
-
-                        def check_truncated(remote_path, last_pos, sudo=False):
-                            """检查远程文件是否被截断"""
-                            try:
-                                if sudo:
-                                    chk, _, _ = ssh.exec_cmd(
-                                        f"stat -c%s {remote_path} 2>/dev/null || echo 0", timeout=5,
-                                        sudo=True, sudo_password="linaro"
-                                    )
-                                else:
-                                    chk, _, _ = ssh.exec_cmd(
-                                        f"stat -c%s {remote_path} 2>/dev/null || echo 0", timeout=5
-                                    )
-                                return int(chk.strip()) < last_pos
-                            except (ValueError, Exception):
-                                return False
 
                         def reconnect_ssh():
                             """尝试重新连接 SSH"""
@@ -878,49 +804,39 @@ class ConfigService:
                                 return False
 
                         while not stop.is_set():
-                            if time.time() - start_time > max_duration:
+                            if time.monotonic() - start_time > max_duration:
                                 logger.error("老化测试监控超时（3天）")
                                 if on_log:
                                     on_log(test_id, "ERROR", "aging", "老化测试监控超时（72小时）")
                                 return False
 
                             try:
-                                # 读取 aging.log
-                                aging_pos, has_pass, has_fail = read_remote_log(
-                                    "/data/aging.log", aging_pos, "aging", aging_log_file, sudo=True
-                                )
-                                if has_pass and not has_fail:
-                                    logger.info("老化测试完成: PASS")
+                                before = reader.offset
+                                lines, result, more = reader.poll()
+                                if lines:
+                                    try:
+                                        with open(aging_log_file, "a", encoding="utf-8") as f:
+                                            for line in lines:
+                                                f.write(f"[{datetime.now().isoformat()}] {line}\n")
+                                    except OSError as e:
+                                        logger.warning("老化日志写入失败: %s", e)
                                     if on_log:
-                                        on_log(test_id, "INFO", "aging", "老化测试完成: PASS")
-                                    return True
-                                if has_fail:
-                                    logger.error("老化测试失败")
+                                        for line in lines:
+                                            on_log(test_id, "INFO", "aging", line)
+                                if result is not None:
+                                    msg = "老化测试完成: PASS" if result else "老化测试失败"
                                     if on_log:
-                                        on_log(test_id, "ERROR", "aging", "老化测试失败")
-                                    return False
+                                        on_log(test_id, "INFO" if result else "ERROR", "aging", msg)
+                                    return result
 
-                                # 空闲检测
-                                if aging_pos == prev_aging_pos:
-                                    idle_count += 1
-                                else:
-                                    idle_count = 0
-
-                                prev_aging_pos = aging_pos
-
+                                idle_count = idle_count + 1 if reader.offset == before else 0
                                 if idle_count > max_idle:
-                                    logger.warning("日志长时间无更新")
                                     if on_log:
                                         on_log(test_id, "WARN", "aging", "日志长时间无更新，检查设备状态...")
-
                                     if reconnect_ssh():
-                                        if check_truncated("/data/aging.log", aging_pos):
-                                            if on_log:
-                                                on_log(test_id, "INFO", "aging", "aging.log 已重置，从头读取")
-                                            aging_pos = 0
                                         idle_count = 0
-
-                                stop.wait(5)
+                                if not more:
+                                    stop.wait(5)
 
                             except Exception as e:
                                 logger.error(f"监控日志异常: {e}")
@@ -930,9 +846,7 @@ class ConfigService:
                                 if not ssh.is_connected:
                                     if on_log:
                                         on_log(test_id, "INFO", "aging", "SSH 断开，尝试重新连接...")
-                                    if reconnect_ssh():
-                                        if check_truncated("/data/aging.log", aging_pos):
-                                            aging_pos = 0
+                                    reconnect_ssh()
 
                                 idle_count += 1
                                 stop.wait(10)

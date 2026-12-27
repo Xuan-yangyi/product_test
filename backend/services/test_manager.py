@@ -127,6 +127,7 @@ class TestManager:
             "resource_pool": self.resource_pool,
             "_on_log_callback": self._on_log_sync_helper,
             "_start_syslog_monitor": self._start_syslog_monitor,
+            "_aging_log_start": task.get("_aging_log_start"),
         }
 
         try:
@@ -572,6 +573,11 @@ class TestManager:
             step_index, task.get("_current_step_name", ""))
         if (self._pending_interactions.get(test_id) or {}).get("step_name") == step_name:
             self._pending_interactions.pop(test_id, None)
+        if step_name == "run_aging_test" and result == "pass":
+            offset = (task.get("_context") or {}).get("_aging_log_start")
+            if offset is not None:
+                task.setdefault("extra_info", {})["aging_log_start"] = offset
+                self.result_service.save_test_result(task)
         self.result_service.save_step_result(
             test_id, step_index, step_name, result, message, duration
         )

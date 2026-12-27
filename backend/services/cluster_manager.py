@@ -153,6 +153,8 @@ class ClusterManager:
                         test_type=cluster["test_type"], product_model=cluster["product_model"],
                         device_ip=sub["device_ip"], params=dict(sub.get("params") or {}),
                         cluster_id=cid, resume_aging=aging)
+                    if aging:
+                        task["_aging_log_start"] = sub.get("aging_log_start")
                     sub["test_id"] = task["test_id"]
                     sub.pop("error_message", None)
                     sub["status"] = "pending"
@@ -404,6 +406,7 @@ class ClusterManager:
                         sub.pop("monitor_source", None)
                     elif any(s["step_name"] == "run_aging_test" and s["result"] == "pass" for s in steps):
                         sub["monitor_source"] = sub["test_id"]
+                        sub["aging_log_start"] = (record.get("extra_info") or {}).get("aging_log_start")
                 self._clusters[c["cluster_id"]] = c
             logger.info(f"从磁盘恢复 {len(data)} 个集群（状态已标记为 interrupted）")
         except Exception as e:
