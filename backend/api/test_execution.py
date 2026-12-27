@@ -1,10 +1,9 @@
 """测试执行 API"""
-import asyncio
 from fastapi import APIRouter, Depends, HTTPException
 from ..services.test_manager import TestManager
 from ..models.schemas import (
     TestRunRequest, TestRunResponse, TestInfo,
-    InteractionResponse, InteractionRequest,
+    InteractionResponse,
 )
 from .dependencies import get_test_manager
 
@@ -49,21 +48,29 @@ async def start_test(test_id: str, tm: TestManager = Depends(get_test_manager)):
 @router.post("/tests/{test_id}/stop")
 async def stop_test(test_id: str, tm: TestManager = Depends(get_test_manager)):
     """停止测试"""
+    if not tm.get_test(test_id):
+        raise HTTPException(status_code=404, detail="测试任务不存在")
     await tm.stop_test(test_id)
-    return {"test_id": test_id, "status": "stopped"}
+    return {"test_id": test_id, "status": tm.get_test(test_id)["status"]}
 
 
 @router.post("/tests/{test_id}/pause")
 async def pause_test(test_id: str, tm: TestManager = Depends(get_test_manager)):
     """暂停测试"""
-    await tm.pause_test(test_id)
+    try:
+        await tm.pause_test(test_id)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     return {"test_id": test_id, "status": "paused"}
 
 
 @router.post("/tests/{test_id}/resume")
 async def resume_test(test_id: str, tm: TestManager = Depends(get_test_manager)):
     """恢复测试"""
-    await tm.resume_test(test_id)
+    try:
+        await tm.resume_test(test_id)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     return {"test_id": test_id, "status": "running"}
 
 
@@ -71,7 +78,7 @@ async def resume_test(test_id: str, tm: TestManager = Depends(get_test_manager))
 async def resolve_interaction(test_id: str, resp: InteractionResponse,
                               tm: TestManager = Depends(get_test_manager)):
     """响应交互请求"""
-    await tm.resolve_interaction(test_id, resp.dict())
+    await tm.resolve_interaction(test_id, resp.model_dump())
     return {"status": "ok"}
 
 
@@ -88,11 +95,3 @@ async def get_test(test_id: str, tm: TestManager = Depends(get_test_manager)):
 async def list_tests(tm: TestManager = Depends(get_test_manager)):
     """获取所有测试任务"""
     return {"tests": tm.get_all_tests()}
-
-
-@router.get("/tests/{test_id}/loop-timing")
-async def get_loop_timing(test_id: str):
-    """获取老化测试每轮耗时数据"""
-    from ..services.log_parser import parse_loop_timing
-    from ..config import Config
-    return parse_loop_timing(test_id, Config.LOG_DIR)

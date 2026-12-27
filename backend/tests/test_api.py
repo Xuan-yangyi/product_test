@@ -309,3 +309,21 @@ class TestProductModelCRUD:
         cases = r.json()["cases"]
         case_names = [c["name"] for c in cases]
         assert "chip_type_check" in case_names
+
+
+def test_resource_status_uses_active_manager(client, mocker):
+    from backend.api.dependencies import get_test_manager
+
+    pool = get_test_manager().resource_pool
+    usage = {"total_managed_ports": 1, "ports_in_use": 1, "ports_available": 0, "details": {}}
+    mocker.patch.object(pool, "get_usage_status", return_value=usage)
+    assert client.get("/api/v1/resource-pool/status").json() == usage
+
+
+def test_unknown_test_cannot_start_empty_plan(client):
+    data = client.post("/api/v1/tests", json={"test_type": "missing", "product_model": "SE9"}).json()
+    url = f"/api/v1/tests/{data['test_id']}"
+    assert client.post(url + "/start").status_code == 409
+    assert client.post(url + "/pause").status_code == 409
+    assert client.post(url + "/resume").status_code == 409
+    assert client.post("/api/v1/tests/missing/stop").status_code == 404

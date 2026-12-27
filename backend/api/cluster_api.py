@@ -125,7 +125,7 @@ def get_temperature_data(test_id: str):
 
 
 @router.get("/tests/{test_id}/loop-timing")
-async def get_loop_timing(test_id: str):
+def get_loop_timing(test_id: str):
     """获取每轮时间分布（含运行中状态和重启检测）"""
     from ..services.log_parser import parse_loop_timing
     return parse_loop_timing(test_id, Config.LOG_DIR)

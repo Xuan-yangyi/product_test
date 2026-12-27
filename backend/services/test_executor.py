@@ -6,10 +6,11 @@
 import asyncio
 import logging
 import os
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Optional, Callable, Any
+from typing import Dict, Optional
 from ..models.test_case import TestStep
 from ..models.schemas import StepResult as StepResultEnum
 
@@ -31,10 +32,9 @@ class TestExecutor:
             self._workers = max(1, int(os.environ.get("TEST_PARALLEL_WORKERS", "2")))
         except (TypeError, ValueError):
             self._workers = 2
-        self._running: Dict[str, asyncio.Task] = {}
         self._status: Dict[str, dict] = {}
         self._callbacks: Dict[str, dict] = {}
-        self._stop_flags: Dict[str, bool] = {}
+        self._stops: Dict[str, threading.Event] = {}
         self._pause_events: Dict[str, asyncio.Event] = {}
         self._interaction_futures: Dict[str, asyncio.Future] = {}
 
@@ -52,99 +52,65 @@ class TestExecutor:
         self._callbacks[test_id] = callbacks
 
     async def run(self, test_id: str, steps: list, context: dict):
-        """执行测试
-
-        Args:
-            test_id: 测试任务 ID
-            steps: TestStep 列表
-            context: 执行上下文（串口、SSH 客户端等）
-        """
-        self._stop_flags[test_id] = False
-        self._pause_events[test_id] = asyncio.Event()
-        self._pause_events[test_id].set()  # 初始不暂停
-
-        self._status[test_id] = {
-            "status": "running",
+        """执行一轮测试。停机请求优先于最后一步的返回值。"""
+        stop = self._stops.setdefault(test_id, threading.Event())
+        context["_stop_event"] = stop
+        if test_id not in self._pause_events:
+            self._pause_events[test_id] = asyncio.Event()
+            self._pause_events[test_id].set()
+        ready = self._pause_events[test_id]
+        state = self._status[test_id] = {
+            "status": "running" if ready.is_set() else "paused",
             "current_step": 0,
             "total_steps": len(steps),
             "results": [],
             "start_time": time.time(),
         }
-
-        await self._notify("on_status_change", test_id, "pending", "running")
-
+        terminal = "failed"
         try:
+            if stop.is_set():
+                return
+            await self._notify("on_status_change", test_id, "pending", state["status"])
+            if not steps:
+                await self._notify("on_log", test_id, "ERROR", "executor", "没有可执行的测试步骤")
+                return
+
             i = 0
-            n = len(steps)
-            while i < n:
-                # 检查停止标志
-                if self._stop_flags.get(test_id):
-                    self._status[test_id]["status"] = "stopped"
-                    await self._notify("on_status_change", test_id, "running", "stopped")
+            while i < len(steps):
+                await ready.wait()
+                if stop.is_set():
                     return
-
-                # 等待暂停解除（暂停中被 stop 时事件会被 set，从而退出等待）
-                await self._pause_events[test_id].wait()
-                if self._stop_flags.get(test_id):
-                    self._status[test_id]["status"] = "stopped"
-                    await self._notify("on_status_change", test_id, "running", "stopped")
-                    return
-
-                # 已有失败项时，不执行 Set Interface Flag，标记为 SKIP（不是 FAIL）
-                if steps[i].name == "set_interface_flag" and context.get("_has_failure"):
-                    self._status[test_id]["current_step"] = i + 1
-                    await self._notify("on_step_start", test_id, i, steps[i].name)
-                    msg = "存在失败测试项，跳过设置接口标志"
-                    entry = {
-                        "step_index": i,
-                        "step_name": steps[i].name,
-                        "step_label": steps[i].label,
-                        "result": StepResultEnum.skip.value,
-                        "duration_ms": 0,
-                        "message": msg,
-                    }
-                    self._status[test_id]["results"].append(entry)
-                    await self._notify("on_step_complete", test_id, i,
-                                       StepResultEnum.skip.value, msg, 0)
-                    i += 1
-                    continue
-
-                # 连续的可并行步骤（自动检查阶段）打包成一组并发跑
-                if self._parallelizable(steps[i]):
-                    end = i
-                    while end < n and self._parallelizable(steps[end]):
+                # 串口共用一个输入输出流，不能并发收发命令。
+                if not context.get("serial_client") and self._parallelizable(steps[i]):
+                    end = i + 1
+                    while end < len(steps) and self._parallelizable(steps[end]):
                         end += 1
-                    failed = await self._run_parallel_group(test_id, steps, i, end, context, n)
-                    if failed:
-                        self._status[test_id]["status"] = "failed"
-                        await self._notify("on_status_change", test_id, "running", "failed")
+                    if await self._run_parallel_group(test_id, steps, i, end, context):
                         return
                     i = end
-                    continue
+                else:
+                    ok = await self._run_step_report(test_id, i, steps[i], context, len(steps))
+                    if not ok and steps[i].required:
+                        return
+                    i += 1
 
-                result, duration = await self._run_step_report(test_id, i, steps[i], context, n)
-                detail = ""
-                if not result:
-                    detail = (context.get("_step_details") or {}).get(steps[i].name, "")
-                self._status[test_id]["results"].append(
-                    self._make_result_entry(i, steps[i], result, duration, detail))
-                if steps[i].required and not result:
-                    self._status[test_id]["status"] = "failed"
-                    await self._notify("on_status_change", test_id, "running", "failed")
-                    return
-                i += 1
-
-            # 检查是否有失败步骤，决定最终状态
-            results = self._status[test_id].get("results", [])
-            has_failure = any(r and r.get("result") == "fail" for r in results if isinstance(r, dict))
-            self._status[test_id]["status"] = "failed" if has_failure else "completed"
-            await self._notify("on_status_change", test_id, "running",
-                               "failed" if has_failure else "completed")
-
-        except Exception as e:
-            logger.error(f"测试执行异常 [{test_id}]: {e}")
-            self._status[test_id]["status"] = "failed"
-            await self._notify("on_status_change", test_id, "running", "failed")
+            if not context.get("_has_failure"):
+                terminal = "completed"
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except Exception:
+            logger.exception("测试执行异常 [%s]", test_id)
+        finally:
+            old = state["status"]
+            state["status"] = "stopped" if stop.is_set() else terminal
+            try:
+                await self._notify("on_status_change", test_id, old, state["status"])
+            finally:
+                self._interaction_futures.pop(test_id, None)
+                self._callbacks.pop(test_id, None)
+                self._pause_events.pop(test_id, None)
+                self._stops.pop(test_id, None)
 
     # 自动检查阶段里「独占设备」的步骤：必须等设备空闲后单独跑，不能与其它测试并发
     # （这些脚本会挂载 U 盘/硬盘、改网口、拉音频、动总线，并发会互相干扰导致误判）
@@ -156,11 +122,15 @@ class TestExecutor:
         "4g_check", "wifi_check", "bluetooth_check", "io_check",
     }
     # 有顺序语义、永不并行的步骤
-    _SERIAL_STEPS = {"upload_test_files", "set_interface_flag", "remove_test_files"}
+    _SERIAL_STEPS = {
+        "upload_test_files", "set_interface_flag", "remove_test_files",
+        "upload_aging_files", "run_aging_test", "monitor_aging",
+        "set_aging_flag", "remove_aging_files",
+    }
 
     def _parallelizable(self, step) -> bool:
         """能否进入并行车道：自动检查阶段 + 不独占设备 + 不需要静态人工弹窗。"""
-        if self._workers <= 1:
+        if self._workers <= 1 or step.name in self._EXCLUSIVE_STEPS:
             return False
         if step.name in self._SERIAL_STEPS or step.name.startswith("burn_"):
             return False
@@ -184,124 +154,77 @@ class TestExecutor:
         }
 
     async def _run_step_report(self, test_id: str, i: int, step, context: dict, total: int):
-        """执行单步并发出开始/完成通知，返回 (result, duration_ms)。"""
-        cur = self._status[test_id].get("current_step", 0)
-        self._status[test_id]["current_step"] = max(cur, i + 1)
+        """串行和并行共用同一条结果记录、通知路径。"""
+        state = self._status[test_id]
+        state["current_step"] = max(state["current_step"], i + 1)
         await self._notify("on_step_start", test_id, i, step.name)
         await self._notify("on_log", test_id, "INFO", step.name,
                            f"[{i+1}/{total}] 开始执行: {step.label}")
-
-        step_start = time.time()
+        start = time.monotonic()
+        skip = step.name == "set_interface_flag" and context.get("_has_failure")
         try:
-            result = await self._execute_step(step, context, test_id)
+            if self._stops[test_id].is_set():
+                return False
+            result = False if skip else await self._execute_step(step, context, test_id)
         except Exception as e:
             result = False
             logger.error(f"步骤 [{step.name}] 执行异常: {type(e).__name__}: {e}")
             await self._notify("on_log", test_id, "ERROR", step.name,
                                f"{type(e).__name__}: {e}")
-        duration = int((time.time() - step_start) * 1000)
+        duration = int((time.monotonic() - start) * 1000)
 
-        if not result:
-            context["_has_failure"] = True
-        detail = ""
-        if not result:
-            detail = (context.get("_step_details") or {}).get(step.name, "")
+        if self._stops[test_id].is_set():
+            return False
+        detail = (context.get("_step_details") or {}).get(step.name, "")
         entry = self._make_result_entry(i, step, result, duration, detail)
+        if skip:
+            entry.update(result=StepResultEnum.skip.value, message="存在失败测试项，跳过设置接口标志")
+        elif not result:
+            context["_has_failure"] = True
+        # 轮询与回调立即可见，且乱序完成时仍按步骤号显示。
+        state["results"].append(entry)
+        state["results"].sort(key=lambda r: r["step_index"])
         await self._notify("on_step_complete", test_id, i, entry["result"],
                            entry["message"], duration)
-        await self._notify("on_log", test_id, "INFO" if result else "ERROR", step.name,
+        await self._notify("on_log", test_id, "INFO" if result or skip else "ERROR", step.name,
                            f"[{i+1}/{total}] {entry['message']} (耗时 {duration}ms)")
-        return result, duration
+        return result or skip
 
     async def _run_parallel_group(self, test_id: str, steps: list, start: int, end: int,
-                                  context: dict, total: int) -> bool:
-        """并发执行 steps[start:end]，返回「是否有 required 步骤失败」。
-
-        调度规则：普通步骤最多 N 路并发；独占步骤（_EXCLUSIVE_STEPS）必须等当前批次
-        清空后单独执行。结果按步骤索引排序后回填，保证 UI 列表顺序不乱。
-        """
-        pending = list(range(start, end))
-        running: Dict[asyncio.Task, tuple] = {}   # task -> (idx, step, t0)
-        finished = []                             # [(idx, entry)]
-
-        async def _spawn(i: int, step):
-            cur = self._status[test_id].get("current_step", 0)
-            self._status[test_id]["current_step"] = max(cur, i + 1)
-            await self._notify("on_step_start", test_id, i, step.name)
-            await self._notify("on_log", test_id, "INFO", step.name,
-                               f"[{i+1}/{total}] 开始执行: {step.label}")
-            task = asyncio.create_task(self._execute_step(step, context, test_id))
-            running[task] = (i, step, time.time())
-
+                                  context: dict) -> bool:
+        """并行执行连续的独立检查。停止或必测项失败后不再投递，等已发出的命令结束。"""
+        ready = self._pause_events[test_id]
+        stop = self._stops[test_id]
+        running = {}
+        failed = False
         try:
-            while pending or running:
-                if self._stop_flags.get(test_id):
-                    for t in list(running):
-                        t.cancel()
-                    await asyncio.gather(*running.keys(), return_exceptions=True)
-                    running.clear()
-                    pending.clear()
-                    break
-
-                # 填车道：独占项必须等设备空闲
-                while pending:
-                    nxt = pending[0]
-                    step = steps[nxt]
-                    exclusive = step.name in self._EXCLUSIVE_STEPS
-                    if running and (exclusive or len(running) >= self._workers):
-                        break
-                    pending.pop(0)
-                    await _spawn(nxt, step)
-                    if exclusive:
-                        break
-
+            while running or start < end:
+                if not running and not failed and not stop.is_set():
+                    await ready.wait()
+                while (start < end and len(running) < self._workers
+                       and ready.is_set() and not failed and not stop.is_set()):
+                    step = steps[start]
+                    task = asyncio.create_task(
+                        self._run_step_report(test_id, start, step, context, len(steps)))
+                    running[task] = step
+                    start += 1
                 if not running:
-                    continue
-
-                done, _ = await asyncio.wait(list(running.keys()),
-                                             return_when=asyncio.FIRST_COMPLETED)
+                    break
+                done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
-                    idx, step, t0 = running.pop(task)
-                    duration = int((time.time() - t0) * 1000)
-                    try:
-                        result = bool(task.result())
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception as e:
-                        result = False
-                        logger.error(f"步骤 [{step.name}] 执行异常: {type(e).__name__}: {e}")
-                        await self._notify("on_log", test_id, "ERROR", step.name,
-                                           f"{type(e).__name__}: {e}")
-                    if not result:
-                        context["_has_failure"] = True
-                    detail = ""
-                    if not result:
-                        detail = (context.get("_step_details") or {}).get(step.name, "")
-                    entry = self._make_result_entry(idx, step, result, duration, detail)
-                    finished.append((idx, entry))
-                    await self._notify("on_step_complete", test_id, idx,
-                                       entry["result"], entry["message"], duration)
-                    await self._notify("on_log", test_id, "INFO" if result else "ERROR",
-                                       step.name,
-                                       f"[{idx+1}/{total}] {entry['message']} (耗时 {duration}ms)")
+                    step = running.pop(task)
+                    if not task.result() and step.required:
+                        failed = True
         finally:
-            for t in list(running):
-                t.cancel()
-
-        finished.sort(key=lambda x: x[0])
-        self._status[test_id]["results"].extend(e for _, e in finished)
-        return any(steps[idx].required and entry["result"] == "fail"
-                   for idx, entry in finished)
+            for task in running:
+                task.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
+        return failed
 
     async def _execute_step(self, step: TestStep, context: dict, test_id: str) -> bool:
         """在线程池中执行单个步骤"""
         loop = asyncio.get_event_loop()
-
-        # 接口测试标志：只有所有已选测试项都通过才设置
-        if step.name == "set_interface_flag" and context.get("_has_failure"):
-            await self._notify("on_log", test_id, "WARNING", step.name,
-                               "存在失败的测试项，跳过「设置接口标志」")
-            return False
 
         # 检查是否需要交互
         if hasattr(step, 'interaction') and step.interaction:
@@ -332,6 +255,7 @@ class TestExecutor:
         try:
             result = await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
+            context.setdefault("_step_details", {})[step.name] = f"步骤执行超时 ({timeout}s)"
             logger.error(f"步骤 [{step.name}] 执行超时 ({timeout}s)")
             await self._notify("on_log", test_id, "ERROR", step.name,
                                f"步骤执行超时 ({timeout}s)")
@@ -365,6 +289,8 @@ class TestExecutor:
             return result
         except asyncio.TimeoutError:
             return {"action": "cancel", "value": None}
+        finally:
+            self._interaction_futures.pop(test_id, None)
 
     def resolve_interaction(self, test_id: str, response: dict):
         """解析交互响应"""
@@ -375,22 +301,27 @@ class TestExecutor:
 
     def stop(self, test_id: str):
         """停止测试（同时唤醒暂停等待，保证暂停中也能退出）"""
-        self._stop_flags[test_id] = True
+        self._stops.setdefault(test_id, threading.Event()).set()
+        self.resolve_interaction(test_id, {"action": "cancel", "value": None})
         pause_event = self._pause_events.get(test_id)
         if pause_event is not None:
             pause_event.set()
 
     def pause(self, test_id: str):
         """暂停测试"""
-        pause_event = self._pause_events.get(test_id)
-        if pause_event is not None:
-            pause_event.clear()
+        self._pause_events.setdefault(test_id, asyncio.Event()).clear()
+        state = self._status.get(test_id)
+        if state and state["status"] == "running":
+            state["status"] = "paused"
 
     def resume(self, test_id: str):
         """恢复测试"""
-        pause_event = self._pause_events.get(test_id)
-        if pause_event is not None:
-            pause_event.set()
+        ready = self._pause_events.get(test_id)
+        if ready is not None:
+            ready.set()
+        state = self._status.get(test_id)
+        if state and state["status"] == "paused":
+            state["status"] = "running"
 
     def get_status(self, test_id: str) -> Optional[dict]:
         """获取测试状态"""
@@ -403,7 +334,7 @@ class TestExecutor:
     async def _notify(self, callback_name: str, *args, **kwargs):
         """通知回调"""
         callbacks = self._callbacks.get(args[0] if args else "")
-        if callbacks and callback_name in callbacks:
+        if callbacks and callbacks.get(callback_name):
             try:
                 await callbacks[callback_name](*args, **kwargs)
             except Exception as e:

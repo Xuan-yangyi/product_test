@@ -753,10 +753,12 @@ class ConfigService:
                 # 此处作为 fallback 确保旧测试也能获得 syslog 监控
                 def make_monitor_aging(case_name):
                     def execute(context):
+                        import threading
                         import time
                         from datetime import datetime
                         from ..engine.ssh_client import SSHClient
 
+                        stop = context.get("_stop_event") or threading.Event()
                         ssh = context.get("ssh_client")
                         device_ip = context.get("device_ip", "")
                         test_id = context.get("test_id", "unknown")
@@ -876,16 +878,18 @@ class ConfigService:
                                 if on_log:
                                     on_log(test_id, "INFO", "aging", f"设备 {device_ip} 离线，等待恢复...")
                                 wait_deadline = time.time() + 30 * 60  # 最多等 30 分钟
-                                while not SSHClient.is_ip_alive(device_ip, timeout=3):
+                                while not stop.is_set() and not SSHClient.is_ip_alive(device_ip, timeout=3):
                                     if time.time() > wait_deadline:
                                         if on_log:
                                             on_log(test_id, "ERROR", "aging",
                                                    f"设备 {device_ip} 离线超过 30 分钟，本轮等待结束，稍后重试")
                                         return False
-                                    time.sleep(10)
+                                    if stop.wait(10):
+                                        return False
                                 if on_log:
                                     on_log(test_id, "INFO", "aging", f"设备 {device_ip} 恢复在线，等待 SSH 就绪...")
-                                time.sleep(15)
+                                if stop.wait(15):
+                                    return False
                             if ssh.connect(device_ip, user="linaro", password="linaro", timeout=10):
                                 if on_log:
                                     on_log(test_id, "INFO", "aging", "SSH 重新连接成功")
@@ -895,7 +899,7 @@ class ConfigService:
                                     on_log(test_id, "WARN", "aging", "SSH 重新连接失败")
                                 return False
 
-                        while True:
+                        while not stop.is_set():
                             if time.time() - start_time > max_duration:
                                 logger.error("老化测试监控超时（3天）")
                                 if on_log:
@@ -907,7 +911,7 @@ class ConfigService:
                                 aging_pos, has_pass, has_fail = read_remote_log(
                                     "/data/aging.log", aging_pos, "aging", aging_log_file, sudo=True
                                 )
-                                if has_pass:
+                                if has_pass and not has_fail:
                                     logger.info("老化测试完成: PASS")
                                     if on_log:
                                         on_log(test_id, "INFO", "aging", "老化测试完成: PASS")
@@ -938,7 +942,7 @@ class ConfigService:
                                             aging_pos = 0
                                         idle_count = 0
 
-                                time.sleep(5)
+                                stop.wait(5)
 
                             except Exception as e:
                                 logger.error(f"监控日志异常: {e}")
@@ -953,7 +957,7 @@ class ConfigService:
                                             aging_pos = 0
 
                                 idle_count += 1
-                                time.sleep(10)
+                                stop.wait(10)
 
                         return False
                     return execute

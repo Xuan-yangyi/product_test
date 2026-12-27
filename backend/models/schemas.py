@@ -8,6 +8,7 @@ from enum import Enum
 class TestStatus(str, Enum):
     pending = "pending"
     running = "running"
+    paused = "paused"
     completed = "completed"
     failed = "failed"
     stopped = "stopped"
@@ -63,6 +64,10 @@ class TestInfo(BaseModel):
     current_step: int = 0
     current_step_name: str = ""
     total_steps: int = 0
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    duration_seconds: float = 0
     steps: List[dict] = Field(default_factory=list)
 
 class TestStepResult(BaseModel):

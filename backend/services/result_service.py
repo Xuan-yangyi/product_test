@@ -319,7 +319,7 @@ class ResultService:
         try:
             from datetime import datetime
             stale = session.query(TestRecord).filter(
-                TestRecord.status == "running"
+                TestRecord.status.in_(("running", "paused"))
             ).all()
 
             count = 0
