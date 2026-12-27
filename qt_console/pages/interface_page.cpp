@@ -129,6 +129,45 @@ QString interactionKey(const QJsonObject &request) {
          request.value(QStringLiteral("message")).toString();
 }
 
+// FastAPI error bodies carry {"detail": ...}; surface the backend reason
+// instead of "HTTP 409: {...}" / "Error transferring ...".
+QString detailOf(const QJsonDocument &doc, const QString &fallback) {
+  if (doc.isObject()) {
+    const QJsonValue detail = doc.object().value(QStringLiteral("detail"));
+    if (detail.isString() && !detail.toString().isEmpty())
+      return detail.toString();
+    if (detail.isArray()) {
+      QStringList parts;
+      for (const QJsonValue &value : detail.toArray()) {
+        QString message =
+            value.toObject().value(QStringLiteral("msg")).toString();
+        if (message.isEmpty()) message = value.toString();
+        if (!message.isEmpty()) parts << message;
+      }
+      if (!parts.isEmpty()) return parts.join(QStringLiteral("; "));
+    }
+  }
+  if (fallback.startsWith(QStringLiteral("HTTP "))) {
+    const int colon = fallback.indexOf(QStringLiteral(": "));
+    if (colon > 0) {
+      const QJsonDocument inner =
+          QJsonDocument::fromJson(fallback.mid(colon + 2).toUtf8());
+      const QJsonValue detail =
+          inner.object().value(QStringLiteral("detail"));
+      if (detail.isString() && !detail.toString().isEmpty())
+        return detail.toString();
+    }
+  }
+  return fallback;
+}
+
+QString actionLabel(const QString &action) {
+  if (action == QStringLiteral("pause")) return QStringLiteral("暂停");
+  if (action == QStringLiteral("resume")) return QStringLiteral("恢复");
+  if (action == QStringLiteral("stop")) return QStringLiteral("停止");
+  return action;
+}
+
 }  // namespace
 
 InterfacePage::InterfacePage(ApiClient *api, QWidget *parent)
@@ -838,24 +877,43 @@ void InterfacePage::loopAction(const QString &action) {
     Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
     return;
   }
+  QJsonObject body;
+  if (action == QStringLiteral("resume")) {
+    const int row = loopRowById(id);
+    if (row >= 0 && row < m_loopTasks.size()) {
+      const QJsonObject task = m_loopTasks.at(row);
+      const int maxCycles = task.value(QStringLiteral("max_cycles")).toInt();
+      const int cycle = task.value(QStringLiteral("current_cycle")).toInt();
+      if (maxCycles > 0 && cycle >= maxCycles) {
+        bool ok = false;
+        const int newMax = QInputDialog::getInt(
+            this, QStringLiteral("提高计划轮次"),
+            QStringLiteral("任务已完成计划轮次（%1/%2），恢复前需要提高计划轮次。\n"
+                           "请输入新的计划轮次（必须大于 %3）：")
+                .arg(cycle)
+                .arg(maxCycles)
+                .arg(cycle),
+            cycle + 1, cycle + 1, 1000000, 1, &ok);
+        if (!ok) return;
+        body.insert(QStringLiteral("max_cycles"), newMax);
+      }
+    }
+  }
   api()->post(
       QStringLiteral("interface/loop/tasks/") + id + QLatin1Char('/') + action,
-      QJsonObject(),
+      body,
       [this, action](const QJsonDocument &doc, bool ok,
                      const QString &error) {
         if (!ok) {
           Toast::show(this,
                       QStringLiteral("%1失败：%2")
-                          .arg(action, error.left(160)),
+                          .arg(actionLabel(action),
+                               detailOf(doc, error).left(160)),
                       true);
           return;
         }
         Toast::show(this, QStringLiteral("循环任务已%1")
-                              .arg(action == QStringLiteral("pause")
-                                       ? QStringLiteral("暂停")
-                                       : action == QStringLiteral("resume")
-                                             ? QStringLiteral("恢复")
-                                             : QStringLiteral("停止")),
+                              .arg(actionLabel(action)),
                     false);
         loadLoopTasks();
       });
