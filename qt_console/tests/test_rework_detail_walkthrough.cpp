@@ -21,6 +21,8 @@
 // 只读走查用：用真任务详情 JSON（fixtures/rework_task_detail_real.json，
 // 取自 Round 2 平台任务 0c3865e46060 的 GET /interface/loop/tasks/{id} 响应）
 // 驱动 InterfacePage 的任务详情弹窗，不连接也不修改现场平台。
+// 注意：rework_task_detail_real.json 是 Q-01 修复（9f5c86b）前的历史样本
+//（SM13 reburn 当时被后端置 relabel_required=1），详见 fixtures/README.md。
 class DetailMockBackend : public QObject {
   Q_OBJECT
 
