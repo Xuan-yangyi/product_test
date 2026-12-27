@@ -1,0 +1,8 @@
+isolated uvicorn pid=810318
+PT_API_BASE=http://127.0.0.1:8096/api/v1
+ATHENA2_ROOT=/tmp/i05_platform/src
+PT_OEM_TFTP_DIR=/tmp/i05_platform/oem_tftp
+cwd=/tmp/i05_platform/src
+--- production 8099 untouched ---
+python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8099 
+cwd=/media/cvitek/xiaohao.liu/product_test

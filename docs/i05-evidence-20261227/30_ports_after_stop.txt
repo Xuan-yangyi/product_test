@@ -1,0 +1,5 @@
+--- ports after stop ---
+LISTEN 0      2048         0.0.0.0:8099       0.0.0.0:*    users:(("python3",pid=1936691,fd=13))   
+--- isolated pids alive? ---
+810318 gone
+809775 gone

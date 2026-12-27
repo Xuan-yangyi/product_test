@@ -1,0 +1,13 @@
+{
+  "station_nos": [
+    1
+  ],
+  "test_code": "AATEKHP8RW1",
+  "wo_no": "WO-20261227-I05",
+  "profile": "SE13 S64-A0-A3-10",
+  "test_type": "se13_interface_test",
+  "product_model": "SE13(S64-A0-A3-10)",
+  "identity_policy": "keep",
+  "flash_policy": "no_flash",
+  "max_cycles": 0
+}

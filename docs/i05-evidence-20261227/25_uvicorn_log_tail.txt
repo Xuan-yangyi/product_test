@@ -1,0 +1,36 @@
+/home/martin-xuan/.local/lib/python3.14/site-packages/paramiko/pkey.py:100: CryptographyDeprecationWarning: TripleDES has been moved to cryptography.hazmat.decrepit.ciphers.algorithms.TripleDES and will be removed from cryptography.hazmat.primitives.ciphers.algorithms in 48.0.0.
+  "cipher": algorithms.TripleDES,
+/home/martin-xuan/.local/lib/python3.14/site-packages/paramiko/transport.py:258: CryptographyDeprecationWarning: TripleDES has been moved to cryptography.hazmat.decrepit.ciphers.algorithms.TripleDES and will be removed from cryptography.hazmat.primitives.ciphers.algorithms in 48.0.0.
+  "class": algorithms.TripleDES,
+INFO:     Started server process [810318]
+INFO:     Waiting for application startup.
+INFO:     Server accessible at http://10.80.40.57
+INFO:     production runtime: {'dirs': ['/tmp/i05_platform/src/data/Firmware/cv84x6', '/tmp/i05_platform/src/data/Firmware/cv84x6/tftp', '/tmp/i05_platform/src/data/production', '/tmp/i05_platform/src/log/production', '/tmp/i05_platform/src/data/audio', '/tmp/i05_platform/oem_tftp', '/tmp/i05_platform/tftp_root'], 'tftp_root': '/tmp/i05_platform/tftp_root', 'external': False, 'windowsize': 16, 'serverip': '10.80.40.57', 'station_ip_guess': '192.168.150.1', 'config_txt': ['/tmp/i05_platform/tftp_root/config.txt: 已写入', '/tmp/i05_platform/oem_tftp/config.txt: 已写入', '/tmp/i05_platform/src/data/Firmware/cv84x6/tftp/config.txt: 已写入']}
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8096 (Press CTRL+C to quit)
+INFO:     127.0.0.1:45708 - "GET /api/health HTTP/1.1" 200 OK
+SSH 连接 192.0.2.123 失败: timed out
+INFO:     127.0.0.1:39230 - "POST /api/v1/interface/loop/tasks/batch HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46736 - "GET /api/v1/interface/loop/tasks/928b43034801 HTTP/1.1" 200 OK
+SSH 连接 192.0.2.123 失败: timed out
+INFO:     127.0.0.1:46746 - "GET /api/v1/interface/loop/tasks/928b43034801 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:43698 - "POST /api/v1/interface/loop/tasks/batch HTTP/1.1" 409 Conflict
+INFO:     127.0.0.1:43704 - "GET /api/v1/interface/loop/tasks HTTP/1.1" 200 OK
+INFO:     127.0.0.1:43716 - "GET /api/v1/interface/loop/tasks/928b43034801 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:43724 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:56112 - "POST /api/v1/interface/loop/tasks/928b43034801/resume HTTP/1.1" 409 Conflict
+INFO:     127.0.0.1:56120 - "POST /api/v1/interface/loop/tasks/batch HTTP/1.1" 409 Conflict
+INFO:     127.0.0.1:56128 - "GET /api/v1/interface/loop/tasks HTTP/1.1" 200 OK
+启动清理孤儿会话失败（忽略）: no such table: production_runs
+INFO:     127.0.0.1:37880 - "POST /api/v1/interface/loop/tasks/928b43034801/stop HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37882 - "GET /api/v1/interface/loop/tasks HTTP/1.1" 200 OK
+SSH 连接 192.0.2.123 失败: timed out
+INFO:     127.0.0.1:37884 - "POST /api/v1/interface/loop/tasks/batch HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37898 - "POST /api/v1/interface/loop/tasks/batch HTTP/1.1" 409 Conflict
+INFO:     127.0.0.1:37110 - "POST /api/v1/interface/loop/tasks/ef353a483f10/pause HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37118 - "POST /api/v1/interface/loop/tasks/batch HTTP/1.1" 409 Conflict
+INFO:     127.0.0.1:37122 - "GET /api/v1/interface/loop/tasks HTTP/1.1" 200 OK
+SSH 连接 192.0.2.123 失败: timed out
+INFO:     127.0.0.1:37136 - "GET /api/v1/interface/loop/tasks/ef353a483f10 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:37146 - "POST /api/v1/interface/loop/tasks/ef353a483f10/stop HTTP/1.1" 200 OK
+INFO:     127.0.0.1:49804 - "GET /api/v1/interface/loop/tasks HTTP/1.1" 200 OK
