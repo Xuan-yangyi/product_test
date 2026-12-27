@@ -115,6 +115,35 @@ def test_create_batch_reburn_missing_new_device_sn_rejected(monkeypatch):
     assert "new_device_sn" in str(exc.value.detail)
 
 
+def test_create_batch_reburn_new_device_sn_17_ok_18_rejected(monkeypatch):
+    """new_device_sn 边界：17 字节通过，18 字节 400（板端 read_oem.sh 只读 17）。"""
+    _patch_api(monkeypatch, {
+        "order_type": "rework", "ready": True,
+        "items": [{"device_sn": "DEV-1", "sn": "",
+                   "new_device_sn": "HQDZTE0BFABBF0281"}],
+        "test_options": {}, "oem_config": {},
+    })
+    res = api.create_batch(api.InterfaceLoopBatchReq(
+        station_nos=[1], test_code="AATEKHP8RW1",
+        test_type="se13_interface_test", product_model="SE13",
+        identity_policy="reburn", flash_policy="no_flash", dry_run=True))
+    assert res["data"]["items"][0]["identity_policy"] == "reburn"
+
+    _patch_api(monkeypatch, {
+        "order_type": "rework", "ready": True,
+        "items": [{"device_sn": "DEV-1", "sn": "",
+                   "new_device_sn": "HQDZTE0BFABBF0281T"}],
+        "test_options": {}, "oem_config": {},
+    })
+    with pytest.raises(HTTPException) as exc:
+        api.create_batch(api.InterfaceLoopBatchReq(
+            station_nos=[1], test_code="AATEKHP8RW1",
+            test_type="se13_interface_test", product_model="SE13",
+            identity_policy="reburn", flash_policy="no_flash", dry_run=True))
+    assert exc.value.status_code == 400
+    assert "17" in str(exc.value.detail)
+
+
 # ---------------------------------------------------------------- 生产循环 guard
 def test_production_batch_rejects_rework_order(monkeypatch):
     from backend.api import production_api
@@ -237,10 +266,10 @@ def test_sm13_reburn_no_flash_boot1_patch_instead_of_flash(monkeypatch):
 
     assert patched == ["NEW-DEV-1"]
     assert t.cfg["last_result"] == "pass"
-    assert t.cfg["relabel_required"] == 1
-    assert "请重贴标签" in str(t.cfg.get("message"))
-    assert "NEW-DEV-1" in str(t.cfg.get("message"))
-    assert any("请重贴标签" in x for x in t.logs)
+    # SM13 标签是 SN0，换 DEVICE_SN 不需要重贴
+    assert t.cfg["relabel_required"] == 0
+    assert "请重贴标签" not in str(t.cfg.get("message"))
+    assert not any("请重贴标签" in x for x in t.logs)
 
 
 def test_sm13_keep_no_flash_skips_oem_and_burn(monkeypatch):

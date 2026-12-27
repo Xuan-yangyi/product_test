@@ -181,6 +181,85 @@ def test_patch_device_sn_block_rejects_bad_value():
             oc.patch_device_sn_block(block, bad)
 
 
+def test_patch_device_sn_block_accepts_17_bytes():
+    """边界：17 字节通过（真实板端 DEVICE_SN 为 17 字符），18 字节拒绝。"""
+    block = _make_block()
+    val17 = "HQDZTM0BFABBG0038"  # 17 字符
+    assert len(val17) == 17
+    patched, diff = oc.patch_device_sn_block(block, val17)
+    assert diff["new"] == val17
+    assert patched[0x20:0x40] == val17.encode().ljust(32, b"\x00")
+    with pytest.raises(ValueError, match="17"):
+        oc.patch_device_sn_block(block, val17 + "T")  # 18 字符
+
+
+def test_set_device_sn_rejects_18_bytes_before_connect(monkeypatch, capsys):
+    class _Boom:
+        def __init__(self):
+            raise AssertionError("超长 DEVICE_SN 不应连接板卡")
+
+    monkeypatch.setattr(oc, "SSHClient", _Boom)
+    rc = _run(monkeypatch, [
+        "set-device-sn", "--ip", "10.0.0.9", "--line", "SM13",
+        "--value", "HQDZTM0BFABBG0038T", "--yes"])
+    assert rc == 2
+    res = _capture_json(capsys)
+    assert res["ok"] is False and "17" in res["error"]
+
+
+# ---------------------------------------------------------------- 主机侧锁
+def test_host_lock_path_is_per_uid_not_shared_tmp(monkeypatch):
+    monkeypatch.delenv("OEM_CLEAR_LOCK", raising=False)
+    path = oc._host_lock_path()
+    assert path != "/tmp/oem_clear_host.lock"
+    assert f"oem_clear_{oc.os.getuid()}.lock" in path
+    monkeypatch.setenv("OEM_CLEAR_LOCK", "/tmp/custom.lock")
+    assert oc._host_lock_path() == "/tmp/custom.lock"
+
+
+def test_host_lock_eacces_degrades_to_dut_flock(monkeypatch, capsys):
+    """锁文件不可创建（EACCES）时不阻塞：退回 DUT 端 flock 继续执行。"""
+    def _deny(*a, **k):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr(oc.os, "open", _deny)
+    rc = _run(monkeypatch, [
+        "set-device-sn", "--ip", "10.0.0.9", "--line", "SM13",
+        "--value", NEW_SN, "--dry-run"])
+    assert rc == 0
+    res = _capture_json(capsys)
+    assert res["ok"] is True
+    assert res.get("host_lock") == "degraded_dut_flock"
+
+
+def test_host_lock_contention_returns_error(monkeypatch, tmp_path):
+    import fcntl
+    lock_file = tmp_path / "oem_clear.lock"
+    monkeypatch.setenv("OEM_CLEAR_LOCK", str(lock_file))
+    holder = open(lock_file, "w")
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fh, err = oc._acquire_host_lock(wait_seconds=1.0)
+        assert fh is None
+        assert err and "未获得锁" in err
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        holder.close()
+
+
+def test_host_lock_creates_0666_file(monkeypatch, tmp_path):
+    import stat as _stat
+    lock_file = tmp_path / "oem_clear.lock"
+    monkeypatch.setenv("OEM_CLEAR_LOCK", str(lock_file))
+    fh, err = oc._acquire_host_lock(wait_seconds=1.0)
+    assert fh is not None and err == ""
+    try:
+        mode = _stat.S_IMODE(lock_file.stat().st_mode)
+        assert mode & 0o666 == 0o666
+    finally:
+        fh.close()
+
+
 # ---------------------------------------------------------------- dry-run / yes
 def test_dry_run_does_not_connect(monkeypatch, capsys):
     class _Boom:

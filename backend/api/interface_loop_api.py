@@ -161,6 +161,13 @@ def create_batch(req: InterfaceLoopBatchReq):
                 raise HTTPException(
                     status_code=400,
                     detail="reburn 返工单存在缺少 new_device_sn 的条目")
+            too_long = [i for i in (order_data.get("items") or [])
+                        if len(str(i.get("new_device_sn") or "").strip()
+                               .encode("utf-8")) > 17]
+            if too_long:
+                raise HTTPException(
+                    status_code=400,
+                    detail="reburn 返工单 new_device_sn 过长：DEVICE_SN 最长 17 字节")
     if platform_opts:
         opts = platform_opts
     elif not opts and (req.wo_no or req.test_code):

@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 CONFIG_PATH = Config.CFG_DIR / "idh_config.json"
 
+# 板端 /usr/sbin/read_oem.sh 按 count=17 读 DEVICE_SN；返工 reburn 的
+# new_device_sn 超过 17 字节会被截断，平台侧在创建/认领时先拒绝。
+DEVICE_SN_MAX_BYTES = 17
+
 # 本进程内的令牌窗口限流：默认每 60 秒最多 25 次（平台上限 30，留余量）。
 # 4 个平台/多工位场景下可在 cfg/idh_config.json 的 rate_limit 调整；
 # 限流不再直接抛异常给调用方丢失日志/结果，而是有界等待，超过等待时间后
@@ -1097,6 +1101,10 @@ def claim_rework_item(test_code: str, wo_no: str, line: str,
         return False, "missing_args"
     items = _work_order_claim_items(code, wo_no)
     keys_by_item = [(x, _claim_item_keys(x)) for x in items]
+    for _it in items:
+        _new = str(_it.get("new_device_sn") or "").strip()
+        if (_new and len(_new.encode("utf-8")) > DEVICE_SN_MAX_BYTES):
+            return False, "DEVICE_SN 最长 17 字节"
 
     def _reburn_old_key(val: str) -> str:
         """reburn 写后回读：板端已是 new_device_sn，仍按清单旧键 claim。"""

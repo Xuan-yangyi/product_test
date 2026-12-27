@@ -176,6 +176,28 @@ def test_claim_production_still_rejects_passed_by_default(monkeypatch, mocker, t
         fx.PROD_CODE, WO_PROD, fx.DEV_A, "p2") == (False, "already_passed")
 
 
+def test_claim_rework_new_device_sn_max_17_bytes(monkeypatch, mocker, tmp_path):
+    """reburn 的 new_device_sn 边界：17 字节通过，18 字节拒绝（板端 read_oem.sh 只读 17）。"""
+    payload = fx.rework_se13_payload(reburn=True)
+    payload["items"][0]["new_device_sn"] = "HQDZTE0BFABBF0281"  # 17 字节
+    payload["items"][1]["new_device_sn"] = "HQDZTE0BFABBF0282"  # 17 字节
+    _install(monkeypatch, mocker, tmp_path, payload)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    assert len("HQDZTE0BFABBF0281") == 17
+    ok, _ = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")
+    assert ok is True
+
+    payload = fx.rework_se13_payload(reburn=True)
+    payload["items"][0]["new_device_sn"] = "HQDZTE0BFABBF0281T"  # 18 字节
+    _install(monkeypatch, mocker, tmp_path, payload)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    ok, reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t2")
+    assert ok is False
+    assert reason == "DEVICE_SN 最长 17 字节"
+
+
 # ---------------------------------------------------------------- 回填 payload
 def test_fill_rework_se13_omits_sn_with_device_and_ref_sn(monkeypatch, mocker, tmp_path):
     fake = _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())

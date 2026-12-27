@@ -690,6 +690,64 @@ def _restore_from_backup(ssh: SSHClient, backup: dict) -> dict:
     return {"ok": False, "attempts": attempts}
 
 
+def _host_lock_path() -> str:
+    """主机侧串行锁路径：按 uid 隔离，避免 /tmp 旧文件属主不同导致 EACCES。"""
+    override = os.environ.get("OEM_CLEAR_LOCK")
+    if override:
+        return override
+    uid = os.getuid()
+    for base in ("/run/lock", "/tmp"):
+        try:
+            if os.path.isdir(base) and os.access(base, os.W_OK | os.X_OK):
+                return f"{base}/oem_clear_{uid}.lock"
+        except OSError:
+            continue
+    return f"/tmp/oem_clear_{uid}.lock"
+
+
+def _acquire_host_lock(wait_seconds: float = 60.0):
+    """获取主机侧 set-device-sn 串行锁。
+
+    返回 (fh, error)：
+    - 成功：fh 已加独占锁；error=""
+    - 锁文件不可用（EACCES/只读等）：fh=None, error=None（退回 DUT 端 flock，不阻塞）
+    - 等待超时仍被其他进程占用：fh=None, error="...60s 内未获得锁"
+    """
+    import fcntl as _fcntl
+    import time as _time
+    path = _host_lock_path()
+    try:
+        # 清理自己名下的 stale lock：文件属主是自己但权限被收紧时尽力修正
+        try:
+            st = os.stat(path)
+            if st.st_uid == os.getuid():
+                os.chmod(path, 0o666)
+        except OSError:
+            pass
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            os.fchmod(fd, 0o666)
+        except OSError:
+            pass
+        fh = os.fdopen(fd, "r+")
+    except OSError:
+        return None, None
+    deadline = _time.time() + max(1.0, float(wait_seconds))
+    while _time.time() < deadline:
+        try:
+            _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            return fh, ""
+        except BlockingIOError:
+            _time.sleep(0.5)
+        except OSError:
+            _time.sleep(0.5)
+    try:
+        fh.close()
+    except Exception:
+        pass
+    return None, "另一个 set-device-sn 正在执行，60s 内未获得锁"
+
+
 def set_device_sn_result(ip: str, value: str, line: str = "SE13", *,
                          yes: bool = False, dry_run: bool = False,
                          user: str = "linaro", password: str = "linaro",
@@ -698,44 +756,34 @@ def set_device_sn_result(ip: str, value: str, line: str = "SE13", *,
                          ) -> tuple[int, dict]:
     """主机侧串行化包装：同一台产测主机上只允许一个 set-device-sn 在跑。
 
-    并发写同一块板会导致“写入后回读被另一个进程 restore 覆盖”的假失败
-    （2026-12-27 SM13 实测）。锁覆盖 backup→write→readback→restore 全程。
+    锁文件按 uid 隔离（/run/lock/oem_clear_<uid>.lock，不可用则 /tmp/...），
+    0o666 创建；创建/打开失败（EACCES 等）时退回 DUT 端 flock，不阻塞任务。
+    锁覆盖 backup→write→readback→restore 全程。
     """
-    import fcntl as _fcntl
-    import time as _time
-    lock_path = os.environ.get("OEM_CLEAR_LOCK") or (
-        "/data/product_test/data/oem_clear.lock" if os.geteuid() == 0
-        else "/tmp/oem_clear_host.lock")
+    fh, lock_err = _acquire_host_lock()
+    if lock_err:
+        return 2, {"ok": False, "error": lock_err}
     try:
-        fh = open(lock_path, "w")
-    except Exception as e:
-        return 2, {"ok": False, "error": f"无法创建主机锁 {lock_path}: {e}"}
-    acquired = False
-    try:
-        deadline = _time.time() + 60
-        while _time.time() < deadline:
-            try:
-                _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                acquired = True
-                break
-            except BlockingIOError:
-                _time.sleep(0.5)
-            except OSError:
-                _time.sleep(0.5)
-        if not acquired:
-            return 2, {"ok": False,
-                       "error": "另一个 set-device-sn 正在执行，60s 内未获得锁"}
-        return _set_device_sn_result_locked(
+        rc, result = _set_device_sn_result_locked(
             ip, value, line, yes=yes, dry_run=dry_run, user=user,
             password=password, port=port, timeout=timeout,
             local_dir=local_dir, remote_dir=remote_dir)
+        if fh is None and isinstance(result, dict):
+            # 主机锁不可用：DUT 端 per-command flock 仍生效
+            result = dict(result)
+            result["host_lock"] = "degraded_dut_flock"
+        return rc, result
     finally:
-        if acquired:
+        if fh is not None:
             try:
+                import fcntl as _fcntl
                 _fcntl.flock(fh, _fcntl.LOCK_UN)
             except Exception:
                 pass
-        fh.close()
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 def _set_device_sn_result_locked(ip: str, value: str, line: str = "SE13", *,
