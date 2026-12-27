@@ -1,184 +1,44 @@
 """返工单 P1 契约测试：IDH 公有接口响应 fixture + 平台归一化/认领/回填。
 
-依据 docs/rework-order-development-20261227.md 第 5 节（v1.0 + PM 13:5x 裁决）：
+依据 docs/rework-order-development-20261227.md 第 5 节（v1.0 + PM 13:55 四项裁决
++ PM 14:16 产测码口径 `^[0-9A-Z]{4,32}$`）：
 - 一码一单，返回体 `order_type` 区分 production / rework；
 - SE13 返工为 device-only（items 只有 device_sn，sn_required=false）；
 - SM13 返工清单给 SN0（items[].sn），device_sn 从板端读；
-- reburn 条目带 `new_device_sn`。
+- reburn 条目带 `new_device_sn`；
+- fill_results：SE13 省略 sn 键，只带 device_sn/ref_sn；HTTP 409 视为幂等成功。
 
-本文件先落 4 组纯数据常量 fixture（不依赖后端实现），后续用例通过
-monkeypatch `idh_service._request` 注入这些响应做契约断言。
+共享 fixture 统一在 backend/tests/rework_fixtures.py（常量 + FakeIdh），
+本文件只做 4 组 fixture 视图与契约断言，不重复定义常量。
 """
 from __future__ import annotations
 
+import json
 import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# ---------------------------------------------------------------------------
-# 产测码：生产 8 位；返工码无连字符 `<原码>RW<n>`，9-16 位
-# ---------------------------------------------------------------------------
-PROD_CODE = "AATEKHP8"
-RW_CODE = "AATEKHP8RW1"
-RW_CODE_16 = "AATEKHP8RW123456"
+import pytest
+
+from backend.config import Config
+from backend.services import idh_service
+from backend.tests import rework_fixtures as fx
+
+# 文档 5.1 的订单号（与 rework_fixtures 默认值一致，供模拟请求对齐）
+WO_PROD = fx.production_payload()["wo_no"]
+WO_SE13 = fx.rework_se13_payload()["wo_no"]
+WO_SM13 = fx.rework_sm13_payload()["wo_no"]
+
 TEST_CODE_RE = re.compile(r"^[0-9A-Z]{4,32}$")
 
-# 测试号段
-DEV_A = "HQDZTE0BFABBF0181"
-DEV_B = "HQDZTE0BFABBF0182"
-NEW_DEV_A = "HQDZTE0BFABBF0281"
-NEW_DEV_B = "HQDZTE0BFABBF0282"
-SN0_A = "HQDZTM0BFABBB0181"
-SN0_B = "HQDZTM0BFABBB0182"
-NEW_DEV_SM_A = "HQDZTM0BFABBB0281"
-NEW_DEV_SM_B = "HQDZTM0BFABBB0282"
+# ---------------------------------------------------------------------------
+# 4 组 fixture 视图（纯数据，由共享 fixture 模块构造）
+# ---------------------------------------------------------------------------
+PRODUCTION_RESPONSE = fx.production_payload(order_type=None)
+REWORK_SE13_DEVICE_ONLY = fx.rework_se13_payload()
+REWORK_SM13_SN0 = fx.rework_sm13_payload()
+REWORK_REBURN = fx.rework_se13_payload(reburn=True)
 
-
-# ---------------------------------------------------------------------------
-# Fixture 1：production 响应（旧单，无新字段：无 order_type / allow_retest /
-# origin_wo_nos / new_device_sn）
-# ---------------------------------------------------------------------------
-PRODUCTION_RESPONSE = {
-    "wo_no": "HQSN20261226001-ZB",
-    "wo_id": "wo-prod-1",
-    "test_code": PROD_CODE,
-    "product_model": "SE13",
-    "sn_required": False,
-    "mac_required": False,
-    "test_items": [{"name": "chip_check"}, {"name": "eth_check"}],
-    "items": [
-        {
-            "sn": "",
-            "device_sn": DEV_A,
-            "mac0": "e0a509031214",
-            "mac1": "e0a509031314",
-        }
-    ],
-}
-
-# ---------------------------------------------------------------------------
-# Fixture 2：rework / SE13 device-only
-#   - 清单只有 DEVICE_SN，sn_required=false；
-#   - items[].sn 为空，new_device_sn 为空（keep）。
-# ---------------------------------------------------------------------------
-REWORK_SE13_DEVICE_ONLY = {
-    "order_type": "rework",
-    "wo_no": "HQSN20261227001-RW",
-    "wo_id": "wo-rw-se13-1",
-    "test_code": RW_CODE,
-    "rework_of_test_code": PROD_CODE,
-    "product_model": "SE13",
-    "allow_retest": True,
-    "origin_wo_nos": ["HQSN20261226001-ZB", "HQSN20261226002-ZB"],
-    "inherited_from_wo_no": "HQSN20261226001-ZB",
-    "sn_required": False,
-    "mac_required": False,
-    "test_items": [{"name": "chip_check"}, {"name": "eth_check"}],
-    "items": [
-        {
-            "sn": "",
-            "device_sn": DEV_A,
-            "mac0": "e0a509031214",
-            "mac1": "e0a509031314",
-            "source_wo_no": "HQSN20261226001-ZB",
-            "source_wo_id": "wo-prod-1",
-            "source_status": "passed",
-            "new_device_sn": "",
-        },
-        {
-            "sn": "",
-            "device_sn": DEV_B,
-            "mac0": "e0a509031215",
-            "mac1": "e0a509031315",
-            "source_wo_no": "HQSN20261226002-ZB",
-            "source_wo_id": "wo-prod-2",
-            "source_status": "failed",
-            "new_device_sn": "",
-        },
-    ],
-}
-
-# ---------------------------------------------------------------------------
-# Fixture 3：rework / SM13（items 给 SN0，device_sn 为空，等板端回读）
-# ---------------------------------------------------------------------------
-REWORK_SM13_SN0 = {
-    "order_type": "rework",
-    "wo_no": "HQSN20261227002-RW",
-    "wo_id": "wo-rw-sm13-1",
-    "test_code": RW_CODE,
-    "rework_of_test_code": PROD_CODE,
-    "product_model": "SM13",
-    "allow_retest": True,
-    "origin_wo_nos": ["HQSN20261226001-ZB", "HQSN20261226002-ZB"],
-    "inherited_from_wo_no": "HQSN20261226001-ZB",
-    "sn_required": True,
-    "mac_required": False,
-    "test_items": [{"name": "chip_check"}, {"name": "eth_check"}],
-    "items": [
-        {
-            "sn": SN0_A,
-            "device_sn": "",
-            "mac0": "",
-            "mac1": "",
-            "source_wo_no": "HQSN20261226001-ZB",
-            "source_wo_id": "wo-prod-1",
-            "source_status": "passed",
-            "new_device_sn": "",
-        },
-        {
-            "sn": SN0_B,
-            "device_sn": "",
-            "mac0": "",
-            "mac1": "",
-            "source_wo_no": "HQSN20261226002-ZB",
-            "source_wo_id": "wo-prod-2",
-            "source_status": "failed",
-            "new_device_sn": "",
-        },
-    ],
-}
-
-# ---------------------------------------------------------------------------
-# Fixture 4：rework / reburn（items 带 new_device_sn，每行必有新号）
-#   以 SE13 device-only 为基准；SM13 reburn 同理把 new_device_sn 填成
-#   NEW_DEV_SM_A/NEW_DEV_SM_B。
-# ---------------------------------------------------------------------------
-REWORK_REBURN = {
-    "order_type": "rework",
-    "wo_no": "HQSN20261227003-RW",
-    "wo_id": "wo-rw-reburn-1",
-    "test_code": RW_CODE,
-    "rework_of_test_code": PROD_CODE,
-    "product_model": "SE13",
-    "allow_retest": True,
-    "origin_wo_nos": ["HQSN20261226001-ZB", "HQSN20261226002-ZB"],
-    "inherited_from_wo_no": "HQSN20261226001-ZB",
-    "sn_required": False,
-    "mac_required": False,
-    "test_items": [{"name": "chip_check"}, {"name": "eth_check"}],
-    "items": [
-        {
-            "sn": "",
-            "device_sn": DEV_A,
-            "mac0": "e0a509031214",
-            "mac1": "e0a509031314",
-            "source_wo_no": "HQSN20261226001-ZB",
-            "source_wo_id": "wo-prod-1",
-            "source_status": "passed",
-            "new_device_sn": NEW_DEV_A,
-        },
-        {
-            "sn": "",
-            "device_sn": DEV_B,
-            "mac0": "e0a509031215",
-            "mac1": "e0a509031315",
-            "source_wo_no": "HQSN20261226002-ZB",
-            "source_wo_id": "wo-prod-2",
-            "source_status": "failed",
-            "new_device_sn": NEW_DEV_B,
-        },
-    ],
-}
-
-# 4 组 fixture 汇总，便于参数化与矩阵文档引用
 ALL_FIXTURES = {
     "production": PRODUCTION_RESPONSE,
     "rework_se13_device_only": REWORK_SE13_DEVICE_ONLY,
@@ -192,11 +52,11 @@ ALL_FIXTURES = {
 # ---------------------------------------------------------------------------
 def test_fixture_production_is_legacy_order_without_rework_fields():
     data = PRODUCTION_RESPONSE
-    assert data["test_code"] == PROD_CODE
+    assert data["test_code"] == fx.PROD_CODE
     assert len(data["test_code"]) == 8
     assert TEST_CODE_RE.fullmatch(data["test_code"])
     # 旧单不带返工字段：缺失时平台必须按生产单兼容
-    for key in ("order_type", "allow_retest", "origin_wo_nos", "new_device_sn"):
+    for key in ("order_type", "allow_retest", "origin_wo_nos"):
         assert key not in data
     assert all("new_device_sn" not in item for item in data["items"])
     # SE13 生产单同样可以是 device-only
@@ -212,10 +72,10 @@ def test_fixture_rework_se13_is_device_only_sn0_absent():
     assert data["mac_required"] is False
     assert data["origin_wo_nos"] and len(data["origin_wo_nos"]) == 2
     assert data["inherited_from_wo_no"] in data["origin_wo_nos"]
-    # 返工码 9-16 位，无连字符
+    # 返工码无连字符；11 位在 4–32 位合法范围内
     assert len(data["test_code"]) == 11
     assert "-" not in data["test_code"]
-    assert re.fullmatch(r"[0-9A-Z]{8,16}", data["test_code"])
+    assert TEST_CODE_RE.fullmatch(data["test_code"])
     # 清单只有 DEVICE_SN：sn 为空、device_sn 必填、keep 时 new_device_sn 为空
     for item in data["items"]:
         assert item["sn"] == ""
@@ -250,14 +110,14 @@ def test_fixture_rework_reburn_carries_new_device_sn():
 
 
 def test_test_code_lengths_and_format():
-    """产测码 8/11/16 位：生产 8 位、返工 9-16 位均合法，带连字符/小写待归一化。"""
-    for code in (PROD_CODE, RW_CODE, RW_CODE_16):
+    """产测码 `^[0-9A-Z]{4,32}$`：4/8/11/16/32 位合法，3/33 位与非法字符拒绝。"""
+    assert TEST_CODE_RE.fullmatch(fx.PROD_CODE) and len(fx.PROD_CODE) == 8
+    assert TEST_CODE_RE.fullmatch(fx.RW_CODE) and len(fx.RW_CODE) == 11
+    assert TEST_CODE_RE.fullmatch(fx.RW_CODE_16) and len(fx.RW_CODE_16) == 16
+    for code in ("A" * 4, "A" * 32):
         assert TEST_CODE_RE.fullmatch(code)
-    assert len(PROD_CODE) == 8
-    assert len(RW_CODE) == 11
-    assert len(RW_CODE_16) == 16
-    # 下划线/短横线不是合法产测码字符（平台 normalize 会去掉空白/连字符后校验）
-    assert not TEST_CODE_RE.fullmatch("AATEKHP8-RW1")
+    for bad in ("A" * 3, "A" * 33, "AATEKHP8_1", "AATEKHP8-RW1"):
+        assert not TEST_CODE_RE.fullmatch(bad)
 
 
 def test_all_fixtures_share_consistent_shapes():
@@ -271,3 +131,415 @@ def test_all_fixtures_share_consistent_shapes():
             for key in ("sn", "device_sn", "mac0", "mac1"):
                 assert key in item, f"{name}: item 缺少 {key}"
             assert item["sn"] or item["device_sn"], f"{name}: 行没有身份键"
+
+
+# ---------------------------------------------------------------------------
+# 契约断言：归一化 / 认领 / 回填 payload（依赖后端第 1 批实现；未落盘前预期 red）
+# 只使用 rework_fixtures 冻结符号：FakeIdh / install_fake_idh / *_payload / fill_result_sample
+# ---------------------------------------------------------------------------
+def _install(monkeypatch, mocker, tmp_path, fake, *, line="SE13",
+             code=fx.RW_CODE, wo=WO_SE13):
+    fx.install_fake_idh(monkeypatch, mocker, tmp_path, fake,
+                        line=line, code=code, wo_no=wo)
+    return fake
+
+
+def _mock_order(monkeypatch, mocker, tmp_path, payload, *, line="SE13",
+                code=fx.RW_CODE, wo=WO_SE13):
+    fake = fx.FakeIdh(order_payload=payload)
+    return _install(monkeypatch, mocker, tmp_path, fake,
+                    line=line, code=code, wo=wo)
+
+
+def _seed(monkeypatch, mocker, tmp_path, payload, *, line="SE13",
+          code=fx.RW_CODE, wo=WO_SE13):
+    _mock_order(monkeypatch, mocker, tmp_path, payload,
+                line=line, code=code, wo=wo)
+    return idh_service.fetch_work_order("", code)
+
+
+# ---- C-01 / C-02 产测码 ----
+
+def test_normalize_test_code_boundaries_4_8_11_16_32():
+    assert idh_service.normalize_test_code("A" * 4) == "A" * 4
+    assert idh_service.normalize_test_code(fx.PROD_CODE) == fx.PROD_CODE
+    assert idh_service.normalize_test_code(fx.RW_CODE) == fx.RW_CODE
+    assert idh_service.normalize_test_code(fx.RW_CODE_16) == fx.RW_CODE_16
+    assert idh_service.normalize_test_code("A" * 32) == "A" * 32
+    assert idh_service.normalize_test_code(" aatekhp8rw1 ") == fx.RW_CODE
+    assert idh_service.normalize_test_code("AATEKHP8-RW1") == fx.RW_CODE
+
+
+def test_normalize_test_code_rejects_out_of_range_and_bad_chars():
+    for bad in ("A" * 3, "A" * 33, "AATEKHP8_1", "AATEKHP8!"):
+        with pytest.raises(ValueError):
+            idh_service.normalize_test_code(bad)
+
+
+# ---- C-03..C-06b 归一化：production / rework SE13 / SM13 / reburn ----
+
+def test_normalize_legacy_production_defaults_order_type(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path,
+          fx.production_payload(order_type=None),
+          line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    data = idh_service.fetch_work_order("", fx.PROD_CODE)
+    assert data["order_type"] == "production"
+    assert data["allow_retest"] is False
+    assert data["origin_wo_nos"] == []
+
+
+def test_normalize_rework_se13_device_only(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(),
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["order_type"] == "rework"
+    assert data["allow_retest"] is True
+    assert data["origin_wo_nos"] == ["HQSN20261226001-ZB", "HQSN20261226002-ZB"]
+    assert data["inherited_from_wo_no"] == "HQSN20261226001-ZB"
+    assert data["sn_required"] is False
+    assert data["rework_of_test_code"] == fx.PROD_CODE
+    it = data["items"][0]
+    assert it["sn"] == ""
+    assert it["device_sn"] == fx.DEV_A
+    assert it["sn_from_device"] is True
+    assert it["test_key"] == fx.DEV_A
+    assert it["source_wo_no"] == "HQSN20261226001-ZB"
+    assert it["source_status"] == "passed"
+    assert it.get("new_device_sn", "") == ""
+
+
+def test_normalize_rework_sm13_uses_sn0(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+          line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["order_type"] == "rework"
+    it = data["items"][0]
+    assert it["sn"] == fx.SN0_A
+    assert it["sn_from_device"] is False
+    assert it["test_key"] == fx.SN0_A
+
+
+def test_normalize_rework_reburn_keeps_new_device_sn(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True),
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["items"][0]["new_device_sn"] == fx.NEW_DEV_A
+    assert data["items"][1]["new_device_sn"] == fx.NEW_DEV_B
+
+
+def test_normalize_rework_of_test_code_present_passthrough(monkeypatch, mocker, tmp_path):
+    payload = fx.rework_se13_payload()
+    payload["rework_of_test_code"] = fx.PROD_CODE
+    _seed(monkeypatch, mocker, tmp_path, payload,
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["rework_of_test_code"] == fx.PROD_CODE
+
+
+def test_normalize_rework_of_test_code_absent_ignored(monkeypatch, mocker, tmp_path):
+    payload = fx.rework_se13_payload()
+    payload.pop("rework_of_test_code", None)
+    _seed(monkeypatch, mocker, tmp_path, payload,
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["order_type"] == "rework"
+    assert not data.get("rework_of_test_code")
+
+
+def test_rework_of_test_code_not_used_in_claim(monkeypatch, mocker, tmp_path):
+    """rework_of_test_code 只作展示/追溯，不参与返工认领键。"""
+    payload = fx.rework_se13_payload()
+    payload["rework_of_test_code"] = "WRONGCODE"
+    _seed(monkeypatch, mocker, tmp_path, payload,
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    ok, _reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")
+    assert ok is True
+
+
+# ---- C-07..C-14 认领 wrapper：claim_rework_item ----
+
+def test_claim_rework_se13_by_device_sn(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(),
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    ok, _reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")
+    assert ok is True
+    assert idh_service.get_work_order_sn_claim_status(
+        fx.RW_CODE, fx.DEV_A, "t1") == "in_progress"
+
+
+def test_claim_rework_se13_passed_allows_retest(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(),
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")[0] is True
+    idh_service.set_work_order_sn_claim(fx.RW_CODE, fx.DEV_A, "t1", "passed")
+    ok, _reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t2",
+        allow_retest=True)
+    assert ok is True
+    assert idh_service.get_work_order_sn_claim_status(
+        fx.RW_CODE, fx.DEV_A, "t2") == "in_progress"
+
+
+def test_claim_rework_rejects_in_use_and_defective(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(),
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")[0] is True
+    ok, reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t2",
+        allow_retest=True)
+    assert (ok, reason) == (False, "in_use")
+    idh_service.set_work_order_sn_claim(fx.RW_CODE, fx.DEV_A, "t1", "defective")
+    ok, reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t2",
+        allow_retest=True)
+    assert (ok, reason) == (False, "defective")
+
+
+def test_claim_rework_rejects_sn_not_in_list(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(),
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    ok, reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", "HQDZTE0BFABBF9999", task_id="t1")
+    assert (ok, reason) == (False, "not_in_work_order")
+
+
+def test_claim_rework_sm13_by_sn0(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+          line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    ok, _reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SM13, "SM13", device_sn="", sn0=fx.SN0_A, task_id="t1")
+    assert ok is True
+    assert idh_service.get_work_order_sn_claim_status(
+        fx.RW_CODE, fx.SN0_A, "t1") == "in_progress"
+
+
+def test_claim_rework_sm13_falls_back_to_device_sn(monkeypatch, mocker, tmp_path):
+    payload = fx.rework_sm13_payload()
+    payload["items"][0]["device_sn"] = fx.DEV_A
+    _seed(monkeypatch, mocker, tmp_path, payload,
+          line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    ok, _reason = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SM13, "SM13", device_sn=fx.DEV_A,
+        sn0="UNKNOWN-SN0", task_id="t1")
+    assert ok is True
+
+
+def test_claim_rework_cross_order_conflict_rejected(monkeypatch, mocker, tmp_path):
+    """同名 SN 已在另一张返工单 claim → 拒绝。"""
+    code2 = "AATEKHP8RW2"
+    p1 = fx.rework_se13_payload(code=fx.RW_CODE)
+    p2 = fx.rework_se13_payload(code=code2)
+    fake = fx.FakeIdh(order_payloads={fx.RW_CODE: p1, code2: p2})
+    _install(monkeypatch, mocker, tmp_path, fake,
+             line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    idh_service.fetch_work_order("", code2)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")[0] is True
+    ok, _reason = idh_service.claim_rework_item(
+        code2, WO_SE13, "SE13", fx.DEV_A, task_id="t2")
+    assert ok is False
+
+
+def test_claim_production_still_rejects_passed_by_default(monkeypatch, mocker, tmp_path):
+    _seed(monkeypatch, mocker, tmp_path, fx.production_payload(),
+          line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    ok, _reason = idh_service.claim_work_order_sn_value(
+        fx.PROD_CODE, WO_PROD, fx.DEV_A, "p1")
+    assert ok is True
+    idh_service.set_work_order_sn_claim(fx.PROD_CODE, fx.DEV_A, "p1", "passed")
+    assert idh_service.claim_work_order_sn_value(
+        fx.PROD_CODE, WO_PROD, fx.DEV_A, "p2") == (False, "already_passed")
+
+
+# ---- C-15..C-19 回填 payload：SE13 省略 sn / SM13 带 sn / 409 幂等 / 400 报错 ----
+
+def test_fill_rework_se13_omits_sn_keeps_device_and_ref_sn(monkeypatch, mocker, tmp_path):
+    fake = _mock_order(monkeypatch, mocker, tmp_path,
+                       fx.rework_se13_payload(),
+                       line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    idh_service.fetch_work_order("", fx.RW_CODE)  # 写入返工工单快照
+    res = idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A,
+                               test_id="t-s13-1")],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    assert res["updated"] == 1
+    calls = fake.fill_calls()
+    assert len(calls) == 1
+    body = calls[0]["body"]
+    item = body["results"][0]
+    assert "sn" not in item
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.DEV_A
+    assert item["passed"] is True
+    assert body["test_type"] == "interface"
+
+
+def test_fill_rework_sm13_carries_sn_device_sn_ref_sn(monkeypatch, mocker, tmp_path):
+    fake = _mock_order(monkeypatch, mocker, tmp_path,
+                       fx.rework_sm13_payload(),
+                       line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    res = idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn=fx.SN0_A, ref_sn=fx.SN0_A,
+                               test_id="t-sm-1")],
+        wo_no=WO_SM13, test_code=fx.RW_CODE, test_type="interface")
+    assert res["updated"] == 1
+    item = fake.fill_calls()[0]["body"]["results"][0]
+    assert item["sn"] == fx.SN0_A
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.SN0_A
+
+
+def test_fill_device_only_not_dropped_when_sn_empty(monkeypatch, mocker, tmp_path):
+    fake = _mock_order(monkeypatch, mocker, tmp_path,
+                       fx.rework_se13_payload(),
+                       line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    res = idh_service.fill_results(
+        [{"device_sn": fx.DEV_B, "ref_sn": fx.DEV_B, "passed": False,
+          "result": {"test_id": "t-s13-2"}}],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    assert res["updated"] == 1
+    assert len(fake.fill_calls()) == 1
+    assert fake.fill_calls()[0]["body"]["results"][0]["device_sn"] == fx.DEV_B
+
+
+class _HttpIdhStub:
+    """真实 HTTP 层 stub：验证 409 幂等 / 400 非重试的 HTTP 状态语义。"""
+
+    def __init__(self, order_payload=None, post_status=200, post_body=None):
+        self.order_payload = order_payload or {}
+        self.post_status = post_status
+        self.post_body = post_body or {
+            "code": 0, "message": "ok",
+            "data": {"updated": 1, "wo_id": "wo-rw-1",
+                     "wo_no": WO_SE13}}
+        self.requests = []
+        outer = self
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, status, obj):
+                raw = json.dumps(obj, ensure_ascii=False).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except BrokenPipeError:
+                    pass
+
+            def do_GET(self):
+                outer.requests.append(("GET", self.path))
+                self._send(200, {"code": 0, "message": "success",
+                                 "data": outer.order_payload})
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n)
+                try:
+                    body = json.loads(raw or b"{}")
+                except Exception:
+                    body = {}
+                outer.requests.append(("POST", self.path, body))
+                self._send(outer.post_status, outer.post_body)
+
+        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.port = self._srv.server_address[1]
+        threading.Thread(target=self._srv.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def stop(self):
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def _use_real_http(monkeypatch, mocker, tmp_path, stub):
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    mocker.patch.object(Config, "LOG_DIR", tmp_path)
+    cfg = {**fx.cfg_for("SE13", fx.RW_CODE, WO_SE13), "base_url": stub.url}
+    monkeypatch.setattr(idh_service, "_load", lambda: cfg)
+    idh_service._reset_rate_limit()
+
+
+def test_fill_409_is_idempotent_success(monkeypatch, mocker, tmp_path):
+    """真实 HTTP 409：视为幂等成功，不抛异常，返回 duplicate=true。"""
+    stub = _HttpIdhStub(order_payload=fx.rework_se13_payload(),
+                        post_status=409,
+                        post_body={"code": 409, "message": "已存在"})
+    try:
+        _use_real_http(monkeypatch, mocker, tmp_path, stub)
+        idh_service.fetch_work_order("", fx.RW_CODE)
+        res = idh_service.fill_results(
+            [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A)],
+            wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+        assert res.get("duplicate") is True
+        assert res.get("updated") == 0
+    finally:
+        stub.stop()
+
+
+def test_fill_400_raises_non_retryable_error(monkeypatch, mocker, tmp_path):
+    stub = _HttpIdhStub(order_payload=fx.rework_se13_payload(),
+                        post_status=400,
+                        post_body={"code": 400,
+                                   "message": "SN 不属于工单"})
+    try:
+        _use_real_http(monkeypatch, mocker, tmp_path, stub)
+        idh_service.fetch_work_order("", fx.RW_CODE)
+        with pytest.raises(Exception):
+            idh_service.fill_results(
+                [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A)],
+                wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+        assert len([r for r in stub.requests if r[0] == "POST"]) == 1
+    finally:
+        stub.stop()
+
+
+# ---- PM 14:32 复核退回点：allow_retest 缺省值 / order_type fallback ----
+
+def test_normalize_rework_allow_retest_defaults_true_when_missing(
+        monkeypatch, mocker, tmp_path):
+    """rework 单缺 allow_retest 时应默认 True（允许 passed 重测），显式 false 才 False。"""
+    payload = fx.rework_se13_payload()
+    payload.pop("allow_retest", None)
+    _seed(monkeypatch, mocker, tmp_path, payload,
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["order_type"] == "rework"
+    assert data["allow_retest"] is True
+
+    payload_false = fx.rework_se13_payload()
+    payload_false["allow_retest"] = False
+    _seed(monkeypatch, mocker, tmp_path, payload_false,
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    data2 = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data2["allow_retest"] is False
+
+
+def test_normalize_rework_order_type_fallback_without_explicit_field(
+        monkeypatch, mocker, tmp_path):
+    """order_type 缺失时按返工特征（rework_of_test_code/origin_wo_nos/new_device_sn）兜底。"""
+    payload = fx.rework_se13_payload()
+    payload.pop("order_type", None)
+    _seed(monkeypatch, mocker, tmp_path, payload,
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["order_type"] == "rework"
+
+    # 旧生产单仍按 production 兼容
+    _seed(monkeypatch, mocker, tmp_path, fx.production_payload(order_type=None),
+          line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    prod = idh_service.fetch_work_order("", fx.PROD_CODE)
+    assert prod["order_type"] == "production"
