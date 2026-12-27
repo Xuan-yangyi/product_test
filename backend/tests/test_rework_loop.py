@@ -534,3 +534,92 @@ def test_reburn_se13_keep_does_not_set_relabel(monkeypatch):
 
     assert t.cfg["last_result"] == "pass"
     assert not t.cfg.get("relabel_required")
+
+
+def test_start_test_params_carries_claim_key_for_rework(monkeypatch):
+    """接口循环 reburn：_start_test params 带 claim_key（新号），供 auto_fill 归属校验。"""
+    posted = {}
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"test_id": "T-CLAIM"}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, **k):
+            posted[url] = json
+            return _Resp()
+
+    monkeypatch.setattr("backend.services.interface_loop.httpx.Client", _Client)
+    t = _task(order_type="rework", identity_policy="reburn",
+              flash_policy="no_flash", test_code="AATEKHP8RW1",
+              wo_no="WO-RW", station_ip="10.0.0.10",
+              test_type="sm13_interface_test", product_model="SM13",
+              current_ref_sn="SN0-OLD", claim_key="NEW-DEV-1",
+              test_options={}, profile="")
+    t._update = lambda **kw: t.cfg.update(kw)
+    t._ensure_tftp = lambda: None
+    t._current_test_id = ""
+    from backend.services import interface_loop as il
+    assert t._start_test("NEW-DEV-1") == "T-CLAIM"
+    params = posted[il.API_BASE + "/tests"]["params"]
+    assert params["claim_key"] == "NEW-DEV-1"
+    assert params["ref_sn"] == "SN0-OLD"
+    assert params["device_sn"] == "NEW-DEV-1"
+
+
+def test_start_test_params_no_claim_key_for_production(monkeypatch):
+    """生产单不携带返工 claim_key/ref_sn，保持原 payload 结构。"""
+    posted = {}
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"test_id": "T-PROD"}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, **k):
+            posted[url] = json
+            return _Resp()
+
+    monkeypatch.setattr("backend.services.interface_loop.httpx.Client", _Client)
+    t = _task(order_type="production", test_code="AATEKHP8",
+              wo_no="WO-P", station_ip="10.0.0.10",
+              test_type="sm13_interface_test", product_model="SM13",
+              test_options={}, profile="")
+    t._update = lambda **kw: t.cfg.update(kw)
+    t._ensure_tftp = lambda: None
+    t._current_test_id = ""
+    from backend.services import interface_loop as il
+    assert t._start_test("DEV-1") == "T-PROD"
+    params = posted[il.API_BASE + "/tests"]["params"]
+    assert "claim_key" not in params
+    assert "ref_sn" not in params

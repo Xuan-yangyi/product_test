@@ -1694,6 +1694,10 @@ class InterfaceLoopTask:
                 "source": "interface_loop",
                 "serial_number": device_sn,
                 **({"device_sn": device_sn} if self._is_rework() else {}),
+                **({"claim_key": str(self.cfg.get("claim_key") or "")}
+                   if (self._is_rework()
+                       and str(self.cfg.get("claim_key") or "").strip())
+                   else {}),
                 **({"ref_sn": str(self.cfg.get("current_ref_sn") or "")}
                    if (self._is_rework()
                        and str(self.cfg.get("current_ref_sn") or "").strip())

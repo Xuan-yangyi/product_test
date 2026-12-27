@@ -1191,7 +1191,9 @@ def claim_rework_item(test_code: str, wo_no: str, line: str,
                           or identity_key)
 
     # 跨返工单冲突：其他返工单的 claim 行可能按 claim_identity(新号)落库，
-    # 需按各自快照映射回 identity_key，再与本次旧号/新号比对。
+    # 需按各自快照映射回该条目的全部身份键（旧号/新号），再与本次
+    # identity_key/claim_identity 比对（含 reburn 新号被另一单当旧号的链式场景）。
+    probes = {v for v in (identity_key, claim_identity) if v}
     try:
         con = _results_db()
         try:
@@ -1207,19 +1209,9 @@ def claim_rework_item(test_code: str, wo_no: str, line: str,
             if not _is_rework_test_code(other_code):
                 continue
             other_claim = str(other["device_sn"] or "").strip()
-            other_identity = ""
-            for _it in _work_order_claim_items(other_code, ""):
-                _keys = {str(_it.get(k) or "").strip() for k in
-                         ("device_sn", "sn", "identity_key",
-                          "new_device_sn", "claim_identity")}
-                if other_claim and other_claim in _keys:
-                    other_identity = (str(_it.get("identity_key") or "").strip()
-                                      or str(_it.get("device_sn") or "").strip()
-                                      or str(_it.get("sn") or "").strip())
-                    break
-            if not other_identity:
-                other_identity = other_claim
-            if other_identity and other_identity in (identity_key, claim_identity):
+            if not other_claim:
+                continue
+            if probes & _rework_claim_identity_aliases(other_code, other_claim):
                 return False, "in_use"
     except Exception:
         pass
@@ -2706,6 +2698,7 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
             return None
         _p0 = task.get("params") or {}
         ref_sn0 = str(task.get("ref_sn") or _p0.get("ref_sn") or "").strip()
+        claim_key0 = str(task.get("claim_key") or _p0.get("claim_key") or "").strip()
         rework_new_sn_ok = False
         if ref_sn0 and ref_sn0 != sn:
             # 返工 reburn：测试用的是 new_device_sn，工单清单里只有旧号，
@@ -2724,6 +2717,12 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                     _sn_in_interface_claims(ref_sn0, code)
                     or _sn_in_work_order(ref_sn0, cfg, wo or code)):
                 rework_new_sn_ok = True
+        if (not rework_new_sn_ok and claim_key0
+                and (_sn_in_interface_claims(claim_key0, code)
+                     or _sn_in_work_order(claim_key0, cfg, wo or code))):
+            # 接口循环把 claim_key（reburn=新号 / keep=旧号）随 params 带下来；
+            # 认领行属于本工单即放行（防止 keep 时板端 DEVICE_SN != SN0 被跳过）。
+            rework_new_sn_ok = True
         if (not rework_new_sn_ok
                 and not _sn_in_work_order(sn, cfg, wo or code)
                 and not _sn_in_interface_claims(sn, code)):

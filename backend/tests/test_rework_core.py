@@ -435,3 +435,94 @@ def test_work_order_claim_items_carries_rework_fields(monkeypatch, mocker, tmp_p
     assert items[0]["new_device_sn"] == fx.NEW_DEV_A
     assert items[0]["status"] == "ready"
     assert items[0]["replaced_by"] == fx.NEW_DEV_A
+
+
+# ---------------------------------------------------------------- 跨返工单冲突（链式/跨线）与 keep 回填守卫
+def test_cross_order_conflict_after_reburn_chain(monkeypatch, mocker, tmp_path):
+    """A 单 reburn 新号落库后，B 单把该新号当旧号（keep 或再 reburn）也必须 in_use。"""
+    c_a, c_b = "AATEKHP8RW1", "AATEKHP8RW3"
+    p_a = fx.rework_se13_payload(code=c_a, reburn=True)
+    p_a["sn_list"] = [fx.DEV_A]
+    p_b = fx.rework_se13_payload(code=c_b, reburn=False)
+    p_b["items"][0]["device_sn"] = fx.NEW_DEV_A
+    p_b["items"][0]["identity_key"] = fx.NEW_DEV_A
+    p_b["items"][0]["claim_identity"] = fx.NEW_DEV_A
+    p_b["sn_list"] = [fx.NEW_DEV_A]
+    _install(monkeypatch, mocker, tmp_path, None,
+             payloads={c_a: p_a, c_b: p_b}, code=c_a)
+    idh_service.fetch_work_order("", c_a)
+    idh_service.fetch_work_order("", c_b)
+    assert idh_service.claim_rework_item(
+        c_a, WO_SE13, "SE13", fx.DEV_A, task_id="ta")[0] is True
+    assert idh_service.claim_rework_item(
+        c_b, WO_SE13, "SE13", fx.NEW_DEV_A, task_id="tb") == (False, "in_use")
+
+
+def test_cross_order_conflict_sm13_reburn_then_keep(monkeypatch, mocker, tmp_path):
+    """SM13：A 单 reburn 后同 SN0 的 B 单 keep / reburn 都必须 in_use。"""
+    c_a, c_b = "AATEKHP8RW1", "AATEKHP8RW2"
+    p_a = fx.rework_sm13_payload(code=c_a, reburn=True)
+    p_b = fx.rework_sm13_payload(code=c_b, reburn=False)
+    _install(monkeypatch, mocker, tmp_path, None,
+             payloads={c_a: p_a, c_b: p_b},
+             line="SM13", code=c_a, wo=WO_SM13)
+    idh_service.fetch_work_order("", c_a)
+    idh_service.fetch_work_order("", c_b)
+    assert idh_service.claim_rework_item(
+        c_a, WO_SM13, "SM13", device_sn=fx.SN0_A, sn0=fx.SN0_A,
+        task_id="ta")[0] is True
+    assert idh_service.claim_rework_item(
+        c_b, WO_SM13, "SM13", device_sn=fx.SN0_A, sn0=fx.SN0_A,
+        task_id="tb") == (False, "in_use")
+
+
+def test_keep_auto_fill_allowed_by_claim_key_when_ref_sn_missing(
+        monkeypatch, mocker, tmp_path):
+    """keep：板端 DEVICE_SN != SN0 且无 ref_sn 时，params.claim_key 命中本单 claim 即放行。"""
+    board_dev = "HQDZTM0BFABBG0038"
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+                    line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SM13, "SM13", device_sn=board_dev,
+        sn0=fx.SN0_A, task_id="t-keep")[0] is True
+    mocker.patch.object(idh_service, "upload_device_identity", return_value={
+        "ok": True, "item": {"sn": fx.SN0_A, "device_sn": board_dev}})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    task = {
+        "test_id": "t-keep", "status": "completed",
+        "test_type": "sm13_interface_test", "product_model": "SM13",
+        "serial_number": board_dev, "device_ip": "10.0.0.10",
+        "params": {"wo_no": WO_SM13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_sn": board_dev,
+                   "claim_key": fx.SN0_A},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    res = idh_service.auto_fill_on_complete(task)
+    assert res and res["updated"] == 1
+    item = fake.fill_calls()[0]["body"]["results"][0]
+    assert item["sn"] == fx.SN0_A
+    assert item["device_sn"] == board_dev
+    # 未带 ref_sn 时 fill_results 回退 ref_sn=sn（接口循环实际总会带 ref_sn）
+    assert item["ref_sn"] == board_dev
+
+
+def test_keep_auto_fill_still_skips_foreign_claim_key(monkeypatch, mocker, tmp_path):
+    """claim_key 不在本工单 claim/清单中时仍跳过，避免无关 SN 误回填。"""
+    board_dev = "HQDZTM0BFABBG0038"
+    _install(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+             line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    mocker.patch.object(idh_service, "upload_device_identity", return_value={
+        "ok": True, "item": {"sn": fx.SN0_A, "device_sn": board_dev}})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    task = {
+        "test_id": "t-foreign", "status": "completed",
+        "test_type": "sm13_interface_test", "product_model": "SM13",
+        "serial_number": board_dev, "device_ip": "10.0.0.10",
+        "params": {"wo_no": WO_SM13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_sn": board_dev,
+                   "claim_key": "NOT-IN-ORDER-9999"},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    assert idh_service.auto_fill_on_complete(task) is None
