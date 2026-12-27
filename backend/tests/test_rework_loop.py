@@ -74,6 +74,12 @@ def test_claim_item_rework_claims_by_board_device_sn(monkeypatch):
 
 
 # ---------------------------------------------------------------- 创建任务
+@pytest.fixture(autouse=True)
+def _rework_switch_enabled(monkeypatch):
+    """返工开关发布默认关闭；本模块建任务用例显式开启，关闭用例自行覆盖。"""
+    monkeypatch.setattr(api, "rework_enabled", lambda: True)
+
+
 def _patch_api(monkeypatch, order):
     monkeypatch.setattr(api.station_config, "load", lambda: {"stations": [
         {"no": 1, "name": "工位1", "ip": "10.0.0.11", "enabled": True},
@@ -98,6 +104,35 @@ def test_create_batch_dry_run_carries_rework_policies(monkeypatch):
     assert plan["order_type"] == "rework"
     assert plan["identity_policy"] == "keep"
     assert plan["flash_policy"] == "no_flash"
+
+
+def test_create_batch_rework_rejected_when_switch_off(monkeypatch):
+    """rework.enabled=false（默认）时返工单建任务 400，生产单不受影响。"""
+    _patch_api(monkeypatch, {
+        "order_type": "rework", "ready": True,
+        "items": [{"device_sn": "DEV-1", "sn": "SN0-1",
+                   "new_device_sn": "NEW-1"}],
+        "test_options": {}, "oem_config": {},
+    })
+    monkeypatch.setattr(api, "rework_enabled", lambda: False)
+    with pytest.raises(HTTPException) as exc:
+        api.create_batch(api.InterfaceLoopBatchReq(
+            station_nos=[1], test_code="AATEKHP8RW1",
+            test_type="se13_interface_test", product_model="SE13",
+            identity_policy="keep", flash_policy="no_flash", dry_run=True))
+    assert exc.value.status_code == 400
+    assert "rework.enabled" in str(exc.value.detail)
+
+    # 生产单不查返工开关
+    _patch_api(monkeypatch, {
+        "order_type": "production", "ready": True,
+        "items": [{"device_sn": "DEV-1", "sn": "SN0-1"}],
+        "test_options": {}, "oem_config": {},
+    })
+    res = api.create_batch(api.InterfaceLoopBatchReq(
+        station_nos=[1], test_code="AATEKHP8", test_type="se13_interface_test",
+        product_model="SE13", dry_run=True))
+    assert res["data"]["items"][0]["order_type"] == "production"
 
 
 def test_create_batch_reburn_missing_new_device_sn_rejected(monkeypatch):

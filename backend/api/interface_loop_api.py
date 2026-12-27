@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from ..config import Config
 from ..services.interface_loop import get_interface_loop_manager
 from ..services.production import station_config
+from ..services.rework_config import rework_enabled
 
 logger = logging.getLogger(__name__)
 _release_audit_lock = threading.Lock()
@@ -146,6 +147,12 @@ def create_batch(req: InterfaceLoopBatchReq):
     identity_policy = str(req.identity_policy or "").strip().lower()
     flash_policy = str(req.flash_policy or "").strip().lower()
     if order_type == "rework":
+        # 发布开关（设计文档 11 节）：默认关闭，现场在
+        # cfg/rework_config.json 写 {"enabled": true} 后开启。
+        if not rework_enabled():
+            raise HTTPException(
+                status_code=400,
+                detail="返工功能未开启（rework.enabled=false）")
         identity_policy = identity_policy or "keep"
         flash_policy = flash_policy or "flash"
         if identity_policy not in ("keep", "reburn"):
