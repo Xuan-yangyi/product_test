@@ -17,9 +17,11 @@ from .flow_manager import (
 
 def write_station_oem(line: str, station_ip: str, sn0: str, sn1: str,
                       mac0: str = "", mac1: str = "", product: Optional[dict] = None,
-                      tftp_root: str = "") -> tuple[list[str], list[str]]:
+                      tftp_root: str = "",
+                      preserve_identity: bool = False) -> tuple[list[str], list[str]]:
     """生成并原子写入 oem_<工位IP>.bin。
 
+    preserve_identity=True（返工）：SN0/MAC 留空，仅写 DEVICE_SN=sn1。
     返回 (written_paths, errors)。
     """
     ip = str(station_ip or "").strip()
@@ -27,7 +29,8 @@ def write_station_oem(line: str, station_ip: str, sn0: str, sn1: str,
         return [], ["station_ip 为空"]
     fields = oem_text.line_fields(
         line, str(sn0 or ""), str(sn1 or ""),
-        str(mac0 or ""), str(mac1 or ""), product or {})
+        str(mac0 or ""), str(mac1 or ""), product or {},
+        preserve_identity=preserve_identity)
     try:
         blob = oem_bin.build_oem_bin(fields)
     except Exception as e:

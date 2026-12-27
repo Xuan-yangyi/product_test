@@ -1,0 +1,361 @@
+"""返工单 P1 后端核心单测（产测码/归一化/认领/回填/OEM 字段）。
+
+归属：后端开发者（第 1 批）。共享 fixture 使用 backend/tests/rework_fixtures.py。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from backend.config import Config
+from backend.services import idh_service
+from backend.services.production.oem_bin import build_oem_bin, parse_oem_bin
+from backend.services.production.oem_text import line_fields
+from backend.tests import rework_fixtures as fx
+
+WO_SE13 = "HQSN20261227001-RW"
+WO_SM13 = "HQSN20261227002-RW"
+WO_PROD = "HQSN20261226001-ZB"
+
+
+def _install(monkeypatch, mocker, tmp_path, payload, *, line="SE13",
+             code=fx.RW_CODE, wo=WO_SE13, payloads=None):
+    fake = fx.FakeIdh(order_payload=payload, order_payloads=payloads)
+    fx.install_fake_idh(monkeypatch, mocker, tmp_path, fake,
+                        line=line, code=code, wo_no=wo)
+    return fake
+
+
+# ---------------------------------------------------------------- 产测码
+def test_normalize_test_code_boundaries_and_chars():
+    assert idh_service.normalize_test_code("A" * 4) == "A" * 4
+    assert idh_service.normalize_test_code(fx.PROD_CODE) == fx.PROD_CODE
+    assert idh_service.normalize_test_code(fx.RW_CODE) == fx.RW_CODE
+    assert idh_service.normalize_test_code(fx.RW_CODE_16) == fx.RW_CODE_16
+    assert idh_service.normalize_test_code("A" * 32) == "A" * 32
+    assert idh_service.normalize_test_code(" aatekhp8rw1 ") == fx.RW_CODE
+    assert idh_service.normalize_test_code("AATEKHP8-RW1") == fx.RW_CODE
+    for bad in ("A" * 3, "A" * 33, "AATEKHP8_1", "AATEKHP8!"):
+        with pytest.raises(ValueError):
+            idh_service.normalize_test_code(bad)
+
+
+# ---------------------------------------------------------------- 归一化
+def test_normalize_legacy_production_defaults(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path,
+             fx.production_payload(order_type=None),
+             line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    data = idh_service.fetch_work_order("", fx.PROD_CODE)
+    assert data["order_type"] == "production"
+    assert data["allow_retest"] is False
+    assert data["origin_wo_nos"] == []
+    assert data["rework_of_test_code"] == ""
+
+
+def test_normalize_rework_se13_device_only(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["order_type"] == "rework"
+    assert data["allow_retest"] is True
+    assert data["origin_wo_nos"] == ["HQSN20261226001-ZB", "HQSN20261226002-ZB"]
+    assert data["inherited_from_wo_no"] == "HQSN20261226001-ZB"
+    assert data["sn_required"] is False
+    assert data["rework_of_test_code"] == fx.PROD_CODE
+    it = data["items"][0]
+    assert it["sn"] == ""
+    assert it["device_sn"] == fx.DEV_A
+    assert it["sn_from_device"] is True
+    assert it["test_key"] == fx.DEV_A
+    assert it["source_wo_no"] == "HQSN20261226001-ZB"
+    assert it["source_status"] == "passed"
+    assert it["new_device_sn"] == ""
+
+
+def test_normalize_rework_sm13_uses_sn0(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+             line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    it = data["items"][0]
+    assert it["sn"] == fx.SN0_A
+    assert it["sn_from_device"] is False
+    assert it["test_key"] == fx.SN0_A
+
+
+def test_normalize_rework_reburn_keeps_new_device_sn(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert data["items"][0]["new_device_sn"] == fx.NEW_DEV_A
+    assert data["items"][1]["new_device_sn"] == fx.NEW_DEV_B
+
+
+# ---------------------------------------------------------------- 认领
+def test_claim_rework_se13_and_passed_retest(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    ok, _ = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")
+    assert ok is True
+    assert idh_service.get_work_order_sn_claim_status(
+        fx.RW_CODE, fx.DEV_A, "t1") == "in_progress"
+    idh_service.set_work_order_sn_claim(fx.RW_CODE, fx.DEV_A, "t1", "passed")
+    ok, _ = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t2",
+        allow_retest=True)
+    assert ok is True
+    assert idh_service.get_work_order_sn_claim_status(
+        fx.RW_CODE, fx.DEV_A, "t2") == "in_progress"
+
+
+def test_claim_rework_rejects_in_use_defective_and_unknown(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")[0] is True
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t2",
+        allow_retest=True) == (False, "in_use")
+    idh_service.set_work_order_sn_claim(fx.RW_CODE, fx.DEV_A, "t1", "defective")
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t2",
+        allow_retest=True) == (False, "defective")
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", "HQDZTE0BFABBF9999",
+        task_id="t1") == (False, "not_in_work_order")
+
+
+def test_claim_rework_sm13_sn0_priority_and_device_fallback(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+             line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    ok, _ = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SM13, "SM13", device_sn="", sn0=fx.SN0_A,
+        task_id="t1")
+    assert ok is True
+    assert idh_service.get_work_order_sn_claim_status(
+        fx.RW_CODE, fx.SN0_A, "t1") == "in_progress"
+
+    payload = fx.rework_sm13_payload()
+    payload["items"][0]["device_sn"] = fx.DEV_A
+    _install(monkeypatch, mocker, tmp_path, payload,
+             line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    ok, _ = idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SM13, "SM13", device_sn=fx.DEV_A,
+        sn0="UNKNOWN-SN0", task_id="t2")
+    assert ok is True
+
+
+def test_claim_rework_cross_order_conflict(monkeypatch, mocker, tmp_path):
+    code2 = "AATEKHP8RW2"
+    p1 = fx.rework_se13_payload(code=fx.RW_CODE)
+    p2 = fx.rework_se13_payload(code=code2)
+    _install(monkeypatch, mocker, tmp_path, None,
+             payloads={fx.RW_CODE: p1, code2: p2}, code=fx.RW_CODE)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    idh_service.fetch_work_order("", code2)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")[0] is True
+    ok, _ = idh_service.claim_rework_item(
+        code2, WO_SE13, "SE13", fx.DEV_A, task_id="t2")
+    assert ok is False
+
+
+def test_claim_production_still_rejects_passed_by_default(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.production_payload(),
+             line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    idh_service.fetch_work_order("", fx.PROD_CODE)
+    assert idh_service.claim_work_order_sn_value(
+        fx.PROD_CODE, WO_PROD, fx.DEV_A, "p1")[0] is True
+    idh_service.set_work_order_sn_claim(fx.PROD_CODE, fx.DEV_A, "p1", "passed")
+    assert idh_service.claim_work_order_sn_value(
+        fx.PROD_CODE, WO_PROD, fx.DEV_A, "p2") == (False, "already_passed")
+
+
+# ---------------------------------------------------------------- 回填 payload
+def test_fill_rework_se13_omits_sn_with_device_and_ref_sn(monkeypatch, mocker, tmp_path):
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    res = idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A,
+                               test_id="t-s13-1")],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    assert res["updated"] == 1
+    calls = fake.fill_calls()
+    assert len(calls) == 1
+    item = calls[0]["body"]["results"][0]
+    assert "sn" not in item
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.DEV_A
+    assert item["passed"] is True
+
+
+def test_fill_rework_se13_omits_sn_even_if_caller_passes_device_as_sn(
+        monkeypatch, mocker, tmp_path):
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn=fx.DEV_A, ref_sn=fx.DEV_A,
+                               test_id="t-s13-2")],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    item = fake.fill_calls()[0]["body"]["results"][0]
+    assert "sn" not in item
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.DEV_A
+
+
+def test_fill_rework_sm13_keeps_sn_device_ref(monkeypatch, mocker, tmp_path):
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+                    line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn=fx.SN0_A, ref_sn=fx.SN0_A,
+                               test_id="t-sm-1")],
+        wo_no=WO_SM13, test_code=fx.RW_CODE, test_type="interface")
+    item = fake.fill_calls()[0]["body"]["results"][0]
+    assert item["sn"] == fx.SN0_A
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.SN0_A
+
+
+def test_fill_device_only_not_dropped_when_sn_empty(monkeypatch, mocker, tmp_path):
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    res = idh_service.fill_results(
+        [{"device_sn": fx.DEV_B, "ref_sn": fx.DEV_B, "passed": False,
+          "result": {"test_id": "t-s13-3"}}],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    assert res["updated"] == 1
+    assert fake.fill_calls()[0]["body"]["results"][0]["device_sn"] == fx.DEV_B
+
+
+def test_fill_409_is_idempotent_success(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+
+    def _conflict(cfg, method, path, body=None):
+        raise idh_service.IdhHttpError("IDH 返回错误：已存在", status_code=409)
+
+    monkeypatch.setattr(idh_service, "_request", _conflict)
+    res = idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A)],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    assert res.get("duplicate") is True
+    assert res.get("updated") == 0
+
+
+def test_fill_400_raises(monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+
+    def _bad(cfg, method, path, body=None):
+        raise idh_service.IdhHttpError("IDH 返回错误：SN 不属于工单", status_code=400)
+
+    monkeypatch.setattr(idh_service, "_request", _bad)
+    with pytest.raises(idh_service.IdhHttpError):
+        idh_service.fill_results(
+            [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A)],
+            wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+
+
+def test_auto_fill_rework_se13_sends_device_sn_without_sn(monkeypatch, mocker, tmp_path):
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")[0] is True
+    mocker.patch.object(idh_service, "upload_device_identity", return_value={
+        "ok": True, "item": {"device_sn": fx.DEV_A, "sn": "SN-BOARD",
+                             "mac0": "e0a509031214", "mac1": "e0a509031314"}})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    task = {
+        "test_id": "t1", "status": "completed",
+        "test_type": "se13_interface_test", "product_model": "SE13",
+        "serial_number": fx.DEV_A,
+        "params": {"wo_no": WO_SE13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_ip": "10.0.0.9"},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    res = idh_service.auto_fill_on_complete(task)
+    assert res and res["updated"] == 1
+    item = fake.fill_calls()[0]["body"]["results"][0]
+    assert "sn" not in item
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.DEV_A
+
+
+def test_auto_fill_failure_outbox_flush_keeps_device_and_ref_sn(
+        monkeypatch, mocker, tmp_path):
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    assert idh_service.claim_rework_item(
+        fx.RW_CODE, WO_SE13, "SE13", fx.DEV_A, task_id="t1")[0] is True
+    mocker.patch.object(idh_service, "upload_device_identity", return_value={
+        "ok": True, "item": {"device_sn": fx.DEV_A}})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    monkeypatch.setattr(idh_service, "_request", lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("无法连接 IDH 平台：offline")))
+    task = {
+        "test_id": "t-outbox", "status": "completed",
+        "test_type": "se13_interface_test", "product_model": "SE13",
+        "serial_number": fx.DEV_A,
+        "params": {"wo_no": WO_SE13, "test_code": fx.RW_CODE,
+                   "source": "interface_loop", "device_ip": "10.0.0.9"},
+        "steps": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    assert idh_service.auto_fill_on_complete(task) is None
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        row = con.execute(
+            "SELECT payload_json FROM idh_outbox WHERE test_id=?",
+            ("t-outbox",)).fetchone()
+    finally:
+        con.close()
+    item = json.loads(row[0])
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.DEV_A
+
+    captured = {}
+
+    def fake_fill(results, wo_no="", test_code="", test_type=""):
+        captured.update(results[0])
+        return {"updated": 1}
+
+    monkeypatch.setattr(idh_service, "fill_results", fake_fill)
+    res = idh_service.flush_outbox(force=True)
+    assert res["sent"] == 1, res
+    assert captured.get("device_sn") == fx.DEV_A
+    assert captured.get("ref_sn") == fx.DEV_A
+
+
+# ---------------------------------------------------------------- OEM 字段
+def test_line_fields_preserve_identity_sm13_keep_or_reburn():
+    fields = line_fields(
+        "SM13", "SN0-SHOULD-STAY-ON-BOARD", fx.NEW_DEV_SM_A,
+        "e0a509031214", "e0a509031314", fx.PRODUCT_SM13,
+        preserve_identity=True)
+    parsed = parse_oem_bin(build_oem_bin(fields))
+    assert parsed["SN"] == ""
+    assert parsed["MAC0"] == "000000000000"
+    assert parsed["MAC1"] == "000000000000"
+    assert parsed["DEVICE_SN"] == fx.NEW_DEV_SM_A
+    assert parsed["PRODUCT"] == "SM13"
+
+
+def test_line_fields_default_sm13_unchanged():
+    fields = line_fields(
+        "SM13", "SN0", "DEV1", "e0a509031214", "e0a509031314",
+        fx.PRODUCT_SM13)
+    assert fields["SN"] == "SN0"
+    assert fields["DEVICE_SN"] == "DEV1"
+    assert fields["MAC0"] == "e0a509031214"
+    assert fields["MAC1"] == "e0a509031314"
+
+
+def test_line_fields_se13_preserve_target_device_sn():
+    fields = line_fields(
+        "SE13", "SN0", fx.NEW_DEV_A, "e0a509031214", "e0a509031314",
+        fx.PRODUCT_SE13, preserve_identity=True)
+    parsed = parse_oem_bin(build_oem_bin(fields))
+    assert parsed["SN"] == ""
+    assert parsed["MAC0"] == "000000000000"
+    assert parsed["DEVICE_SN"] == fx.NEW_DEV_A
+    assert parsed["PRODUCT"] == "SE13"

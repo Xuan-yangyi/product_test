@@ -54,6 +54,14 @@ class IdhRateLimitedError(RuntimeError):
         self.retry_after = max(0.0, float(retry_after or 0.0))
 
 
+class IdhHttpError(RuntimeError):
+    """IDH HTTP 非 2xx 错误；status_code 供调用方区分 409 幂等 / 400 非重试。"""
+
+    def __init__(self, message: str, status_code: int = 0):
+        super().__init__(message)
+        self.status_code = int(status_code or 0)
+
+
 class _RateState:
     def __init__(self):
         self.lock = threading.Lock()
@@ -358,7 +366,7 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
             msg = detail["message"]
         elif isinstance(detail, str) and detail:
             msg = detail
-        raise RuntimeError(f"IDH 返回错误：{msg}")
+        raise IdhHttpError(f"IDH 返回错误：{msg}", status_code=e.code)
     except urllib.error.URLError as e:
         raise RuntimeError(f"无法连接 IDH 平台：{e.reason}")
     try:
@@ -383,13 +391,17 @@ def public_config() -> dict:
 
 
 def normalize_test_code(code) -> str:
-    """产测码归一化：固定 8 位字母数字，去掉空格/连字符并转大写。"""
+    """产测码归一化：4–32 位字母数字，去掉空格/连字符并转大写。
+
+    生产码为 8 位；返工码为 `<原码>RW<n>`（无连字符，通常 10–12 位，
+    如 AATEKHP8RW1）。长度范围与 IDH 保持一致。
+    """
     raw = str(code or "").strip()
     if not raw:
         return ""
     clean = re.sub(r"[\s\-]", "", raw).upper()
-    if not re.fullmatch(r"[0-9A-Z]{8}", clean):
-        raise ValueError("产测码为 8 位字母数字")
+    if not re.fullmatch(r"[0-9A-Z]{4,32}", clean):
+        raise ValueError("产测码为 4-32 位字母数字")
     return clean
 
 
@@ -405,7 +417,7 @@ def update_config(payload: dict) -> dict:
             payload["rate_limit"], cfg.get("rate_limit"))
     if cfg.get("line") not in ("A2", "SE9", "SE13", "SM13"):
         raise ValueError(f"产品线取值非法: {cfg.get('line')!r}")
-    # 产测码：留空表示保持不变；固定 8 位字母数字
+    # 产测码：留空表示保持不变；4–32 位字母数字（生产 8 位，返工 9–16 位）
     code = (payload.get("test_code") or "").strip()
     if code:
         cfg["test_code"] = normalize_test_code(code)
@@ -443,9 +455,16 @@ def _canonical_items(data: dict) -> List[dict]:
     `_item_key()`（Device SN）保证测试任务/结果回填有稳定标识。
     """
     raw = data.get("devices") or data.get("items") or data.get("sn_list") or []
-    device_only_order = (_order_is_se13(data)
-                         or data.get("sn_required") is False
-                         or data.get("mac_required") is False)
+    is_rework = str(data.get("order_type") or "").strip().lower() == "rework"
+    if is_rework:
+        # 返工：SE13 / sn_required=false 才是 device-only；SM13 返工虽
+        # mac_required=false，但仍按 SN0（模组标签）处理，不能清空 sn。
+        device_only_order = (_order_is_se13(data)
+                             or data.get("sn_required") is False)
+    else:
+        device_only_order = (_order_is_se13(data)
+                             or data.get("sn_required") is False
+                             or data.get("mac_required") is False)
     out: List[dict] = []
     seen: set[str] = set()
     for x in raw:
@@ -457,11 +476,17 @@ def _canonical_items(data: dict) -> List[dict]:
             device_sn = str(x.get("device_sn") or "").strip()
             item = {k: str(x.get(k) or "").strip()
                     for k in ("sn", "device_sn", "mac0", "mac1")}
+            # 返工单透传：来源/策略/新号（旧生产单没有这些字段，保持原样）
+            for k in ("source_wo_no", "source_wo_id", "source_status",
+                      "identity_policy", "action", "new_device_sn"):
+                if x.get(k) is not None:
+                    item[k] = str(x.get(k) or "").strip()
         else:
             continue
-        # 老数据只有 SN 时，用 SN 当 Device SN 兜底（identity 接口要求 device_sn）
+        # 老数据只有 SN 时，用 SN 当 Device SN 兜底（identity 接口要求 device_sn）；
+        # 返工 SM13（清单给 SN0，DEVICE_SN 等板端回读）保留空 device_sn。
         had_device_sn = bool(device_sn)
-        if not device_sn:
+        if not device_sn and not (is_rework and sn_raw and not device_only_order):
             device_sn = sn_raw
         # 平台把 SN 回填成 Device SN（或本来就没有独立 SN）：不把它当 SN 展示。
         # 仅对 SE13 / 明确 sn_required=false 的 Device-SN-only 工单生效，避免
@@ -877,19 +902,42 @@ def device_sn_in_work_order(test_code: str, wo_no: str,
     return any(str(x.get("device_sn") or "").strip() == ds for x in items)
 
 
+def _claim_item_keys(item: dict) -> set[str]:
+    """工单行可用于认领的身份键：DEVICE_SN + SN（SM13 的 SN0）。
+
+    返工 SM13 清单只给 SN0、DEVICE_SN 可空；SE13 device-only 的 sn 为空，
+    只有 device_sn 参与匹配。
+    """
+    keys = set()
+    for k in ("device_sn", "sn"):
+        v = str(item.get(k) or "").strip()
+        if v:
+            keys.add(v)
+    return keys
+
+
 def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
-                              task_id: str) -> tuple[bool, str]:
+                              task_id: str,
+                              allow_retest: bool = False,
+                              match_sn: bool = False) -> tuple[bool, str]:
     """按设备实际 DEVICE_SN 认领工单 SN（集群/手动测试用）。
 
     与顺序 claim 不同：这里必须认领板上已经存在的 SN，不能随意换号。
-    返回 (ok, reason)；reason=not_in_work_order/also_passed/in_use/defective 等。
+    allow_retest=True（返工单）时，已有 passed 记录的 SN 允许重测并转回
+    in_progress；默认 False 保持生产路径语义（passed 仍拒绝）。
+    match_sn=True（返工 SM13 按 SN0 认领）时同时用 items[].sn 匹配。
+    返回 (ok, reason)；reason=not_in_work_order/already_passed/in_use/defective 等。
     """
     code = normalize_test_code(test_code)
     ds = str(device_sn or "").strip()
     if not code or not ds or not task_id:
         return False, "missing_args"
     items = _work_order_claim_items(code, wo_no)
-    if not any(str(x.get("device_sn") or "").strip() == ds for x in items):
+    if match_sn:
+        hit = any(ds in _claim_item_keys(x) for x in items)
+    else:
+        hit = any(str(x.get("device_sn") or "").strip() == ds for x in items)
+    if not hit:
         return False, "not_in_work_order"
 
     now = datetime.now().isoformat(timespec="seconds")
@@ -908,8 +956,10 @@ def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
                 (code, ds, task_id, "in_progress", 0, now))
             con.commit()
             return True, "claimed"
-        if row["task_id"] == task_id and row["status"] in (
-                "in_progress", "failed"):
+        reusable = ("in_progress", "failed")
+        if allow_retest:
+            reusable = reusable + ("passed",)
+        if row["task_id"] == task_id and row["status"] in reusable:
             con.execute(
                 "UPDATE interface_loop_sn_claims SET status='in_progress', "
                 "updated_at=? WHERE test_code=? AND device_sn=?",
@@ -918,24 +968,12 @@ def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
             return True, "reused"
         status = str(row["status"] or "")
         if status == "passed":
-            con.commit()
-            return False, "already_passed"
-        if status in ("in_progress", "burned"):
-            con.commit()
-            return False, "in_use"
-        if status == "defective":
-            con.commit()
-            return False, "defective"
-        if status == "failed":
-            # 失败 SN 允许复测，但旧任务仍在跑时不能抢
-            try:
-                old = con.execute(
-                    "SELECT status FROM interface_loop_tasks WHERE id=?",
-                    (row["task_id"],)).fetchone()
-            except Exception:
-                old = None
-            if old and str(old["status"] or "") in (
-                    "running", "pausing", "paused"):
+            if not allow_retest:
+                con.commit()
+                return False, "already_passed"
+            # 返工允许已 PASS 重测：仅当旧任务仍在跑时拒绝抢占
+            old = _old_claim_task_status(con, row["task_id"])
+            if old in ("running", "pausing", "paused"):
                 con.commit()
                 return False, "in_use"
             con.execute(
@@ -943,7 +981,26 @@ def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
                 "updated_at=? WHERE test_code=? AND device_sn=?",
                 (task_id, now, code, ds))
             con.commit()
-            return True, "retry"
+            return True, "retest"
+        if status in ("in_progress", "burned"):
+            con.commit()
+            return False, "in_use"
+        if status == "defective":
+            con.commit()
+            return False, "defective"
+        if status == "failed" or allow_retest:
+            # 失败 SN 允许复测，但旧任务仍在跑时不能抢；
+            # 返工单对 stopped/unknown 等非占用状态同样允许重测。
+            old = _old_claim_task_status(con, row["task_id"])
+            if old in ("running", "pausing", "paused"):
+                con.commit()
+                return False, "in_use"
+            con.execute(
+                "UPDATE interface_loop_sn_claims SET task_id=?, status='in_progress', "
+                "updated_at=? WHERE test_code=? AND device_sn=?",
+                (task_id, now, code, ds))
+            con.commit()
+            return True, ("retry" if status == "failed" else "retest")
         con.commit()
         return False, "bad_status"
     except Exception:
@@ -951,6 +1008,90 @@ def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
         raise
     finally:
         con.close()
+
+
+def _old_claim_task_status(con, old_task_id: str) -> str:
+    try:
+        old = con.execute(
+            "SELECT status FROM interface_loop_tasks WHERE id=?",
+            (old_task_id,)).fetchone()
+    except Exception:
+        old = None
+    return str(old["status"] or "") if old else ""
+
+
+def _is_rework_test_code(test_code: str) -> bool:
+    """本地工单快照是否返工单（用于跨返工单 claim 冲突判定）。"""
+    code = normalize_test_code(test_code) if test_code else ""
+    if not code:
+        return False
+    try:
+        con = _results_db()
+        try:
+            _ensure_work_orders_table(con)
+            row = con.execute(
+                "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+                (code,)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return False
+        data = json.loads(row["payload_json"] or "{}")
+        return str(data.get("order_type") or "").strip().lower() == "rework"
+    except Exception:
+        return False
+
+
+def claim_rework_item(test_code: str, wo_no: str, line: str,
+                      device_sn: str, sn0: str = "", task_id: str = "",
+                      allow_retest: bool = True) -> tuple[bool, str]:
+    """返工专用认领：按产品线解析匹配键后复用 claim_work_order_sn_value。
+
+    - SE13：只按 DEVICE_SN（sn1）匹配清单；
+    - SM13/其它：SN0 优先命中清单，DEVICE_SN 兜底。
+    - 同名 SN 已在其他返工单 claim → 拒绝（in_use）。
+    """
+    code = normalize_test_code(test_code)
+    ds = str(device_sn or "").strip()
+    s0 = str(sn0 or "").strip()
+    if not code or not task_id or not (ds or s0):
+        return False, "missing_args"
+    items = _work_order_claim_items(code, wo_no)
+    keys_by_item = [(x, _claim_item_keys(x)) for x in items]
+    key = ""
+    if str(line or "").upper() == "SE13":
+        if ds and any(ds in keys for _x, keys in keys_by_item):
+            key = ds
+    else:
+        if s0 and any(s0 in keys for _x, keys in keys_by_item):
+            key = s0
+        elif ds and any(ds in keys for _x, keys in keys_by_item):
+            key = ds
+        elif s0:
+            key = s0
+    if not key:
+        return False, "not_in_work_order"
+    # 跨返工单冲突：同名 SN 已在另一返工单中有 claim（进行中/已烧录/已通过）
+    try:
+        con = _results_db()
+        try:
+            _ensure_claim_table(con)
+            rows = con.execute(
+                "SELECT test_code,status FROM interface_loop_sn_claims "
+                "WHERE device_sn=? AND test_code<>? AND status IN "
+                "('in_progress','burned','passed')", (key, code)).fetchall()
+        finally:
+            con.close()
+        for other in rows:
+            if _is_rework_test_code(other["test_code"]):
+                return False, "in_use"
+    except Exception:
+        pass
+    # SE13 只按 DEVICE_SN 匹配；SM13 可能用 SN0 命中（item.device_sn 与 SN0 不同）
+    is_se13 = str(line or "").upper() == "SE13"
+    return claim_work_order_sn_value(code, wo_no, key, task_id,
+                                     allow_retest=allow_retest,
+                                     match_sn=not is_se13)
 
 
 def _ensure_claim_table(con) -> None:
@@ -1244,6 +1385,39 @@ def get_work_order_detail(test_code: str) -> dict:
 def _normalize_order_data(data: dict, code: str, wo: str = "") -> dict:
     """把 3.0/3.1 接口返回统一成 items/sn_list/test_options，并保存工单测试选项。"""
     data["items"] = _canonical_items(data)
+    # 返工单字段透传（旧生产单没有这些字段时按生产单兼容）
+    order_type = str(data.get("order_type") or "").strip().lower()
+    if order_type not in ("production", "rework"):
+        # 兼容未升级的 IDH：有返工特征时按返工处理，其余按生产单
+        has_rework_marker = (
+            bool(str(data.get("rework_of_test_code") or "").strip())
+            or bool(data.get("origin_wo_nos"))
+            or bool(str(data.get("origin_wo_no") or "").strip())
+            or any(str(i.get("new_device_sn") or "").strip()
+                   for i in (data.get("items") or []) if isinstance(i, dict))
+        )
+        order_type = "rework" if has_rework_marker else "production"
+    data["order_type"] = order_type
+    if order_type == "rework":
+        # 返工单缺省允许已 PASS 重测；显式 false 才关闭
+        _retest = data.get("allow_retest")
+        data["allow_retest"] = True if _retest is None else bool(_retest)
+    else:
+        data["allow_retest"] = False
+    origin = data.get("origin_wo_nos")
+    if isinstance(origin, str):
+        origin = [origin]
+    if not isinstance(origin, list):
+        origin = [data.get("origin_wo_no")] if data.get("origin_wo_no") else []
+    data["origin_wo_nos"] = [
+        s for s in dict.fromkeys(str(x).strip() for x in origin if str(x or "").strip())
+    ]
+    # rework_of_test_code 仅作展示/追溯，可空；不参与认领/回填逻辑
+    data["rework_of_test_code"] = str(data.get("rework_of_test_code") or "").strip()
+    data["inherited_from_wo_no"] = str(data.get("inherited_from_wo_no") or "").strip()
+    for key in ("sn_required", "mac_required"):
+        if key in data and data[key] is not None:
+            data[key] = bool(data[key])
     # 内部任务/号段/回填按测试键（SN 优先）工作；界面展示仍用 items[].sn
     data["sn_list"] = [_test_key(i) for i in data["items"]]
     data["sn_count"] = len(data["items"])
@@ -1606,12 +1780,44 @@ def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
     return {k: v for k, v in res.items() if k not in ("ok", "item")}
 
 
+def _fill_omits_sn(wo: str, code: str) -> bool:
+    """回填时是否省略 sn 键（SE13 返工单 device-only）。
+
+    SE13 返工清单只给 DEVICE_SN，SN0 可能是借用号，带上 sn 会触发 IDH
+    「SN 已存在」/归属校验失败。仅返工单生效，生产路径行为不变。
+    """
+    try:
+        con = _results_db()
+        try:
+            _ensure_work_orders_table(con)
+            row = con.execute(
+                "SELECT payload_json FROM idh_work_orders WHERE test_code=?",
+                (code,)).fetchone()
+            if not row and wo:
+                row = con.execute(
+                    "SELECT payload_json FROM idh_work_orders WHERE wo_no=? "
+                    "ORDER BY updated_at DESC LIMIT 1", (wo,)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return False
+        data = json.loads(row["payload_json"] or "{}")
+        if str(data.get("order_type") or "").lower() != "rework":
+            return False
+        if data.get("sn_required") is False:
+            return True
+        return "SE13" in str(data.get("product_model") or "").upper()
+    except Exception:
+        return False
+
+
 def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
                  test_type: str = "") -> dict:
     """回填 SN 测试结果（批量）。
 
     test_type: interface（默认，POST .../sn）| aging（POST .../aging）；
     每条结果也可自带 test_type 覆盖整批默认值。
+    返工单支持 device-only 结果：sn 为空时只带 device_sn/ref_sn。
     """
     if not results:
         raise ValueError("没有可回填的结果")
@@ -1621,14 +1827,23 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
     if not code:
         raise ValueError("请先配置产测码")
     batch_type = str(test_type or "").strip().lower()
+    omit_sn = _fill_omits_sn(wo, code)
 
     items = []
     for r in results:
         sn = str(r.get("sn") or "").strip()
-        if not sn:
+        device_sn = str(r.get("device_sn") or "").strip()
+        if not sn and not device_sn:
             continue
-        item = {"sn": sn, "passed": bool(r.get("passed", True)),
+        item = {"passed": bool(r.get("passed", True)),
                 "result": r.get("result") or {}}
+        if sn and not omit_sn:
+            item["sn"] = sn
+        if device_sn or omit_sn:
+            ds = device_sn or sn
+            if ds:
+                item["device_sn"] = ds
+                item["ref_sn"] = str(r.get("ref_sn") or "").strip() or ds
         fails = [str(x).strip() for x in (r.get("fail_items") or []) if str(x).strip()]
         if fails:
             item["fail_items"] = fails
@@ -1645,7 +1860,13 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
     suffix = "aging" if batch_type == "aging" else "sn"
     path = (f"/public/test/{_quote(wo)}/{_quote(code)}/{suffix}" if wo
             else f"/public/test/{_quote(code)}/{suffix}")
-    res = _request(cfg, "POST", path, payload)
+    try:
+        res = _request(cfg, "POST", path, payload)
+    except IdhHttpError as e:
+        if getattr(e, "status_code", 0) == 409:
+            # 幂等键重复：平台已有同一结果，视为成功，不抛异常、不重试
+            return {"updated": 0, "duplicate": True, "message": "已回填（幂等）"}
+        raise
     if res.get("code") != 0:
         raise RuntimeError(res.get("message") or "回填失败")
     try:
@@ -2400,9 +2621,17 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                         detail[key] = val
             except Exception:
                 pass
-        res = fill_results([{"sn": sn, "passed": passed, "result": detail,
-                             "fail_items": fail_items, "test_type": test_type}],
-                           wo, code, test_type=test_type)
+        rework = _is_rework_test_code(code)
+        fill_item = {"sn": sn, "passed": passed, "result": detail,
+                     "fail_items": fail_items, "test_type": test_type}
+        dev_sn = str(_p.get("device_sn")
+                     or (identity_item or {}).get("device_sn") or "").strip()
+        ref_sn = str(task.get("ref_sn") or _p.get("ref_sn") or "").strip()
+        if rework or ref_sn:
+            # 返工回填：SE13 device-only 由 fill_results 省略 sn；SM13 带 sn/device_sn/ref_sn
+            fill_item["device_sn"] = dev_sn or sn
+            fill_item["ref_sn"] = ref_sn or sn
+        res = fill_results([fill_item], wo, code, test_type=test_type)
         # 直连成功：只作废同一测试任务的旧结果，不能按 SN 无差别作废。
         # 同一 SN 可能先有 identity（绑定冲突/重试）或其它 test_type（interface/aging）
         # 的待回传记录，那些仍需要补传；同时也要保留别的 test_id 的记录。
@@ -2426,9 +2655,15 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                       else "interface")
             q_fails = ([] if task.get("status") == "completed"
                        else _task_fail_items(task))
+            q_sn = (task.get("serial_number") or task.get("board_sn") or "").strip()
+            q_dev = str(_p.get("device_sn") or q_sn).strip()
+            q_rework = _is_rework_test_code(q_code)
+            q_ref = str(task.get("ref_sn") or _p.get("ref_sn") or "").strip()
+            if q_rework and not q_ref:
+                q_ref = q_dev or q_sn
             _enqueue(
                 test_id=str(task.get("test_id", "")),
-                sn=(task.get("serial_number") or task.get("board_sn") or "").strip(),
+                sn=q_sn,
                 passed=(task.get("status") == "completed"),
                 detail={
                     "test_id": task.get("test_id", ""),
@@ -2458,6 +2693,8 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                 fail_items=q_fails,
                 test_type=q_type,
                 error=str(e),
+                device_sn=q_dev if _is_rework_test_code(q_code) else "",
+                ref_sn=q_ref,
             )
         except Exception as e2:
             logger.warning(f"写入待回传队列失败: {e2}")
@@ -2506,12 +2743,13 @@ def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
              fail_items: Optional[List[str]] = None,
              test_type: str = "",
              identity_items: Optional[List[dict]] = None,
-             raw_item: Optional[dict] = None) -> int:
+             raw_item: Optional[dict] = None,
+             device_sn: str = "", ref_sn: str = "") -> int:
     """写入待回传记录；同一 test_id+sn 只保留一条（更新报文体）。
 
     主库正忙（database is locked）时重试几次，仍失败则把报文体落盘，
     绝不能因为入队失败把这条结果彻底丢掉。identity_items 非空表示身份回传；
-    raw_item 用于日志补传等自定义 kind。
+    raw_item 用于日志补传等自定义 kind。返工结果额外带 device_sn/ref_sn。
     """
     if raw_item is not None:
         item = dict(raw_item)
@@ -2525,6 +2763,10 @@ def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
             item["fail_items"] = list(fail_items)
         if test_type:
             item["test_type"] = test_type
+        if device_sn:
+            item["device_sn"] = device_sn
+        if ref_sn:
+            item["ref_sn"] = ref_sn
     # 老化结果入 outbox 时也带上 AI 结论/归档状态，IDH 补传后仍能展示。
     if test_type == "aging" and isinstance(item.get("result"), dict):
         result_detail = item["result"]
@@ -2815,7 +3057,11 @@ def flush_outbox(force: bool = False) -> dict:
                             [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
                               "result": item.get("result") or {},
                               "fail_items": item.get("fail_items") or [],
-                              "test_type": item.get("test_type") or ""}],
+                              "test_type": item.get("test_type") or "",
+                              **({"device_sn": item.get("device_sn")}
+                                 if item.get("device_sn") else {}),
+                              **({"ref_sn": item.get("ref_sn")}
+                                 if item.get("ref_sn") else {})}],
                             wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
                             test_type=item.get("test_type") or "",
                         )

@@ -32,7 +32,9 @@ class WorkOrderReq(BaseModel):
 
 
 class ResultItem(BaseModel):
-    sn: str
+    sn: str = ""
+    device_sn: str = ""          # 返工 device-only 单（SE13）可只带 device_sn
+    ref_sn: str = ""             # 返工清单号（SE13 同 device_sn；SM13 为 SN0）
     passed: bool = True
     fail_items: List[str] = []
     result: dict = {}
