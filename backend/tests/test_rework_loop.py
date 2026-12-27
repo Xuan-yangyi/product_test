@@ -189,6 +189,7 @@ def _run_task(**cfg):
     t._wait_for_ssh_down = lambda: False
     t._wait_for_ssh_up = lambda: False
     t._check_device = lambda ds, item=None: {"sn0": "SN0", "sn1": ds}
+    t._version_precheck_warning = lambda: ""
     t._wait_test = lambda tid: (True, [], "")
     return t
 
@@ -311,6 +312,50 @@ def test_boot1_patch_failure_stops_task(monkeypatch):
     assert t.cfg["last_result"] == "fail"
     assert "boot1 写入 DEVICE_SN 失败" in str(t.cfg.get("message"))
     assert claims and claims[0] == ("SN0-1", "failed")
+
+
+def test_version_precheck_warning_sets_message_without_blocking(monkeypatch):
+    t = _run_task(identity_policy="keep")
+    t._claim_item = lambda: {
+        "device_sn": "DEV-1", "sn": "SN0-1", "mac0": "", "mac1": "",
+        "claim_key": "SN0-1", "ref_device_sn": "SN0-1",
+    }
+    t._write_oem_item = lambda item: None
+    t._version_precheck_warning = lambda: "固件版本告警: uboot 期望 A，实际 B"
+    started = []
+    t._start_test = lambda ds: started.append(ds) or "T1"
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda *a, **k: None)
+    monkeypatch.setattr("backend.services.interface_loop._db",
+                        lambda: _FakeDb())
+
+    t._run()
+
+    assert started == ["DEV-1"]
+    assert "固件版本告警" in str(t.cfg.get("version_warning"))
+    assert t.cfg["last_result"] == "pass"
+
+
+def test_version_precheck_compares_bm_version(monkeypatch, tmp_path):
+    from backend.services import firmware_version as fwv
+    t = _run_task(identity_policy="keep")
+    manifest = tmp_path / "fw_version.json"
+    manifest.write_text('{"uboot":"2021.10-00202-gfdef2aaa21",'
+                        '"kernel":"5.10.4-f731ca791-sophon-custom-00646-gf731ca791732"}',
+                        encoding="utf-8")
+    text = ("U-Boot 2021.10-00202-gdeadbeef (Dec 24 2026) cvitek_sophgo\n"
+            "KernelVersion : Linux sophon 5.10.4-f731ca791-sophon-custom-00646-gf731ca791732 #1 SMP\n")
+    class _Flow:
+        def _ssh_cmd(self, ip, cmd):
+            return text
+    monkeypatch.setattr("backend.services.production.flow_manager.get_flow_manager",
+                        lambda: _Flow())
+    monkeypatch.setattr(fwv, "find_manifest", lambda line, params=None: manifest)
+
+    warn = InterfaceLoopTask._version_precheck_warning(t)
+
+    assert "固件版本告警" in warn
+    assert "uboot" in warn
 
 
 def test_claim_item_rework_sm13_uses_sn0_claim_key(monkeypatch):

@@ -195,6 +195,7 @@ def ensure_tables() -> None:
                 relabel_required INTEGER DEFAULT 0,
                 claim_key TEXT DEFAULT '',
                 current_ref_sn TEXT DEFAULT '',
+                version_warning TEXT DEFAULT '',
                 created_at TEXT,
                 updated_at TEXT,
                 started_at TEXT,
@@ -226,6 +227,9 @@ def ensure_tables() -> None:
         if "current_ref_sn" not in cols:
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN current_ref_sn TEXT DEFAULT ''")
+        if "version_warning" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN version_warning TEXT DEFAULT ''")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1498,6 +1502,33 @@ class InterfaceLoopTask:
         return {"ok": True, "skipped": False,
                 "message": f"boot1 已写入 DEVICE_SN={ds} 并回读校验通过"}
 
+    def _version_precheck_warning(self) -> str:
+        """P2 版本预检：no_flash 且板端 bm_version 落后目标 manifest → 返回告警文本。
+
+        只告警不阻塞；任何读取/解析失败都静默跳过（不影响测试主流程）。
+        """
+        if not self._is_rework() or self._flash_policy() != "no_flash":
+            return ""
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        if not ip:
+            return ""
+        try:
+            from . import firmware_version as fwv
+            from .production.flow_manager import get_flow_manager
+            text = get_flow_manager()._ssh_cmd(ip, "bm_version 2>/dev/null")
+            if not text or text.startswith("[ssh 失败]"):
+                return ""
+            manifest = fwv.find_manifest(self._line(), self.cfg)
+            expected = fwv.load_manifest(manifest)
+            actual = fwv.parse_bm_version(text)
+            ok, details = fwv.compare_versions(actual, expected)
+            if ok:
+                return ""
+            diff = "; ".join(d for d in details if "期望" in d) or "; ".join(details)
+            return f"固件版本告警（no_flash 不刷机，板端版本与目标不一致）: {diff}"
+        except Exception:
+            return ""
+
     def pregenerate_oem(self) -> None:
         """创建任务时先领取 Device SN；生产单生成 OEM 并打开 TFTP。
 
@@ -1786,6 +1817,11 @@ class InterfaceLoopTask:
                 ds = str(item["device_sn"])
                 claim_key = str(item.get("claim_key") or "")
                 ref_sn = str(item.get("ref_device_sn") or "")
+                # 返工 no_flash：版本预检只告警不阻塞（P2）
+                warn = self._version_precheck_warning()
+                if warn:
+                    self._update(version_warning=warn)
+                    self._log(warn)
                 # OEM 只依赖工单 SN/MAC，不依赖设备当前状态；先写文件再检查设备
                 self._oem_transfer_seen = False
                 self._oem_transfer_active = False
