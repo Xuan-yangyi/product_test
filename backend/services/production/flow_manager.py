@@ -1207,12 +1207,59 @@ class FlowManager:
         self._step_done(flow, detail=detail)
         return True
 
+    def _wait_for_test(self, flow: dict, client: httpx.Client) -> dict:
+        test_id = flow["test_id"]
+        last_touch = time.monotonic()
+        deadline = last_touch + float(flow["params"].get("test_timeout", 3600))
+        seen_steps: set = set()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"等待接口测试 {test_id} 超时")
+            if flow["abort"].wait(min(2, remaining)):
+                raise RuntimeError("已中止")
+            now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutError(f"等待接口测试 {test_id} 超时")
+            if now - last_touch >= 60:
+                self._touch_claims(flow)
+                last_touch = now
+            r = client.get(f"{API_BASE}/tests/{test_id}", timeout=min(30, deadline - now))
+            r.raise_for_status()
+            final = r.json()
+            status = final.get("status", "")
+            steps = final.get("steps") or []
+            passed = sum(1 for s in steps if s.get("result") == "pass")
+            failed = sum(1 for s in steps if s.get("result") == "fail")
+            prog = {
+                "current": int(final.get("current_step") or 0),
+                "total": int(final.get("total_steps") or 0),
+                "step": final.get("current_step_name") or "",
+                "passed": passed,
+                "failed": failed,
+            }
+            for s in steps:
+                idx = s.get("step_index")
+                key = idx if idx is not None else s.get("step_name")
+                if key in seen_steps:
+                    continue
+                seen_steps.add(key)
+                label = s.get("step_label") or s.get("step_name") or "case"
+                res = s.get("result")
+                msg = s.get("message") or ""
+                self._log(flow, f"测试用例 [{label}] {res}: {msg}")
+                prog["last_step"] = label
+                prog["last_result"] = res
+                prog["last_message"] = msg
+            flow["progress"] = prog
+            if status in ("completed", "failed", "stopped"):
+                return final
+
     def _testing(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "testing")
         params = flow["params"]
         test_type = params.get("test_type") or cfg.get("test", {}).get("test_type", "")
         device_ip = params.get("device_ip", "")
-        seen_steps: set = set()
         try:
             with httpx.Client(timeout=30) as client:
                 r = client.post(f"{API_BASE}/tests", json={
@@ -1220,6 +1267,7 @@ class FlowManager:
                     "product_model": params.get("product", ""),
                     "device_ip": device_ip,
                     "params": {"profile": params.get("profile", ""),
+                               "test_options": params.get("test_options") or {},
                                "flow_id": flow["flow_id"], "source": "production"},
                 })
                 r.raise_for_status()
@@ -1228,55 +1276,23 @@ class FlowManager:
                 flow["progress"] = {"step": "准备接口测试", "current": 0,
                                     "total": 0, "passed": 0, "failed": 0}
                 self._log(flow, f"已创建接口测试 {test_id}")
-                r = client.post(f"{API_BASE}/tests/{test_id}/start")
+                try:
+                    # start 超时也可能已在服务端启动，显式拒绝启动则不干预。
+                    r = client.post(f"{API_BASE}/tests/{test_id}/start")
+                    if r.status_code == 200:
+                        final = self._wait_for_test(flow, client)
+                except Exception:
+                    # 先停止本流程创建的子任务，再交给上层恢复 DTS 和释放工位。
+                    try:
+                        client.post(f"{API_BASE}/tests/{test_id}/stop", timeout=10).raise_for_status()
+                    except Exception as exc:
+                        self._log(flow, f"停止接口测试失败: {exc}")
+                    raise
                 if r.status_code != 200:
                     raise RuntimeError(f"启动接口测试失败 HTTP {r.status_code}: {r.text[:300]}")
-
-                deadline = time.time() + float(params.get("test_timeout", 3600))
-                status = "running"
-                final = {}
-                last_touch = time.time()
-                while time.time() < deadline:
-                    if self._should_stop(flow):
-                        try:
-                            client.post(f"{API_BASE}/tests/{test_id}/stop", timeout=10)
-                        except Exception as e:
-                            self._log(flow, f"停止接口测试失败（忽略）: {e}")
-                        raise RuntimeError("已中止")
-                    time.sleep(2)
-                    if time.time() - last_touch >= 60:
-                        self._touch_claims(flow)
-                        last_touch = time.time()
-                    r = client.get(f"{API_BASE}/tests/{test_id}")
-                    r.raise_for_status()
-                    final = r.json()
-                    status = final.get("status", "")
-                    steps = final.get("steps") or []
-                    passed = sum(1 for s in steps if s.get("result") == "pass")
-                    failed = sum(1 for s in steps if s.get("result") == "fail")
-                    prog = {
-                        "current": int(final.get("current_step") or 0),
-                        "total": int(final.get("total_steps") or 0),
-                        "step": final.get("current_step_name") or "",
-                        "passed": passed,
-                        "failed": failed,
-                    }
-                    for s in steps:
-                        idx = s.get("step_index")
-                        key = idx if idx is not None else s.get("step_name")
-                        if key in seen_steps:
-                            continue
-                        seen_steps.add(key)
-                        label = s.get("step_label") or s.get("step_name") or "case"
-                        res = s.get("result")
-                        msg = s.get("message") or ""
-                        self._log(flow, f"测试用例 [{label}] {res}: {msg}")
-                        prog["last_step"] = label
-                        prog["last_result"] = res
-                        prog["last_message"] = msg
-                    flow["progress"] = prog
-                    if status in ("completed", "failed", "stopped"):
-                        break
+                status = final["status"]
+                if status == "stopped" or self._should_stop(flow):
+                    raise RuntimeError("接口测试已停止")
                 failed_cases = [
                     f"{s.get('step_label') or s.get('step_name')}"
                     f"({s.get('step_name')}): {s.get('message') or '失败'}"
