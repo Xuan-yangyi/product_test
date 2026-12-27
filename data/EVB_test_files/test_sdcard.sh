@@ -9,21 +9,21 @@ else
 	addr=$1
 fi
 
-if [ ! -b $addr ]; then
+if [ ! -b "$addr" ]; then
 	echo "SDCard device does not exist"
 	echo "QA_FAIL_SDCARD"
 	exit 1
 fi
 
-all_part=$(fdisk -l $addr | grep "^$addr" | awk '{print $1}')
-for partition in ${all_part[@]}
+mapfile -t all_part < <(fdisk -l "$addr" | awk -v disk="$addr" 'index($1, disk) == 1 && substr($1, length(disk)+1) ~ /^p?[0-9]+$/ {print $1}')
+for partition in "${all_part[@]}"
 do
-	sudo umount -f $partition
+	sudo umount -f "$partition"
 done
 
-sudo umount -f $addr
+sudo umount -f "$addr"
 
-sudo mkfs.vfat -F 32 $addr
+sudo mkfs.vfat -F 32 "$addr"
 if [ $? -ne 0 ];then
 	echo "Failed to format SDCard"
 	echo "QA_FAIL_SDCARD"
@@ -36,7 +36,7 @@ p
 
 
 w
-" | fdisk $addr && sudo mkfs.vfat -F 32 ${addr}p1
+" | fdisk "$addr" && sudo mkfs.vfat -F 32 "${addr}p1"
 if [ $? -ne 0 ];then
 	echo "SDCard partition failed"
 	echo "QA_FAIL_SDCARD"
@@ -46,7 +46,7 @@ fi
 mnt_addr=/media/SDtest
 part_addr=${addr}p1
 mkdir -p $mnt_addr
-sudo mount $part_addr $mnt_addr
+sudo mount "$part_addr" $mnt_addr
 if [ $? -ne 0 ]; then
 	echo "Failed to mount SDCard"
 	echo "QA_FAIL_SDCARD"
@@ -71,7 +71,7 @@ if [ $? -ne 0 ]; then
 fi
 sync
 
-sudo umount -f $part_addr
+sudo umount -f "$part_addr"
 if [ $? -ne 0 ]; then
 	echo "Failed to umount SDCard"
 	echo "QA_FAIL_SDCARD"

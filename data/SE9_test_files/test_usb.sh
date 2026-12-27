@@ -9,22 +9,27 @@ else
 	usb_num=$1
 fi
 
-all_disk=$(ls /dev/ | grep ^sd[a-f]$)
+# 在任何卸载或格式化之前，先核对候选设备类型和数量。
+all_disk=()
+while IFS= read -r candidate; do
+	remove_flag=$(cat "/sys/block/$candidate/removable") || continue
+	[[ "$remove_flag" == "1" ]] && all_disk+=("$candidate")
+done < <(ls /dev/ | grep '^sd[a-f]$')
+if [[ "${#all_disk[@]}" != "$usb_num" ]]; then
+	echo "Unexpected device count: ${#all_disk[@]}, expected $usb_num"
+	echo "QA_FAIL_USB"
+	exit 1
+fi
+
 usb_cnt=0
-for device in ${all_disk[@]}
+for device in "${all_disk[@]}"
 do
 	echo "Current device: $device"
-	remove_flag=$(cat /sys/block/$device/removable)
-	if [ $remove_flag -ne 1 ];then
-		echo "$device is not a USB flash drive, continue"
-		continue
-	fi
-	echo "$device is a USB flash drive"
 	usb_addr=/dev/$device
-	all_part=$(fdisk -l $usb_addr | grep "^$usb_addr" | awk '{print $1}')
-	for partition in ${all_part[@]}
+	mapfile -t all_part < <(fdisk -l "$usb_addr" | awk -v disk="$usb_addr" 'index($1, disk) == 1 && substr($1, length(disk)+1) ~ /^p?[0-9]+$/ {print $1}')
+	for partition in "${all_part[@]}"
 	do
-		sudo umount -f $partition
+		sudo umount -f "$partition"
 	done
 
 	sudo umount -f $usb_addr

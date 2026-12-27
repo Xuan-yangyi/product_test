@@ -9,9 +9,16 @@ else
 	drive_num=$1
 fi
 
-all_disk=$(ls /dev/ | grep ^nvme[0-9]$)
+# 在任何卸载或格式化之前，先核对候选设备类型和数量。
+mapfile -t all_disk < <(ls /dev/ | grep '^nvme[0-9]$')
+if [[ "${#all_disk[@]}" != "$drive_num" ]]; then
+	echo "Unexpected device count: ${#all_disk[@]}, expected $drive_num"
+	echo "QA_FAIL_NVME_DRIVE"
+	exit 1
+fi
+
 drive_cnt=0
-for device in ${all_disk[@]}
+for device in "${all_disk[@]}"
 do
 	echo "Current device: $device"
 	drive_addr=/dev/${device}n1
