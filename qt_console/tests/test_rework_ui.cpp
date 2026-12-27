@@ -43,6 +43,7 @@ class MockBackend : public QObject {
   QJsonObject orderData;
   QJsonObject historyDetailData;
   QJsonArray batchBodies;
+  bool jobs404 = false;
 
  private:
   void onNewConnection() {
@@ -79,10 +80,13 @@ class MockBackend : public QObject {
     if (path.startsWith("/api/v1/")) path = path.mid(8);
 
     QJsonObject reply = handle(method, path, body.left(contentLength));
+    int httpStatus = reply.value(QStringLiteral("__http_status")).toInt(200);
+    reply.remove(QStringLiteral("__http_status"));
     const QByteArray payload =
         QJsonDocument(reply).toJson(QJsonDocument::Compact);
     QByteArray response;
-    response += "HTTP/1.1 200 OK\r\n";
+    response += "HTTP/1.1 " + QByteArray::number(httpStatus) + " " +
+                (httpStatus == 200 ? "OK" : "Not Found") + "\r\n";
     response += "Content-Type: application/json\r\n";
     response += "Content-Length: " +
                 QByteArray::number(payload.size()) + "\r\n";
@@ -106,6 +110,17 @@ class MockBackend : public QObject {
                         QJsonArray{QJsonObject{{QStringLiteral("id"),
                                                 QStringLiteral("t1")}}}},
                        {QStringLiteral("errors"), QJsonArray()}}}};
+    }
+    if (method == "POST" && p == QStringLiteral("firmware/jobs")) {
+      if (jobs404) {
+        return QJsonObject{{QStringLiteral("__http_status"), 404},
+                           {QStringLiteral("detail"),
+                            QStringLiteral("Not Found")}};
+      }
+      return QJsonObject{{QStringLiteral("code"), 0},
+                         {QStringLiteral("data"),
+                          QJsonObject{{QStringLiteral("job_id"), QString()},
+                                      {QStringLiteral("ready"), true}}}};
     }
     if (method == "POST" && p == QStringLiteral("idh/work-order")) {
       return QJsonObject{{QStringLiteral("code"), 0},
@@ -502,6 +517,49 @@ class TestReworkUi : public QObject {
     backend.orderData = reworkOrder();
     runFlow(&page, input, &backend, QStringLiteral("AATEKHP8RW1"), true,
             shotDir);
+  }
+
+  void legacyFirmwarePrepareFallbackVisible() {
+    MockBackend backend;
+    backend.jobs404 = true;
+    ApiClient api(backend.baseUrl());
+    IdhPage page(&api);
+    page.resize(1500, 1200);
+    page.show();
+    page.activate();
+    QTest::qWait(200);
+
+    QLineEdit *input = page.findChild<QLineEdit *>("idhCodeInput");
+    QVERIFY(input);
+    backend.orderData = productionOrder();
+    backend.orderData.insert(
+        QStringLiteral("firmware"),
+        QJsonObject{{QStringLiteral("mode"), QStringLiteral("no_flash")}});
+    input->setText(QStringLiteral("AATEKHP8"));
+
+    QTimer closer;
+    closer.setInterval(30);
+    connect(&closer, &QTimer::timeout, &closer, [&]() {
+      for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (w->isVisible() && w->isWindow()) {
+          if (auto *d = qobject_cast<QDialog *>(w)) d->reject();
+        }
+      }
+    });
+    closer.start();
+
+    QPushButton *fetch =
+        buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("获取工单"));
+    QVERIFY(fetch);
+    fetch->click();
+    QTest::qWait(500);
+    closer.stop();
+
+    auto *note = page.findChild<QLabel *>("fwPrepareNote");
+    QVERIFY(note);
+    QVERIFY2(note->isVisible(), "404 回退必须显示旧流程提示，不能静默");
+    QVERIFY2(note->text().contains(QStringLiteral("旧流程（job 未启用）")),
+             qPrintable(note->text()));
   }
 
   void reworkReadyFalseBlocksCreate() {

@@ -29,6 +29,7 @@ add_executable(test_rework_ui
     test_rework_ui.cpp
     ../api_client.cpp
     ../pages/idh_page.cpp
+    ../pages/firmware_prepare_dialog.cpp
     ../pages/page_widget.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
@@ -78,6 +79,7 @@ add_executable(test_rework_walkthrough
     test_rework_walkthrough.cpp
     ../api_client.cpp
     ../pages/idh_page.cpp
+    ../pages/firmware_prepare_dialog.cpp
     ../pages/interface_page.cpp
     ../pages/page_widget.cpp
     ../ui/dialogs.cpp

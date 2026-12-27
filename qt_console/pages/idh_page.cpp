@@ -872,14 +872,6 @@ void IdhPage::fetchOrder() {
             openTypeDialog();
           }
         };
-                          setBusy(false);
-                          openTypeDialog();
-                        });
-          } else {
-            setBusy(false);
-            openTypeDialog();
-          }
-        };
 
         const QJsonObject fw =
             data.value(QStringLiteral("firmware")).toObject();
