@@ -671,6 +671,7 @@ def prepare(test_code: str = "", wo_no: str = "", operator: str = "",
                 item = default_item
                 res_item = {"item": item, "selector": "line_default"}
             else:
+                attested_cands = []
                 for cand in _target_items(line, target):
                     if str(cand.get("identity") or "") != "attested":
                         continue
@@ -681,9 +682,14 @@ def prepare(test_code: str = "", wo_no: str = "", operator: str = "",
                             "该固件包未背书，请先在固件页确认",
                             status_code=400,
                             package=str(cand.get("filename") or ""))
+                    attested_cands.append((cand, backing))
                     allow_attested = True
                     reason = reason or backing["reason"]
                     operator = operator or backing["by"]
+                if (len(attested_cands) == 1
+                        and not str(target.get("package_sha256") or "")):
+                    target["package_sha256"] = str(
+                        attested_cands[0][0].get("sha256") or "")
                 _notify(progress, "locating")
                 res_item = _resolve_flash(line, target, allow_attested,
                                           operator, reason)
