@@ -157,16 +157,19 @@ def install_item(root: Path, staging: Path, rel: str) -> bool:
     return True
 
 
+def remove_item(dst: Path) -> None:
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+
+
 def restore(root: Path, backup: Path, rel: str) -> None:
     src = backup / rel
     if not src.exists():
-        return
+        raise FileNotFoundError(f"缺少回滚备份 {rel}")
     dst = root / rel
-    if dst.exists():
-        if dst.is_dir():
-            shutil.rmtree(dst)
-        else:
-            dst.unlink()
+    remove_item(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir():
         shutil.copytree(src, dst, symlinks=True)
@@ -192,9 +195,10 @@ def main() -> int:
     rep.version = a.version
     pkg = ota_dir / "downloads" / f"product_test_ota_{a.version}.tar.gz"
     staging = ota_dir / "staging" / a.version
-    backup = ota_dir / "backup" / f"{a.version}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    backed_up: list[str] = []
-    install_started = False
+    backup = ota_dir / "backup" / f"{a.version}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+    backed_up: set[str] = set()
+    touched: list[str] = []
+    previous_version = ""
 
     try:
         rep.write("downloading", 5, f"开始下载 {a.version}")
@@ -213,26 +217,27 @@ def main() -> int:
             subs = [x for x in staging.iterdir() if x.is_dir()]
             if len(subs) == 1 and (subs[0] / "backend" / "main.py").is_file():
                 base = subs[0]
-        for must in ("backend/main.py", "frontend/dist/index.html"):
+        for must in ("backend/main.py", "frontend/dist/index.html", "VERSION"):
             if not (base / must).is_file():
                 raise RuntimeError(f"安装包缺少 {must}")
-        pkg_ver = ""
-        try:
-            pkg_ver = (base / "VERSION").read_text(encoding="utf-8").strip()
-        except Exception:
-            pass
-        if pkg_ver and pkg_ver != a.version:
+        pkg_ver = (base / "VERSION").read_text(encoding="utf-8").strip()
+        if not pkg_ver or pkg_ver != a.version:
             raise RuntimeError(f"安装包版本({pkg_ver})与清单({a.version})不一致")
 
         rep.write("backing_up", 70, "备份当前版本")
-        for rel in CODE_DIRS + CODE_FILES:
+        if (root / "VERSION").is_file():
+            previous_version = (root / "VERSION").read_text(encoding="utf-8").strip()
+        targets = [rel for rel in CODE_DIRS + CODE_FILES if (base / rel).exists()]
+        for rel in targets:
             if backup_item(root, backup, rel):
-                backed_up.append(rel)
+                backed_up.add(rel)
 
         rep.write("installing", 75, "安装新版本文件")
-        install_started = True
-        for rel in CODE_DIRS + CODE_FILES:
-            install_item(root, base, rel)
+        for rel in targets:
+            # copytree 失败时目标可能已部分写入，必须先登记。
+            touched.append(rel)
+            if not install_item(root, base, rel):
+                raise RuntimeError(f"安装源丢失: {rel}")
 
         rep.write("installing", 82, "校验 Python 代码")
         r = subprocess.run([sys.executable, "-m", "compileall", "-q", str(root / "backend")],
@@ -251,14 +256,25 @@ def main() -> int:
         rep.write("done", 100, f"已升级到 {a.version}")
         return 0
     except Exception as e:
-        rep.write("failed", rep.percent, f"升级失败: {e}", error=str(e))
-        if install_started and backed_up:
+        if not touched:
+            rep.write("failed", rep.percent, f"升级失败: {e}", error=str(e))
+        else:
             try:
                 rep.write("rolling_back", 90, "升级失败，正在回滚旧版本")
-                for rel in backed_up:
-                    restore(root, backup, rel)
+                errors = []
+                for rel in reversed(touched):
+                    try:
+                        if rel in backed_up:
+                            restore(root, backup, rel)
+                        else:
+                            # 本次首次安装的可选目录或文件没有旧版本副本。
+                            remove_item(root / rel)
+                    except Exception as exc:
+                        errors.append(f"{rel}: {exc}")
+                if errors:
+                    raise RuntimeError("，".join(errors))
                 service_restart(a.service)
-                ok = wait_health(a.health_url, "", timeout=90)
+                ok = wait_health(a.health_url, previous_version, timeout=90)
                 restart_ui_if_active()
                 if ok:
                     rep.write("failed", 100,
