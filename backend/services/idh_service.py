@@ -1373,8 +1373,48 @@ def release_work_order_sn_claim(test_code: str, device_sn: str,
         con.close()
 
 
+def _rework_keys(item: dict, test_key: str) -> list[str]:
+    """返工条目反查候选键：旧测试键优先，其次新号/身份键。"""
+    keys = [test_key] + [str(item.get(k) or "").strip() for k in
+                         ("new_device_sn", "claim_identity", "identity_key")]
+    return list(dict.fromkeys(k for k in keys if k))
+
+
+def _rework_lookup(con, code: str, keys: list[str], aging: bool) -> tuple:
+    """返工回退：按候选键 / 同产测码 ref_sn 查最近测试记录与回填历史。
+
+    reburn 测试记录的 serial_number 是新 DEVICE_SN；旧 fill_history 可能
+    sn 为空，用 result_json 的 device_sn/ref_sn 兜底。
+    """
+    marks = ",".join("?" * len(keys))
+    web_kind = "LIKE '%aging%'" if aging else "NOT LIKE '%aging%'"
+    fill_kind = "= 'aging'" if aging else "!= 'aging'"
+    web = _latest_record(con,
+        "SELECT test_id,test_type,status,passed,failed,skipped,duration_seconds,"
+        "created_at,finished_at FROM web_test_records "
+        f"WHERE test_type {web_kind} AND (serial_number IN ({marks}) OR "
+        "(test_code=? AND CASE WHEN json_valid(params) "
+        f"THEN json_extract(params,'$.ref_sn') END IN ({marks}))) "
+        "ORDER BY id DESC LIMIT 1", (*keys, code, *keys))
+    if web:
+        return web, None
+    fill = _latest_record(con,
+        "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
+        f"WHERE test_code=? AND test_type {fill_kind} AND (sn IN ({marks}) OR "
+        "CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.device_sn') END IN ("
+        f"{marks}) OR "
+        "CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.ref_sn') END IN ("
+        f"{marks})) ORDER BY id DESC LIMIT 1", (code, *keys, *keys, *keys))
+    return None, fill
+
+
 def get_work_order_detail(test_code: str) -> dict:
-    """工单快照 + 每个 SN 最近的生产 / 接口 / 老化结果。"""
+    """工单快照 + 每个 SN 最近的生产 / 接口 / 老化结果。
+
+    返工条目：reburn 测试记录的 serial_number 是新 DEVICE_SN，而清单 test_key
+    是旧号；查不到时按候选键（new_device_sn/claim_identity/identity_key）与
+    params.ref_sn 回退，并增补 new_device_sn/claim_identity 字段。
+    """
     code = normalize_test_code(test_code)
     con = _results_db()
     try:
@@ -1425,20 +1465,31 @@ def get_work_order_detail(test_code: str) -> dict:
                         "finished_at": prod.get("finished_at") or "",
                         "test_id": prod.get("test_id") or ""}
 
+            # 返工 reburn 测试记录的 serial_number 是新 DEVICE_SN；按旧号查不到
+            # 时用候选键 / params.ref_sn 回退（生产单保持原口径，只按 test_key）。
+            rework = bool(
+                str(data.get("order_type") or "").strip().lower() == "rework"
+                or item.get("new_device_sn") or item.get("claim_identity")
+                or item.get("identity_key"))
+            keys = _rework_keys(item, test_key) if rework else []
             iface = _latest_record(con,
                 "SELECT test_id,test_type,status,passed,failed,skipped,duration_seconds,"
                 "created_at,finished_at FROM web_test_records "
                 "WHERE serial_number=? AND test_type NOT LIKE '%aging%' "
                 "ORDER BY id DESC LIMIT 1", (test_key,))
+            fill_if = None
+            if not iface and rework:
+                iface, fill_if = _rework_lookup(con, code, keys, aging=False)
             if iface:
                 iface = {**iface,
                          "state": _result_state(iface.get("status", "")),
                          "time": iface.get("finished_at") or iface.get("created_at") or ""}
             else:
-                fill_if = _latest_record(con,
-                    "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
-                    "WHERE test_code=? AND sn=? AND test_type!='aging' "
-                    "ORDER BY id DESC LIMIT 1", (code, test_key))
+                if not rework:
+                    fill_if = _latest_record(con,
+                        "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
+                        "WHERE test_code=? AND sn=? AND test_type!='aging' "
+                        "ORDER BY id DESC LIMIT 1", (code, test_key))
                 if fill_if:
                     try:
                         fi = json.loads(fill_if["fail_items"] or "[]")
@@ -1458,15 +1509,19 @@ def get_work_order_detail(test_code: str) -> dict:
                 "created_at,finished_at FROM web_test_records "
                 "WHERE serial_number=? AND test_type LIKE '%aging%' "
                 "ORDER BY id DESC LIMIT 1", (test_key,))
+            fill_age = None
+            if not aging and rework:
+                aging, fill_age = _rework_lookup(con, code, keys, aging=True)
             if aging:
                 aging = {**aging,
                          "state": _result_state(aging.get("status", "")),
                          "time": aging.get("finished_at") or aging.get("created_at") or ""}
             else:
-                fill_age = _latest_record(con,
-                    "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
-                    "WHERE test_code=? AND sn=? AND test_type='aging' "
-                    "ORDER BY id DESC LIMIT 1", (code, test_key))
+                if not rework:
+                    fill_age = _latest_record(con,
+                        "SELECT passed,fail_items,test_type,filled_at FROM idh_fill_history "
+                        "WHERE test_code=? AND sn=? AND test_type='aging' "
+                        "ORDER BY id DESC LIMIT 1", (code, test_key))
                 if fill_age:
                     try:
                         fa = json.loads(fill_age["fail_items"] or "[]")
@@ -1488,6 +1543,8 @@ def get_work_order_detail(test_code: str) -> dict:
                 "mac1": mac1,
                 "key": row_key,
                 "test_key": test_key,
+                "new_device_sn": str(item.get("new_device_sn") or "").strip(),
+                "claim_identity": str(item.get("claim_identity") or "").strip(),
                 "sn_from_device": bool(item.get("sn_from_device") or not raw_sn),
                 "sn_readback": bool(identity.get("sn")),
                 "identity_source": identity.get("source") or "",
@@ -1638,10 +1695,13 @@ def _save_fill_history(con, code: str, wo: str, items: List[dict],
     now = datetime.now().isoformat(timespec="seconds")
     _ensure_fill_history(con)
     for item in items:
+        # 返工 SE13 省略 sn：用 ref_sn/device_sn 兜底，供工单历史按旧号反查
+        _sn = str(item.get("sn") or item.get("ref_sn")
+                  or item.get("device_sn") or "").strip()
         con.execute(
             "INSERT INTO idh_fill_history(test_code,wo_no,sn,passed,fail_items,"
             "test_type,result_json,filled_at) VALUES(?,?,?,?,?,?,?,?)",
-            (code, wo, item.get("sn", ""), 1 if item.get("passed") else 0,
+            (code, wo, _sn, 1 if item.get("passed") else 0,
              json.dumps(item.get("fail_items") or [], ensure_ascii=False),
              item.get("test_type") or batch_type or "interface",
              json.dumps(item.get("result") or {}, ensure_ascii=False), now))

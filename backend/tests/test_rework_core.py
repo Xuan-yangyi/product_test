@@ -526,3 +526,173 @@ def test_keep_auto_fill_still_skips_foreign_claim_key(monkeypatch, mocker, tmp_p
         "steps": [{"step_name": "chip_check", "result": "pass"}],
     }
     assert idh_service.auto_fill_on_complete(task) is None
+
+
+# ---------------------------------------------------------------- B1：工单历史查看 reburn 结果
+def _ensure_web_records(tmp_path):
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS web_test_records(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                test_id TEXT, test_type TEXT, serial_number TEXT,
+                status TEXT, passed INTEGER DEFAULT 0, failed INTEGER DEFAULT 0,
+                skipped INTEGER DEFAULT 0, duration_seconds REAL DEFAULT 0,
+                created_at TEXT, finished_at TEXT, params TEXT DEFAULT '{}',
+                test_code TEXT DEFAULT ''
+            )
+        """)
+        con.commit()
+    finally:
+        con.close()
+
+
+def _insert_web_record(tmp_path, *, test_id, serial_number, test_code,
+                       params="{}", test_type="sm13_interface_test",
+                       status="completed"):
+    _ensure_web_records(tmp_path)
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        con.execute(
+            "INSERT INTO web_test_records(test_id,test_type,serial_number,status,"
+            "passed,failed,skipped,duration_seconds,created_at,finished_at,params,test_code) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (test_id, test_type, serial_number, status, 1, 0, 0, 12.5,
+             "2026-12-27T12:00:00", "2026-12-27T12:00:12", params, test_code))
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_detail_rework_se13_reburn_finds_result_by_new_device_sn(
+        monkeypatch, mocker, tmp_path):
+    """B1：SE13 reburn（旧号 DEV_A → 新号 NEW_DEV_A）历史查看能查到接口结果。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-s13-rb", serial_number=fx.NEW_DEV_A,
+                       test_code=fx.RW_CODE,
+                       test_type="se13_interface_test",
+                       params=json.dumps({"ref_sn": fx.DEV_A,
+                                          "device_sn": fx.NEW_DEV_A}))
+    detail = idh_service.get_work_order_detail(fx.RW_CODE)
+    item = detail["items"][0]
+    assert item["test_key"] == fx.DEV_A
+    assert item["new_device_sn"] == fx.NEW_DEV_A
+    assert item["claim_identity"] == fx.NEW_DEV_A
+    assert item["interface"] and item["interface"]["test_id"] == "t-s13-rb"
+    assert item["interface"]["state"] == "PASS"
+    # 既有字段语义不变
+    assert item["key"] == fx.DEV_A
+    assert item["device_sn"] == fx.DEV_A
+
+
+def test_detail_rework_se13_legacy_fill_history_empty_sn_still_found(
+        monkeypatch, mocker, tmp_path):
+    """旧 fill_history 记录 sn 为空：按 result_json 的 device_sn/ref_sn 兜底。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    con = idh_service._results_db()
+    try:
+        idh_service._ensure_fill_history(con)
+        con.execute(
+            "INSERT INTO idh_fill_history(test_code,wo_no,sn,passed,fail_items,"
+            "test_type,result_json,filled_at) VALUES(?,?,?,?,?,?,?,?)",
+            (fx.RW_CODE, WO_SE13, "", 1, "[]", "interface",
+             json.dumps({"device_sn": fx.NEW_DEV_A, "ref_sn": fx.DEV_A}),
+             "2026-12-27T12:01:00"))
+        con.commit()
+    finally:
+        con.close()
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["interface"] and item["interface"]["source"] == "idh_fill"
+    assert item["interface"]["state"] == "PASS"
+
+
+def test_detail_rework_sm13_reburn_finds_result_by_new_device_sn(
+        monkeypatch, mocker, tmp_path):
+    """B1：SM13 reburn（SN0/旧号 → 新号）历史查看能查到接口结果。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(reburn=True),
+             line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-sm13-rb",
+                       serial_number=fx.NEW_DEV_SM_A, test_code=fx.RW_CODE,
+                       params=json.dumps({"ref_sn": fx.SN0_A,
+                                          "device_sn": fx.NEW_DEV_SM_A}))
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["test_key"] == fx.SN0_A
+    assert item["new_device_sn"] == fx.NEW_DEV_SM_A
+    assert item["interface"] and item["interface"]["test_id"] == "t-sm13-rb"
+
+
+def test_detail_keep_does_not_see_other_order_reburn_result(
+        monkeypatch, mocker, tmp_path):
+    """keep 单不能串到另一张返工单的 reburn 记录（即使旧号/ref_sn 相同）。"""
+    keep_code = "AATEKHP8RW3"
+    p_keep = fx.rework_se13_payload(code=keep_code, reburn=False)
+    p_rb = fx.rework_se13_payload(code=fx.RW_CODE, reburn=True)
+    _install(monkeypatch, mocker, tmp_path, None,
+             payloads={keep_code: p_keep, fx.RW_CODE: p_rb}, code=keep_code)
+    idh_service.fetch_work_order("", keep_code)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-rb", serial_number=fx.NEW_DEV_A,
+                       test_code=fx.RW_CODE,
+                       test_type="se13_interface_test",
+                       params=json.dumps({"ref_sn": fx.DEV_A}))
+    item = idh_service.get_work_order_detail(keep_code)["items"][0]
+    assert item["test_key"] == fx.DEV_A
+    assert item["interface"] is None
+
+
+def test_detail_unknown_sn_still_not_found(monkeypatch, mocker, tmp_path):
+    """未知号/无测试记录仍返回空接口结果（不改既有语义）。"""
+    _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True))
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    _insert_web_record(tmp_path, test_id="t-other", serial_number="UNKNOWN-SN-999",
+                       test_code=fx.RW_CODE,
+                       test_type="se13_interface_test",
+                       params=json.dumps({"ref_sn": "UNKNOWN-OLD-999"}))
+    item = idh_service.get_work_order_detail(fx.RW_CODE)["items"][0]
+    assert item["interface"] is None
+
+
+def test_detail_production_no_rework_fallback(monkeypatch, mocker, tmp_path):
+    """生产单不启用 reburn 候选键/ref_sn 回退，行为保持原样。"""
+    _install(monkeypatch, mocker, tmp_path, fx.production_payload(),
+             line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
+    idh_service.fetch_work_order("", fx.PROD_CODE)
+    _insert_web_record(tmp_path, test_id="t-prod", serial_number=fx.DEV_A,
+                       test_code=fx.PROD_CODE,
+                       test_type="se13_interface_test")
+    _insert_web_record(tmp_path, test_id="t-prod-ref", serial_number="OTHER-DEV",
+                       test_code=fx.PROD_CODE,
+                       test_type="se13_interface_test",
+                       params=json.dumps({"ref_sn": fx.DEV_A}))
+    item = idh_service.get_work_order_detail(fx.PROD_CODE)["items"][0]
+    assert item["interface"] and item["interface"]["test_id"] == "t-prod"
+    assert item["new_device_sn"] == ""
+    assert item["claim_identity"] == ""
+
+
+def test_save_fill_history_falls_back_to_ref_sn_when_sn_omitted(
+        monkeypatch, mocker, tmp_path):
+    """_save_fill_history：SE13 返工省略 sn 时用 ref_sn/device_sn 落库（新记录）。"""
+    fake = _install(monkeypatch, mocker, tmp_path, fx.rework_se13_payload())
+    idh_service.fetch_work_order("", fx.RW_CODE)
+    res = idh_service.fill_results(
+        [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A,
+                               test_id="t-fh-1")],
+        wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+    assert res["updated"] == 1
+    # 回填 payload 不变：SE13 仍不带 sn 键
+    item = fake.fill_calls()[0]["body"]["results"][0]
+    assert "sn" not in item
+    assert item["device_sn"] == fx.DEV_A
+    assert item["ref_sn"] == fx.DEV_A
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        row = con.execute(
+            "SELECT sn FROM idh_fill_history WHERE test_code=? ORDER BY id DESC LIMIT 1",
+            (fx.RW_CODE,)).fetchone()
+    finally:
+        con.close()
+    assert row and row[0] == fx.DEV_A
