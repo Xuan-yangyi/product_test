@@ -236,7 +236,10 @@ def test_sm13_reburn_no_flash_boot1_patch_instead_of_flash(monkeypatch):
 
     assert patched == ["NEW-DEV-1"]
     assert t.cfg["last_result"] == "pass"
-    assert not t.cfg.get("relabel_required")
+    assert t.cfg["relabel_required"] == 1
+    assert "请重贴标签" in str(t.cfg.get("message"))
+    assert "NEW-DEV-1" in str(t.cfg.get("message"))
+    assert any("请重贴标签" in x for x in t.logs)
 
 
 def test_sm13_keep_no_flash_skips_oem_and_burn(monkeypatch):

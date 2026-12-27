@@ -1942,15 +1942,29 @@ class InterfaceLoopTask:
                             self._claim_key_for(ds), self.task_id, "passed")
                     except Exception as e:
                         self._log(f"标记工单 SN 通过失败: {e}")
+                    pass_kw = {}
+                    pass_msg = f"Device SN {ds} 测试通过"
+                    if (self._is_rework()
+                            and self._identity_policy() == "reburn"):
+                        # reburn 成功：需重贴标签（SE13/SM13 都置），消息带新 DEVICE_SN
+                        pass_kw["relabel_required"] = 1
+                        pass_msg += f"；请重贴标签（新 DEVICE_SN={ds}）"
+                        self._log(f"reburn 完成，请重贴标签（新 DEVICE_SN={ds}）")
                     self._update(last_passed_sn=ds, consecutive_failures=0,
                                  total_pass=int(self.cfg.get("total_pass") or 0) + 1,
                                  last_result="pass", last_error="",
                                  current_test_id=test_id, current_step="idle",
-                                 message=f"Device SN {ds} 测试通过")
+                                 message=pass_msg, **pass_kw)
                     if max_cycles and cycle >= max_cycles:
+                        done_kw = {}
+                        done_msg = f"达到计划轮次 {max_cycles}"
+                        if (self._is_rework()
+                                and self._identity_policy() == "reburn"):
+                            done_kw["relabel_required"] = 1
+                            done_msg += f"；请重贴标签（新 DEVICE_SN={ds}）"
                         self._update(status="stopped", current_step="done",
-                                     message=f"达到计划轮次 {max_cycles}",
-                                     finished_at=_now())
+                                     message=done_msg, finished_at=_now(),
+                                     **done_kw)
                         try:
                             self._release_tftp()
                         except Exception:
