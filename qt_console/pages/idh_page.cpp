@@ -1869,7 +1869,7 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
             tableGuard->setColumnCount(0);
             tableGuard->setHeaders({QStringLiteral("SN"),
                                     QStringLiteral("Device SN"),
-                                    QStringLiteral("新 DEVICE_SN(reburn)"),
+                                    QStringLiteral("新 DEVICE_SN"),
                                     QStringLiteral("认领键"),
                                     QStringLiteral("生产测试"),
                                     QStringLiteral("接口测试"),
@@ -1880,10 +1880,10 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
                 1, QHeaderView::Stretch);
             tableGuard->horizontalHeader()->setSectionResizeMode(
                 2, QHeaderView::Stretch);
-            tableGuard->setColumnWidth(3, 150);
-            tableGuard->setColumnWidth(4, 150);
-            tableGuard->setColumnWidth(5, 170);
-            tableGuard->setColumnWidth(6, 150);
+            tableGuard->setColumnWidth(3, 140);
+            tableGuard->setColumnWidth(4, 130);
+            tableGuard->setColumnWidth(5, 150);
+            tableGuard->setColumnWidth(6, 120);
           } else {
             tableGuard->setColumnCount(0);
             tableGuard->setHeaders({QStringLiteral("SN"),
