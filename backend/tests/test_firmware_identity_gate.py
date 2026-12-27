@@ -211,10 +211,21 @@ def _root_with_pkg(line="SM13"):
     return root, archive
 
 
+def test_manual_apply_requires_bound_version():
+    _prepare_sm13()
+    _make_pkg("SM13", "ok.tgz", manifest_line="SM13")
+    _set_flash("SM13", True)
+    with pytest.raises(ValueError, match="尚未绑定使用版本"):
+        fm.apply_version("SM13", "ok.tgz")
+    _set_flash("SM13", True, "other.tgz")
+    with pytest.raises(ValueError, match="配置绑定的版本"):
+        fm.apply_version("SM13", "ok.tgz")
+
+
 def test_real_apply_ok_swaps_files_and_writes_applied_version():
     _prepare_sm13()
-    _set_flash("SM13", True)  # 允许不绑定版本（PM：暂不绑）
     root, archive = _root_with_pkg("SM13")
+    _set_flash("SM13", True, archive.name)
     before = fm.root_state("SM13")
     res = fm.apply_version("SM13", archive.name)
     assert res["identity"]["level"] == "ok"
@@ -235,10 +246,9 @@ def test_real_apply_ok_swaps_files_and_writes_applied_version():
 
 def test_real_apply_attested_requires_override():
     _prepare_sm13()
-    _set_flash("SM13", True)
     root, archive = _root_with_pkg("SM13")
-    # 去掉 manifest 的包
     _make_pkg("SM13", "no_manifest.tgz", boot=True, md5=True)
+    _set_flash("SM13", True, "no_manifest.tgz")
     with pytest.raises(ValueError, match="unverified_package"):
         fm.apply_version("SM13", "no_manifest.tgz")
     res = fm.apply_version("SM13", "no_manifest.tgz",
@@ -255,9 +265,9 @@ def test_real_apply_attested_requires_override():
 
 def test_attested_meta_allows_apply_without_flag_and_audits():
     _prepare_sm13()
-    _set_flash("SM13", True)
     root, archive = _root_with_pkg("SM13")
     _make_pkg("SM13", "no_manifest.tgz", boot=True, md5=True)
+    _set_flash("SM13", True, "no_manifest.tgz")
     ident = fm.measure_identity("SM13", "no_manifest.tgz", attested=True,
                                 attested_by="pm", reason="官方包无 manifest")
     assert ident["level"] == "attested"
@@ -275,8 +285,8 @@ def test_attested_meta_allows_apply_without_flag_and_audits():
 
 def test_attested_cannot_bypass_suspect_or_mismatch():
     _prepare_sm13()
-    _set_flash("SM13", True)
     _make_pkg("SM13", "bad.tgz", manifest_line="SE13")
+    _set_flash("SM13", True, "bad.tgz")
     for kwargs in ({"allow_unverified": True},
                    {"allow_unverified": True, "reason": "x"}):
         with pytest.raises(ValueError, match="不可用"):
@@ -285,8 +295,8 @@ def test_attested_cannot_bypass_suspect_or_mismatch():
 
 def test_real_apply_rejects_suspect_and_flash_disabled():
     _prepare_sm13()
-    _set_flash("SM13", True)
     _make_pkg("SM13", "wrong.tgz", manifest_line="SE13")
+    _set_flash("SM13", True, "wrong.tgz")
     with pytest.raises(ValueError, match="不可用"):
         fm.apply_version("SM13", "wrong.tgz", allow_unverified=True)
     # SE13 关烧录：即使包 ok 也拒绝
@@ -297,8 +307,8 @@ def test_real_apply_rejects_suspect_and_flash_disabled():
 
 def test_clean_keeps_package_for_flashing_line():
     _prepare_sm13()
-    _set_flash("SM13", True)
     root, archive = _root_with_pkg("SM13")
+    _set_flash("SM13", True, archive.name)
     fm.apply_version("SM13", archive.name)
     before = fm.root_state("SM13")
     res = fm.clean_version("SM13")
@@ -329,13 +339,13 @@ def test_state_warns_when_bound_identity_not_ok():
     raw["lines"]["SE13"].update({"flash_enabled": True, "version": "shared.tgz"})
     fm.config_path().write_text(json.dumps(raw), encoding="utf-8")
     st = fm.state("SE13")
-    assert "identity=suspect" in st["warning"]
+    assert "身份异常" in st["warning"]
 
 
 def test_tftp_sync_source_rejects_suspect_and_unverified_attested():
     _prepare_sm13()
-    _set_flash("SM13", True)
     root, archive = _root_with_pkg("SM13")
+    _set_flash("SM13", True, archive.name)
     # 先正常 apply 成 ok
     fm.apply_version("SM13", archive.name)
     assert fm.tftp_sync_source("SM13")[1] == "applied"
@@ -379,7 +389,7 @@ def test_official_package_without_manifest_attested_by_dry_run():
     # pool 显示 attested
     assert fm.pool_items("SE13")[0]["identity"] == "attested"
     # 绑定需要 allow_unverified + reason
-    with pytest.raises(ValueError, match="attested|allow_unverified"):
+    with pytest.raises(ValueError, match="人工确认|未验证"):
         fm.save_line_config("SE13", True, "official.tgz", True)
     cfg = fm.save_line_config("SE13", True, "official.tgz", True,
                               allow_unverified=True,
@@ -423,7 +433,7 @@ def test_declared_share_turns_attested_and_is_bindable():
     assert item["shared_lines"] == ["SE13", "SM13"]
     assert any("shared_firmware(declared)" in r for r in item["identity_detail"]["reasons"])
     # 绑定：attested 需要 allow_unverified + reason
-    with pytest.raises(ValueError, match="attested|allow_unverified"):
+    with pytest.raises(ValueError, match="人工确认|未验证"):
         fm.save_line_config("SE13", True, "shared_pkg.tgz", True)
     cfg = fm.save_line_config("SE13", True, "shared_pkg.tgz", True,
                               allow_unverified=True, reason="与 SM13 公用固件",
@@ -448,8 +458,8 @@ def test_share_is_idempotent_and_keeps_same_inode():
 
 
 def test_shared_attested_apply_still_requires_allow():
-    _set_flash("SM13", True)
     archive = _make_pkg("SM13", "shared_pkg.tgz", manifest_line=None)
+    _set_flash("SM13", True, archive.name)
     fm.measure_identity("SM13", "shared_pkg.tgz")
     fm.share_version("shared_pkg.tgz", ["SE13"], reason="与 SM13 公用固件",
                      operator="pm")

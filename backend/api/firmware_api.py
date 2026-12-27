@@ -6,6 +6,7 @@ M1 只读 + 配置；apply/clean/import 在后续里程碑实现。
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Optional
 
@@ -14,6 +15,7 @@ from pydantic import BaseModel
 
 from ..services import firmware_manager
 from ..services import firmware_import
+from ..services import firmware_prepare
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/firmware", tags=["firmware"])
@@ -63,7 +65,9 @@ def _active_tasks(line: str) -> list[str]:
 @router.get("/state")
 def get_state(line: str = Query(...)):
     try:
-        return firmware_manager.state(line)
+        data = firmware_manager.state(line)
+        data["active_tasks"] = _active_tasks(line)
+        return data
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -73,6 +77,55 @@ def get_pool(line: str = Query(...)):
     if not firmware_manager.valid_line(line):
         raise HTTPException(status_code=400, detail=f"产品线非法: {line}")
     return {"line": line, "items": firmware_manager.pool_items(line)}
+
+@router.get("/pool/resolve")
+def resolve_pool(
+        line: str = Query(...),
+        package_sha256: str = Query(""),
+        sha256: str = Query(""),
+        release_version: str = Query(""),
+        manifest: str = Query(""),
+        allow_attested: bool = Query(False),
+        operator: str = Query(""),
+        reason: str = Query("")):
+    """只读解析候选包（dry run，不 apply）。
+
+    优先级：package_sha256/sha256 > release_version > manifest。
+    0 个候选 404，多候选 409，均返回候选清单，不猜。
+    """
+    if not firmware_manager.valid_line(line):
+        raise HTTPException(status_code=400, detail=f"产品线非法: {line}")
+    wanted = None
+    if manifest.strip():
+        try:
+            wanted = json.loads(manifest)
+        except Exception as e:
+            raise HTTPException(status_code=400,
+                                detail=f"manifest 不是合法 JSON: {e}")
+        if not isinstance(wanted, dict):
+            raise HTTPException(status_code=400, detail="manifest 必须是 JSON 对象")
+    try:
+        res = firmware_manager.resolve_pool_package(
+            line, package_sha256=(package_sha256 or sha256),
+            release_version=release_version, manifest=wanted,
+            allow_attested=allow_attested, operator=operator, reason=reason)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if res.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail={
+            "message": "没有匹配的可用固件包", "selector": res.get("selector"),
+            "candidates": res.get("candidates") or []})
+    if res.get("status") == "not_ready":
+        raise HTTPException(status_code=409, detail={
+            "message": res.get("reason") or "固件包尚未校验完成",
+            "status": "not_ready", "selector": res.get("selector"),
+            "candidates": res.get("candidates") or []})
+    if res.get("status") == "ambiguous":
+        raise HTTPException(status_code=409, detail={
+            "message": "匹配到多个固件包，请用 sha256/release_version 精确指定",
+            "selector": res.get("selector"),
+            "candidates": res.get("candidates") or []})
+    return res
 
 
 @router.get("/logs")
@@ -151,6 +204,100 @@ class CleanReq(BaseModel):
     # 不传时：关烧录的线删除包，开烧录的线保留包
     remove_package: Optional[bool] = None
     operator: str = ""
+
+
+class PrepareReq(BaseModel):
+    test_code: str = ""
+    wo_no: str = ""
+    operator: str = ""
+    allow_attested: bool = False
+    reason: str = ""
+
+
+@router.post("/prepare")
+def post_prepare(req: PrepareReq):
+    """P1-1：按工单 firmware 块准备 TFTP 根；不创建测试任务。"""
+    if not firmware_manager.auto_provision_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "fw_auto_provision_disabled",
+                    "message": "固件自动准备未启用"
+                               "（firmware.auto_provision.enabled=false）"})
+    try:
+        data = firmware_prepare.start_job(
+            req.test_code, req.wo_no, operator=req.operator,
+            allow_attested=req.allow_attested, reason=req.reason)
+    except firmware_prepare.PrepareError as e:
+        detail = {"code": e.code, "message": e.message}
+        detail.update(e.detail)
+        raise HTTPException(status_code=e.status_code, detail=detail)
+    return {"code": 0, "data": data,
+            "job_id": data.get("job_id"),
+            "ready": data.get("ready", False),
+            "status": data.get("status"),
+            "stage": data.get("stage")}
+
+
+@router.post("/jobs")
+def create_job(req: PrepareReq):
+    """P1-1 job 化：拉码成功后单独调用，平台异步准备固件。"""
+    if not firmware_manager.auto_provision_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "fw_auto_provision_disabled",
+                    "message": "固件自动准备未启用"
+                               "（firmware.auto_provision.enabled=false）"})
+    try:
+        data = firmware_prepare.start_job(
+            req.test_code, req.wo_no, operator=req.operator,
+            allow_attested=req.allow_attested, reason=req.reason)
+    except firmware_prepare.PrepareError as e:
+        detail = {"code": e.code, "message": e.message}
+        detail.update(e.detail)
+        raise HTTPException(status_code=e.status_code, detail=detail)
+    return {"code": 0, "data": data,
+            "job_id": data.get("job_id"),
+            "ready": data.get("ready", False),
+            "status": data.get("status"),
+            "stage": data.get("stage")}
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str):
+    try:
+        return {"code": 0, "data": firmware_prepare.get_job(job_id)}
+    except firmware_prepare.PrepareError as e:
+        raise HTTPException(status_code=e.status_code,
+                            detail={"code": e.code, "message": e.message})
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    try:
+        return {"code": 0, "data": firmware_prepare.cancel_job(job_id)}
+    except firmware_prepare.PrepareError as e:
+        detail = {"code": e.code, "message": e.message}
+        detail.update(e.detail)
+        raise HTTPException(status_code=e.status_code, detail=detail)
+
+
+@router.get("/prepare/{prepare_id}")
+def get_prepare(prepare_id: str):
+    try:
+        return {"code": 0, "data": firmware_prepare.get(prepare_id)}
+    except firmware_prepare.PrepareError as e:
+        raise HTTPException(status_code=e.status_code,
+                            detail={"code": e.code, "message": e.message})
+
+
+@router.post("/prepare/{prepare_id}/release")
+def release_prepare(prepare_id: str):
+    """P1-1：显式释放产线策略 lease（任务结束/失败/停止时调用，幂等）。"""
+    try:
+        return {"code": 0, "data": firmware_prepare.release(prepare_id)}
+    except firmware_prepare.PrepareError as e:
+        raise HTTPException(status_code=e.status_code,
+                            detail={"code": e.code, "message": e.message})
 
 
 @router.post("/apply")

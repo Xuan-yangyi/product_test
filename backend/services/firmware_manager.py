@@ -39,6 +39,13 @@ PRODUCT_LINES = ("SE13", "SM13")
 BOOT_SCRIPTS = ("boot_fip.scr", "boot_emmc.scr")
 _HARDLINK_SUFFIXES = (".tgz", ".tar.gz", ".tar", ".gz", ".bin")
 _APPLY_LOCK = threading.Lock()
+_INDEX_BOOTSTRAPPED: set[str] = set()
+_INSPECT_LIMIT = threading.BoundedSemaphore(1)
+_INSPECT_LOCK = threading.Lock()
+_INSPECT_ACTIVE: set[tuple[str, str]] = set()
+_INSPECT_RUNNING = 0
+_INSPECT_MAX_SEEN = 0
+_PENDING_RESUME_DONE = False
 
 # 版本名 = 压缩包文件名；只允许安全字符，禁止路径穿越
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -110,6 +117,22 @@ def enabled() -> bool:
     return bool(vm.get("enabled", False))
 
 
+def auto_provision_enabled(line: str = "") -> bool:
+    """P1-1 自动准备开关；firmware.auto_provision.lines 做按线灰度。
+
+    enabled=false 全关；enabled=true 且配置了 lines 时，只有列表内的产线启用。
+    """
+    raw = _read_raw_config()
+    ap = raw.get("auto_provision") or {}
+    if not bool(ap.get("enabled", False)):
+        return False
+    lines = ap.get("lines")
+    if line and isinstance(lines, list) and lines:
+        wanted = str(line).strip().upper()
+        return any(str(x).strip().upper() == wanted for x in lines)
+    return True
+
+
 def set_enabled(value: bool) -> dict:
     raw = _read_raw_config()
     vm = dict(raw.get("version_management") or {})
@@ -177,6 +200,489 @@ def read_meta(archive: Path) -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def write_meta(archive: Path, data: dict) -> None:
+    p = _meta_path(archive)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                 encoding="utf-8")
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_package_manifest(archive: Path) -> dict:
+    """流式读取包内 fw_version.json（只读该小文件，不解压整包）。"""
+    try:
+        texts = _tar_small_files(archive, {"fw_version.json"})
+    except Exception:
+        return {}
+    for name, text in texts.items():
+        if name.rsplit("/", 1)[-1].lower() != "fw_version.json":
+            continue
+        try:
+            data = json.loads(text)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def _manifest_eligible(line: str, manifest: dict, level: str) -> bool:
+    if str(level or "").lower() != "ok" or not isinstance(manifest, dict):
+        return False
+    mline = _norm_line(manifest.get("line") or manifest.get("product_line")
+                       or manifest.get("product") or "")
+    targets = {mline} if mline else set()
+    raw_lines = manifest.get("lines")
+    if raw_lines is not None:
+        if not isinstance(raw_lines, list):
+            return False
+        for raw in raw_lines:
+            n = _norm_line(raw)
+            if not n or n not in PRODUCT_LINES:
+                return False
+            targets.add(n)
+    return (str(line).upper() in targets
+            and bool(manifest.get("uboot")) and bool(manifest.get("kernel")))
+
+
+def pool_index_path() -> Path:
+    return pool_root() / "index.db"
+
+
+def _pool_index_conn():
+    path = pool_index_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path), timeout=20)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS firmware_pool_index (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            line TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            release_version TEXT DEFAULT '',
+            build_id TEXT DEFAULT '',
+            build_time TEXT DEFAULT '',
+            manifest TEXT DEFAULT '{}',
+            identity TEXT DEFAULT 'unknown',
+            inspect_state TEXT DEFAULT 'unknown',
+            inspect_error TEXT DEFAULT '',
+            eligible_auto INTEGER DEFAULT 0,
+            source TEXT DEFAULT '',
+            imported_by TEXT DEFAULT '',
+            imported_at TEXT DEFAULT '',
+            shared_lines TEXT DEFAULT '[]',
+            attest_by TEXT DEFAULT '',
+            attest_reason TEXT DEFAULT '',
+            last_used_at TEXT DEFAULT '',
+            updated_at TEXT DEFAULT '',
+            UNIQUE(line, sha256)
+        )
+    """)
+    # 向前兼容已存在的旧索引表。
+    cols = {r[1] for r in con.execute(
+        "PRAGMA table_info(firmware_pool_index)").fetchall()}
+    for col, ddl in (
+            ("inspect_state", "TEXT DEFAULT 'unknown'"),
+            ("inspect_error", "TEXT DEFAULT ''"),
+            ("attest_by", "TEXT DEFAULT ''"),
+            ("attest_reason", "TEXT DEFAULT ''")):
+        if col not in cols:
+            con.execute(f"ALTER TABLE firmware_pool_index ADD COLUMN {col} {ddl}")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_fw_pool_line "
+                "ON firmware_pool_index(line)")
+    con.commit()
+    return con
+
+
+def index_package(line: str, archive: Path, meta: Optional[dict] = None) -> dict:
+    """把池内包写入/更新索引（幂等）。
+
+    读到的 manifest/sha256 会回写 meta，避免下次 resolve/pool_items 重复读大包；
+    sha256 为空的包跳过，不写空 sha（否则 UNIQUE(line,sha256) 会互相覆盖）。
+    """
+    meta = dict(meta if meta is not None else read_meta(archive))
+    changed = False
+    manifest = meta.get("fw_version")
+    if not isinstance(manifest, dict) or not manifest:
+        manifest = read_package_manifest(archive)
+        if manifest:
+            meta["fw_version"] = manifest
+            changed = True
+    if not isinstance(manifest, dict):
+        manifest = {}
+    sha = str(meta.get("sha256") or "").strip().lower()
+    if not sha:
+        try:
+            sha = _file_sha256(archive)
+        except Exception:
+            sha = ""
+        if sha:
+            meta["sha256"] = sha
+            changed = True
+    if not sha:
+        try:
+            add_log(line, archive.name, "index", "skipped",
+                    error="sha256 empty; skip pool index")
+        except Exception:
+            pass
+        return {"line": line, "sha256": "", "filename": archive.name,
+                "skipped": True, "reason": "sha256 empty"}
+    ident = _identity_from_static(line, archive)
+    level = str(ident.get("level") or "unknown").lower()
+    pending = bool(meta.get("identity_pending")) or str(
+        meta.get("inspect_state") or "").lower() == "pending"
+    inspect_error = str(meta.get("inspect_error") or "")
+    if pending:
+        inspect_state = "pending"
+    elif level in ("ok", "attested", "suspect"):
+        inspect_state = "ready"
+    elif str(meta.get("inspect_state") or "").lower() == "failed":
+        inspect_state = "failed"
+    else:
+        inspect_state = "unknown"
+    release = str(manifest.get("release_version") or
+                  meta.get("release_version") or "")
+    build_id = str(manifest.get("build_id") or meta.get("build_id") or "")
+    build_time = str(manifest.get("build_time") or meta.get("build_time") or "")
+    eligible = 1 if _manifest_eligible(line, manifest, level) else 0
+    attested = ident.get("attested") or {}
+    attest_by = str(ident.get("attested_by") or
+                    (attested.get("by") if isinstance(attested, dict) else "") or "")
+    attest_reason = str(ident.get("reason") or
+                        (attested.get("reason") if isinstance(attested, dict) else "") or "")
+    shared = meta.get("shared_lines") or []
+    if changed:
+        write_meta(archive, meta)
+    now = _now()
+    con = _pool_index_conn()
+    try:
+        con.execute("""
+            INSERT INTO firmware_pool_index(
+                line, sha256, filename, release_version, build_id, build_time,
+                manifest, identity, inspect_state, inspect_error,
+                eligible_auto, source, imported_by, imported_at, shared_lines,
+                attest_by, attest_reason, last_used_at, updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(line, sha256) DO UPDATE SET
+                filename=excluded.filename,
+                release_version=excluded.release_version,
+                build_id=excluded.build_id,
+                build_time=excluded.build_time,
+                manifest=excluded.manifest,
+                identity=excluded.identity,
+                inspect_state=excluded.inspect_state,
+                inspect_error=excluded.inspect_error,
+                eligible_auto=excluded.eligible_auto,
+                source=excluded.source,
+                imported_by=excluded.imported_by,
+                imported_at=excluded.imported_at,
+                shared_lines=excluded.shared_lines,
+                attest_by=excluded.attest_by,
+                attest_reason=excluded.attest_reason,
+                updated_at=excluded.updated_at
+        """, (line, sha, archive.name, release, build_id, build_time,
+              json.dumps(manifest, ensure_ascii=False),
+              level, inspect_state, inspect_error, eligible,
+              str(meta.get("source") or ""),
+              str(meta.get("operator") or meta.get("imported_by") or ""),
+              str(meta.get("imported_at") or ""),
+              json.dumps(shared, ensure_ascii=False),
+              attest_by, attest_reason,
+              str(meta.get("last_used_at") or ""), now))
+        con.commit()
+    finally:
+        con.close()
+    return {"line": line, "sha256": sha, "filename": archive.name,
+            "release_version": release, "build_id": build_id,
+            "build_time": build_time, "manifest": manifest,
+            "identity": level, "inspect_state": inspect_state,
+            "inspect_error": inspect_error,
+            "eligible_auto": bool(eligible)}
+
+
+def _auto_inspect_import(line: str, archive: Path) -> None:
+    """后台实测身份；全局并发 1，失败标 failed + inspect_error。"""
+    global _INSPECT_RUNNING, _INSPECT_MAX_SEEN
+    key = (line, archive.name)
+    with _INSPECT_LOCK:
+        if key in _INSPECT_ACTIVE:
+            return
+        _INSPECT_ACTIVE.add(key)
+    try:
+        with _INSPECT_LIMIT:
+            with _INSPECT_LOCK:
+                _INSPECT_RUNNING += 1
+                _INSPECT_MAX_SEEN = max(_INSPECT_MAX_SEEN, _INSPECT_RUNNING)
+            try:
+                res = measure_identity(line, archive.name)
+            finally:
+                with _INSPECT_LOCK:
+                    _INSPECT_RUNNING -= 1
+        level = str((res or {}).get("level") or "unknown").lower()
+        ready = level in ("ok", "attested", "suspect")
+        meta = read_meta(archive)
+        meta.pop("identity_pending", None)
+        meta["inspect_state"] = "ready" if ready else "failed"
+        if ready:
+            meta.pop("inspect_error", None)
+        else:
+            reasons = (res or {}).get("reasons") or []
+            meta["inspect_error"] = "; ".join(str(x) for x in reasons[:5])[:500]
+        write_meta(archive, meta)
+        index_package(line, archive, meta=meta)
+    except Exception as e:
+        try:
+            meta = read_meta(archive)
+            meta.pop("identity_pending", None)
+            meta["inspect_state"] = "failed"
+            meta["inspect_error"] = str(e)[:500]
+            write_meta(archive, meta)
+            index_package(line, archive, meta=meta)
+        except Exception:
+            pass
+    finally:
+        with _INSPECT_LOCK:
+            _INSPECT_ACTIVE.discard(key)
+
+
+def resume_pending_inspects() -> int:
+    """进程重启/首次 resolve 时把索引里的 pending 包重新入队。"""
+    try:
+        rows = []
+        con = _pool_index_conn()
+        try:
+            rows = con.execute(
+                "SELECT line,filename FROM firmware_pool_index "
+                "WHERE inspect_state='pending'").fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return 0
+    started = 0
+    for line, filename in rows:
+        archive = pool_root() / str(line) / str(filename)
+        if not archive.is_file():
+            continue
+        key = (str(line), str(filename))
+        with _INSPECT_LOCK:
+            if key in _INSPECT_ACTIVE:
+                continue
+        threading.Thread(target=_auto_inspect_import,
+                         args=(str(line), archive), daemon=True,
+                         name=f"fw-inspect-resume-{str(filename)[:20]}").start()
+        started += 1
+    return started
+
+
+def finalize_import(line: str, archive: Path, meta: dict) -> dict:
+    """导入完成后落 meta（含 manifest）并写池索引，再异步实测身份。"""
+    manifest = read_package_manifest(archive)
+    out = dict(meta or {})
+    if manifest:
+        out["fw_version"] = manifest
+        out["release_version"] = manifest.get("release_version") or ""
+        out["build_id"] = manifest.get("build_id") or ""
+        out["build_time"] = manifest.get("build_time") or ""
+    out["identity_pending"] = True
+    out["inspect_state"] = "pending"
+    write_meta(archive, out)
+    index_package(line, archive, meta=out)
+    threading.Thread(target=_auto_inspect_import, args=(line, archive),
+                     daemon=True, name=f"fw-inspect-{archive.name[:24]}").start()
+    return out
+
+
+def rebuild_pool_index(line: Optional[str] = None) -> dict:
+    """全量/按线重建池索引（幂等），用于旧池条目补索引。"""
+    lines = [line] if line else []
+    if not lines:
+        try:
+            lines = [p.name for p in pool_root().iterdir()
+                     if p.is_dir() and valid_line(p.name)]
+        except Exception:
+            lines = []
+    count = 0
+    for ln in lines:
+        if not valid_line(ln):
+            continue
+        for archive in _iter_archives(ln):
+            try:
+                index_package(ln, archive)
+                count += 1
+            except Exception:
+                continue
+        _INDEX_BOOTSTRAPPED.add(ln)
+    return {"indexed": count, "lines": lines}
+
+
+def index_missing_packages(line: str) -> dict:
+    """只索引索引里缺的包（按文件名），不重复读已有包/不重建全量。"""
+    try:
+        have = {r.get("filename") for r in pool_index_items(line)}
+    except Exception:
+        have = set()
+    count = 0
+    for archive in _iter_archives(line):
+        if archive.name in have:
+            continue
+        try:
+            index_package(line, archive)
+            count += 1
+        except Exception:
+            continue
+    return {"indexed": count}
+
+
+def pool_index_items(line: str) -> list[dict]:
+    con = _pool_index_conn()
+    try:
+        rows = con.execute(
+            "SELECT id,line,sha256,filename,release_version,build_id,build_time,"
+            "manifest,identity,inspect_state,inspect_error,eligible_auto,"
+            "source,imported_by,imported_at,shared_lines,attest_by,"
+            "attest_reason,last_used_at "
+            "FROM firmware_pool_index WHERE line=? ORDER BY id",
+            (line,)).fetchall()
+    finally:
+        con.close()
+    out = []
+    for r in rows:
+        try:
+            manifest = json.loads(r[7] or "{}")
+        except Exception:
+            manifest = {}
+        try:
+            shared = json.loads(r[14] or "[]")
+        except Exception:
+            shared = []
+        out.append({
+            "id": r[0], "line": r[1], "sha256": r[2], "filename": r[3],
+            "release_version": r[4] or "", "build_id": r[5] or "",
+            "build_time": r[6] or "", "manifest": manifest,
+            "identity": r[8] or "unknown",
+            "inspect_state": r[9] or "unknown",
+            "inspect_error": r[10] or "",
+            "eligible_auto": bool(r[11]), "source": r[12] or "",
+            "imported_by": r[13] or "", "imported_at": r[14] or "",
+            "shared_lines": shared, "attest_by": r[16] or "",
+            "attest_reason": r[17] or "", "last_used_at": r[18] or "",
+        })
+    return out
+
+
+def _manifest_match(item: dict, wanted: dict) -> bool:
+    manifest = item.get("manifest") or {}
+    if not isinstance(manifest, dict):
+        return False
+    for k, v in wanted.items():
+        if k == "manifest":
+            continue
+        if str(manifest.get(k) or "") != str(v or ""):
+            return False
+    return True
+
+
+def resolve_pool_package(line: str, package_sha256: str = "",
+                        release_version: str = "", manifest=None,
+                        allow_attested: bool = False,
+                        operator: str = "", reason: str = "") -> dict:
+    """只读解析候选包；不 apply。优先级 sha256 > release_version > manifest。
+
+    默认只返回 identity=ok && eligible_auto=true；attested 仅在 sha256 精确指定
+    且 allow_attested=true 时放行（需 operator/reason 审计）。
+    """
+    if not valid_line(line):
+        raise ValueError(f"产品线非法: {line}")
+    if allow_attested and (not str(operator or "").strip()
+                           or not str(reason or "").strip()):
+        raise ValueError("allow_attested 需要 operator 和 reason 审计")
+    # 每个进程每条线只补一次缺失索引（旧池兼容）；之后只读索引。
+    # 新导入包由 finalize_import() 即时写索引，不需要在这里重复扫描。
+    rows = pool_index_items(line)
+    if line not in _INDEX_BOOTSTRAPPED:
+        index_missing_packages(line)
+        _INDEX_BOOTSTRAPPED.add(line)
+        rows = pool_index_items(line)
+    # pending 恢复放在快照之后：本次按 pending 返回 not_ready，后台继续校验。
+    resume_pending_inspects()
+    sha = str(package_sha256 or "").strip().lower()
+    rel = str(release_version or "").strip()
+    wanted = manifest
+    if isinstance(wanted, str):
+        try:
+            wanted = json.loads(wanted) if wanted.strip() else None
+        except Exception as e:
+            raise ValueError(f"manifest 不是合法 JSON: {e}")
+    if not isinstance(wanted, dict):
+        wanted = None
+    if sha:
+        matches = [r for r in rows
+                   if str(r.get("sha256") or "").lower() == sha]
+        selector = "sha256"
+    elif rel:
+        matches = [r for r in rows
+                   if str(r.get("release_version") or "") == rel]
+        if not matches:
+            # C 口径：fw_version 只填一个字符串时，允许它直接是包版本/文件名
+            # （当前包可能没有 release_version）。只做完全相等，不做模糊匹配；
+            # 多命中仍按 ambiguous 处理，不猜。
+            base = rel[:-4] if rel.lower().endswith(".tgz") else rel
+            for r in rows:
+                fn = str(r.get("filename") or "")
+                stem = fn[:-4] if fn.lower().endswith(".tgz") else fn
+                if fn == rel or stem == base:
+                    matches.append(r)
+        selector = "release_version"
+    elif wanted:
+        matches = [r for r in rows if _manifest_match(r, wanted)]
+        selector = "manifest"
+    else:
+        raise ValueError("必须提供 package_sha256 / release_version / manifest 之一")
+    ready = [r for r in matches
+             if r.get("identity") == "ok" and r.get("eligible_auto")]
+    if len(ready) == 1:
+        return {"status": "ok", "selector": selector, "item": ready[0]}
+    if not ready and sha and allow_attested:
+        attested = [r for r in matches if r.get("identity") == "attested"]
+        if len(attested) == 1:
+            item = attested[0]
+            try:
+                add_log(line, item.get("filename") or "",
+                        "resolve_attested", "success", operator=operator,
+                        source=reason or item.get("attest_reason") or "")
+            except Exception:
+                pass
+            return {"status": "ok", "selector": selector, "item": item,
+                    "attested": True,
+                    "attest_by": item.get("attest_by") or "",
+                    "attest_reason": item.get("attest_reason") or ""}
+    candidates = sorted(
+        rows,
+        key=lambda x: (str(x.get("release_version") or ""),
+                       str(x.get("filename") or "")))[:10]
+    failed = [r for r in matches if r.get("inspect_state") == "failed"]
+    if not ready and failed:
+        err = (failed[0].get("inspect_error") or "详见日志")[:300]
+        return {"status": "not_ready", "selector": selector,
+                "reason": f"校验失败: {err}",
+                "candidates": candidates}
+    not_ready = [r for r in matches
+                 if r.get("inspect_state") in ("pending", "unknown")
+                 or r.get("identity") in ("unknown", "attested")]
+    if not ready and not_ready:
+        return {"status": "not_ready", "selector": selector,
+                "reason": "未校验/待实测，不能自动匹配",
+                "candidates": candidates}
+    return {"status": "not_found" if not ready else "ambiguous",
+            "selector": selector, "candidates": candidates}
 
 
 def read_applied(line: str) -> dict:
@@ -397,12 +903,25 @@ def tftp_sync_source(line: str, allow_unverified: bool = False) -> tuple[Optiona
     return (root, "applied") if root.is_dir() else (None, "no_applied")
 
 
+def is_test_placeholder(name: str, size: int = 0) -> bool:
+    """池内测试占位包：禁止现场当作正式固件替换。"""
+    n = str(name or "").lower()
+    if n == "se13_testpkg.tgz":
+        return True
+    return "test" in n and int(size or 0) < 4096
+
+
 def pool_items(line: str, with_identity: bool = True) -> list[dict]:
     """池内条目（只读扫描，不校验内容）。
 
     `with_identity=False` 用于只需要版本清单的内部调用（避免重复 stat 扫描）。
     """
     applied = read_applied(line)
+    try:
+        index_by_filename = {r.get("filename"): r
+                             for r in pool_index_items(line)}
+    except Exception:
+        index_by_filename = {}
     items = []
     for archive in _iter_archives(line):
         name = archive.name
@@ -415,6 +934,15 @@ def pool_items(line: str, with_identity: bool = True) -> list[dict]:
         except Exception:
             continue
         meta = read_meta(archive)
+        manifest = meta.get("fw_version")
+        if not isinstance(manifest, dict) or not manifest:
+            idx = index_by_filename.get(name) or {}
+            manifest = idx.get("manifest") or {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        ident = _identity_from_static(line, archive) if with_identity else {}
+        level = str(ident.get("level") or
+                    (meta.get("identity") or {}).get("level") or "unknown")
         item = {
             "version": name,
             "filename": name,
@@ -425,13 +953,23 @@ def pool_items(line: str, with_identity: bool = True) -> list[dict]:
             "source": meta.get("source") or "",
             "sha256": meta.get("sha256") or "",
             "has_meta": bool(meta),
-            "fw_version": meta.get("fw_version") or {},
+            "fw_version": manifest,
+            "release_version": str(manifest.get("release_version") or
+                                   meta.get("release_version") or ""),
+            "build_id": str(manifest.get("build_id") or
+                            meta.get("build_id") or ""),
+            "build_time": str(manifest.get("build_time") or
+                              meta.get("build_time") or ""),
+            "manifest": manifest,
             "has_md5_txt": meta.get("has_md5_txt"),
             "mtime": mtime,
             "applied": bool(applied and applied.get("version") == name),
+            "is_test_placeholder": is_test_placeholder(name, size),
+            "placeholder_reason": (
+                "测试占位包，不可用于现场替换"
+                if is_test_placeholder(name, size) else ""),
         }
         if with_identity:
-            ident = _identity_from_static(line, archive)
             item.update({
                 "identity": ident.get("level") or "unknown",
                 "identity_detail": ident,
@@ -440,11 +978,12 @@ def pool_items(line: str, with_identity: bool = True) -> list[dict]:
                 "shared_by": meta.get("shared_by") or "",
                 "shared_at": meta.get("shared_at") or "",
                 "identity_line": _norm_line(
-                    (meta.get("fw_version") or {}).get("line")
-                    if isinstance(meta.get("fw_version"), dict) else ""),
+                    manifest.get("line")
+                    if isinstance(manifest, dict) else ""),
                 "nlink": int(st.st_nlink or 0),
                 "shared_with": _shared_file_paths(line, archive),
             })
+        item["eligible_auto"] = _manifest_eligible(line, manifest, level)
         items.append(item)
     return items
 
@@ -589,8 +1128,8 @@ def save_line_config(line: str, flash_enabled: bool, version: str = "",
         elif level == "attested":
             if not allow_unverified or not str(reason or "").strip():
                 raise ValueError(
-                    "版本 {0} 是 attested（无 manifest/未验证），绑定/开启烧录"
-                    "必须显式 allow_unverified=true 并填写原因".format(version))
+                    "版本 {0} 是人工确认包（无版本清单/未验证），保存时必须"
+                    "勾选“允许未验证版本”并填写原因".format(version))
             ident.update({"level": "attested",
                           "attested_by": str(operator or "")[:64],
                           "attested_at": _now(),
@@ -600,9 +1139,9 @@ def save_line_config(line: str, flash_enabled: bool, version: str = "",
                     operator=operator, source="config", error=reason)
         else:  # unknown
             raise ValueError(
-                f"版本 {version} 身份未验证（identity=unknown）："
+                f"版本 {version} 尚未校验："
                 + "; ".join(ident.get("reasons") or [])
-                + "；如确认现场包可用，请带 allow_unverified=true + 原因")
+                + "；请先校验，或勾选“允许未验证版本”并填写原因")
     raw = _read_raw_config()
     _ensure_defaults(raw)
     cfg = dict(DEFAULT_LINE_CONFIG)
@@ -705,7 +1244,7 @@ def _scan_tar(archive: Path) -> dict:
 def _measure_identity(line: str, archive: Path, stage: Path,
                      scanned: Optional[dict] = None,
                      attested: bool = False, attested_by: str = "",
-                     reason: str = "") -> dict:
+                     reason: str = "", progress=None) -> dict:
     """解压到 stage 做 md5 全量校验并给出四态 identity。
 
     `stage` 由调用方创建/删除（dry-run 用 /tmp，apply 用 root/.staging-*）。
@@ -722,10 +1261,22 @@ def _measure_identity(line: str, archive: Path, stage: Path,
     else:
         try:
             with tarfile.open(archive, "r:*") as tf:
-                if hasattr(tarfile, "data_filter"):
-                    tf.extractall(stage, filter="data")
-                else:  # pragma: no cover - 旧 Python
-                    tf.extractall(stage)
+                members = tf.getmembers()
+                total = sum(max(0, int(m.size or 0)) for m in members
+                            if m.isfile())
+                done = 0
+                for member in members:
+                    try:
+                        tf.extract(member, stage, filter="data")
+                    except TypeError:  # pragma: no cover - 旧 Python
+                        tf.extract(member, stage)
+                    if member.isfile():
+                        done += max(0, int(member.size or 0))
+                        if progress:
+                            try:
+                                progress(done, total)
+                            except Exception:
+                                pass
             base = stage / top if top else stage
             md5_txt = base / "md5.txt"
             manifest = _parse_md5_txt(md5_txt) if md5_txt.is_file() else []
@@ -798,6 +1349,18 @@ def evaluate_identity(line: str, archive: Path, scan: dict, measured: dict,
                 or parsed.get("product") or "")
             if not manifest_line:
                 reasons.append("manifest_no_line")
+            raw_lines = parsed.get("lines")
+            if raw_lines is not None:
+                if not isinstance(raw_lines, list):
+                    reasons.append("manifest_lines_invalid")
+                else:
+                    for raw in raw_lines:
+                        n = _norm_line(raw)
+                        if not n:
+                            reasons.append(
+                                f"manifest_invalid_line={raw}"[:200])
+                        elif n not in PRODUCT_LINES:
+                            reasons.append(f"manifest_unknown_line={n}")
         elif parsed is not None:
             reasons.append("manifest_invalid")
     elif not error:
@@ -823,7 +1386,14 @@ def evaluate_identity(line: str, archive: Path, scan: dict, measured: dict,
     missing = [b for b in BOOT_SCRIPTS if b not in (scan.get("boot") or [])]
     if missing:
         reasons.append("missing_boot_scripts=" + ",".join(missing))
-    if manifest_line and manifest_line.upper() != line.upper():
+    match_lines = {manifest_line} if manifest_line else set()
+    raw_match = manifest.get("lines") if isinstance(manifest, dict) else None
+    if isinstance(raw_match, list):
+        for raw in raw_match:
+            n = _norm_line(raw)
+            if n:
+                match_lines.add(n)
+    if manifest_line and str(line).upper() not in match_lines:
         reasons.append(f"manifest_line_mismatch={manifest_line}")
 
     blocking = [r for r in reasons
@@ -1082,16 +1652,21 @@ def share_version(version: str, lines: list[str], reason: str = "",
 
 
 def apply_version(line: str, version: str, allow_unverified: bool = False,
-                  reason: str = "", operator: str = "") -> dict:
+                  reason: str = "", operator: str = "",
+                  source: str = "manual",
+                  enforce_config: bool = True,
+                  progress_cb=None) -> dict:
     """真实 apply：身份闸门 → 解压 staging → md5 → 原子切换 → 审计。"""
     if not valid_line(line):
         raise ValueError(f"产品线非法: {line!r}")
     if not valid_version(version):
         raise ValueError(f"版本名非法: {version!r}")
     cfg = line_config(line)
-    if not cfg.get("flash_enabled"):
+    if enforce_config and not cfg.get("flash_enabled"):
         raise ValueError("该产品线未开启烧录，拒绝 apply（请先开启并绑定版本）")
-    if cfg.get("version") and cfg.get("version") != version:
+    if enforce_config and not str(cfg.get("version") or "").strip():
+        raise ValueError("尚未绑定使用版本（请先在管理里绑定当前包）")
+    if enforce_config and str(cfg.get("version") or "") != version:
         raise ValueError(f"配置绑定的版本是 {cfg.get('version')}，不是 {version}")
     item = next((i for i in pool_items(line, with_identity=False)
                  if i["version"] == version), None)
@@ -1109,6 +1684,7 @@ def apply_version(line: str, version: str, allow_unverified: bool = False,
         trash = root / f".trash-{int(time.time())}"
         started = _now()
         moved: list[tuple[Path, Path]] = []
+        applied_files: list[str] = []
         try:
             cached = _cached_identity(line, archive)
             pre_attested = (cached.get("level") == "attested"
@@ -1117,7 +1693,8 @@ def apply_version(line: str, version: str, allow_unverified: bool = False,
                 line, archive, stage,
                 attested=bool(allow_unverified or pre_attested),
                 attested_by=(operator or cached.get("attested_by") or ""),
-                reason=(reason or cached.get("reason") or ""))
+                reason=(reason or cached.get("reason") or ""),
+                progress=progress_cb)
             ident = res["identity"]
             measured = res["measured"]
             if res["error"]:
@@ -1183,11 +1760,14 @@ def apply_version(line: str, version: str, allow_unverified: bool = False,
                 if dst.exists() and dst.is_dir():
                     raise ValueError(f"目标路径是目录: {dst}")
                 os.replace(src, dst)
+                applied_files.append(rel.as_posix())
             applied = {
                 "line": line, "version": version, "applied_at": _now(),
                 "files": measured["files"], "bytes": measured["bytes"],
                 "md5_ok": bool(measured["md5_ok"]),
                 "tarball_sha256": item.get("sha256") or "",
+                "files_list": sorted(applied_files),
+                "source": source,
                 "identity": ident,
             }
             (root / APPLIED_NAME).write_text(
@@ -1197,7 +1777,7 @@ def apply_version(line: str, version: str, allow_unverified: bool = False,
             add_log(line, version, "apply", "success",
                     files=measured["files"], bytes_=measured["bytes"],
                     md5_ok=bool(measured["md5_ok"]), operator=operator,
-                    source="manual", started_at=started,
+                    source=source, started_at=started,
                     finished_at=_now())
             after = root_state(line)
             return {"line": line, "version": version, "dry_run": False,
@@ -1212,7 +1792,7 @@ def apply_version(line: str, version: str, allow_unverified: bool = False,
                     pass
             shutil.rmtree(stage, ignore_errors=True)
             add_log(line, version, "apply", "failed", operator=operator,
-                    source="manual", started_at=started, finished_at=_now(),
+                    source=source, started_at=started, finished_at=_now(),
                     error=str(e)[:500])
             if isinstance(e, ValueError):
                 raise
@@ -1267,6 +1847,104 @@ def clean_version(line: str, remove_package: Optional[bool] = None,
 
 def _keep_names() -> set[str]:
     return {"config.txt", "config.txt.example", "fw_version.json", APPLIED_NAME}
+
+
+def clean_applied_files(line: str, operator: str = "",
+                        source: str = "prepare") -> dict:
+    """P1-1 no_flash：只删 `.applied_version.files_list` 里的文件。
+
+    与 `clean_version()` 的“非 keep-list 全删”不同：根目录里若有清单外的
+    文件（例如手工拷入的包），直接失败并列出 extras，交给管理员处理，
+    避免误删现场文件。
+    """
+    if not valid_line(line):
+        raise ValueError(f"产品线非法: {line!r}")
+    root = firmware_root(line)
+    applied = read_applied(line)
+    raw = applied.get("files_list") or applied.get("applied_files") or []
+    planned = {str(x) for x in raw if str(x or "").strip()}
+    before = root_state(line)
+    extras: list[str] = []
+    archives: list[str] = []
+    if root.is_dir():
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root).as_posix()
+            if p.name.startswith(".") or p.name in _keep_names() \
+                    or p.name.startswith("oem_"):
+                continue
+            if rel not in planned:
+                # 根目录里的 tftp.tgz / *.tgz 是固件包链接；no_flash 只删
+                # 这个链接，不把它当 extras，也不影响池内原件 inode。
+                if p.name.endswith(ARCHIVE_SUFFIXES):
+                    archives.append(rel)
+                else:
+                    extras.append(rel)
+    if extras:
+        add_log(line, str(applied.get("version") or ""), "clean_applied",
+                "failed", operator=operator, source=source,
+                error="extra files not in applied list: " + ", ".join(extras[:10]))
+        return {"ok": False, "code": "extra_files", "extras": sorted(extras),
+                "files_list": sorted(planned), "before": before,
+                "after": before}
+
+    removed: list[str] = []
+    root_resolved = root.resolve()
+    for rel in sorted(planned):
+        p = (root / rel).resolve()
+        try:
+            p.relative_to(root_resolved)
+        except ValueError:
+            continue
+        if not p.is_file() or p.name in _keep_names() \
+                or p.name.startswith("oem_"):
+            continue
+        try:
+            p.unlink()
+            removed.append(rel)
+            parent = p.parent
+            while parent != root_resolved and parent.is_dir():
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        except OSError:
+            pass
+    archives_removed: list[str] = []
+    for rel in sorted(set(archives)):
+        p = root / rel
+        try:
+            if p.is_file():
+                p.unlink()
+                archives_removed.append(rel)
+        except OSError:
+            pass
+    applied_path = root / APPLIED_NAME
+    try:
+        if applied_path.exists():
+            applied_path.unlink()
+    except OSError:
+        pass
+    after = root_state(line)
+    leftovers: list[str] = []
+    if root.is_dir():
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            if p.name.startswith(".") or p.name in _keep_names() \
+                    or p.name.startswith("oem_"):
+                continue
+            leftovers.append(p.relative_to(root).as_posix())
+    ok = not leftovers and int(after.get("package_files") or 0) == 0
+    add_log(line, str(applied.get("version") or ""), "clean_applied",
+            "success" if ok else "failed", operator=operator, source=source,
+            error="" if ok else "root not clean: " + ", ".join(leftovers[:10]))
+    return {"ok": ok, "code": "" if ok else "root_not_clean",
+            "removed": removed, "archives_removed": archives_removed,
+            "files_list": sorted(planned),
+            "leftovers": sorted(leftovers), "before": before, "after": after}
 
 
 def dry_run_apply(line: str, version: str, allow_unverified: bool = False,
@@ -1381,6 +2059,8 @@ def _warn_if_package_but_disabled(line: str, cfg: dict, root: dict) -> str:
 def _warn_identity_not_ok(line: str, cfg: dict, items: list[dict],
                           applied: dict) -> str:
     """绑定的版本 identity != ok / 已 apply 包 suspect → state warning。"""
+    labels = {"ok": "已验证", "attested": "人工确认",
+              "suspect": "身份异常", "unknown": "未校验"}
     warnings = []
     ver = str(cfg.get("version") or "")
     if ver and cfg.get("flash_enabled"):
@@ -1388,11 +2068,12 @@ def _warn_identity_not_ok(line: str, cfg: dict, items: list[dict],
         level = (item or {}).get("identity") or "unknown"
         if level != "ok":
             warnings.append(
-                f"{line} 绑定版本 {ver} 的 identity={level}，不可用于烧录")
+                f"{line} 绑定版本 {ver} 为{labels.get(level, '未校验')}，"
+                "不可用于自动烧录")
     old_level = str((applied.get("identity") or {}).get("level") or "")
     if old_level == "suspect":
         warnings.append(
-            f"{line} 已 apply 版本 {applied.get('version')} 的 identity=suspect")
+            f"{line} 已应用版本 {applied.get('version')} 的身份异常")
     g_warn = [r for r in (applied.get("identity") or {}).get("warnings") or []
               if str(r).startswith("shared_with_global_template")]
     if g_warn:

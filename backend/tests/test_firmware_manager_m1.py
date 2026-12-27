@@ -6,6 +6,8 @@ import hashlib
 import io
 import json
 import tarfile
+import threading
+import time
 
 import pytest
 
@@ -18,7 +20,9 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(Config, "CFG_DIR", tmp_path / "cfg")
     (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+    fm._INDEX_BOOTSTRAPPED.clear()
     yield
+    fm._INDEX_BOOTSTRAPPED.clear()
 
 
 def _touch_archive(line: str, name: str, subdir: bool = False, meta: dict = None):
@@ -71,6 +75,32 @@ def _touch_valid_archive(line: str, name: str, manifest_line: str = None):
         ti = tarfile.TarInfo("tftp/md5.txt")
         ti.size = len(blob)
         tf.addfile(ti, io.BytesIO(blob))
+    return archive
+
+
+def _touch_manifest_archive(line: str, name: str, manifest: dict):
+    pool = fm.pool_root() / line
+    pool.mkdir(parents=True, exist_ok=True)
+    archive = pool / name
+    body = {
+        "fw_version.json": json.dumps(manifest, ensure_ascii=False).encode(),
+        "boot_fip.scr": b"fip",
+        "boot_emmc.scr": b"emmc",
+        "kernel.bin": b"kernel",
+    }
+    with tarfile.open(archive, "w:gz") as tf:
+        for rel, data in body.items():
+            ti = tarfile.TarInfo(f"tftp/{rel}")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        blob = "\n".join(
+            f"{hashlib.md5(data).hexdigest()}  {rel}"
+            for rel, data in body.items()) + "\n"
+        ti = tarfile.TarInfo("tftp/md5.txt")
+        ti.size = len(blob.encode())
+        tf.addfile(ti, io.BytesIO(blob.encode()))
+    fm.measure_identity(line, name)
+    fm.index_package(line, archive)
     return archive
 
 
@@ -243,3 +273,288 @@ def test_api_pool_item_404_and_bad_line(client):
     assert client.get("/api/v1/firmware/pool/SE13/.hidden.tgz").status_code == 400
     r = client.get("/api/v1/firmware/pool/SE13/none.tgz")
     assert r.status_code == 404
+
+# ------------------------------------------------------------------ 池索引 / resolve
+def test_resolve_pool_package_priority():
+    a = _touch_manifest_archive("SE13", "a.tgz", {
+        "line": "SE13", "release_version": "R1", "build_id": "B1",
+        "build_time": "2026-12-21T10:00:00+08:00",
+        "sdk": "2.4", "libsophon": "0.4.16", "uboot": "u1", "kernel": "k1"})
+    b = _touch_manifest_archive("SE13", "b.tgz", {
+        "line": "SE13", "release_version": "R2", "build_id": "B2",
+        "build_time": "2026-12-22T10:00:00+08:00",
+        "sdk": "2.4", "libsophon": "0.4.16", "uboot": "u2", "kernel": "k2"})
+    sha_a = hashlib.sha256(a.read_bytes()).hexdigest()
+    by_sha = fm.resolve_pool_package("SE13", package_sha256=sha_a)
+    assert by_sha["status"] == "ok" and by_sha["item"]["filename"] == "a.tgz"
+    by_rel = fm.resolve_pool_package("SE13", release_version="R2")
+    assert by_rel["status"] == "ok" and by_rel["item"]["filename"] == "b.tgz"
+    by_manifest = fm.resolve_pool_package(
+        "SE13", manifest={"uboot": "u1", "kernel": "k1"})
+    assert by_manifest["status"] == "ok"
+    assert by_manifest["item"]["filename"] == "a.tgz"
+
+
+def test_resolve_pool_package_fw_version_falls_back_to_package_name():
+    """C 口径：fw_version 只填一个字符串，允许是包版本/文件名。
+
+    当前包可能没有 release_version（如 sm13_20261221.tgz），此时按包名
+    精确兜底；有 release_version 时仍优先按 release_version 匹配。
+    """
+    _touch_manifest_archive("SE13", "sm13_20261221.tgz", {
+        "line": "SE13", "sdk": "2.4", "libsophon": "0.4.16",
+        "uboot": "u", "kernel": "k"})
+    for given in ("sm13_20261221", "sm13_20261221.tgz"):
+        res = fm.resolve_pool_package("SE13", release_version=given)
+        assert res["status"] == "ok", res
+        assert res["item"]["filename"] == "sm13_20261221.tgz"
+    assert fm.resolve_pool_package(
+        "SE13", release_version="nope")["status"] == "not_found"
+
+    _touch_manifest_archive("SE13", "v2.tgz", {
+        "line": "SE13", "release_version": "V2", "sdk": "2.4",
+        "libsophon": "0.4.16", "uboot": "u", "kernel": "k"})
+    res = fm.resolve_pool_package("SE13", release_version="V2")
+    assert res["status"] == "ok" and res["item"]["filename"] == "v2.tgz"
+
+
+def test_resolve_pool_package_ambiguous_and_not_found():
+    for name in ("x.tgz", "y.tgz"):
+        _touch_manifest_archive("SE13", name, {
+            "line": "SE13", "release_version": "DUP",
+            "uboot": "u", "kernel": "k"})
+    dup = fm.resolve_pool_package("SE13", release_version="DUP")
+    assert dup["status"] == "ambiguous"
+    assert len(dup["candidates"]) >= 2
+    miss = fm.resolve_pool_package("SE13", manifest={"uboot": "nope"})
+    assert miss["status"] == "not_found"
+    assert miss["candidates"]
+
+
+def test_resolve_pool_package_excludes_suspect():
+    bad = _touch_manifest_archive("SE13", "bad.tgz", {
+        "line": "SM13", "release_version": "BAD",
+        "uboot": "u", "kernel": "k"})
+    sha = hashlib.sha256(bad.read_bytes()).hexdigest()
+    res = fm.resolve_pool_package("SE13", package_sha256=sha)
+    assert res["status"] == "not_found"
+    rows = fm.pool_index_items("SE13")
+    assert any(r["filename"] == "bad.tgz" and r["identity"] == "suspect"
+               for r in rows)
+
+
+def test_rebuild_pool_index_idempotent():
+    _touch_manifest_archive("SE13", "z.tgz", {
+        "line": "SE13", "release_version": "Z1",
+        "uboot": "u", "kernel": "k"})
+    first = fm.rebuild_pool_index("SE13")
+    second = fm.rebuild_pool_index("SE13")
+    assert first["indexed"] == second["indexed"] == 1
+    rows = fm.pool_index_items("SE13")
+    assert len(rows) == 1
+
+def test_api_pool_resolve_200_409_404(client):
+    _touch_manifest_archive("SE13", "api_a.tgz", {
+        "line": "SE13", "release_version": "API_R1",
+        "uboot": "u1", "kernel": "k1"})
+    r = client.get("/api/v1/firmware/pool/resolve", params={
+        "line": "SE13", "release_version": "API_R1"})
+    assert r.status_code == 200, r.text
+    assert r.json()["item"]["filename"] == "api_a.tgz"
+
+    for name in ("dup_a.tgz", "dup_b.tgz"):
+        _touch_manifest_archive("SE13", name, {
+            "line": "SE13", "release_version": "API_DUP",
+            "uboot": "u", "kernel": "k"})
+    r = client.get("/api/v1/firmware/pool/resolve", params={
+        "line": "SE13", "release_version": "API_DUP"})
+    assert r.status_code == 409, r.text
+    assert len(r.json()["detail"]["candidates"]) >= 2
+
+    r = client.get("/api/v1/firmware/pool/resolve", params={
+        "line": "SE13", "package_sha256": "0" * 64})
+    assert r.status_code == 404, r.text
+    assert r.json()["detail"]["candidates"]
+
+def _touch_attested_archive(line: str, name: str):
+    archive = _touch_valid_archive(line, name)
+    fm.measure_identity(line, name, attested=True,
+                        attested_by="pm", reason="shared firmware")
+    fm.index_package(line, archive)
+    return archive
+
+
+def test_resolve_attested_requires_explicit_flag():
+    a = _touch_attested_archive("SE13", "att.tgz")
+    sha = hashlib.sha256(a.read_bytes()).hexdigest()
+    default = fm.resolve_pool_package("SE13", package_sha256=sha)
+    assert default["status"] == "not_ready"
+    got = fm.resolve_pool_package("SE13", package_sha256=sha,
+                                  allow_attested=True, operator="pm",
+                                  reason="shared SM13 firmware")
+    assert got["status"] == "ok" and got["attested"] is True
+    assert got["item"]["identity"] == "attested"
+    assert got["attest_by"] == "pm"
+    with pytest.raises(ValueError, match="operator 和 reason"):
+        fm.resolve_pool_package("SE13", package_sha256=sha,
+                                allow_attested=True)
+
+
+def test_resolve_pending_package_not_ready():
+    archive = _touch_valid_archive("SE13", "pending.tgz")
+    meta = fm.read_meta(archive)
+    meta["identity_pending"] = True
+    meta["inspect_state"] = "pending"
+    fm.write_meta(archive, meta)
+    fm.index_package("SE13", archive, meta=meta)
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    res = fm.resolve_pool_package("SE13", package_sha256=sha)
+    assert res["status"] == "not_ready"
+    assert "未校验" in res["reason"]
+
+
+def test_index_skips_empty_sha(monkeypatch):
+    archive = _touch_valid_archive("SE13", "nohash.tgz")
+    monkeypatch.setattr(fm, "_file_sha256", lambda p: "")
+    res = fm.index_package("SE13", archive, meta={})
+    assert res.get("skipped") is True
+    assert not any(r["filename"] == "nohash.tgz"
+                   for r in fm.pool_index_items("SE13"))
+
+
+def test_resolve_does_not_rebuild_or_reread_big_packages(monkeypatch):
+    _touch_manifest_archive("SE13", "perf.tgz", {
+        "line": "SE13", "release_version": "PERF1",
+        "uboot": "u", "kernel": "k"})
+    calls = {"rebuild": 0, "tar": 0, "sha": 0}
+    monkeypatch.setattr(fm, "rebuild_pool_index",
+                        lambda *a, **kw: calls.__setitem__("rebuild", calls["rebuild"] + 1))
+    monkeypatch.setattr(fm, "read_package_manifest",
+                        lambda *a, **kw: calls.__setitem__("tar", calls["tar"] + 1) or {})
+    monkeypatch.setattr(fm, "_file_sha256",
+                        lambda *a, **kw: calls.__setitem__("sha", calls["sha"] + 1) or "")
+    got = fm.resolve_pool_package("SE13", release_version="PERF1")
+    assert got["status"] == "ok"
+    got2 = fm.resolve_pool_package("SE13", release_version="PERF1")
+    assert got2["status"] == "ok"
+    fm.pool_items("SE13", with_identity=False)
+    assert calls == {"rebuild": 0, "tar": 0, "sha": 0}
+
+
+def test_api_pool_resolve_allow_attested(client):
+    a = _touch_attested_archive("SE13", "api_att.tgz")
+    sha = hashlib.sha256(a.read_bytes()).hexdigest()
+    r = client.get("/api/v1/firmware/pool/resolve", params={
+        "line": "SE13", "package_sha256": sha})
+    assert r.status_code == 409, r.text
+    r = client.get("/api/v1/firmware/pool/resolve", params={
+        "line": "SE13", "package_sha256": sha,
+        "allow_attested": "true", "operator": "pm", "reason": "shared"})
+    assert r.status_code == 200, r.text
+    assert r.json()["item"]["identity"] == "attested"
+
+# ------------------------------------------------------------------ P1-0 lines / pending
+def test_manifest_lines_shared_and_unknown():
+    shared = {
+        "line": "SE13", "lines": ["SM13"], "release_version": "SHARED1",
+        "uboot": "u", "kernel": "k",
+    }
+    _touch_manifest_archive("SE13", "shared.tgz", shared)
+    rows = fm.pool_index_items("SE13")
+    item = next(r for r in rows if r["filename"] == "shared.tgz")
+    assert item["identity"] == "ok" and item["eligible_auto"] is True
+    assert fm._manifest_eligible("SE13", shared, "ok") is True
+    assert fm._manifest_eligible("SM13", shared, "ok") is True
+    assert fm._manifest_eligible("XX99", shared, "ok") is False
+
+    bad = {
+        "line": "SE13", "lines": ["XX99"], "release_version": "BADLINE",
+        "uboot": "u", "kernel": "k",
+    }
+    _touch_manifest_archive("SE13", "badline.tgz", bad)
+    rows = fm.pool_index_items("SE13")
+    item = next(r for r in rows if r["filename"] == "badline.tgz")
+    assert item["identity"] == "suspect"
+    assert item["eligible_auto"] is False
+
+
+def test_resume_pending_inspects_after_restart():
+    archive = _touch_manifest_archive("SE13", "resume.tgz", {
+        "line": "SE13", "release_version": "RESUME1",
+        "uboot": "u", "kernel": "k"})
+    meta = fm.read_meta(archive)
+    meta["identity_pending"] = True
+    meta["inspect_state"] = "pending"
+    meta.pop("identity", None)
+    fm.write_meta(archive, meta)
+    fm.index_package("SE13", archive, meta=meta)
+    assert any(r["inspect_state"] == "pending"
+               for r in fm.pool_index_items("SE13")
+               if r["filename"] == "resume.tgz")
+    fm.resume_pending_inspects()
+    for _ in range(100):
+        item = next(r for r in fm.pool_index_items("SE13")
+                    if r["filename"] == "resume.tgz")
+        if item["inspect_state"] != "pending":
+            break
+        time.sleep(0.05)
+    assert item["inspect_state"] == "ready"
+
+
+def test_inspect_concurrency_limit(monkeypatch):
+    a = _touch_valid_archive("SE13", "conc_a.tgz")
+    b = _touch_valid_archive("SE13", "conc_b.tgz")
+    state = {"running": 0, "max": 0}
+    lock = threading.Lock()
+
+    def slow_measure(line, name, *args, **kwargs):
+        with lock:
+            state["running"] += 1
+            state["max"] = max(state["max"], state["running"])
+        time.sleep(0.08)
+        with lock:
+            state["running"] -= 1
+        return {"level": "ok", "reasons": []}
+
+    monkeypatch.setattr(fm, "measure_identity", slow_measure)
+    with fm._INSPECT_LOCK:
+        fm._INSPECT_MAX_SEEN = 0
+    ts = [threading.Thread(target=fm._auto_inspect_import, args=("SE13", x))
+          for x in (a, b)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert state["max"] == 1
+    assert fm._INSPECT_MAX_SEEN == 1
+
+
+def test_resolve_failed_inspect_returns_not_ready():
+    archive = _touch_valid_archive("SE13", "failed.tgz")
+    meta = fm.read_meta(archive)
+    meta["inspect_state"] = "failed"
+    meta["inspect_error"] = "md5_failed"
+    fm.write_meta(archive, meta)
+    fm.index_package("SE13", archive, meta=meta)
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    res = fm.resolve_pool_package("SE13", package_sha256=sha)
+    assert res["status"] == "not_ready"
+    assert "校验失败" in res["reason"] and "md5_failed" in res["reason"]
+
+
+
+def test_pool_marks_test_placeholder():
+    pool = fm.pool_root() / "SE13"
+    pool.mkdir(parents=True, exist_ok=True)
+    (pool / "se13_testpkg.tgz").write_bytes(b"x" * 308)
+    _touch_valid_archive("SE13", "se13_real.tgz", "SE13")
+    items = {i["filename"]: i for i in fm.pool_items("SE13", with_identity=False)}
+    assert items["se13_testpkg.tgz"]["is_test_placeholder"] is True
+    assert "测试占位" in items["se13_testpkg.tgz"]["placeholder_reason"]
+    assert items["se13_real.tgz"]["is_test_placeholder"] is False
+
+
+def test_api_state_includes_active_tasks(client, monkeypatch):
+    from backend.api import firmware_api
+    monkeypatch.setattr(firmware_api, "_active_tasks", lambda line: ["t1(running)"])
+    r = client.get("/api/v1/firmware/state", params={"line": "SE13"})
+    assert r.status_code == 200, r.text
+    assert r.json()["active_tasks"] == ["t1(running)"]
