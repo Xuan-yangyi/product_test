@@ -66,15 +66,22 @@ def rework_se13_payload(code: str = RW_CODE, *,
                         reburn: bool = False) -> dict:
     """SE13 返工单：device-only（sn_required=false），清单只有 DEVICE_SN。
 
-    字段按 IDH 官方最小示例（2026-12-27 15:03）对齐：items[].sn=""（不是 null）、
-    device_sn 必有、new_device_sn 仅 reburn 非空、origin_wo_no=null、
-    product_model="SE13(S64-A0-A3-10)"、order-level ready/blocked_count、
-    item-level status/reason/replaced_by/allow_retest。
+    字段按 IDH 官方最小示例（2026-12-27 15:03）+ 最终示例（17:00，IDH 855bd03/
+    857bd03）对齐：items[].sn=""（不是 null）、device_sn 必有、
+    items[].identity_key = device_sn 优先否则 sn（本组恒为 device_sn）、
+    items[].claim_identity = reburn 时 new_device_sn 否则 identity_key、
+    new_device_sn 仅 reburn 非空、origin_wo_no=null、顶层
+    rework_of_test_code_source="explicit"、product_model="SE13(S64-A0-A3-10)"、
+    order-level ready/blocked_count、item-level status/reason/replaced_by/
+    allow_retest。
     """
     def _item(dev, mac0, mac1, src, src_id, src_status, new_dev):
+        identity_key = dev  # device-only：sn=""，identity_key 取 device_sn
         return {
             "sn": "",
             "device_sn": dev,
+            "identity_key": identity_key,
+            "claim_identity": (new_dev if reburn else identity_key),
             "mac0": mac0,
             "mac1": mac1,
             "status": "ready",
@@ -101,6 +108,7 @@ def rework_se13_payload(code: str = RW_CODE, *,
         "wo_id": "wo-rw-se13-1",
         "test_code": code,
         "rework_of_test_code": PROD_CODE,
+        "rework_of_test_code_source": "explicit",
         "product_model": "SE13(S64-A0-A3-10)",
         "product_line": "SE13",
         "allow_retest": True,
@@ -121,11 +129,19 @@ def rework_se13_payload(code: str = RW_CODE, *,
 
 
 def rework_sm13_payload(code: str = RW_CODE, *, reburn: bool = False) -> dict:
-    """SM13 返工单：清单给 SN0（模组标签），DEVICE_SN 从板端读。"""
+    """SM13 返工单：清单给 SN0（模组标签），DEVICE_SN 从板端读。
+
+    按 IDH 最终示例（17:00）：items[].identity_key = device_sn 优先否则 sn
+    （SM13 清单 device_sn="" → identity_key=sn=SN0）；
+    items[].claim_identity = reburn 时 new_device_sn 否则 identity_key。
+    """
     def _item(sn0, src, src_status, new_dev):
+        identity_key = sn0  # device_sn=""，identity_key 取 sn（SN0）
         return {
             "sn": sn0,
             "device_sn": "",
+            "identity_key": identity_key,
+            "claim_identity": (new_dev if reburn else identity_key),
             "mac0": "",
             "mac1": "",
             "status": "ready",
@@ -149,6 +165,7 @@ def rework_sm13_payload(code: str = RW_CODE, *, reburn: bool = False) -> dict:
         "wo_id": "wo-rw-sm13-1",
         "test_code": code,
         "rework_of_test_code": PROD_CODE,
+        "rework_of_test_code_source": "explicit",
         "product_model": "SM13",
         "allow_retest": True,
         "origin_wo_nos": ["HQSN20261226001-ZB", "HQSN20261226002-ZB"],

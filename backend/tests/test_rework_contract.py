@@ -654,3 +654,116 @@ def test_c22_fill_200_deduped_is_success(monkeypatch, mocker, tmp_path):
         assert res.get("updated") == 0
     finally:
         stub.stop()
+
+
+# ---------------------------------------------------------------- C-24 / C-25
+# 按 IDH 最终示例（17:00，855bd03/857bd03）：items[].identity_key /
+# items[].claim_identity / 顶层 rework_of_test_code_source。
+def test_c24_identity_key_prefers_device_sn():
+    """C-24：identity_key = device_sn 优先，否则 sn；SE13 sn="" 时取 device_sn。"""
+    # 规则本身：所有返工 fixture 条目均满足「device_sn 优先，否则 sn」
+    for data in (REWORK_SE13_DEVICE_ONLY, REWORK_REBURN,
+                 REWORK_SM13_SN0, fx.rework_sm13_payload(reburn=True)):
+        assert data["rework_of_test_code_source"] == "explicit"
+        for item in data["items"]:
+            expected = item["device_sn"] or item["sn"]
+            assert item["identity_key"] == expected
+    # SE13 device-only：sn=""，identity_key 必须等于 device_sn（旧号）
+    for data in (REWORK_SE13_DEVICE_ONLY, REWORK_REBURN):
+        for item in data["items"]:
+            assert item["sn"] == ""
+            assert item["identity_key"] == item["device_sn"]
+            assert item["identity_key"] != item["claim_identity"] or (
+                item["identity_policy"] == "keep")
+    # SM13：清单 device_sn=""，identity_key 回退到 sn（SN0）
+    for data in (REWORK_SM13_SN0, fx.rework_sm13_payload(reburn=True)):
+        for item in data["items"]:
+            assert item["device_sn"] == ""
+            assert item["identity_key"] == item["sn"]
+
+
+def test_c25_claim_identity_reburn_new_sn_keep_identity_key():
+    """C-25：reburn 条目 claim_identity=new_device_sn；keep 时=identity_key。"""
+    for data in (REWORK_SE13_DEVICE_ONLY, REWORK_SM13_SN0):
+        for item in data["items"]:
+            assert item["identity_policy"] == "keep"
+            assert item["claim_identity"] == item["identity_key"]
+    for data in (REWORK_REBURN, fx.rework_sm13_payload(reburn=True)):
+        for item in data["items"]:
+            assert item["identity_policy"] == "reburn"
+            assert item["new_device_sn"]
+            assert item["claim_identity"] == item["new_device_sn"]
+            assert item["claim_identity"] != item["identity_key"]
+            assert item["claim_identity"] == item["replaced_by"]
+
+
+def _claim_task(code, wo_no, *, line, identity_policy):
+    from backend.services.interface_loop import InterfaceLoopTask
+    t = InterfaceLoopTask.__new__(InterfaceLoopTask)
+    t.task_id = f"t-c26-{line.lower()}-{identity_policy}"
+    t.cfg = {
+        "order_type": "rework", "identity_policy": identity_policy,
+        "flash_policy": "no_flash", "test_code": code, "wo_no": wo_no,
+        "station_ip": "10.0.0.9",
+        "test_type": f"{line.lower()}_interface_test",
+        "product_model": line, "allow_retest": True,
+    }
+    t._log = lambda *a, **k: None
+    return t
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="C-26 等待后端 claim_identity 对齐提交（PM 17:07 任务）",
+)
+def test_c26_claim_key_uses_claim_identity(monkeypatch, mocker, tmp_path):
+    """C-26：平台 claim_key 用 claim_identity（reburn=新号，keep=identity_key），
+    板子匹配仍用 identity_key（旧号），ref_device_sn 记录旧号。"""
+    # --- SM13 reburn：板端 SN0=SN0_A 命中 identity_key=SN0_A；
+    #     claim_identity=NEW_DEV_SM_A（新号）→ claim_key=新号，ref=SN0_A
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(reburn=True),
+          line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+
+    class _FakeOem:
+        def read_device_oem(self, ip, timeout=5, require_fields=False):
+            return {"sn0": fx.SN0_A, "sn1": "HQDZTM0BFABBG0038"}
+
+    monkeypatch.setattr("backend.services.oem_service.get_oem_service",
+                        lambda: _FakeOem())
+    t = _claim_task(fx.RW_CODE, WO_SM13, line="SM13", identity_policy="reburn")
+    item = t._claim_item()
+    assert item is not None
+    assert item["claim_key"] == fx.NEW_DEV_SM_A
+    assert item["ref_device_sn"] == fx.SN0_A
+    assert idh_service.get_work_order_sn_claim_status(
+        fx.RW_CODE, fx.NEW_DEV_SM_A, t.task_id) == "in_progress"
+
+    # --- SE13 reburn：板端 DEVICE_SN=DEV_A 命中 identity_key=DEV_A；
+    #     claim_identity=NEW_DEV_A → claim_key=新号，ref=DEV_A
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True),
+          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+
+    class _FakeOemSe13:
+        def read_device_oem(self, ip, timeout=5, require_fields=False):
+            return {"sn0": "HQDZTM0BFABBB0181", "sn1": fx.DEV_A}
+
+    monkeypatch.setattr("backend.services.oem_service.get_oem_service",
+                        lambda: _FakeOemSe13())
+    t2 = _claim_task(fx.RW_CODE, WO_SE13, line="SE13",
+                     identity_policy="reburn")
+    item2 = t2._claim_item()
+    assert item2 is not None
+    assert item2["claim_key"] == fx.NEW_DEV_A
+    assert item2["ref_device_sn"] == fx.DEV_A
+
+    # --- keep：claim_identity=identity_key → claim_key 与旧号一致
+    _seed(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
+          line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    t3 = _claim_task(fx.RW_CODE, WO_SM13, line="SM13",
+                     identity_policy="keep")
+    item3 = t3._claim_item()
+    assert item3 is not None
+    assert item3["claim_key"] == fx.SN0_A
+    assert item3["ref_device_sn"] == fx.SN0_A
+
+
