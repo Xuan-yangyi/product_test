@@ -3,6 +3,7 @@
 #include "api_client.h"
 #include "ui/dialogs.h"
 #include "ui/product_line.h"
+#include "ui/rework_relabel.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
@@ -983,14 +984,7 @@ void InterfacePage::showLoopTest() {
                           ? QStringLiteral("不刷固件（no_flash）")
                           : (rawFlash.isEmpty() ? QStringLiteral("-")
                                                 : rawFlash.toHtmlEscaped());
-            const QJsonValue relabelValue =
-                data.value(QStringLiteral("relabel_required"));
-            const bool relabel = relabelValue.isBool()
-                                     ? relabelValue.toBool()
-                                     : (relabelValue.isDouble()
-                                            ? relabelValue.toInt() != 0
-                                            : relabelValue.toString().trimmed() ==
-                                                  QStringLiteral("1"));
+            const bool relabel = ReworkRelabel::required(data);
             QStringList parts;
             parts << QStringLiteral("order_type=<b>rework</b>（返工单）");
             parts << QStringLiteral("identity_policy=<b>%1</b>（%2）")
@@ -1008,13 +1002,8 @@ void InterfacePage::showLoopTest() {
                                         "<span style=\"color:%1\"><b>需要</b></span>")
                                         .arg(QString::fromLatin1(Theme::Warning))
                                   : QStringLiteral("不需要"));
-            QString newSn = data.value(QStringLiteral("new_device_sn")).toString();
-            if (newSn.isEmpty())
-              newSn = data.value(QStringLiteral("relabel_device_sn")).toString();
-            if (newSn.isEmpty())
-              newSn = data.value(QStringLiteral("current_device_sn")).toString();
-            if (newSn.isEmpty())
-              newSn = data.value(QStringLiteral("last_passed_sn")).toString();
+            // relabel 新号：规范字段 items[].new_device_sn（relabel_device_sn 仅作旧数据兼容回退）
+            const QString newSn = ReworkRelabel::newDeviceSn(data);
             QString htmlText = parts.join(QStringLiteral(" ｜ "));
             if (relabel) {
               htmlText += QStringLiteral(

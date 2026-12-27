@@ -4,6 +4,7 @@
 #include "pages/interface_page.h"
 #include "ui/dialogs.h"
 #include "ui/product_line.h"
+#include "ui/rework_relabel.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
@@ -2506,13 +2507,7 @@ void ProductionPage::renderStatusCard() {
       if (flash == QStringLiteral("flash")) flash = QStringLiteral("刷固件（flash）");
       else if (flash == QStringLiteral("no_flash")) flash = QStringLiteral("不刷固件（no_flash）");
       // relabel_required 后端为 INTEGER 0/1，也兼容 bool / 字符串
-      const QJsonValue relabelValue = task.value(QStringLiteral("relabel_required"));
-      const bool relabel = relabelValue.isBool()
-                               ? relabelValue.toBool()
-                               : (relabelValue.isDouble()
-                                      ? relabelValue.toInt() != 0
-                                      : relabelValue.toString().trimmed() ==
-                                            QStringLiteral("1"));
+      const bool relabel = ReworkRelabel::required(task);
       summary += QStringLiteral(
                      "<br/>返工 ｜ 订单类型 <b>rework</b> ｜ 身份 <b>%1</b> ｜ 固件 <b>%2</b>"
                      " ｜ 重贴标签 <b>%3</b>")
@@ -2520,10 +2515,8 @@ void ProductionPage::renderStatusCard() {
                           html(flash.isEmpty() ? QStringLiteral("-") : flash),
                           relabel ? QStringLiteral("需要") : QStringLiteral("不需要"));
       if (relabel) {
-        QString newSn = jstr(task, "new_device_sn");
-        if (newSn.isEmpty()) newSn = jstr(task, "relabel_device_sn");
-        if (newSn.isEmpty()) newSn = jstr(task, "current_device_sn");
-        if (newSn.isEmpty()) newSn = jstr(task, "last_passed_sn");
+        // relabel 新号：规范字段 items[].new_device_sn（relabel_device_sn 仅作旧数据兼容回退）
+        const QString newSn = ReworkRelabel::newDeviceSn(task);
         summary += QStringLiteral(
             "<br/><span style=\"color:%1\"><b>请重贴标签（新 DEVICE_SN=%2）</b></span>")
                        .arg(QString::fromLatin1(Theme::Warning),

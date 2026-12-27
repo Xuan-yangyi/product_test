@@ -16,6 +16,7 @@
 
 #include "api_client.h"
 #include "pages/idh_page.h"
+#include "ui/rework_relabel.h"
 #include "ui/theme.h"
 
 // 本机 mock 后端：只为 IdhPage 的返工 UI 走查提供最小 JSON 响应，
@@ -230,6 +231,9 @@ class TestReworkUi : public QObject {
     bool identityVisible = false;
     bool flashVisible = false;
     bool hintHasRelabel = false;
+    bool hintHasNoFlash = false;
+    bool reworkTypeLocked = false;
+    bool reworkTypeHasInterfaceLoop = false;
     QString identityValue;
     QString flashValue;
     QString shotDir;
@@ -251,6 +255,38 @@ class TestReworkUi : public QObject {
       const QString title = modal->windowTitle();
       if (title.contains(QStringLiteral("选择测试类型"))) {
         if (typeHandled) return;
+        // 返工单只允许接口循环：其余类型按钮应禁用
+        if (rework) {
+          const struct {
+            const char *name;
+            bool expectEnabled;
+          } kinds[] = {
+              {"生产测试", false},
+              {"接口测试", false},
+              {"接口循环测试", true},
+              {"老化测试", false},
+          };
+          bool locked = true;
+          bool loopEnabled = false;
+          for (const auto &k : kinds) {
+            QPushButton *btn = nullptr;
+            for (QPushButton *candidate : modal->findChildren<QPushButton *>()) {
+              if (candidate->text().startsWith(QString::fromUtf8(k.name)))
+                btn = candidate;
+            }
+            if (!btn) { locked = false; continue; }
+            if (btn->isEnabled() != k.expectEnabled) locked = false;
+            if (QString::fromUtf8(k.name) == QStringLiteral("接口循环测试") &&
+                btn->isEnabled())
+              loopEnabled = true;
+          }
+          reworkTypeLocked = locked;
+          reworkTypeHasInterfaceLoop = loopEnabled;
+          if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            modal->grab().save(shotDir + "/idh-rework-type-dialog.png");
+          }
+        }
         QPushButton *b = buttonWithText(modal, QStringLiteral("接口循环测试"));
         if (b) {
           typeHandled = true;
@@ -275,7 +311,12 @@ class TestReworkUi : public QObject {
           identityValue = identityCombo->currentData().toString();
           flashValue = flashCombo->currentData().toString();
           auto *hint = page->findChild<QLabel *>("reworkHintLabel");
-          if (hint) hintHasRelabel = hint->text().contains(QStringLiteral("重贴标签"));
+          if (hint) {
+            hintHasRelabel = hint->text().contains(QStringLiteral("重贴标签"));
+            hintHasNoFlash =
+                hint->text().contains(QStringLiteral("不更新固件")) &&
+                hint->text().contains(QStringLiteral("按板端现有版本测试"));
+          }
           if (!shotDir.isEmpty()) {
             QDir().mkpath(shotDir);
             page->grab().save(shotDir + "/idh-rework-order.png");
@@ -326,6 +367,11 @@ class TestReworkUi : public QObject {
       QCOMPARE(pilot.identityValue, QStringLiteral("reburn"));
       QCOMPARE(pilot.flashValue, QStringLiteral("no_flash"));
       QVERIFY2(pilot.hintHasRelabel, "换号提示应包含「重贴标签」");
+      QVERIFY2(pilot.hintHasNoFlash,
+               "no_flash 提示应说明不更新固件、按板端现有版本测试");
+      QVERIFY2(pilot.reworkTypeLocked,
+               "返工单测试类型弹窗应仅允许接口循环（其余按钮禁用）");
+      QVERIFY(pilot.reworkTypeHasInterfaceLoop);
       QVERIFY(card->isVisible());
       QVERIFY(identity->isVisible());
       QVERIFY(flash->isVisible());
@@ -376,6 +422,53 @@ class TestReworkUi : public QObject {
     backend.orderData = reworkOrder();
     runFlow(&page, input, &backend, QStringLiteral("AATEKHP8RW1"), true,
             shotDir);
+  }
+
+  void relabelFieldPreference() {
+    const QJsonObject fromItems = QJsonObject{
+        {QStringLiteral("order_type"), QStringLiteral("rework")},
+        {QStringLiteral("identity_policy"), QStringLiteral("reburn")},
+        {QStringLiteral("relabel_required"), 1},
+        {QStringLiteral("current_device_sn"),
+         QStringLiteral("HQDZTE0BFABBF0181")},
+        {QStringLiteral("items"),
+         QJsonArray{
+             QJsonObject{{QStringLiteral("device_sn"),
+                          QStringLiteral("HQDZTE0BFABBF0181")},
+                         {QStringLiteral("new_device_sn"),
+                          QStringLiteral("HQDZTE0BFABBF0281")}},
+             QJsonObject{{QStringLiteral("device_sn"),
+                          QStringLiteral("HQDZTE0BFABBF0182")},
+                         {QStringLiteral("new_device_sn"),
+                          QStringLiteral("HQDZTE0BFABBF0282")}}}}};
+    QVERIFY(ReworkRelabel::required(fromItems));
+    QCOMPARE(ReworkRelabel::newDeviceSn(fromItems),
+             QStringLiteral("HQDZTE0BFABBF0281"));
+
+    // 任务行直接带 new_device_sn 时优先于 relabel_device_sn 回退
+    const QJsonObject direct = QJsonObject{
+        {QStringLiteral("order_type"), QStringLiteral("rework")},
+        {QStringLiteral("identity_policy"), QStringLiteral("reburn")},
+        {QStringLiteral("relabel_required"), true},
+        {QStringLiteral("new_device_sn"), QStringLiteral("NEWDIRECT")},
+        {QStringLiteral("relabel_device_sn"), QStringLiteral("OLDCOMPAT")}};
+    QCOMPARE(ReworkRelabel::newDeviceSn(direct),
+             QStringLiteral("NEWDIRECT"));
+
+    // 无 items 时回退 relabel_device_sn（仅兼容旧数据）
+    const QJsonObject fallback = QJsonObject{
+        {QStringLiteral("order_type"), QStringLiteral("rework")},
+        {QStringLiteral("relabel_required"), QStringLiteral("1")},
+        {QStringLiteral("relabel_device_sn"), QStringLiteral("OLDCOMPAT")}};
+    QVERIFY(ReworkRelabel::required(fallback));
+    QCOMPARE(ReworkRelabel::newDeviceSn(fallback),
+             QStringLiteral("OLDCOMPAT"));
+
+    // 非返工任务 relabel_required 缺省/0 -> 不需要重贴
+    QVERIFY(!ReworkRelabel::required(QJsonObject{
+        {QStringLiteral("order_type"), QStringLiteral("production")}}));
+    QVERIFY(!ReworkRelabel::required(QJsonObject{
+        {QStringLiteral("relabel_required"), 0}}));
   }
 };
 

@@ -24,6 +24,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
@@ -326,6 +327,8 @@ Card *IdhPage::buildReworkCard() {
   m_reworkCard->addWidget(m_reworkHint);
   connect(m_identityPolicy, QOverload<int>::of(&QComboBox::currentIndexChanged),
           this, [this](int) { updateReworkUi(); });
+  connect(m_flashPolicy, QOverload<int>::of(&QComboBox::currentIndexChanged),
+          this, [this](int) { updateReworkUi(); });
   return m_reworkCard;
 }
 
@@ -379,6 +382,7 @@ void IdhPage::updateReworkUi() {
   if (m_identityPolicy)
     m_identityPolicy->setEnabled(true);
   const bool reburn = identityPolicy() == QStringLiteral("reburn");
+  const bool noFlash = flashPolicy() == QStringLiteral("no_flash");
   if (m_flashPolicy) {
     // 决策 D7：SM13 reburn 必须刷机（OEM 在 boot1）；SE13 可 no_flash。
     const QString line = inferLine();
@@ -386,21 +390,30 @@ void IdhPage::updateReworkUi() {
                       line == QStringLiteral("X2");
     if (reburn && !se13) {
       const int index = m_flashPolicy->findData(QStringLiteral("flash"));
-      if (index >= 0) m_flashPolicy->setCurrentIndex(index);
+      if (index >= 0 && m_flashPolicy->currentIndex() != index) {
+        const QSignalBlocker blocker(m_flashPolicy);
+        m_flashPolicy->setCurrentIndex(index);
+      }
       m_flashPolicy->setEnabled(false);
       m_reworkHint->setText(QStringLiteral(
           "换号（reburn）+ 刷固件：新 DEVICE_SN 写入 OEM；SM13 标签=SN0，"
           "无需重贴标签。"));
     } else if (reburn) {
       m_flashPolicy->setEnabled(true);
-      m_reworkHint->setText(QStringLiteral(
+      QString hint = QStringLiteral(
           "换号（reburn）：只写新 DEVICE_SN，SN0/MAC 不变；SE13 标签=DEVICE_SN，"
-          "完成后必须重贴标签（新 DEVICE_SN 见任务详情）。"));
+          "完成后必须重贴标签（新 DEVICE_SN 见任务详情）。");
+      if (noFlash)
+        hint += QStringLiteral("\n不更新固件，将按板端现有版本测试（no_flash）。");
+      m_reworkHint->setText(hint);
     } else {
       m_flashPolicy->setEnabled(true);
-      m_reworkHint->setText(QStringLiteral(
+      QString hint = QStringLiteral(
           "保号（keep）：不写 OEM，按清单校验板端 DEVICE_SN 后直接测试；"
-          "允许已 PASS 的 SN 重测。"));
+          "允许已 PASS 的 SN 重测。");
+      if (noFlash)
+        hint += QStringLiteral("\n不更新固件，将按板端现有版本测试（no_flash）。");
+      m_reworkHint->setText(hint);
     }
   }
   m_reworkCard->show();
@@ -750,14 +763,26 @@ void IdhPage::openTypeDialog() {
       {"aging", "老化测试", "按工位启动老化任务，老化结果单独回填 IDH"},
   };
   QString chosen;
+  const bool reworkOrder = isReworkOrder();
+  if (reworkOrder) {
+    auto *reworkHint = mutedLabel(
+        QStringLiteral("当前为返工单（order_type=rework），仅支持「接口循环测试」。"),
+        &dialog);
+    reworkHint->setWordWrap(true);
+    layout->addWidget(reworkHint);
+  }
   for (const Option &option : options) {
     auto *button = new QPushButton(&dialog);
-    button->setText(QStringLiteral("%1\n%2")
-                        .arg(QString::fromUtf8(option.name),
-                             QString::fromUtf8(option.desc)));
-    button->setStyleSheet(QStringLiteral("text-align:left;padding:10px 14px;"));
-    layout->addWidget(button);
     const QString kind = QString::fromLatin1(option.kind);
+    const bool disabled = reworkOrder && kind != QStringLiteral("interface_loop");
+    button->setText(QStringLiteral("%1\n%2%3")
+                        .arg(QString::fromUtf8(option.name),
+                             QString::fromUtf8(option.desc),
+                             disabled ? QStringLiteral("（返工单不可用）")
+                                      : QString()));
+    button->setStyleSheet(QStringLiteral("text-align:left;padding:10px 14px;"));
+    button->setEnabled(!disabled);
+    layout->addWidget(button);
     connect(button, &QPushButton::clicked, &dialog, [&dialog, &chosen, kind]() {
       chosen = kind;
       dialog.accept();
@@ -1096,6 +1121,11 @@ void IdhPage::createTasks() {
     return;
   }
   if (isReworkOrder()) {
+    if (m_testKind == QStringLiteral("production") ||
+        m_testKind == QStringLiteral("aging")) {
+      showError(QStringLiteral("返工单请使用接口循环"));
+      return;
+    }
     const QString identity = identityPolicy();
     const QString flash = flashPolicy();
     if (identity != QStringLiteral("keep") &&
@@ -1236,13 +1266,8 @@ void IdhPage::createTasks() {
                             "file")},
                       {QStringLiteral("profile"), profileForOrder()},
                       {QStringLiteral("test_type"), testType}};
-                  if (isReworkOrder()) {
-                    body.insert(QStringLiteral("order_type"),
-                                QStringLiteral("rework"));
-                    body.insert(QStringLiteral("identity_policy"),
-                                identityPolicy());
-                    body.insert(QStringLiteral("flash_policy"), flashPolicy());
-                  }
+                  // 返工单不走生产循环；生产循环接口不接受返工策略字段，
+                  // 这里不发送 order_type/identity_policy/flash_policy。
                   api()->post(
                       QStringLiteral("production/loop/tasks/batch"), body,
                       [this](const QJsonDocument &doc, bool ok,
