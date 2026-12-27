@@ -2741,6 +2741,22 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         dev_sn = str(_p.get("device_sn")
                      or (identity_item or {}).get("device_sn") or "").strip()
         ref_sn = str(task.get("ref_sn") or _p.get("ref_sn") or "").strip()
+        if rework and not id_sn:
+            # 身份回传可能因工单类型被跳过；从工单快照取 SM13 的 SN0
+            try:
+                _snap = get_work_order_snapshot(code, wo)
+                for _it in (_snap.get("items") or []):
+                    if not isinstance(_it, dict):
+                        continue
+                    _new = str(_it.get("new_device_sn") or "").strip()
+                    _keys = {str(_it.get(k) or "").strip()
+                             for k in ("device_sn", "identity_key", "sn")}
+                    if ((sn and _new and _new == sn)
+                            or (ref_sn and ref_sn in _keys)):
+                        id_sn = str(_it.get("sn") or "").strip()
+                        break
+            except Exception:
+                pass
         if rework or ref_sn:
             # 返工回填：SE13 device-only 由 fill_results 省略 sn；SM13 带 sn/device_sn/ref_sn
             if id_sn:
