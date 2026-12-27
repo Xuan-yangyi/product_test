@@ -417,6 +417,7 @@ def test_job_no_flash_done_and_ready_when_clean():
     # 清理后根已干净：再次拉码无需 job
     again = fp.start_job(order=_order(mode="no_flash"), operator="tester2")
     assert again.get("ready") is True
+    assert again.get("skipped") is True
     assert again.get("job_id") == ""
 
 
@@ -614,7 +615,8 @@ def test_auto_provision_line_allowlist():
     fm.config_path().write_text(json.dumps(raw), encoding="utf-8")
     assert fm.auto_provision_enabled("SE13") is True
     assert fm.auto_provision_enabled("SM13") is False
-    order = {"test_code": "A", "product_model": "SM13", "firmware": {}}
+    order = {"test_code": "A", "product_model": "SM13",
+             "firmware": {"mode": "no_flash"}}
     with pytest.raises(fp.PrepareError) as e:
         fp.start_job(order=order, operator="tester")
     assert e.value.code == "fw_auto_provision_disabled"
@@ -625,7 +627,8 @@ def test_api_jobs_line_allowlist_blocks_sm13(client, monkeypatch):
     raw = json.loads(fm.config_path().read_text(encoding="utf-8"))
     raw["auto_provision"] = {"enabled": True, "lines": ["SE13"]}
     fm.config_path().write_text(json.dumps(raw), encoding="utf-8")
-    order = {"test_code": "A", "product_model": "SM13", "firmware": {}}
+    order = {"test_code": "A", "product_model": "SM13",
+             "firmware": {"mode": "no_flash"}}
     import backend.services.firmware_prepare as fpm
     orig = fpm.idh_service.fetch_work_order
     fpm.idh_service.fetch_work_order = lambda *a, **k: order
@@ -659,3 +662,79 @@ def test_api_per_line_gate_blocks_sm13(client, monkeypatch):
             assert r.json()["detail"]["code"] == "fw_auto_provision_disabled"
     finally:
         fpm.idh_service.fetch_work_order = orig
+
+
+def test_no_flash_refuses_independent_tgz():
+    root = _set_applied_root()
+    (root / "manual_unknown.tgz").write_bytes(b"not a pool link")
+    res = fm.clean_applied_files("SE13", operator="tester")
+    assert res["ok"] is False
+    assert res["code"] == "extra_files"
+    assert "manual_unknown.tgz" in res["extras"]
+    assert (root / "manual_unknown.tgz").exists()
+    assert (root / "boot_fip.scr").exists()
+
+
+def test_job_requires_firmware_policy():
+    order = {"test_code": "A", "product_model": "SE13",
+             "firmware": {}}
+    with pytest.raises(fp.PrepareError) as e:
+        fp.start_job(order=order, operator="tester")
+    assert e.value.code == "firmware_policy_missing"
+
+
+def test_get_job_marks_stale_heartbeat_interrupted_and_releases_lease():
+    old = "2000-01-01 00:00:00"
+    con = fp._db()
+    try:
+        fp._ensure_tables(con)
+        con.execute(
+            "INSERT INTO firmware_policy_leases(line,owner_id,policy_key,mode,"
+            "test_code,wo_no,prepare_id,target_json,acquired_at,heartbeat_at,"
+            "expires_at,ttl_seconds) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("SE13", "job:stale", "pk", "no_flash", "A", "", "", "{}",
+             old, old, "2099-01-01 00:00:00", 600))
+        con.execute(
+            "INSERT INTO firmware_prepare_jobs(job_id,line,mode,target_json,"
+            "policy_key,stage,status,percent,bytes_done,bytes_total,error_code,"
+            "error_message,test_code,wo_no,prepare_id,files,lease_owner,"
+            "created_at,updated_at,heartbeat_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("stale-hb", "SE13", "no_flash", "{}", "pk", "cleaning",
+             "running", 0, 0, 0, "", "", "A", "", "", 0, "job:stale",
+             old, old, old))
+        con.commit()
+    finally:
+        con.close()
+    job = fp.get_job("stale-hb")
+    assert job["status"] == "interrupted"
+    assert job["error_code"] == "interrupted"
+    assert _lease_rows() == []
+
+
+def test_recover_releases_job_lease():
+    old = "2000-01-01 00:00:00"
+    con = fp._db()
+    try:
+        fp._ensure_tables(con)
+        con.execute(
+            "INSERT INTO firmware_policy_leases(line,owner_id,policy_key,mode,"
+            "test_code,wo_no,prepare_id,target_json,acquired_at,heartbeat_at,"
+            "expires_at,ttl_seconds) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("SE13", "job:recover", "pk", "no_flash", "A", "", "", "{}",
+             old, old, "2099-01-01 00:00:00", 600))
+        con.execute(
+            "INSERT INTO firmware_prepare_jobs(job_id,line,mode,target_json,"
+            "policy_key,stage,status,percent,bytes_done,bytes_total,error_code,"
+            "error_message,test_code,wo_no,prepare_id,files,lease_owner,"
+            "created_at,updated_at,heartbeat_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("recover-job", "SE13", "no_flash", "{}", "pk", "checking",
+             "running", 0, 0, 0, "", "", "A", "", "", 0, "job:recover",
+             old, old, old))
+        con.commit()
+    finally:
+        con.close()
+    fp._JOB_RECOVERED = False
+    fp._recover_interrupted_jobs()
+    assert _lease_rows() == []

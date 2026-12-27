@@ -120,12 +120,14 @@ def _ensure_tables(con: sqlite3.Connection) -> None:
         "policy_key TEXT, stage TEXT, status TEXT, percent INTEGER, "
         "bytes_done INTEGER, bytes_total INTEGER, error_code TEXT, "
         "error_message TEXT, test_code TEXT, wo_no TEXT, prepare_id TEXT, "
-        "files INTEGER DEFAULT 0, "
+        "files INTEGER DEFAULT 0, lease_owner TEXT DEFAULT '', "
         "created_at TEXT, updated_at TEXT, heartbeat_at TEXT)")
     job_cols = {r[1] for r in con.execute(
         "PRAGMA table_info(firmware_prepare_jobs)")}
     if "files" not in job_cols:
         con.execute("ALTER TABLE firmware_prepare_jobs ADD COLUMN files INTEGER DEFAULT 0")
+    if "lease_owner" not in job_cols:
+        con.execute("ALTER TABLE firmware_prepare_jobs ADD COLUMN lease_owner TEXT DEFAULT ''")
 
 
 def _row_dict(row: sqlite3.Row) -> dict:
@@ -557,7 +559,8 @@ def _rollback_applied(line: str, applied_result: dict) -> None:
 def prepare(test_code: str = "", wo_no: str = "", operator: str = "",
             allow_attested: bool = False, reason: str = "",
             order: Optional[dict] = None, progress=None,
-            enforce_auto_gate: bool = False) -> dict:
+            enforce_auto_gate: bool = False,
+            owner_id: str = "") -> dict:
     """同步准备一条产线的 TFTP 根；成功返回 prepared_*，失败抛 PrepareError。"""
     _notify(progress, "checking")
     code = str(test_code or "").strip().upper()
@@ -640,7 +643,7 @@ def prepare(test_code: str = "", wo_no: str = "", operator: str = "",
 
     policy_key = _policy_key(mode, target_json)
     prepare_id = uuid.uuid4().hex
-    owner_id = f"prepare:{prepare_id}"
+    owner_id = str(owner_id or f"prepare:{prepare_id}")
     con = _db()
     try:
         _ensure_tables(con)
@@ -848,19 +851,27 @@ def _recover_interrupted_jobs() -> None:
     if _JOB_RECOVERED:
         return
     _JOB_RECOVERED = True
+    stale = []
     con = _db()
     try:
         _ensure_tables(con)
+        cutoff = datetime.fromtimestamp(_PROCESS_START).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        stale = con.execute(
+            "SELECT job_id,line,lease_owner FROM firmware_prepare_jobs "
+            "WHERE status='running' AND heartbeat_at < ?", (cutoff,)).fetchall()
         con.execute(
             "UPDATE firmware_prepare_jobs SET status='interrupted',"
             " stage='failed', error_code='interrupted',"
             " error_message='平台重启，准备任务已中断', updated_at=?"
             " WHERE status='running' AND heartbeat_at < ?",
-            (_now(), datetime.fromtimestamp(_PROCESS_START).strftime(
-                "%Y-%m-%d %H:%M:%S")))
+            (_now(), cutoff))
         con.commit()
     finally:
         con.close()
+    for row in stale:
+        if row["lease_owner"]:
+            _release_lease(str(row["line"] or ""), str(row["lease_owner"]))
     try:
         for line in fm.PRODUCT_LINES:
             root = fm.firmware_root(line)
@@ -995,6 +1006,24 @@ def _lease_conflict(line: str, policy_key: str) -> Optional[str]:
     return None
 
 
+def _heartbeat_lease(line: str, owner_id: str, ttl: int = PREPARE_TTL) -> None:
+    if not line or not owner_id:
+        return
+    now_dt = datetime.now()
+    now = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    expires = (now_dt + timedelta(seconds=ttl)).strftime("%Y-%m-%d %H:%M:%S")
+    con = _db()
+    try:
+        _ensure_tables(con)
+        con.execute(
+            "UPDATE firmware_policy_leases SET heartbeat_at=?, expires_at=?,"
+            " ttl_seconds=? WHERE line=? AND owner_id=?",
+            (now, expires, ttl, line, owner_id))
+        con.commit()
+    finally:
+        con.close()
+
+
 def _job_ready(plan: dict) -> bool:
     line = plan["line"]
     if plan["mode"] == "no_flash":
@@ -1003,12 +1032,17 @@ def _job_ready(plan: dict) -> bool:
     if not sha:
         return False
     applied = fm.read_applied(line)
+    files = applied.get("files_list") or applied.get("applied_files") or []
+    root = fm.root_state(line)
     return (str(applied.get("tarball_sha256") or "") == sha
-            and int(fm.root_state(line).get("package_files") or 0) > 0)
+            and bool(files)
+            and int(root.get("package_files") or 0) > 0)
 
 
 def _run_job(job_id: str, plan: dict, order: dict, operator: str,
-             allow_attested: bool, reason: str) -> None:
+             allow_attested: bool, reason: str, owner_id: str) -> None:
+    last_lease = {"at": 0.0}
+
     def progress(stage: str, done: int = 0, total: int = 0) -> None:
         cur = _job_by_id(job_id)
         if cur.get("status") == "cancelled":
@@ -1025,11 +1059,28 @@ def _run_job(job_id: str, plan: dict, order: dict, operator: str,
             fields["bytes_done"] = done
             fields["bytes_total"] = total
         _job_update(job_id, **fields)
+        now = time.time()
+        if now - last_lease["at"] >= 1.0:
+            _heartbeat_lease(plan["line"], owner_id)
+            last_lease["at"] = now
+
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(5.0):
+            try:
+                _job_update(job_id, heartbeat_at=_now())
+                _heartbeat_lease(plan["line"], owner_id)
+            except Exception:
+                pass
+
+    threading.Thread(target=beat, daemon=True,
+                     name=f"fw-job-hb-{job_id[:8]}").start()
 
     try:
         rec = prepare(plan["test_code"], plan["wo_no"], operator=operator,
                       allow_attested=allow_attested, reason=reason,
-                      order=order, progress=progress)
+                      order=order, progress=progress, owner_id=owner_id)
         try:
             detail = rec.get("detail") or {}
             files_n = int((detail.get("apply") or {})
@@ -1046,15 +1097,20 @@ def _run_job(job_id: str, plan: dict, order: dict, operator: str,
             _job_update(job_id, stage="cancelled", status="cancelled",
                         error_code="cancelled", error_message=e.message,
                         heartbeat_at=_now())
+            _release_lease(plan["line"], owner_id)
             return
         code = _JOB_ERROR_MAP.get(e.code, e.code or "prepare_failed")
         _job_update(job_id, stage="failed", status="failed",
                     error_code=code, error_message=e.message,
                     heartbeat_at=_now())
+        _release_lease(plan["line"], owner_id)
     except Exception as e:
         _job_update(job_id, stage="failed", status="failed",
                     error_code="prepare_failed", error_message=str(e)[:500],
                     heartbeat_at=_now())
+        _release_lease(plan["line"], owner_id)
+    finally:
+        stop.set()
 
 
 def start_job(test_code: str = "", wo_no: str = "", operator: str = "",
@@ -1068,6 +1124,10 @@ def start_job(test_code: str = "", wo_no: str = "", operator: str = "",
         raise PrepareError("fw_test_code_required", "test_code/wo_no 至少给一个",
                            status_code=400)
     order = _order_of(code, wo, order)
+    fw = order.get("firmware")
+    if not isinstance(fw, dict) or not str(fw.get("mode") or "").strip():
+        raise PrepareError("firmware_policy_missing",
+                           "工单未配置固件策略", status_code=400)
     plan = _job_plan(order)
     code = code or plan["test_code"]
     wo = wo or plan["wo_no"]
@@ -1084,7 +1144,7 @@ def start_job(test_code: str = "", wo_no: str = "", operator: str = "",
                     "mode": "no_flash", "target": plan["target"],
                     "test_code": code, "wo_no": wo,
                     "error_code": "", "error_message": "",
-                    "prepare_id": ""}
+                    "prepare_id": "", "skipped": True}
     if plan["mode"] == "flash":
         for pkg in _target_items(plan["line"], plan.get("target") or {}):
             if str(pkg.get("identity") or "") == "attested" and not _attestation(pkg):
@@ -1113,7 +1173,7 @@ def start_job(test_code: str = "", wo_no: str = "", operator: str = "",
                 "stage": "done", "percent": 100, "bytes_done": 0,
                 "bytes_total": 0, "files": 0, "line": plan["line"],
                 "mode": plan["mode"], "target": plan.get("target") or {},
-                "error_code": "", "error_message": ""}
+                "error_code": "", "error_message": "", "skipped": True}
     conflict = _lease_conflict(plan["line"], plan["policy_key"])
     if conflict:
         raise PrepareError("fw_policy_conflict",
@@ -1130,21 +1190,23 @@ def start_job(test_code: str = "", wo_no: str = "", operator: str = "",
         if existing:
             return _job_dict(existing)
         job_id = uuid.uuid4().hex
+        owner_id = f"job:{job_id}"
         now = _now()
         con.execute(
             "INSERT INTO firmware_prepare_jobs(job_id,line,mode,target_json,"
             "policy_key,stage,status,percent,bytes_done,bytes_total,"
-            "error_code,error_message,test_code,wo_no,prepare_id,created_at,"
-            "updated_at,heartbeat_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "error_code,error_message,test_code,wo_no,prepare_id,files,"
+            "lease_owner,created_at,updated_at,heartbeat_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (job_id, plan["line"], plan["mode"], plan["target_json"],
              plan["policy_key"], "checking", "running", 0, 0, 0, "", "",
-             code, wo, "", now, now, now))
+             code, wo, "", 0, owner_id, now, now, now))
         con.commit()
     finally:
         con.close()
     threading.Thread(
         target=_run_job,
-        args=(job_id, plan, order, operator, allow_attested, reason),
+        args=(job_id, plan, order, operator, allow_attested, reason, owner_id),
         daemon=True, name=f"fw-prepare-{job_id[:8]}").start()
     data = _job_by_id(job_id)
     data["ready"] = False
@@ -1153,7 +1215,23 @@ def start_job(test_code: str = "", wo_no: str = "", operator: str = "",
 
 def get_job(job_id: str) -> dict:
     _recover_interrupted_jobs()
-    return _job_by_id(job_id)
+    job = _job_by_id(job_id)
+    if job.get("status") == "running":
+        try:
+            hb = datetime.strptime(str(job.get("heartbeat_at") or ""),
+                                   "%Y-%m-%d %H:%M:%S")
+            if (datetime.now() - hb).total_seconds() > 30:
+                _job_update(str(job_id), stage="failed", status="interrupted",
+                            error_code="interrupted",
+                            error_message="准备任务心跳超时",
+                            heartbeat_at=_now())
+                owner = str(job.get("lease_owner") or "")
+                if owner:
+                    _release_lease(str(job.get("line") or ""), owner)
+                job = _job_by_id(job_id)
+        except Exception:
+            pass
+    return job
 
 
 def cancel_job(job_id: str) -> dict:
@@ -1168,6 +1246,9 @@ def cancel_job(job_id: str) -> dict:
     _job_update(str(job_id), stage="cancelled", status="cancelled",
                 error_code="cancelled", error_message="操作员取消",
                 heartbeat_at=_now())
+    owner = str(job.get("lease_owner") or "")
+    if owner:
+        _release_lease(str(job.get("line") or ""), owner)
     return _job_by_id(job_id)
 
 

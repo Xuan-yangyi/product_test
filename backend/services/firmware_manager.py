@@ -1868,6 +1868,17 @@ def clean_applied_files(line: str, operator: str = "",
     before = root_state(line)
     extras: list[str] = []
     archives: list[str] = []
+    pool_inodes = set()
+    try:
+        for ln in PRODUCT_LINES:
+            for arc in _iter_archives(ln):
+                try:
+                    st = arc.stat()
+                    pool_inodes.add((int(st.st_dev), int(st.st_ino)))
+                except Exception:
+                    pass
+    except Exception:
+        pass
     if root.is_dir():
         for p in root.rglob("*"):
             if not p.is_file():
@@ -1880,7 +1891,15 @@ def clean_applied_files(line: str, operator: str = "",
                 # 根目录里的 tftp.tgz / *.tgz 是固件包链接；no_flash 只删
                 # 这个链接，不把它当 extras，也不影响池内原件 inode。
                 if p.name.endswith(ARCHIVE_SUFFIXES):
-                    archives.append(rel)
+                    try:
+                        st = p.stat()
+                        is_pool_link = (int(st.st_dev), int(st.st_ino)) in pool_inodes
+                    except Exception:
+                        is_pool_link = False
+                    if is_pool_link:
+                        archives.append(rel)
+                    else:
+                        extras.append(rel)
                 else:
                     extras.append(rel)
     if extras:
