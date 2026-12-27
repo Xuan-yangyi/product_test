@@ -387,7 +387,7 @@ def test_version_precheck_compares_bm_version(monkeypatch, tmp_path):
     assert "uboot" in warn
 
 
-def test_claim_item_rework_sm13_uses_sn0_claim_key(monkeypatch):
+def test_claim_item_rework_sm13_uses_claim_identity(monkeypatch):
     class FakeOem:
         def read_device_oem(self, ip, timeout=5, require_fields=False):
             return {"sn0": "SN0-1", "sn1": "DEV-1"}
@@ -415,7 +415,7 @@ def test_claim_item_rework_sm13_uses_sn0_claim_key(monkeypatch):
 
     assert calls["line"] == "SM13"
     assert calls["sn0"] == "SN0-1"
-    assert item["claim_key"] == "SN0-1"
+    assert item["claim_key"] == "NEW-DEV-1"
     assert item["ref_device_sn"] == "SN0-1"
     assert item["device_sn"] == "NEW-DEV-1"
 

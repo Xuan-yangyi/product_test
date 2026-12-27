@@ -1203,31 +1203,41 @@ class InterfaceLoopTask:
             keys = {str(item.get("device_sn") or "").strip(),
                     str(item.get("sn") or "").strip()}
             new_sn_in_list = str(item.get("new_device_sn") or "").strip()
-            if ((ds and ds in keys) or (sn0 and sn0 in keys)
-                    or (ds and new_sn_in_list and ds == new_sn_in_list)):
+            if line == "SE13":
+                # SE13 只按 DEVICE_SN 匹配（sn0 可能是借用号）
+                matched = bool(ds and (ds in keys
+                                       or (new_sn_in_list and ds == new_sn_in_list)))
+            else:
+                matched = bool((ds and ds in keys) or (sn0 and sn0 in keys)
+                               or (ds and new_sn_in_list and ds == new_sn_in_list))
+            if matched:
                 item = dict(item)
                 list_key = (str(item.get("device_sn") or "").strip()
                             or str(item.get("sn") or "").strip())
                 # SM13 清单只给 SN0，DEVICE_SN 以板端回读为准；SE13 清单即 DEVICE_SN
                 board_dev = ds or str(item.get("device_sn") or "").strip()
-                # claim 表键必须与 claim_rework_item 解析出的键一致：
-                # SM13 优先 SN0；SE13 用清单 DEVICE_SN（reburn 回读新号时回退旧键）
-                if line != "SE13" and sn0 and sn0 in keys:
-                    claim_key = sn0
-                elif ds and ds in keys:
-                    claim_key = ds
-                else:
-                    claim_key = list_key or ds
-                item["claim_key"] = claim_key
-                item["ref_device_sn"] = list_key or board_dev
+                identity_key = (str(item.get("identity_key") or "").strip()
+                                or list_key or board_dev)
+                claim_identity = str(item.get("claim_identity") or "").strip()
+                if not claim_identity:
+                    # 兼容旧快照：reburn 优先 new_device_sn；否则沿用旧键
+                    if (self._identity_policy() == "reburn"
+                            and str(item.get("new_device_sn") or "").strip()):
+                        claim_identity = str(item.get("new_device_sn") or "").strip()
+                    elif line != "SE13" and sn0 and sn0 in keys:
+                        claim_identity = sn0
+                    elif ds and ds in keys:
+                        claim_identity = ds
+                    else:
+                        claim_identity = list_key or ds
+                item["claim_key"] = claim_identity
+                item["ref_device_sn"] = identity_key
                 if self._identity_policy() == "reburn":
-                    new_sn = str(item.get("new_device_sn") or "").strip()
-                    if new_sn:
-                        item["device_sn"] = new_sn
-                    elif board_dev:
-                        item["device_sn"] = board_dev
+                    item["device_sn"] = claim_identity
                 elif board_dev:
                     item["device_sn"] = board_dev
+                else:
+                    item["device_sn"] = claim_identity
                 return item
         self._log("返工认领成功但未找到对应工单条目")
         return None

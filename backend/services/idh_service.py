@@ -483,6 +483,7 @@ def _canonical_items(data: dict) -> List[dict]:
             # 返工单透传：来源/策略/新号/条目状态（旧生产单没有这些字段，保持原样）
             for k in ("source_wo_no", "source_wo_id", "source_status",
                       "identity_policy", "action", "new_device_sn",
+                      "identity_key", "claim_identity",
                       "status", "reason", "replaced_by"):
                 if k in x:
                     item[k] = str(x.get(k) or "").strip()
@@ -923,7 +924,7 @@ def _work_order_claim_items(test_code: str, wo_no: str = "") -> list[dict]:
         # 返工条目附加字段：供 claim_rework_item / 接口循环按策略识别
         for k in ("new_device_sn", "source_wo_no", "source_status",
                   "identity_policy", "action", "status", "reason",
-                  "replaced_by"):
+                  "identity_key", "claim_identity", "replaced_by"):
             if k in item:
                 row[k] = str(item.get(k) or "").strip()
         out.append(row)
@@ -962,7 +963,8 @@ def _claim_item_keys(item: dict) -> set[str]:
 def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
                               task_id: str,
                               allow_retest: bool = False,
-                              match_sn: bool = False) -> tuple[bool, str]:
+                              match_sn: bool = False,
+                              claim_key: str = "") -> tuple[bool, str]:
     """按设备实际 DEVICE_SN 认领工单 SN（集群/手动测试用）。
 
     与顺序 claim 不同：这里必须认领板上已经存在的 SN，不能随意换号。
@@ -982,6 +984,9 @@ def claim_work_order_sn_value(test_code: str, wo_no: str, device_sn: str,
         hit = any(str(x.get("device_sn") or "").strip() == ds for x in items)
     if not hit:
         return False, "not_in_work_order"
+
+    # 认领表键：返工 reburn 用 claim_identity（新号），成员校验仍用旧 identity_key
+    ds = str(claim_key or ds).strip()
 
     now = datetime.now().isoformat(timespec="seconds")
     con = _results_db()
@@ -1133,27 +1138,43 @@ def claim_rework_item(test_code: str, wo_no: str, line: str,
             key = s0
     if not key:
         return False, "not_in_work_order"
-    # 跨返工单冲突：同名 SN 已在另一返工单中有 claim（进行中/已烧录/已通过）
+
+    # 匹配用旧号 identity_key；claim/burn 用 claim_identity（reburn=新号）
+    matched = None
+    for _x, _keys in keys_by_item:
+        if (key in _keys
+                or str(_x.get("new_device_sn") or "").strip() == key):
+            matched = _x
+            break
+    identity_key = str((matched or {}).get("identity_key") or key).strip()
+    claim_identity = str((matched or {}).get("claim_identity") or "").strip()
+    if not claim_identity:
+        claim_identity = (str((matched or {}).get("new_device_sn") or "").strip()
+                          or identity_key)
+
+    # 跨返工单冲突：旧号与新号都检查（进行中/已烧录/已通过）
     try:
         con = _results_db()
         try:
             _ensure_claim_table(con)
-            rows = con.execute(
-                "SELECT test_code,status FROM interface_loop_sn_claims "
-                "WHERE device_sn=? AND test_code<>? AND status IN "
-                "('in_progress','burned','passed')", (key, code)).fetchall()
+            for probe in dict.fromkeys((identity_key, claim_identity)):
+                rows = con.execute(
+                    "SELECT test_code,status FROM interface_loop_sn_claims "
+                    "WHERE device_sn=? AND test_code<>? AND status IN "
+                    "('in_progress','burned','passed')", (probe, code)).fetchall()
+                for other in rows:
+                    if _is_rework_test_code(other["test_code"]):
+                        return False, "in_use"
         finally:
             con.close()
-        for other in rows:
-            if _is_rework_test_code(other["test_code"]):
-                return False, "in_use"
     except Exception:
         pass
     # SE13 只按 DEVICE_SN 匹配；SM13 可能用 SN0 命中（item.device_sn 与 SN0 不同）
     is_se13 = str(line or "").upper() == "SE13"
     return claim_work_order_sn_value(code, wo_no, key, task_id,
                                      allow_retest=allow_retest,
-                                     match_sn=not is_se13)
+                                     match_sn=not is_se13,
+                                     claim_key=claim_identity)
 
 
 def _ensure_claim_table(con) -> None:

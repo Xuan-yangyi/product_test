@@ -136,11 +136,15 @@ def test_claim_rework_sm13_sn0_priority_and_device_fallback(monkeypatch, mocker,
         fx.RW_CODE, WO_SM13, "SM13", device_sn="", sn0=fx.SN0_A,
         task_id="t1")
     assert ok is True
+    # SM13 清单 device_sn 为空：identity_key=sn=SN0 → claim 键=SN0
     assert idh_service.get_work_order_sn_claim_status(
         fx.RW_CODE, fx.SN0_A, "t1") == "in_progress"
 
     payload = fx.rework_sm13_payload()
     payload["items"][0]["device_sn"] = fx.DEV_A
+    # identity_key = device_sn 优先；手工改 device_sn 后同步 claim 字段
+    payload["items"][0]["identity_key"] = fx.DEV_A
+    payload["items"][0]["claim_identity"] = fx.DEV_A
     _install(monkeypatch, mocker, tmp_path, payload,
              line="SM13", code=fx.RW_CODE, wo=WO_SM13)
     idh_service.fetch_work_order("", fx.RW_CODE)

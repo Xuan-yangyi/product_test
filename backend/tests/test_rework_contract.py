@@ -712,10 +712,6 @@ def _claim_task(code, wo_no, *, line, identity_policy):
     return t
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="C-26 等待后端 claim_identity 对齐提交（PM 17:07 任务）",
-)
 def test_c26_claim_key_uses_claim_identity(monkeypatch, mocker, tmp_path):
     """C-26：平台 claim_key 用 claim_identity（reburn=新号，keep=identity_key），
     板子匹配仍用 identity_key（旧号），ref_device_sn 记录旧号。"""
@@ -740,8 +736,12 @@ def test_c26_claim_key_uses_claim_identity(monkeypatch, mocker, tmp_path):
 
     # --- SE13 reburn：板端 DEVICE_SN=DEV_A 命中 identity_key=DEV_A；
     #     claim_identity=NEW_DEV_A → claim_key=新号，ref=DEV_A
-    _seed(monkeypatch, mocker, tmp_path, fx.rework_se13_payload(reburn=True),
-          line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    #     每个子用例用独立产测码，避免同一 results.db 里 SM13 快照按
+    #     test_code 合并后按 sn0 误命中 SM13 条目（真实环境一码一单）。
+    code_se13 = "AATEKHP8RW2"
+    _seed(monkeypatch, mocker, tmp_path,
+          fx.rework_se13_payload(code=code_se13, reburn=True),
+          line="SE13", code=code_se13, wo=WO_SE13)
 
     class _FakeOemSe13:
         def read_device_oem(self, ip, timeout=5, require_fields=False):
@@ -749,7 +749,7 @@ def test_c26_claim_key_uses_claim_identity(monkeypatch, mocker, tmp_path):
 
     monkeypatch.setattr("backend.services.oem_service.get_oem_service",
                         lambda: _FakeOemSe13())
-    t2 = _claim_task(fx.RW_CODE, WO_SE13, line="SE13",
+    t2 = _claim_task(code_se13, WO_SE13, line="SE13",
                      identity_policy="reburn")
     item2 = t2._claim_item()
     assert item2 is not None
@@ -757,9 +757,11 @@ def test_c26_claim_key_uses_claim_identity(monkeypatch, mocker, tmp_path):
     assert item2["ref_device_sn"] == fx.DEV_A
 
     # --- keep：claim_identity=identity_key → claim_key 与旧号一致
-    _seed(monkeypatch, mocker, tmp_path, fx.rework_sm13_payload(),
-          line="SM13", code=fx.RW_CODE, wo=WO_SM13)
-    t3 = _claim_task(fx.RW_CODE, WO_SM13, line="SM13",
+    code_keep = "AATEKHP8RW3"
+    _seed(monkeypatch, mocker, tmp_path,
+          fx.rework_sm13_payload(code=code_keep),
+          line="SM13", code=code_keep, wo=WO_SM13)
+    t3 = _claim_task(code_keep, WO_SM13, line="SM13",
                      identity_policy="keep")
     item3 = t3._claim_item()
     assert item3 is not None
