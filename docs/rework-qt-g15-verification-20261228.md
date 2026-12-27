@@ -1,0 +1,131 @@
+# Qt 返工 G1–G5 + B2 候选独立走查报告（2026-12-28）
+
+- 负责：代码测试员
+- 候选包：`reports/rework-qt-candidate-20261228/`
+  - BMCV：`bin/product-test-console-bmcv` sha256 `f426847630c23e73f0092c75a8fcd17136dfa6f91186b60aca0be25f3875b120`
+  - x86 UI-only：`bin/product-test-console-ui-x86` sha256 `ca8b565b3fa6d590d3827ccbbd5a7e583e7fc3f7c2442024c6ad5182a86bdf0e`
+- 候选树：`/media/cvitek2/martin.xuan/edge_sdk/product_test/qt-final-wt`（分支 `qt-final-cand`，HEAD `1e143d7`，父 `57b2f8f`）
+- 边界：只本地只读走查（x86 UI-only + 本机 mock 后端），未改代码、未部署、未碰板、未连生产；本报告仅本地 commit docs，不动 `qt-final-wt` 与主工作区业务代码。
+- 结论：**G1–G5 + B2 + resume 修复功能走查 PASS；P0/P1 功能缺陷 0 项。** 发现 1 项发布阻塞风险（候选含 hf6 固件准备 UI，不能直接覆盖 hf5 现网，QT/VO 已登记）、1 项发布范围风险（候选并入未提交的固件页 P1-1/config/main_window 改动，固件页文案/交互与现网有差异）、若干打包/卫生 nit（见第 6 节）。
+
+---
+
+## 1. 独立复跑结果（自建 x86 构建，不复用候选二进制）
+
+在 `/tmp/qt-verify-build` 用 `pt-qtbuilder:x86` 从 `qt-final-wt` 源码重新构建（`PT_BUILD_TESTS=ON`）：
+
+- 新构建的 `product-test-console` sha256 = `ca8b565b3fa6d590d3827ccbbd5a7e583e7fc3f7c2442024c6ad5182a86bdf0e`，与候选 `bin/product-test-console-ui-x86` 完全一致（x86 构建可复现）。
+- 8 个 Qt 测试目标复跑（日志：`reports/rework-qt-verify-20261228/logs/candidate-tests-rerun.log`）：
+
+| 套件 | 结果 |
+|---|---|
+| `test_theme` | 5 passed |
+| `test_api_client` | 7 passed（含新增 `httpErrorSurfacesServerDetail`） |
+| `test_nav_menu` | 4 passed / 1 failed（既有基线失败，见 6.5） |
+| `test_interface_resume` | 4 passed |
+| `test_rework_ui` | 8 passed |
+| `test_rework_detail_walkthrough` | 5 passed |
+| `test_rework_results_ui` | 4 passed |
+| `test_rework_walkthrough` | 5 passed |
+
+> `test_rework_detail_walkthrough` 源码编译期宏 `PT_REWORK_FIXTURE_DIR` 指向绝对路径 `/src/...`，docker 挂载点不同时需用环境变量 `PT_REWORK_FIXTURE_DIR=/fixtures` 覆盖；候选日志里已设置，本次同样设置后 5 passed。
+
+---
+
+## 2. 独立探针（自写，不依赖候选测试代码）
+
+探针源码：`reports/rework-qt-verify-20261228/independent-probe.cpp`
+（只编译进 `/tmp/qt-probe-src` 临时副本，未写入候选树/主工作区）
+日志：`reports/rework-qt-verify-20261228/logs/independent-probe.log` → **8 passed, 0 failed**
+
+| # | 走查点 | 断言 | 结果 |
+|---|---|---|---|
+| P1 | G1 ready=false | 工单 `ready=false/reason=rework_sn_not_assigned`：不发 `idh/import`、不调 `idh/task`、不发 `interface/loop/tasks/batch`、不弹任何模态框；就绪条含 `ready=false`、`rework_sn_not_assigned`；「选择测试类型」禁用 | PASS |
+| P2 | G2 SN 表列数 | 生产单 5 列（第 4 列头 `MAC0`）；切换返工单后 9 列：新 DEVICE_SN / 来源单 / 来源状态 / 身份策略 / 认领键 / 状态·原因 值均正确 | PASS |
+| P3 | 创建成功自动选中 | 返工创建 POST 返回 `id=t-new`；IdhPage 发 `navigate(InterfaceTest, {task_id:t-new})`；模拟 `MainWindow::goTo`（`InterfacePage::setParams→activate`）后循环任务表（11 列）当前行 = `t-new`（第 10 列隐藏 task id） | PASS |
+| P4 | G4 工单历史双击（B1） | 7 列表头含 `新 DEVICE_SN`，行值新号/认领键正确，接口测试列含 `PASS`；触发 `cellDoubleClicked` 后发 `navigate(ResultDetail, {id:t-rw-b1-result})` | PASS |
+| P5 | G5 relabel 弹窗 | `relabel_required=1` 且 stopped/pass 的返工任务弹出「请重贴标签」，正文含 `请重贴标签（新 DEVICE_SN=HQDZTE0BFABBF0281）`；`isModal()==false`；再次 activate 不重复弹 | PASS |
+| P6 | 固件页不回归 + 截图 | mock `firmware/state` 三行状态分别渲染 `可自动匹配` / `人工确认可用` / `未校验（请先点校验）`；截图 `reports/rework-qt-verify-20261228/shots/firmware-page.png` | PASS |
+
+候选自带测试的其余核对点（四组合、32 位码、G3 version_warning 列表+详情、G4 结果页三筛选/三列/详情追溯与跳过告警、B2 回填禁用）在 `test_rework_ui` / `test_rework_detail_walkthrough` / `test_rework_results_ui` / `test_rework_walkthrough` 中均有断言且复跑通过；截图产物与候选 `shots/` 逐字节一致（29/29 文件 `cmp` 相同）。
+
+---
+
+## 3. 6f7bf63 / resume 修复审阅
+
+- `6f7bf63` diff：`qt_console/pages/idh_page.cpp` 10 行（列头 `新 DEVICE_SN(reburn)`→`新 DEVICE_SN`、列宽调整）+ `qt_console/pages/interface_page.cpp` 72 行。
+- `interface_page.cpp` 72 行内容：新增命名空间 `detailOf()`（FastAPI `detail` 优先展示）、`actionLabel()`（暂停/恢复/停止中文标签）；`loopAction()` 对 `resume` 在 `max_cycles>0 && current_cycle>=max_cycles` 时用 `QInputDialog::getInt` 要求输入新 `max_cycles` 并放入请求体；失败 Toast 用 `detailOf(doc, error)`。无其它无关改动。
+- `test_interface_resume.cpp`：mock 后端覆盖「预算耗尽弹框传 max_cycles=5」与「409 返回 detail 展示，不出现 `Error transferring`」；为适配 G5 新增 2 列，列数断言 9→11、操作列 8→10，合理。
+- 与主工作区并行会话版本对比：`detailOf` / `actionLabel` / `loopAction` 三个函数体逐字符一致；主工作区 `interface_page.cpp` 未提交的 resume 改动与候选一致，仅候选还带 G1–G5 的列表列。
+- `api_client.cpp` 未提交改动：`parseReply` 将 HTTP >=400 判定提前到 transport error 之前，使 4xx/5xx 返回 `HTTP <code>: <body>`（保留 detail）；配合 `detailOf` 生效，`test_api_client` 通过。未发现回归。
+- 后端 resume 接口 `ResumeReq.max_cycles: Optional[int]` 存在；正常未耗尽时 Qt 发 `{}`，FastAPI 解析为 `max_cycles=None`，兼容。
+
+---
+
+## 4. 固件页与现网二进制对比
+
+对现网副本 `/tmp/console_progress_p1/product-test-console`（sha256 `e5b6ab6afaea6bf037a137bb4b6a1c583542426ba3b45d54e9807a8d861af0f6`，与 SE9 现网 `e5b6ab6a…` 一致）与候选 BMCV 按 UTF-16LE 扫描（完整表见 `reports/rework-qt-verify-20261228/logs/firmware-string-compare.txt`）：
+
+| 关键串 | 现网 e5b6ab6a | 候选 f4268476 |
+|---|---|---|
+| `可自动匹配` | 2 | 2 |
+| `人工确认可用` | 3 | 5 |
+| `未校验（请先点校验）` | 1 | 1 |
+| `清理 TFTP 根目录` | 1 | 1 |
+| `导入固件` | 1 | 2 |
+| `固件版本管理未启用` | 2 | 2 |
+| `固件准备` | **0** | **7** |
+| `job_id` | 2 | 3 |
+| `管理 ▾` / `产线设置 ▾` | 4 / 0 | 0 / 4 |
+| `不可用（请联系管理员）` / `不可用（请停止使用并上报）` | 1 / 0 | 0 / 1 |
+| `管理员已确认，工单允许` / `上料前已确认，工单允许` | 1 / 0 | 0 / 1 |
+| `允许本线烧录固件` | 0 | 7 |
+| `允许使用未验证固件` | 0 | 6 |
+
+结论：
+- 返工 G1–G5 关键串（`返工单就绪`/`version_warning`/`固件版本告警`/`提高计划轮次`/`新 DEVICE_SN`/`relabel_required`/`reworkReadyLabel`/`reworkPolicyWarnLabel`/`historyResultTable`/`versionWarningLabel`/`skipAlert`/`测试完成自动回填`/`补传用 outbox`）在候选中全部命中，现网均为 0（即 G1–G5 新增）。
+- 固件页两项现网关键串（`可自动匹配`、`人工确认可用`）候选仍在，**但候选固件页相对现网有文案/交互差异**（`管理 ▾`→`产线设置 ▾`、`不可用（请联系管理员）`→`不可用（请停止使用并上报）`、`管理员已确认，工单允许`→`上料前已确认，工单允许` 等，并新增 `允许本线烧录固件`/`允许使用未验证固件`/`标记所选包可用`/导入固件对话框等），来自主工作区未提交的 5 个固件页文件（README「候选树并入的非 G1–G5 文件清单 A」）。
+- 候选 BMCV 的 ELF/链接核对：aarch64、NEEDED 含 `libbmcv/libbmlib/libav*`、RUNPATH 指向 SDK；`DrmBmcvPresenter` ASCII 33 处；与 README sha256 一致。未重编 BMCV（只读核对）。
+
+---
+
+## 5. 逐项验收结论
+
+| 项 | 验收点 | 结论 |
+|---|---|---|
+| G1 | ready=false 禁用选类型 / 不导号池 / 不弹工位 / 不建任务；就绪条 ready/reason/blocked_count/sn_total/sn_count/来源单/继承自 | PASS（独立探针 P1 + 候选 `reworkReadyFalseBlocksCreate`/`readyFalseWalkthrough`） |
+| G2 | 返工 SN 表 9 列 vs 生产 5 列；策略不一致黄字警告不自动改 | PASS（独立探针 P2 + `reworkSnTableAndPolicyWarning`） |
+| G3 | `version_warning` 列表告警色+tooltip、详情告警 label | PASS（代码核对 + `test_rework_detail_walkthrough`） |
+| G4 | 结果页三筛选/三列；详情产测码/工单号/Device SN/ref_sn/claim_key/停止原因+跳过告警；历史双击打开 reburn 结果 | PASS（独立探针 P4 + `test_rework_results_ui` + `test_rework_ui` 历史用例） |
+| G5 | 列表返工标识/relabel 列；完成弹窗非模态且一次 | PASS（独立探针 P5 + `test_rework_detail_walkthrough`） |
+| B2 | 返工禁用「回填结果」并提示自动回填/outbox | PASS（`reworkSnTableAndPolicyWarning`） |
+| 自动选中 | 建完成功后带 task_id 导航并选中新任务 | PASS（独立探针 P3） |
+| 四组合/32 位码 | SE13 keep/reburn × no_flash、SM13 keep/reburn × flash + 32 位返工码 | PASS（`test_rework_walkthrough` 5 passed；截图与候选一致） |
+| resume / 6f7bf63 | detail 展示、提高 max_cycles、无无关改动 | PASS（审阅 + `test_interface_resume` 4 passed） |
+| 固件页 | 关键串不回归、截图 | 关键串在（差异见第 4 节）；截图 `reports/rework-qt-verify-20261228/shots/firmware-page.png` |
+
+---
+
+## 6. 缺陷/风险清单
+
+| # | 级别 | 位置/现象 | 说明与建议 |
+|---|---|---|---|
+| 1 | 发布阻塞（已由 VO/QT 登记，本次复核确认） | 候选 BMCV 含 hf6 固件准备 UI | UTF-16 `固件准备` 候选 7 处、现网 0 处；来源为基树 `57b2f8f` 自带 `cf35714`（`firmware_prepare_dialog.*` + `idh_page.cpp` `data.firmware` prepare job + CMake）；现网 hf5 后端未接 `firmware_prepare`，**候选 BMCV 不能直接覆盖 hf5 现网**；须按 README 二选一（hf5 源码树 cherry-pick 四个 UI commit + 解 `fetchOrder` 冲突，或等 hf6 GO）。 |
+| 2 | 发布范围风险 | 候选并入主工作区未提交固件页 P1-1（5 文件）+ config/main_window + resume 修复（5 文件） | 固件页文案/交互相对现网 `e5b6ab6a` 有实质差异（第 4 节），不是纯“不回归”；这些改动不在 `feature/qt-rework-g15` 四个 commit 内。发布前须确认这些改动属于本次窗口并正式提交，否则应从 hf5 基线只 cherry-pick 返工四 commit。 |
+| 3 | 打包卫生 | `qt-final-wt` 工作区有 8 个已改文件 + 1 个未跟踪文件（`api_client.cpp`、`main_window.cpp`、`config_page.*`、`firmware_page.*`、`tests/CMakeLists.txt`、`tests/test_api_client.cpp`、`tests/test_interface_resume.cpp`） | 候选构建依赖未提交工作区；发布前必须整理为显式 commit（或按 hf5-sim 方案重新导出补丁），否则无法复现/审计。 |
+| 4 | 分支一致性说明 | `feature/qt-rework-g15` 的 `60dff99` 只含 `idh_page.cpp`，候选 `6f7bf63` 额外带 `interface_page.cpp` resume 72 行 | 与 README 说明一致；cherry-pick 时须单独带上 resume 修复（含 `api_client.cpp`、`test_api_client.cpp`、`test_interface_resume.cpp`、`CMakeLists.txt` 及 `interface_page.cpp`）。 |
+| 5 | 既有基线失败（非本次回归） | `test_nav_menu::groupsFollowProductLine` Athena2 期望 8、实际 9 | 在基线 `57b2f8f` 干净树复跑同样 4 passed/1 failed（Athena2=9 vs 8，源于导航新增「软件升级」/删「产测循环」后测试未同步）；候选未改 nav_menu，非本次回归；若要 CI 全绿需单独修基线测试。 |
+| 6 | nit | `test_rework_walkthrough.cpp` 默认截图目录硬编码 `reports/rework-qt-candidate-20261227/shots` | 未设置 `PT_REWORK_SHOT_DIR` 时会写入旧候选目录（20261227），建议改为 20261228 或 /tmp。 |
+| 7 | nit | 返工 SN 表头 `新 DEVICE_SN(reburn)` vs 历史弹窗表头 `新 DEVICE_SN` | 文案不一致，不影响功能；可统一。 |
+| 8 | 测试缺口（提示） | 固件页无 Qt 单测；本次只读验证 mock 渲染与关键串 | 固件页应用/导入/清理等写操作路径未在本次走查执行（遵守不碰现场）；若 P1-1 固件页进发布，建议单独安排走查。 |
+
+---
+
+## 7. 证据路径
+
+- 本地复跑日志：`reports/rework-qt-verify-20261228/logs/candidate-tests-rerun.log`
+- 独立探针日志：`reports/rework-qt-verify-20261228/logs/independent-probe.log`
+- 探针源码（临时副本归档）：`reports/rework-qt-verify-20261228/independent-probe.cpp`
+- 固件页字符串对比：`reports/rework-qt-verify-20261228/logs/firmware-string-compare.txt`
+- 固件页截图：`reports/rework-qt-verify-20261228/shots/firmware-page.png`
+- 候选自带产物：`reports/rework-qt-candidate-20261228/`（README/DEPLOY_ROLLBACK/shots/logs/bin）
