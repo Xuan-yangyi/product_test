@@ -121,7 +121,7 @@
             <el-icon><Refresh /></el-icon> 恢复监控
           </el-button>
           <el-button
-            v-if="cluster.status === 'completed' || cluster.status === 'failed'"
+            v-if="cluster.status !== 'running' && !cluster._resuming"
             size="small"
             type="danger"
             plain
@@ -217,6 +217,7 @@ import TempChart from '@/components/TempChart.vue'
 import LoopTimingChart from '@/components/LoopTimingChart.vue'
 import AiChat from '@/components/AiChat.vue'
 import http from '@/api/http'
+import { useClusters } from '@/services/clusters'
 import { useProductLine } from '@/stores/productLine'
 
 const scanForm = reactive({ startIp: '10.80.40.1', endIp: '10.80.40.254' })
@@ -235,15 +236,8 @@ const { current: currentLine, config: plConfig } = useProductLine()
 const isCv84x6Line = computed(() => currentLine.value === 'X2' || currentLine.value === 'SM13')
 
 // 多集群支持
-interface ActiveCluster {
-  clusterId: string
-  testType: string
-  status: string
-  nodes: any[]
-  summary: { total: number; completed: number; failed: number; running: number }
-  _resuming?: boolean
-}
-const activeClusters = ref<ActiveCluster[]>([])
+const { activeClusters, loadExistingClusters, refreshSingleCluster, dismissCluster, resumeCluster } =
+  useClusters('aging')
 
 const detailVisible = ref(false)
 const selectedNode = ref<any>(null)
@@ -272,7 +266,6 @@ const selectedModule = ref('')
 const moduleLogs = ref<any[]>([])
 const moduleLogCount = ref(0)
 
-let refreshTimer: any = null
 let detailRefreshTimer: any = null
 
 onMounted(async () => {
@@ -285,7 +278,6 @@ onActivated(async () => {
 })
 
 onUnmounted(() => {
-  if (refreshTimer) clearInterval(refreshTimer)
   if (detailRefreshTimer) clearInterval(detailRefreshTimer)
 })
 
@@ -316,31 +308,6 @@ watch(activeTab, (tab) => {
     // AI 分析 tab，组件自身处理
   }
 })
-
-async function loadExistingClusters() {
-  try {
-    const res = await http.get('/tests/cluster')
-    const clusters = (res as any).clusters || []
-    // 加载所有活跃集群和已结束的集群（已结束的可以手动清除）
-    const active = clusters.filter((c: any) =>
-      c.status === 'running' || c.status === 'interrupted' || c.status === 'completed' || c.status === 'failed'
-    )
-    for (const c of active) {
-      const detail: any = await http.get(`/tests/cluster/${c.cluster_id}`)
-      activeClusters.value.push({
-        clusterId: c.cluster_id,
-        testType: c.test_type,
-        status: detail.status,
-        nodes: detail.nodes || [],
-        summary: detail.summary || { total: 0, completed: 0, failed: 0, running: 0 },
-      })
-    }
-    // 只对运行中或中断的集群开启轮询
-    if (activeClusters.value.some(c => c.status === 'running' || c.status === 'interrupted')) {
-      refreshTimer = setInterval(refreshAllClusters, 5000)
-    }
-  } catch (e) {}
-}
 
 async function scanIPs() {
   scanning.value = true
@@ -433,95 +400,13 @@ async function startCluster() {
     await http.post(`/tests/cluster/${res.cluster_id}/start`)
 
     // 加入活跃列表
-    const detail: any = await http.get(`/tests/cluster/${res.cluster_id}`)
-    activeClusters.value.push({
-      clusterId: res.cluster_id,
-      testType: agingTestType,
-      status: 'running',
-      nodes: detail.nodes || [],
-      summary: detail.summary || { total: 0, completed: 0, failed: 0, running: 0 },
-    })
-
-    ElMessage.success(`老化测试已启动: ${res.cluster_id}`)
-
-    // 启动定时刷新（如果还没启动）
-    if (!refreshTimer) {
-      refreshTimer = setInterval(refreshAllClusters, 5000)
-    }
+    const detail = await refreshSingleCluster({ clusterId: res.cluster_id })
+    if (detail?.status === 'failed') ElMessage.error('老化测试失败，请查看节点详情')
+    else ElMessage.success(`老化测试已启动: ${res.cluster_id}`)
   } catch (e: any) {
-    ElMessage.error('启动失败: ' + (e?.detail || '未知错误'))
+    ElMessage.error('启动失败: ' + (e?.response?.data?.detail || e?.message || '未知错误'))
   }
   starting.value = false
-}
-
-async function refreshAllClusters() {
-  // 刷新所有活跃集群，移除已完成的
-  const stillActive: ActiveCluster[] = []
-  for (const cluster of activeClusters.value) {
-    try {
-      const res: any = await http.get(`/tests/cluster/${cluster.clusterId}`)
-      const status = res.status
-      if (status === 'completed' || status === 'failed' || status === 'stopped') {
-        continue // 已结束，不再显示
-      }
-      stillActive.push({
-        ...cluster,
-        status,
-        nodes: res.nodes || [],
-        summary: res.summary || cluster.summary,
-      })
-    } catch (e) {
-      // API 调用失败时保留现有集群状态，避免因网络抖动导致监控卡片消失
-      stillActive.push(cluster)
-    }
-  }
-  activeClusters.value = stillActive
-  // 当所有集群结束时停止轮询
-  if (stillActive.length === 0 && refreshTimer) {
-    clearInterval(refreshTimer)
-    refreshTimer = null
-  }
-}
-
-async function dismissCluster(clusterId: string) {
-  try {
-    await http.delete(`/tests/cluster/${clusterId}`)
-    activeClusters.value = activeClusters.value.filter(c => c.clusterId !== clusterId)
-    ElMessage.success('已清除')
-    if (activeClusters.value.length === 0 && refreshTimer) {
-      clearInterval(refreshTimer)
-      refreshTimer = null
-    }
-  } catch (e: any) {
-    ElMessage.error('清除失败: ' + (e?.detail || '未知错误'))
-  }
-}
-
-async function refreshSingleCluster(cluster: ActiveCluster) {
-  try {
-    const res: any = await http.get(`/tests/cluster/${cluster.clusterId}`)
-    cluster.status = res.status
-    cluster.nodes = res.nodes || []
-    cluster.summary = res.summary || cluster.summary
-  } catch (e) {}
-}
-
-async function resumeCluster(clusterId: string) {
-  const cluster = activeClusters.value.find(c => c.clusterId === clusterId)
-  if (!cluster) return
-  cluster._resuming = true
-  try {
-    await http.post(`/tests/cluster/${clusterId}/resume`)
-    ElMessage.success('监控已恢复')
-    // 刷新该集群状态
-    await refreshSingleCluster(cluster)
-    if (!refreshTimer) {
-      refreshTimer = setInterval(refreshAllClusters, 5000)
-    }
-  } catch (e: any) {
-    ElMessage.error('恢复失败: ' + (e?.detail || '未知错误'))
-  }
-  cluster._resuming = false
 }
 
 function mapLogLines(rawLines: any[], source: string): any[] {

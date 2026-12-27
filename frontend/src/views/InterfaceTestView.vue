@@ -193,10 +193,10 @@
             :loading="cluster._resuming"
             style="float: right; margin-right: 8px"
           >
-            <el-icon><Refresh /></el-icon> 恢复监控
+            <el-icon><Refresh /></el-icon> 重新测试
           </el-button>
           <el-button
-            v-if="cluster.status === 'completed' || cluster.status === 'failed'"
+            v-if="cluster.status !== 'running' && !cluster._resuming"
             size="small"
             type="danger"
             plain
@@ -357,6 +357,7 @@ import LogViewer from '@/components/LogViewer.vue'
 import InteractDialog from '@/components/InteractDialog.vue'
 import OemBurnDialog from '@/components/OemBurnDialog.vue'
 import http from '@/api/http'
+import { useClusters } from '@/services/clusters'
 import { configApi } from '@/api/config'
 import { testApi } from '@/api/test'
 import { useProductLine } from '@/stores/productLine'
@@ -392,15 +393,8 @@ const clusterParams = reactive({ writeOem: false })
 
 
 // 多集群支持
-interface ActiveCluster {
-  clusterId: string
-  testType: string
-  status: string
-  nodes: any[]
-  summary: { total: number; completed: number; failed: number; running: number }
-  _resuming?: boolean
-}
-const activeClusters = ref<ActiveCluster[]>([])
+const { activeClusters, loadExistingClusters, refreshSingleCluster, dismissCluster, resumeCluster } =
+  useClusters('interface')
 
 // Profile 选择
 const profiles = ref<any[]>([])
@@ -445,7 +439,6 @@ const activeTab = ref('syslog')
 const nodeSyslogs = ref<any[]>([])
 const nodeSteps = ref<any[]>([])
 
-let refreshTimer: any = null
 let detailRefreshTimer: any = null
 let interactionTimer: any = null
 const currentInteraction = ref<any>(null)
@@ -930,6 +923,7 @@ watch(dhcpEnabled, (v) => {
   ElMessage.info(v ? 'DHCP 模式：动态网段 10.80.40.1~.254' : '静态模式：只扫描 192.168.150.1，已自动开始连续测试')
 })
 
+let initialized = false
 onMounted(async () => {
   applyScanRange()
   await fetchTestCases()
@@ -939,10 +933,12 @@ onMounted(async () => {
   if (isCv84x6Line.value && !autoMode.value) dtsConfigVisible.value = true
   startAutoIfReady()
   interactionTimer = setInterval(pollInteractions, 2000)
+  initialized = true
 })
 
 // keep-alive 下再次进入页面时 onMounted 不会触发，需在 onActivated 补一次
 onActivated(async () => {
+  if (!initialized) return
   await loadExistingClusters()
   if (isCv84x6Line.value && !autoMode.value) {
     await loadDtsRules()
@@ -981,7 +977,6 @@ watch(currentLine, (line) => {
 onDeactivated(() => stopAutoMode('页面已离开'))
 
 onUnmounted(() => {
-  if (refreshTimer) clearInterval(refreshTimer)
   if (detailRefreshTimer) clearInterval(detailRefreshTimer)
   if (interactionTimer) clearInterval(interactionTimer)
   stopAutoMode('页面已关闭')
@@ -1165,30 +1160,6 @@ async function toggleAllCases(enabled: boolean) {
   }
 }
 
-async function loadExistingClusters() {
-  try {
-    const res = await http.get('/tests/cluster')
-    const clusters = (res as any).clusters || []
-    const ifaceClusters = clusters.filter((c: any) =>
-      (c.test_type === currentTestType.value || c.test_type === 'se9_interface_test' || c.test_type === 'evb_interface_test' || c.test_type === 'se13_interface_test' || c.test_type === 'sm13_interface_test') && (c.status === 'running' || c.status === 'interrupted' || c.status === 'completed' || c.status === 'failed')
-    )
-    for (const c of ifaceClusters) {
-      const detail: any = await http.get(`/tests/cluster/${c.cluster_id}`)
-      activeClusters.value.push({
-        clusterId: c.cluster_id,
-        testType: c.test_type,
-        status: detail.status,
-        nodes: detail.nodes || [],
-        summary: detail.summary || { total: 0, completed: 0, failed: 0, running: 0 },
-      })
-    }
-    // 只对运行中或中断的集群开启轮询
-    if (activeClusters.value.some(c => c.status === 'running' || c.status === 'interrupted')) {
-      refreshTimer = setInterval(refreshAllClusters, 5000)
-    }
-  } catch (e) {}
-}
-
 async function scanIPs() {
   scanning.value = true
   discoveredDevices.value = []
@@ -1283,38 +1254,7 @@ async function doStartCluster() {
   lastStartError = ''
   let createdId = ''
   try {
-    // 清理同一 IP 的残留集群（pending / interrupted），避免复测被
-    // “以下设备已有进行中的测试”拦截（服务重启会留下 interrupted 记录）
-    try {
-      const list: any = await http.get('/tests/cluster', { silent: true } as any)
-      for (const c of (list.clusters || [])) {
-        if (c.status !== 'pending' && c.status !== 'interrupted') continue
-        let nodes: any[] = []
-        try {
-          const detail: any = await http.get(`/tests/cluster/${c.cluster_id}`, { silent: true } as any)
-          nodes = detail.nodes || []
-        } catch (e) { continue }
-        const ips = nodes.map((n: any) => n.device_ip)
-        if (ips.some((ip: string) => selectedDevices.value.some((d: any) => d.ip === ip))) {
-          await http.delete(`/tests/cluster/${c.cluster_id}`, { silent: true } as any)
-          ElMessage.info(`已清理残留集群 ${c.cluster_id}（${c.status}）`)
-        }
-      }
-    } catch (e) { /* 清理失败不阻塞正式创建 */ }
-
-    // SE13：固定了 DTS 时，启动前逐台切换，确保每台设备 DTS 一致
-    if (isCv84x6Line.value && fixedDtsType.value) {
-      for (const d of selectedDevices.value) {
-        try {
-          const r: any = await http.post('/oem/dts',
-            { device_ip: d.ip, dts_type: fixedDtsType.value },
-            { timeout: 120000, silent: true } as any)
-          if (!r?.success) throw new Error(r?.output || '切换失败')
-        } catch (e: any) {
-          throw new Error(`DTS 切换失败 ${d.ip}: ${e?.detail || e?.message || '未知错误'}`)
-        }
-      }
-    }
+    // 先由后端检查集群冲突。不能按单台 IP 自动删除整个中断集群。
     const devices = selectedDevices.value.map((d: any) => ({
       ip: d.ip,
       params: {},
@@ -1328,29 +1268,33 @@ async function doStartCluster() {
     })
 
     createdId = res.cluster_id
+    // SE13：固定了 DTS 时，启动前逐台切换，确保每台设备 DTS 一致
+    if (isCv84x6Line.value && fixedDtsType.value) {
+      for (const d of selectedDevices.value) {
+        try {
+          const r: any = await http.post('/oem/dts',
+            { device_ip: d.ip, dts_type: fixedDtsType.value },
+            { timeout: 120000, silent: true } as any)
+          if (!r?.success) throw new Error(r?.output || '切换失败')
+        } catch (e: any) {
+          throw new Error(`DTS 切换失败 ${d.ip}: ${e?.detail || e?.message || '未知错误'}`)
+        }
+      }
+    }
+    // 启动请求发出后即使响应丢失，也不能再按 pending 清除正在执行的任务。
+    createdId = ''
     await http.post(`/tests/cluster/${res.cluster_id}/start`)
 
-    const detail: any = await http.get(`/tests/cluster/${res.cluster_id}`)
-    activeClusters.value.push({
-      clusterId: res.cluster_id,
-      testType: currentTestType.value,
-      status: 'running',
-      nodes: detail.nodes || [],
-      summary: detail.summary || { total: 0, completed: 0, failed: 0, running: 0 },
-    })
-
-    ElMessage.success(`接口测试已启动: ${res.cluster_id}`)
-
-    if (!refreshTimer) {
-      refreshTimer = setInterval(refreshAllClusters, 5000)
-    }
+    const detail = await refreshSingleCluster({ clusterId: res.cluster_id })
+    if (detail?.status === 'failed') ElMessage.error('接口测试失败，请查看节点详情')
+    else ElMessage.success(`接口测试已启动: ${res.cluster_id}`)
     return res.cluster_id
   } catch (e: any) {
-    // 创建成功但启动失败：清理残留的 pending 集群，避免后续被判为冲突
+    // 只回收本次创建且尚未发送启动请求的集群。
     if (createdId) {
       try { await http.delete(`/tests/cluster/${createdId}`, { silent: true } as any) } catch (err) {}
     }
-    lastStartError = e?.detail || e?.message || '未知错误'
+    lastStartError = e?.response?.data?.detail || e?.detail || e?.message || '未知错误'
     ElMessage.error('启动失败: ' + lastStartError)
     return ''
   } finally {
@@ -1360,84 +1304,12 @@ async function doStartCluster() {
 
 async function stopCluster() {
   if (autoMode.value) stopAutoMode('测试已停止，自动模式暂停')
-  // 停止所有运行中的集群
-  for (const cluster of activeClusters.value) {
-    if (cluster.status === 'running') {
-      try {
-        await http.post(`/tests/cluster/${cluster.clusterId}/stop`)
-      } catch (e) {}
-    }
-  }
-  if (refreshTimer) clearInterval(refreshTimer)
-  refreshTimer = null
-  ElMessage.warning('测试已停止')
-}
-
-async function refreshAllClusters() {
-  const stillActive: ActiveCluster[] = []
-  for (const cluster of activeClusters.value) {
-    try {
-      const res: any = await http.get(`/tests/cluster/${cluster.clusterId}`)
-      const status = res.status
-      if (status === 'completed' || status === 'failed' || status === 'stopped') {
-        continue
-      }
-      stillActive.push({
-        ...cluster,
-        status,
-        nodes: res.nodes || [],
-        summary: res.summary || cluster.summary,
-      })
-    } catch (e) {
-      // API 调用失败时保留现有集群状态，避免因网络抖动导致监控卡片消失
-      stillActive.push(cluster)
-    }
-  }
-  activeClusters.value = stillActive
-  if (stillActive.length === 0 && refreshTimer) {
-    clearInterval(refreshTimer)
-    refreshTimer = null
-  }
-}
-
-async function dismissCluster(clusterId: string) {
-  try {
-    await http.delete(`/tests/cluster/${clusterId}`)
-    activeClusters.value = activeClusters.value.filter(c => c.clusterId !== clusterId)
-    ElMessage.success('已清除')
-    if (activeClusters.value.length === 0 && refreshTimer) {
-      clearInterval(refreshTimer)
-      refreshTimer = null
-    }
-  } catch (e: any) {
-    ElMessage.error('清除失败: ' + (e?.detail || '未知错误'))
-  }
-}
-
-async function refreshSingleCluster(cluster: ActiveCluster) {
-  try {
-    const res: any = await http.get(`/tests/cluster/${cluster.clusterId}`)
-    cluster.status = res.status
-    cluster.nodes = res.nodes || []
-    cluster.summary = res.summary || cluster.summary
-  } catch (e) {}
-}
-
-async function resumeCluster(clusterId: string) {
-  const cluster = activeClusters.value.find(c => c.clusterId === clusterId)
-  if (!cluster) return
-  cluster._resuming = true
-  try {
-    await http.post(`/tests/cluster/${clusterId}/resume`)
-    ElMessage.success('监控已恢复')
+  const running = activeClusters.value.filter(c => c.status === 'running')
+  const results = await Promise.allSettled(running.map(async cluster => {
+    await http.post(`/tests/cluster/${cluster.clusterId}/stop`)
     await refreshSingleCluster(cluster)
-    if (!refreshTimer) {
-      refreshTimer = setInterval(refreshAllClusters, 5000)
-    }
-  } catch (e: any) {
-    ElMessage.error('恢复失败: ' + (e?.detail || '未知错误'))
-  }
-  cluster._resuming = false
+  }))
+  if (results.every(r => r.status === 'fulfilled')) ElMessage.warning('测试已停止')
 }
 
 function mapLogLines(rawLines: any[], source: string): any[] {
