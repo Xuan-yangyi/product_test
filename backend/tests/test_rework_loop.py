@@ -113,3 +113,36 @@ def test_create_batch_reburn_missing_new_device_sn_rejected(monkeypatch):
             identity_policy="reburn", flash_policy="no_flash", dry_run=True))
     assert exc.value.status_code == 400
     assert "new_device_sn" in str(exc.value.detail)
+
+
+# ---------------------------------------------------------------- 生产循环 guard
+def test_production_batch_rejects_rework_order(monkeypatch):
+    from backend.api import production_api
+    # 返工单走生产循环：开头就 400，不落任务、不查工位
+    called = {"stations": 0}
+    monkeypatch.setattr(
+        production_api.station_config, "get_station",
+        lambda no: called.__setitem__("stations", called["stations"] + 1) or None)
+    with pytest.raises(HTTPException) as exc:
+        production_api.create_loop_tasks_batch(
+            production_api.BatchTasksRequest(
+                station_nos=[1], order_type="rework",
+                identity_policy="keep", flash_policy="no_flash",
+                test_code="AATEKHP8RW1"))
+    assert exc.value.status_code == 400
+    assert "返工单请使用接口循环" in str(exc.value.detail)
+    assert called["stations"] == 0
+
+
+def test_production_batch_request_keeps_policy_fields():
+    from backend.api import production_api
+    req = production_api.BatchTasksRequest(
+        station_nos=[1], order_type="rework",
+        identity_policy="reburn", flash_policy="no_flash")
+    # Pydantic 不能静默丢弃：字段必须接住，guard 才能生效
+    assert req.order_type == "rework"
+    assert req.identity_policy == "reburn"
+    assert req.flash_policy == "no_flash"
+    plain = production_api.BatchTasksRequest(station_nos=[1])
+    assert plain.order_type == "" and plain.identity_policy == ""
+    assert plain.flash_policy == ""

@@ -87,6 +87,11 @@ class BatchTasksRequest(BaseModel):
     idh_task_no: str = ""
     idh_task_id: str = ""
     test_options: dict = {}
+    # 返工策略字段：生产循环不支持返工（P1 只做接口循环），显式接住后拒绝，
+    # 避免 Pydantic 静默丢弃后按生产逻辑顺序领号（危险）。
+    order_type: str = ""
+    identity_policy: str = ""
+    flash_policy: str = ""
     dry_run: bool = False        # 只解析工位/IP/参数，不真正建任务
 
 
@@ -606,6 +611,12 @@ def put_stations(req: StationsReq):
 # --------------------------------------------------------------------------
 @router.post("/loop/tasks/batch")
 def create_loop_tasks_batch(req: BatchTasksRequest):
+    # 安全 guard：返工单只允许走接口循环（/api/v1/interface/loop），
+    # 生产循环没有返工分支，走这里会按生产逻辑顺序领号并烧错号。
+    if str(req.order_type or "").strip().lower() == "rework":
+        raise HTTPException(
+            status_code=400,
+            detail="返工单请使用接口循环（interface_loop）")
     nos = []
     for n in req.station_nos:
         try:
