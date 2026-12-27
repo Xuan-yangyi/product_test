@@ -41,6 +41,7 @@ class MockBackend : public QObject {
   }
 
   QJsonObject orderData;
+  QJsonObject historyDetailData;
   QJsonArray batchBodies;
 
  private:
@@ -152,6 +153,9 @@ class MockBackend : public QObject {
       }
       if (p == QStringLiteral("idh/work-orders"))
         return QJsonObject{{QStringLiteral("items"), QJsonArray()}};
+      if (p.startsWith(QStringLiteral("idh/work-orders/")))
+        return QJsonObject{{QStringLiteral("code"), 0},
+                           {QStringLiteral("data"), historyDetailData}};
     }
     return QJsonObject{{QStringLiteral("code"), 0},
                        {QStringLiteral("items"), QJsonArray()}};
@@ -649,6 +653,88 @@ class TestReworkUi : public QObject {
     QTest::qWait(400);
     timer.stop();
     QCOMPARE(backend.batchBodies.size(), before);
+  }
+
+  void historyDetailShowsB1ReworkFields() {
+    MockBackend backend;
+    backend.orderData = reworkOrder();
+    backend.historyDetailData = QJsonObject{
+        {QStringLiteral("test_code"), QStringLiteral("AATEKHP8RW1")},
+        {QStringLiteral("wo_no"), QStringLiteral("HQSN20261227001-RW")},
+        {QStringLiteral("product_model"), QStringLiteral("SE13")},
+        {QStringLiteral("sn_count"), 1},
+        {QStringLiteral("updated_at"), QStringLiteral("2026-12-28 01:00:00")},
+        {QStringLiteral("order"),
+         QJsonObject{{QStringLiteral("order_type"), QStringLiteral("rework")},
+                     {QStringLiteral("rework_of_test_code"),
+                      QStringLiteral("AATEKHP8")}}},
+        {QStringLiteral("items"),
+         QJsonArray{QJsonObject{
+             {QStringLiteral("sn"), QString("")},
+             {QStringLiteral("device_sn"),
+              QStringLiteral("HQDZTE0BFABBF0181")},
+             {QStringLiteral("new_device_sn"),
+              QStringLiteral("HQDZTE0BFABBF0281")},
+             {QStringLiteral("claim_identity"),
+              QStringLiteral("HQDZTE0BFABBF0281")},
+             {QStringLiteral("interface"),
+              QJsonObject{{QStringLiteral("state"), QStringLiteral("PASS")},
+                          {QStringLiteral("test_id"),
+                           QStringLiteral("t-rw-b1-result")},
+                          {QStringLiteral("time"),
+                           QStringLiteral("2026-12-28 01:00:00")}}}}}}};
+    ApiClient api(backend.baseUrl());
+    IdhPage page(&api);
+    page.resize(1500, 1200);
+    page.show();
+    page.activate();
+    QTest::qWait(200);
+    QLineEdit *input = page.findChild<QLineEdit *>("idhCodeInput");
+    QVERIFY(input);
+    input->setText(QStringLiteral("AATEKHP8RW1"));
+
+    // 用定时器关闭工位弹窗，并处理历史结果弹窗
+    QTimer closer;
+    closer.setInterval(30);
+    bool historyChecked = false;
+    QString historyText;
+    connect(&closer, &QTimer::timeout, &closer, [&]() {
+      for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (!w->isVisible() || !w->isWindow()) continue;
+        if (w->windowTitle().contains(QStringLiteral("选择接口循环测试工位"))) {
+          if (auto *d = qobject_cast<QDialog *>(w)) d->reject();
+          continue;
+        }
+        if (w->windowTitle().contains(QStringLiteral("工单测试结果"))) {
+          QTableWidget *t = w->findChild<QTableWidget *>("historyResultTable");
+          if (t && t->rowCount() > 0 && t->columnCount() == 7 &&
+              t->item(0, 4) && !t->item(0, 4)->text().isEmpty()) {
+            historyChecked = true;
+            historyText.clear();
+            for (int c = 0; c < t->columnCount(); ++c) {
+              if (t->item(0, c)) historyText += t->item(0, c)->text() + QLatin1Char('|');
+            }
+            if (auto *d = qobject_cast<QDialog *>(w)) d->accept();
+            return;
+          }
+        }
+      }
+    });
+    closer.start();
+    QPushButton *fetch = buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("获取工单"));
+    QVERIFY(fetch);
+    fetch->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        page.findChild<QWidget *>("reworkCard")->isVisible(), 5000);
+    QTest::qWait(100);
+    QPushButton *history = buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("历史结果"));
+    QVERIFY(history);
+    history->click();
+    QTRY_VERIFY_WITH_TIMEOUT(historyChecked, 5000);
+    closer.stop();
+    QVERIFY2(historyText.contains(QStringLiteral("HQDZTE0BFABBF0281")),
+             qPrintable(historyText));
+    QVERIFY2(historyText.contains(QStringLiteral("PASS")), qPrintable(historyText));
   }
 
   void relabelFieldPreference() {

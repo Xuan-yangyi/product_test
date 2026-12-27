@@ -1777,6 +1777,7 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
   summary->setWordWrap(true);
   layout->addWidget(summary);
   auto *table = new DataTable(dialog);
+  table->setObjectName(QStringLiteral("historyResultTable"));
   table->setHeaders({QStringLiteral("SN"), QStringLiteral("Device SN"),
                      QStringLiteral("MAC0"), QStringLiteral("MAC1"),
                      QStringLiteral("生产测试"), QStringLiteral("接口测试"),
@@ -1787,6 +1788,19 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
   table->setColumnWidth(2, 140);
   table->setColumnWidth(3, 140);
   layout->addWidget(table, 1);
+  auto *openHint = mutedLabel(
+      QStringLiteral("双击测试结果列可打开测试详情。"), dialog);
+  layout->addWidget(openHint);
+  connect(table, &QTableWidget::cellDoubleClicked, dialog,
+          [this, dialog, table](int row, int column) {
+            QTableWidgetItem *cell = table->item(row, column);
+            const QString testId =
+                cell ? cell->data(Qt::UserRole).toString() : QString();
+            if (testId.isEmpty()) return;
+            dialog->accept();
+            emit navigate(Route::ResultDetail,
+                          QJsonObject{{QStringLiteral("id"), testId}});
+          });
   auto *buttons = new QHBoxLayout();
   auto *refresh = new QPushButton(QStringLiteral("刷新"), dialog);
   auto *close = new QPushButton(QStringLiteral("关闭"), dialog);
@@ -1817,23 +1831,90 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
           }
           const QJsonObject data =
               doc.object().value(QStringLiteral("data")).toObject();
-          summaryGuard->setText(
+          const QJsonObject order =
+              data.value(QStringLiteral("order")).toObject();
+          const QJsonArray items =
+              data.value(QStringLiteral("items")).toArray();
+          // G4：返工单历史（B1 修复 37c1c2e 返回 new_device_sn/claim_identity，
+          // reburn 结果按候选键/ref_sn 查到）：追加新 DEVICE_SN / 认领键列
+          bool reworkOrder =
+              jstr(order, "order_type").trimmed().toLower() ==
+              QStringLiteral("rework");
+          if (!reworkOrder) {
+            for (const QJsonValue &value : items) {
+              const QJsonObject entry = value.toObject();
+              if (!jstr(entry, "new_device_sn").isEmpty() ||
+                  !jstr(entry, "claim_identity").isEmpty()) {
+                reworkOrder = true;
+                break;
+              }
+            }
+          }
+          QString summaryText =
               QStringLiteral("产测码 %1 ｜ 工单 %2 ｜ 产品型号 %3 ｜ SN 数 %4 ｜ 最近更新 %5")
                   .arg(jstr(data, "test_code"),
                        jstr(data, "wo_no", QStringLiteral("-")),
                        jstr(data, "product_model", QStringLiteral("-")),
                        QString::number(jint(data, "sn_count")),
-                       jstr(data, "updated_at", QStringLiteral("-"))));
-          const QJsonArray items =
-              data.value(QStringLiteral("items")).toArray();
+                       jstr(data, "updated_at", QStringLiteral("-")));
+          if (reworkOrder) {
+            summaryText += QStringLiteral(" ｜ 订单类型：返工（rework）");
+            const QString reworkOf = jstr(order, "rework_of_test_code");
+            if (!reworkOf.isEmpty())
+              summaryText += QStringLiteral(" ｜ 原产测码：%1").arg(reworkOf);
+          }
+          summaryGuard->setText(summaryText);
+          const int resultBase = 4;
+          if (reworkOrder) {
+            tableGuard->setColumnCount(0);
+            tableGuard->setHeaders({QStringLiteral("SN"),
+                                    QStringLiteral("Device SN"),
+                                    QStringLiteral("新 DEVICE_SN(reburn)"),
+                                    QStringLiteral("认领键"),
+                                    QStringLiteral("生产测试"),
+                                    QStringLiteral("接口测试"),
+                                    QStringLiteral("老化测试")});
+            tableGuard->horizontalHeader()->setSectionResizeMode(
+                0, QHeaderView::Stretch);
+            tableGuard->horizontalHeader()->setSectionResizeMode(
+                1, QHeaderView::Stretch);
+            tableGuard->horizontalHeader()->setSectionResizeMode(
+                2, QHeaderView::Stretch);
+            tableGuard->setColumnWidth(3, 150);
+            tableGuard->setColumnWidth(4, 150);
+            tableGuard->setColumnWidth(5, 170);
+            tableGuard->setColumnWidth(6, 150);
+          } else {
+            tableGuard->setColumnCount(0);
+            tableGuard->setHeaders({QStringLiteral("SN"),
+                                    QStringLiteral("Device SN"),
+                                    QStringLiteral("MAC0"),
+                                    QStringLiteral("MAC1"),
+                                    QStringLiteral("生产测试"),
+                                    QStringLiteral("接口测试"),
+                                    QStringLiteral("老化测试")});
+            tableGuard->horizontalHeader()->setSectionResizeMode(
+                0, QHeaderView::Stretch);
+            tableGuard->horizontalHeader()->setSectionResizeMode(
+                1, QHeaderView::Stretch);
+            tableGuard->setColumnWidth(2, 140);
+            tableGuard->setColumnWidth(3, 140);
+          }
           tableGuard->setUpdatesEnabled(false);
           tableGuard->setRowCountSafe(items.size());
           for (int row = 0; row < items.size(); ++row) {
             const QJsonObject entry = items.at(row).toObject();
             tableGuard->setItem(row, 0, item(snDisplay(entry)));
             tableGuard->setItem(row, 1, item(jstr(entry, "device_sn")));
-            tableGuard->setItem(row, 2, item(macDisplay(entry, "mac0")));
-            tableGuard->setItem(row, 3, item(macDisplay(entry, "mac1")));
+            if (reworkOrder) {
+              tableGuard->setItem(
+                  row, 2, item(jstr(entry, "new_device_sn")));
+              tableGuard->setItem(
+                  row, 3, item(jstr(entry, "claim_identity")));
+            } else {
+              tableGuard->setItem(row, 2, item(macDisplay(entry, "mac0")));
+              tableGuard->setItem(row, 3, item(macDisplay(entry, "mac1")));
+            }
             const char *kinds[] = {"production", "interface", "aging"};
             for (int column = 0; column < 3; ++column) {
               auto *cell = new QTableWidgetItem();
@@ -1843,7 +1924,13 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
               cell->setText(resultText(result));
               cell->setForeground(
                   QColor(stateColor(jstr(result, "state"))));
-              tableGuard->setItem(row, 4 + column, cell);
+              const QString testId = jstr(result, "test_id");
+              if (!testId.isEmpty()) {
+                cell->setData(Qt::UserRole, testId);
+                cell->setToolTip(
+                    QStringLiteral("双击打开测试详情：%1").arg(testId));
+              }
+              tableGuard->setItem(row, resultBase + column, cell);
             }
           }
           tableGuard->setUpdatesEnabled(true);
