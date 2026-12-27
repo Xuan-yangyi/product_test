@@ -809,3 +809,154 @@ def test_c27_relabel_required_only_se13_reburn():
         assert not t.cfg.get("relabel_required")
 
 
+# ---------------------------------------------------------------- C-28 / C-29
+def _loop_start_task(payload, *, line="SM13"):
+    from backend.services.interface_loop import InterfaceLoopTask
+    t = InterfaceLoopTask.__new__(InterfaceLoopTask)
+    t.task_id = f"t-c28-{line.lower()}"
+    t.cfg = {
+        "order_type": payload.get("order_type", "rework"),
+        "identity_policy": payload["items"][0]["identity_policy"],
+        "flash_policy": "no_flash",
+        "test_code": payload["test_code"],
+        "wo_no": payload["wo_no"],
+        "station_ip": "10.0.0.10" if line == "SM13" else "10.0.0.9",
+        "test_type": f"{line.lower()}_interface_test",
+        "product_model": line,
+        "allow_retest": True,
+        # fetch_work_order 会就地归一化 payload（items 被替换、不再带 identity_key），
+        # 故按归一化后的 sn/device_sn 回退取旧号。
+        "current_ref_sn": (payload["items"][0].get("identity_key")
+                           or payload["items"][0].get("sn")
+                           or payload["items"][0].get("device_sn") or ""),
+        "test_options": {},
+        "profile": "",
+    }
+    t._log = lambda *a, **k: None
+    t._update = lambda **kw: t.cfg.update(kw)
+    t._current_test_id = ""
+    return t
+
+
+@pytest.mark.asyncio
+async def test_c28_interface_loop_reburn_completion_schedules_auto_fill(
+        monkeypatch, mocker, tmp_path):
+    """接口循环 reburn 完成后自动调度回填（PM 17:07 调查）：
+    `_start_test` 参数带 source=interface_loop / device_sn=新号 / ref_sn=旧号；
+    TestManager 终态 completed 时交给 auto_fill_on_complete 的 task 必须
+    status=completed、params.source=interface_loop，并对 mock IDH 回填新号。"""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.services import interface_loop as il
+    from backend.services import result_export
+    from backend.services import test_manager as tm_mod
+
+    payload = fx.rework_sm13_payload(reburn=True)
+    fake = _mock_order(monkeypatch, mocker, tmp_path, payload,
+                       line="SM13", code=fx.RW_CODE, wo=WO_SM13)
+    idh_service.fetch_work_order("", fx.RW_CODE)
+
+    # 1) 接口循环 _start_test：捕获下发给本机 /tests 的 payload
+    posted = {}
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"test_id": "t-sub-c28"}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, **k):
+            posted[url] = json
+            return _Resp()
+
+    monkeypatch.setattr(il.httpx, "Client", _Client)
+    loop_task = _loop_start_task(payload, line="SM13")
+    assert loop_task._start_test(fx.NEW_DEV_SM_A) == "t-sub-c28"
+    params = posted[il.API_BASE + "/tests"]["params"]
+    assert params["source"] == "interface_loop"
+    assert params["serial_number"] == fx.NEW_DEV_SM_A
+    assert params["device_sn"] == fx.NEW_DEV_SM_A
+    assert params["ref_sn"] == fx.SN0_A
+    assert params["wo_no"] == WO_SM13
+    assert params["test_code"] == fx.RW_CODE
+
+    # 2) TestManager 创建子测试（serial_number 取自 params.serial_number），
+    #    完成时自动调度 auto_fill_on_complete
+    mocker.patch.object(result_export, "save_test_result", return_value="")
+    mocker.patch.object(idh_service, "upload_device_identity", return_value={
+        "ok": True, "item": {"device_sn": fx.NEW_DEV_SM_A, "sn": fx.SN0_A}})
+    mocker.patch.object(idh_service, "upload_test_log", return_value="")
+    tm = tm_mod.TestManager(MagicMock(), MagicMock(), MagicMock())
+    tm.executor = MagicMock()
+    tm.executor.get_status.return_value = {
+        "status": "completed",
+        "results": [{"step_name": "chip_check", "result": "pass"}],
+    }
+    tm._restore_netplan_backup = AsyncMock()
+
+    seen = {}
+    real_af = idh_service.auto_fill_on_complete
+
+    def _spy(task):
+        seen["status"] = task.get("status")
+        seen["source"] = (task.get("params") or {}).get("source")
+        seen["ref_sn"] = (task.get("params") or {}).get("ref_sn")
+        seen["serial_number"] = task.get("serial_number")
+        return real_af(task)
+
+    monkeypatch.setattr(idh_service, "auto_fill_on_complete", _spy)
+    task = await tm.create_test("sm13_interface_test", "SM13",
+                                device_ip="10.0.0.10", params=params)
+    assert task["serial_number"] == fx.NEW_DEV_SM_A
+    await tm._on_status_change(task["test_id"], "running", "completed")
+    for _ in range(200):
+        if fake.fill_calls():
+            break
+        await asyncio.sleep(0.02)
+    assert seen == {"status": "completed", "source": "interface_loop",
+                    "ref_sn": fx.SN0_A, "serial_number": fx.NEW_DEV_SM_A}
+    calls = fake.fill_calls()
+    assert len(calls) == 1
+    item = calls[0]["body"]["results"][0]
+    assert item["passed"] is True
+    assert item["sn"] == fx.NEW_DEV_SM_A
+    assert item["device_sn"] == fx.NEW_DEV_SM_A
+    assert item["ref_sn"] == fx.SN0_A
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="D-REWORK-03 待后端：interface_loop.API_BASE 硬编码 8099，未支持 PT_API_BASE",
+)
+def test_c29_interface_loop_api_base_honors_pt_api_base_env():
+    """隔离实例（如 :8098）的接口循环子测试必须打本实例：flow_manager.py:64 与
+    ptm_client.py:194 都读取 PT_API_BASE，interface_loop 也应一致；否则子测试落到
+    8099 生产实例，隔离实例 TestManager 收不到完成回调 → auto_fill 不触发。"""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = str(Path(__file__).resolve().parents[2])
+    env = {**os.environ, "PT_API_BASE": "http://127.0.0.1:8098/api/v1"}
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "from backend.services import interface_loop as m; print(m.API_BASE)"],
+        cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-500:]
+    assert out.stdout.strip().splitlines()[-1] == "http://127.0.0.1:8098/api/v1"
+
+
