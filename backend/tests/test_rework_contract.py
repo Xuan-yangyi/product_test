@@ -124,13 +124,55 @@ def test_all_fixtures_share_consistent_shapes():
     """4 组 fixture 必备字段齐全，便于后续 monkeypatch 统一注入。"""
     for name, data in ALL_FIXTURES.items():
         assert data["test_code"], name
-        assert data["product_model"] in ("SE13", "SM13"), name
+        # IDH 官方示例 product_model 可带括号后缀（如 "SE13(S64-A0-A3-10)"）
+        assert ("SE13" in data["product_model"] or "SM13" in data["product_model"]), name
         assert isinstance(data["items"], list) and data["items"], name
         assert isinstance(data["test_items"], list), name
         for item in data["items"]:
             for key in ("sn", "device_sn", "mac0", "mac1"):
                 assert key in item, f"{name}: item 缺少 {key}"
             assert item["sn"] or item["device_sn"], f"{name}: 行没有身份键"
+
+
+def test_fixture_rework_se13_matches_official_idh_example():
+    """按 IDH 官方最小示例（15:03）校准：order/item 层级新增字段。"""
+    data = REWORK_SE13_DEVICE_ONLY
+    assert data["product_model"] == "SE13(S64-A0-A3-10)"
+    assert data["product_line"] == "SE13"
+    assert data["origin_wo_no"] is None
+    assert data["ready"] is True
+    assert data["blocked_count"] == 0
+    assert data["sn_total"] == 2 and data["sn_count"] == 2
+    assert data["sn_list"] == [fx.DEV_A, fx.DEV_B]
+    for item in data["items"]:
+        assert item["sn"] == ""  # 不是 null
+        assert item["device_sn"]
+        assert item["status"] == "ready"
+        assert item["reason"] is None
+        assert item["replaced_by"] is None  # keep：不替换
+        assert item["allow_retest"] is True
+        assert item["identity_policy"] in ("keep", "reburn")
+        assert item["action"] in ("retest", "reburn")
+
+
+def test_fixture_rework_reburn_sets_identity_policy_and_replaced_by():
+    data = REWORK_REBURN
+    for item in data["items"]:
+        assert item["identity_policy"] == "reburn"
+        assert item["action"] == "reburn"
+        assert item["new_device_sn"]
+        assert item["replaced_by"] == item["new_device_sn"]
+
+
+def test_fixture_rework_pending_sn_not_assigned():
+    """未下发 SN：HTTP 200 + ready=false + reason=rework_sn_not_assigned，sn_total=0。"""
+    data = fx.rework_pending_payload()
+    assert data["ready"] is False
+    assert data["reason"] == "rework_sn_not_assigned"
+    assert data["sn_total"] == 0
+    assert data["sn_count"] == 0
+    assert data["items"] == []
+    assert data["sn_list"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -543,3 +585,77 @@ def test_normalize_rework_order_type_fallback_without_explicit_field(
           line="SE13", code=fx.PROD_CODE, wo=WO_PROD)
     prod = idh_service.fetch_work_order("", fx.PROD_CODE)
     assert prod["order_type"] == "production"
+
+
+# ---------------------------------------------------------------- C-23
+def test_c23_product_model_with_parentheses_still_se13(monkeypatch, mocker, tmp_path):
+    """product_model 带括号后缀（SE13(S64-A0-A3-10)）仍识别为 SE13，按 device-only 归一化。"""
+    data0 = fx.rework_se13_payload()
+    assert data0["product_model"] == "SE13(S64-A0-A3-10)"
+    _seed(monkeypatch, mocker, tmp_path, data0, line="SE13",
+          code=fx.RW_CODE, wo=WO_SE13)
+    data = idh_service.fetch_work_order("", fx.RW_CODE)
+    assert idh_service._order_is_se13({"product_model": "SE13(S64-A0-A3-10)"}) is True
+    it = data["items"][0]
+    assert it["sn"] == ""
+    assert it["device_sn"] == fx.DEV_A
+    assert it["sn_from_device"] is True
+    assert it["test_key"] == fx.DEV_A
+
+
+# ---------------------------------------------------------------- C-21 / C-22
+# 依赖后端第 2 批（ready=false 拒绝建任务 / deduped=1 视为成功）；先按契约写好，
+# 用 strict xfail 标记为预期 red，后端实现后 XPASS 会提醒移除标记。
+@pytest.mark.xfail(reason="待后端第 2 批：ready=false 拒绝建任务并透出 reason",
+                   strict=True)
+def test_c21_ready_false_rejects_task_creation_with_reason(
+        monkeypatch, mocker, tmp_path):
+    from fastapi import HTTPException
+    from backend.api import interface_loop_api as api
+
+    pending = fx.rework_pending_payload()
+    fake = fx.FakeIdh(order_payload=pending)
+    fx.install_fake_idh(monkeypatch, mocker, tmp_path, fake,
+                        line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+    mocker.patch.object(api.station_config, "load", return_value={"stations": [
+        {"no": 1, "name": "工位1", "ip": "10.0.0.11", "enabled": True},
+    ]})
+    mocker.patch.object(api, "_forbidden_test_codes", return_value=set())
+    with pytest.raises(HTTPException) as exc:
+        api.create_batch(api.InterfaceLoopBatchReq(
+            station_nos=[1], test_code=fx.RW_CODE,
+            test_type="se13_interface_test", product_model="SE13"))
+    assert exc.value.status_code in (400, 409)
+    assert "rework_sn_not_assigned" in str(exc.value.detail)
+    # 不应落任务行
+    con = __import__("sqlite3").connect(str(tmp_path / "results.db"))
+    try:
+        n = con.execute(
+            "SELECT COUNT(*) FROM interface_loop_tasks").fetchone()[0]
+    except Exception:
+        n = 0
+    finally:
+        con.close()
+    assert n == 0
+
+
+@pytest.mark.xfail(reason="待后端第 2 批：fill_results 透出 deduped=1",
+                   strict=True)
+def test_c22_fill_200_deduped_is_success(monkeypatch, mocker, tmp_path):
+    stub = _HttpIdhStub(
+        order_payload=fx.rework_se13_payload(),
+        post_status=200,
+        post_body={"code": 0, "message": "已回填",
+                   "data": {"updated": 0, "deduped": 1,
+                            "wo_id": "wo-rw-1", "wo_no": WO_SE13,
+                            "test_code": fx.RW_CODE, "order_type": "rework"}})
+    try:
+        _use_real_http(monkeypatch, mocker, tmp_path, stub)
+        idh_service.fetch_work_order("", fx.RW_CODE)
+        res = idh_service.fill_results(
+            [fx.fill_result_sample(fx.DEV_A, sn="", ref_sn=fx.DEV_A)],
+            wo_no=WO_SE13, test_code=fx.RW_CODE, test_type="interface")
+        assert res.get("deduped") == 1
+        assert res.get("updated") == 0
+    finally:
+        stub.stop()

@@ -14,6 +14,7 @@ from backend.services import idh_service
 PROD_CODE = "AATEKHP8"
 RW_CODE = "AATEKHP8RW1"
 RW_CODE_16 = "AATEKHP8RW123456"
+REWORK_SN_NOT_ASSIGNED = "rework_sn_not_assigned"
 
 # 测试号段（与文档示例一致）
 DEV_A = "HQDZTE0BFABBF0181"
@@ -63,16 +64,36 @@ def production_payload(order_type: Optional[str] = "production",
 
 def rework_se13_payload(code: str = RW_CODE, *,
                         reburn: bool = False) -> dict:
-    """SE13 返工单：device-only（sn_required=false），清单只有 DEVICE_SN。"""
+    """SE13 返工单：device-only（sn_required=false），清单只有 DEVICE_SN。
+
+    字段按 IDH 官方最小示例（2026-12-27 15:03）对齐：items[].sn=""（不是 null）、
+    device_sn 必有、new_device_sn 仅 reburn 非空、origin_wo_no=null、
+    product_model="SE13(S64-A0-A3-10)"、order-level ready/blocked_count、
+    item-level status/reason/replaced_by/allow_retest。
+    """
+    def _item(dev, mac0, mac1, src, src_id, src_status, new_dev):
+        return {
+            "sn": "",
+            "device_sn": dev,
+            "mac0": mac0,
+            "mac1": mac1,
+            "status": "ready",
+            "reason": None,
+            "source_wo_no": src,
+            "source_wo_id": src_id,
+            "source_status": src_status,
+            "identity_policy": "reburn" if reburn else "keep",
+            "action": "reburn" if reburn else "retest",
+            "new_device_sn": new_dev if reburn else "",
+            "replaced_by": new_dev if reburn else None,
+            "allow_retest": True,
+        }
+
     items = [
-        {"sn": "", "device_sn": DEV_A, "mac0": "e0a509031214",
-         "mac1": "e0a509031314", "source_wo_no": "HQSN20261226001-ZB",
-         "source_wo_id": "wo-prod-1", "source_status": "passed",
-         "new_device_sn": NEW_DEV_A if reburn else ""},
-        {"sn": "", "device_sn": DEV_B, "mac0": "e0a509031215",
-         "mac1": "e0a509031315", "source_wo_no": "HQSN20261226002-ZB",
-         "source_wo_id": "wo-prod-2", "source_status": "failed",
-         "new_device_sn": NEW_DEV_B if reburn else ""},
+        _item(DEV_A, "E0:A5:09:03:12:14", "E0:A5:09:03:13:14", "HQSN20261226001-ZB",
+              "wo-prod-1", "passed", NEW_DEV_A),
+        _item(DEV_B, "E0:A5:09:03:12:15", "E0:A5:09:03:13:15", "HQSN20261226002-ZB",
+              "wo-prod-2", "failed", NEW_DEV_B),
     ]
     return {
         "order_type": "rework",
@@ -80,12 +101,20 @@ def rework_se13_payload(code: str = RW_CODE, *,
         "wo_id": "wo-rw-se13-1",
         "test_code": code,
         "rework_of_test_code": PROD_CODE,
-        "product_model": "SE13",
+        "product_model": "SE13(S64-A0-A3-10)",
+        "product_line": "SE13",
         "allow_retest": True,
         "origin_wo_nos": ["HQSN20261226001-ZB", "HQSN20261226002-ZB"],
+        "origin_wo_no": None,
         "inherited_from_wo_no": "HQSN20261226001-ZB",
         "sn_required": False,
         "mac_required": False,
+        "sn_total": 2,
+        "sn_count": 2,
+        "sn_list": [DEV_A, DEV_B],
+        "ready": True,
+        "reason": None,
+        "blocked_count": 0,
         "test_items": [{"name": "chip_check"}, {"name": "eth_check"}],
         "items": items,
     }
@@ -93,13 +122,26 @@ def rework_se13_payload(code: str = RW_CODE, *,
 
 def rework_sm13_payload(code: str = RW_CODE, *, reburn: bool = False) -> dict:
     """SM13 返工单：清单给 SN0（模组标签），DEVICE_SN 从板端读。"""
+    def _item(sn0, src, src_status, new_dev):
+        return {
+            "sn": sn0,
+            "device_sn": "",
+            "mac0": "",
+            "mac1": "",
+            "status": "ready",
+            "reason": None,
+            "source_wo_no": src,
+            "source_status": src_status,
+            "identity_policy": "reburn" if reburn else "keep",
+            "action": "reburn" if reburn else "retest",
+            "new_device_sn": new_dev if reburn else "",
+            "replaced_by": new_dev if reburn else None,
+            "allow_retest": True,
+        }
+
     items = [
-        {"sn": SN0_A, "device_sn": "", "mac0": "", "mac1": "",
-         "source_wo_no": "HQSN20261226001-ZB", "source_status": "passed",
-         "new_device_sn": NEW_DEV_SM_A if reburn else ""},
-        {"sn": SN0_B, "device_sn": "", "mac0": "", "mac1": "",
-         "source_wo_no": "HQSN20261226002-ZB", "source_status": "failed",
-         "new_device_sn": NEW_DEV_SM_B if reburn else ""},
+        _item(SN0_A, "HQSN20261226001-ZB", "passed", NEW_DEV_SM_A),
+        _item(SN0_B, "HQSN20261226002-ZB", "failed", NEW_DEV_SM_B),
     ]
     return {
         "order_type": "rework",
@@ -110,12 +152,34 @@ def rework_sm13_payload(code: str = RW_CODE, *, reburn: bool = False) -> dict:
         "product_model": "SM13",
         "allow_retest": True,
         "origin_wo_nos": ["HQSN20261226001-ZB", "HQSN20261226002-ZB"],
+        "origin_wo_no": None,
         "inherited_from_wo_no": "HQSN20261226001-ZB",
         "sn_required": True,
         "mac_required": False,
+        "sn_total": 2,
+        "sn_count": 2,
+        "sn_list": [SN0_A, SN0_B],
+        "ready": True,
+        "reason": None,
+        "blocked_count": 0,
         "test_items": [{"name": "chip_check"}, {"name": "eth_check"}],
         "items": items,
     }
+
+
+def rework_pending_payload(code: str = RW_CODE) -> dict:
+    """返工单未下发 SN：HTTP 200 + ready=false + reason=rework_sn_not_assigned。"""
+    data = rework_se13_payload(code)
+    data.update({
+        "sn_total": 0,
+        "sn_count": 0,
+        "sn_list": [],
+        "items": [],
+        "ready": False,
+        "reason": REWORK_SN_NOT_ASSIGNED,
+        "blocked_count": 0,
+    })
+    return data
 
 
 def fill_result_sample(device_sn: str = DEV_A, *, sn: str = "",
