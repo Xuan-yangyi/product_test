@@ -34,7 +34,7 @@ class TestManager:
     async def create_test(self, test_type: str, product_model: str,
                           serial_port: str = None, device_ip: str = None,
                           device_count: int = 1, params: dict = None,
-                          cluster_id: str = None) -> dict:
+                          cluster_id: str = None, resume_aging: bool = False) -> dict:
         """创建测试任务"""
         test_id = str(uuid.uuid4())[:12]
 
@@ -67,6 +67,10 @@ class TestManager:
         }
 
         self._tests[test_id] = task
+        if resume_aging:
+            # 恢复任务沿用原设备，不重新关联烧录绑定。
+            task["_resume_aging"] = True
+            return task
         # 烧录发生在建测试之前（选号弹窗先烧再启动），这里把本次绑定关联到 test_id，
         # 供结果页按批次筛选与 IDH 回填使用；关联失败不影响测试主流程
         try:
@@ -106,6 +110,8 @@ class TestManager:
 
         # 构建测试步骤
         steps = self.config_service.build_test_steps(test_type, product_model, task)
+        if task.get("_resume_aging"):
+            steps = [s for s in steps if s.name == "monitor_aging"]
         if not steps:
             raise ValueError(f"{test_type} 没有可执行的测试步骤，请检查测试类型和配置")
         task["total_steps"] = len(steps)

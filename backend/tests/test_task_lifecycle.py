@@ -34,6 +34,100 @@ def manager(tmp_path, monkeypatch, mocker):
     service.executor.shutdown()
 
 
+@pytest.mark.parametrize("ips", [[], [" "], ["192.0.2.5", " 192.0.2.5"]])
+async def test_cluster_rejects_empty_or_duplicate_devices(manager, ips):
+    clusters = ClusterManager(manager)
+    with pytest.raises(ValueError):
+        await clusters.create_cluster("sm13_aging_test", "SM13", [{"ip": ip} for ip in ips])
+    assert manager._tests == {}
+
+
+async def test_cluster_repeated_start_and_stop(manager):
+    clusters = ClusterManager(manager)
+    cluster = await clusters.create_cluster("sm13_aging_test", "SM13", [{"ip": "192.0.2.5"}])
+    cid = cluster["cluster_id"]
+    tid = cluster["sub_tests"][0]["test_id"]
+    assert clusters.get_cluster_status(cid)["summary"]["running"] == 0
+    await clusters.start_cluster(cid)
+    runner = manager._tasks[tid]
+    with pytest.raises(ValueError):
+        await clusters.start_cluster(cid)
+    await clusters.stop_cluster(cid)
+    await runner
+    assert clusters.get_cluster_status(cid)["status"] == "stopped"
+    assert clusters.get_cluster_status(cid)["summary"]["failed"] == 0
+
+
+async def test_restart_recovers_only_interrupted_monitors(manager):
+    clusters = ClusterManager(manager)
+    cluster = await clusters.create_cluster("sm13_aging_test", "SM13", [
+        {"ip": "192.0.2.5"}, {"ip": "192.0.2.6"}], write_oem=True)
+    cid = cluster["cluster_id"]
+    cluster["status"] = "running"
+    old, done = [n["test_id"] for n in cluster["sub_tests"]]
+    for tid in (old, done):
+        task = manager._tests[tid]
+        task["status"] = "running" if tid == old else "completed"
+        assert manager.result_service.save_test_result(task)
+        assert manager.result_service.save_step_result(tid, 0, "run_aging_test", "pass", "启动", 1)
+    clusters._save_to_disk()
+    manager._tests.clear()
+    restarted = ClusterManager(manager)
+    view = restarted.get_cluster_status(cid)
+    assert view["status"] == "interrupted"
+    assert [n["status"] for n in view["nodes"]] == ["interrupted", "completed"]
+    calls = []
+    manager.config_service.build_test_steps.return_value = [
+        Step(name, name, lambda ctx, name=name: calls.append(name) or True)
+        for name in ("burn_oem", "run_aging_test", "monitor_aging", "remove_aging_files")]
+    await restarted.resume_cluster(cid)
+    await asyncio.gather(*manager._tasks.values())
+    assert calls == ["monitor_aging"]
+    assert restarted.get_cluster_status(cid)["status"] == "completed"
+    assert restarted.get_cluster(cid)["sub_tests"][1]["test_id"] == done
+
+
+async def test_aging_restore_requires_recorded_launch(manager):
+    clusters = ClusterManager(manager)
+    cluster = await clusters.create_cluster("sm13_aging_test", "SM13", [{"ip": "192.0.2.5"}])
+    manager._tests.clear()
+    restarted = ClusterManager(manager)
+    with pytest.raises(ValueError, match="老化"):
+        await restarted.resume_cluster(cluster["cluster_id"])
+    assert not manager._tasks
+
+
+async def test_failed_start_is_not_reported_as_running(manager, mocker):
+    clusters = ClusterManager(manager)
+    cluster = await clusters.create_cluster("sm13_interface_test", "SM13", [{"ip": "192.0.2.5"}])
+    mocker.patch.object(manager, "start_test", side_effect=ValueError("offline"))
+    await clusters.start_cluster(cluster["cluster_id"])
+    assert clusters.get_cluster_status(cluster["cluster_id"])["status"] == "failed"
+
+
+async def test_cluster_without_polling_releases_device_after_completion(manager):
+    clusters = ClusterManager(manager)
+    devices = [{"ip": "192.0.2.5"}]
+    cluster = await clusters.create_cluster("sm13_interface_test", "SM13", devices)
+    await clusters.start_cluster(cluster["cluster_id"])
+    await asyncio.gather(*manager._tasks.values())
+    other = await clusters.create_cluster("sm13_interface_test", "SM13", devices)
+    assert other["status"] == "pending"
+
+
+async def test_aging_progress_is_derived_from_live_log(manager, tmp_path, monkeypatch):
+    from backend.config import Config
+
+    monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
+    clusters = ClusterManager(manager)
+    cluster = await clusters.create_cluster("se9_aging_test", "SE9", [
+        {"ip": "192.0.2.5", "params": {"loop": 4}}])
+    tid = cluster["sub_tests"][0]["test_id"]
+    (tmp_path / f"aging_{tid}.log").write_text("soc aging test loop 2 pass\nchip temp: 45100;\n")
+    node = clusters.get_cluster_status(cluster["cluster_id"])["nodes"][0]
+    assert (node["loop_completed"], node["loop_progress"], node["current_temp"]) == (2, 50, 45.1)
+
+
 async def test_preparation_claims_device_before_first_await(manager):
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
