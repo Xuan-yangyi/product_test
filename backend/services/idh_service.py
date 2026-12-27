@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import List, Optional
 
@@ -639,7 +640,8 @@ def _save_fill_history(con, code: str, wo: str, items: List[dict],
     con.commit()
 
 
-def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> dict:
+def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "",
+                    *, use_config_order: bool = True) -> dict:
     """3.0.3：按 Device SN 上传设备实际读取到的 SN/MAC。
 
     用于不预生成 SN/MAC、只下发 Device SN 的型号（如 SE13）。
@@ -649,7 +651,7 @@ def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> 
     code = normalize_test_code(test_code or cfg.get("test_code") or "")
     if not code:
         raise ValueError("请先配置产测码")
-    wo = (wo_no or cfg.get("wo_no") or "").strip()
+    wo = (wo_no or (cfg.get("wo_no") if use_config_order else "") or "").strip()
 
     normalized = []
     for raw in items or []:
@@ -686,6 +688,10 @@ def upload_identity(items: List[dict], wo_no: str = "", test_code: str = "") -> 
 def upload_identity_from_device(device_ip: str, wo_no: str = "",
                                 test_code: str = "") -> dict:
     """读取设备 OEM 区实际 SN/Device SN/MAC0/MAC1，再上传到 IDH。"""
+    return upload_identity([_read_identity(device_ip)], wo_no, test_code)
+
+
+def _read_identity(device_ip: str) -> dict:
     from .oem_service import get_oem_service
 
     if not str(device_ip or "").strip():
@@ -699,7 +705,7 @@ def upload_identity_from_device(device_ip: str, wo_no: str = "",
         v = str(oem.get(k) or "").strip()
         if v:
             item["sn" if k == "sn0" else k] = v
-    return upload_identity([item], wo_no, test_code)
+    return item
 
 
 def _identity_required(wo_no: str, test_code: str, line: str = "") -> bool:
@@ -746,40 +752,27 @@ def sync_device_identity(device_ip: str, wo_no: str = "", test_code: str = "",
     if not _identity_required(wo, code, line):
         return None
     try:
-        from .oem_service import get_oem_service
-        oem = get_oem_service().read_device_oem(str(device_ip))
-        device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
-        if not device_sn:
-            raise ValueError("设备 OEM 区没有 DEVICE_SN")
-        item = {"device_sn": device_sn}
-        for k in ("sn0", "mac0", "mac1"):
-            v = str(oem.get(k) or "").strip()
-            if v:
-                item["sn" if k == "sn0" else k] = v
-        res = upload_identity([item], wo, code)
-        logger.info(f"IDH 身份回传完成: {device_sn} {res.get('updated')}")
-        return res
+        item = _read_identity(device_ip)
     except Exception as e:
+        logger.warning(f"未读到设备身份，无法回传: {e}")
+        return None
+    try:
+        res = upload_identity([item], wo, code, use_config_order=False)
+    except Exception as e:
+        # 工位可能已换板，必须保存发送时读取的同一份 OEM 数据。
         logger.warning(f"IDH 身份回传失败，转入待回传队列: {e}")
         try:
-            # 读不到设备时无法知道 device_sn，只能记日志；能读到但上传失败则入队
-            from .oem_service import get_oem_service
-            oem = get_oem_service().read_device_oem(str(device_ip))
-            device_sn = str(oem.get("sn1") or oem.get("sn0") or "").strip()
-            if device_sn:
-                item = {"device_sn": device_sn}
-                for k in ("sn0", "mac0", "mac1"):
-                    v = str(oem.get(k) or "").strip()
-                    if v:
-                        item["sn" if k == "sn0" else k] = v
-                _enqueue_identity([item], wo, code, str(e))
+            _enqueue_identity([item], wo, code, str(e) or type(e).__name__)
         except Exception as e2:
             logger.warning(f"身份回传入队失败: {e2}")
         return None
+    supersede_pending(item["device_sn"], wo, code, "identity")
+    logger.info(f"IDH 身份回传完成: {item['device_sn']} {res.get('updated')}")
+    return res
 
 
 def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
-                 test_type: str = "") -> dict:
+                 test_type: str = "", *, use_config_order: bool = True) -> dict:
     """回填 SN 测试结果（批量）。
 
     test_type: interface（默认，POST .../sn）| aging（POST .../aging）；
@@ -788,7 +781,7 @@ def fill_results(results: List[dict], wo_no: str = "", test_code: str = "",
     if not results:
         raise ValueError("没有可回填的结果")
     cfg = _load()
-    wo = (wo_no or cfg.get("wo_no") or "").strip()
+    wo = (wo_no or (cfg.get("wo_no") if use_config_order else "") or "").strip()
     code = normalize_test_code(test_code or cfg.get("test_code") or "")
     if not code:
         raise ValueError("请先配置产测码")
@@ -1311,52 +1304,29 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
         }
         if fail_items:
             detail["fail_items"] = fail_items
+    except Exception as e:
+        logger.warning(f"IDH 自动回填准备失败: {e}")
+        return None
+
+    try:
         res = fill_results([{"sn": sn, "passed": passed, "result": detail,
                              "fail_items": fail_items, "test_type": test_type}],
-                           wo, code, test_type=test_type)
-        # 直连成功：作废该 SN 在队列里的旧报文体，避免补传时用旧结果覆盖新结果
-        supersede_pending(sn)
-        logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
-        # 单台回填默认不释放（会把还没测的号一起删掉），仅在显式开启时执行
-        maybe_auto_release(wo or code or "", trigger="single_fill")
-        return res
+                           wo, code, test_type=test_type, use_config_order=False)
     except Exception as e:
-        # 产线断网/IDH 不可达时不丢结果：落本地待回传队列，后台自动补传
+        # 固定此次发送的工单和报文，入队时不能重新读取可能已经切换的配置。
         logger.warning(f"IDH 自动回填失败，转入待回传队列: {e}")
         try:
-            cfg = _load()
-            _p = task.get("params") or {}
-            q_wo = str(task.get("wo_no") or _p.get("wo_no")
-                       or cfg.get("wo_no") or "").strip()
-            q_code = str(task.get("test_code") or _p.get("test_code")
-                         or cfg.get("test_code") or "").strip()
-            q_type = ("aging" if "aging" in str(task.get("test_type") or "").lower()
-                      else "interface")
-            q_fails = ([] if task.get("status") == "completed"
-                       else _task_fail_items(task))
-            _enqueue(
-                test_id=str(task.get("test_id", "")),
-                sn=(task.get("serial_number") or task.get("board_sn") or "").strip(),
-                passed=(task.get("status") == "completed"),
-                detail={
-                    "test_id": task.get("test_id", ""),
-                    "product_model": task.get("product_model", ""),
-                    "test_type": q_type,
-                    "total_steps": task.get("total_steps", 0),
-                    "passed": task.get("passed", 0),
-                    "failed": task.get("failed", 0),
-                    "duration_seconds": task.get("duration_seconds", 0),
-                    **({"fail_items": q_fails} if q_fails else {}),
-                },
-                wo_no=q_wo,
-                test_code=q_code,
-                fail_items=q_fails,
-                test_type=q_type,
-                error=str(e),
-            )
+            _enqueue(test_id=str(detail["test_id"]), sn=sn, passed=passed, detail=detail,
+                     wo_no=wo, test_code=code, fail_items=fail_items, test_type=test_type,
+                     error=str(e) or type(e).__name__)
         except Exception as e2:
             logger.warning(f"写入待回传队列失败: {e2}")
         return None
+
+    supersede_pending(sn, wo, code, test_type)
+    logger.info(f"IDH 自动回填完成: sn={sn} passed={passed} {res}")
+    maybe_auto_release(wo or code or "", trigger="single_fill")
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -1390,8 +1360,22 @@ def _ensure_outbox(con) -> None:
             updated_at TEXT
         )
     """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_idh_outbox_sn ON idh_outbox(sn, status)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_idh_outbox_status "
                 "ON idh_outbox(status, next_retry_at)")
+
+
+def _same_scope(raw: str, item: dict) -> bool:
+    """同 SN 还要区分工单、产测码、身份/接口/老化三种消息。"""
+    def scope(data):
+        kind = data.get("kind") or data.get("test_type") or "interface"
+        return (str(data.get("wo_no") or "").strip(),
+                normalize_test_code(data.get("test_code")), kind)
+
+    try:
+        return scope(json.loads(raw)) == scope(item)
+    except (AttributeError, ValueError, TypeError):
+        return False  # 无法辨认的记录留给补传器报告，不能直接作废
 
 
 def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
@@ -1421,9 +1405,13 @@ def _enqueue(test_id: str, sn: str, passed: bool, detail: dict,
             con = sqlite3.connect(str(_outbox_db()), timeout=10)
             try:
                 _ensure_outbox(con)
-                row = con.execute(
-                    "SELECT id FROM idh_outbox WHERE test_id=? AND sn=? AND status='pending' "
-                    "ORDER BY id DESC LIMIT 1", (test_id, sn)).fetchone()
+                con.execute("BEGIN IMMEDIATE")
+                # 同一工单的读、判重、更新在一个事务中，不能覆盖已认领的报文。
+                candidates = con.execute(
+                    "SELECT id, payload_json FROM idh_outbox "
+                    "WHERE test_id=? AND sn=? AND status='pending' ORDER BY id DESC",
+                    (test_id, sn))
+                row = next((r for r in candidates if _same_scope(r[1], item)), None)
                 if row:
                     con.execute(
                         "UPDATE idh_outbox SET payload_json=?, last_error=?, updated_at=?, "
@@ -1470,11 +1458,6 @@ def list_outbox(limit: int = 50) -> dict:
     try:
         _ensure_outbox(con)
         con.row_factory = sqlite3.Row
-        # 进程崩溃会把行卡在 sending，10 分钟后回收成 pending，否则永远不补传
-        stale = (datetime.now() - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
-        con.execute("UPDATE idh_outbox SET status='pending' "
-                    "WHERE status='sending' AND (updated_at IS NULL OR updated_at < ?)", (stale,))
-        con.commit()
         rows = con.execute(
             "SELECT id, test_id, sn, status, attempts, last_error, next_retry_at, "
             "created_at, updated_at FROM idh_outbox ORDER BY id DESC LIMIT ?",
@@ -1499,15 +1482,66 @@ def _enqueue_identity(items: List[dict], wo_no: str, test_code: str, error: str 
                     detail={}, wo_no=wo_no, test_code=test_code, error=error,
                     identity_items=items)
 
+
+def _pending_ids(con, force: bool) -> list:
+    _ensure_outbox(con)
+    # 恢复崩溃前未完成的认领，不依赖用户打开待回传页面。
+    now = datetime.now()
+    stale = (now - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+    with con:
+        con.execute("UPDATE idh_outbox SET status='pending' "
+                    "WHERE status='sending' AND (updated_at IS NULL OR updated_at < ?)", (stale,))
+    return [row[0] for row in con.execute(
+        "SELECT id FROM idh_outbox WHERE status='pending' "
+        "AND (? OR next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY id",
+        (force, now.strftime("%Y-%m-%d %H:%M:%S")))]
+
+
+def _claim_message(con, row_id: int, force: bool):
+    # 排队期间报文可能被替换。更新和读取同一行在事务内完成，网络调用在事务外。
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with con:
+        cur = con.execute(
+            "UPDATE idh_outbox SET status='sending', updated_at=? "
+            "WHERE id=? AND status='pending' AND (? OR next_retry_at IS NULL OR next_retry_at <= ?)",
+            (now, row_id, force, now))
+        if cur.rowcount == 1:
+            return con.execute("SELECT * FROM idh_outbox WHERE id=?", (row_id,)).fetchone()
+    return None
+
+
+def _send_message(raw: str) -> dict:
+    item = json.loads(raw)
+    if not isinstance(item, dict) or not item.get("test_code"):
+        raise ValueError("待传报文缺少产测码")
+    if item.get("kind") == "identity":
+        upload_identity(item.get("items") or [], item.get("wo_no", ""), item["test_code"],
+                        use_config_order=False)
+    else:
+        if not item.get("sn") or not isinstance(item.get("passed"), bool):
+            raise ValueError("待传报文缺少 SN 或测试结果")
+        test_type = item.get("test_type") or "interface"
+        fill_results([{"sn": item["sn"], "passed": item["passed"],
+                       "result": item.get("result") or {}, "fail_items": item.get("fail_items") or [],
+                       "test_type": test_type}],
+                     wo_no=item.get("wo_no", ""), test_code=item["test_code"], test_type=test_type,
+                     use_config_order=False)
+    return item
+
+
+def _supersede_older(con, sn: str, item: dict, before_id: Optional[int] = None) -> int:
+    rows = con.execute(
+        "SELECT id, payload_json FROM idh_outbox WHERE sn=? AND status='pending' "
+        "AND (? IS NULL OR id < ?)", (sn, before_id, before_id)).fetchall()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cur = con.executemany(
+        "UPDATE idh_outbox SET status='superseded', updated_at=? WHERE id=? AND status='pending'",
+        [(now, r[0]) for r in rows if _same_scope(r[1], item)])
+    return cur.rowcount
+
+
 def flush_outbox(force: bool = False) -> dict:
-    """补传待回传记录。
-
-    force=False 只处理 next_retry_at 到期的记录（后台定时调用）；
-    force=True 忽略退避（人工点「立即补传」）。
-
-    并发保护：进程内互斥 + 逐条 DB 认领（pending -> sending），
-    后台循环与人工重试同时触发也不会重复回填。
-    """
+    """后台或手动补传。手动补传忽略退避时间，但不能重复认领正在发送的记录。"""
     cfg = _load()
     if not (cfg.get("enabled") and cfg.get("base_url")):
         return {"ok": False, "message": "IDH 未启用或未配置地址", "sent": 0, "failed": 0}
@@ -1517,83 +1551,36 @@ def flush_outbox(force: bool = False) -> dict:
 
     sent = failed = 0
     try:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        con = sqlite3.connect(str(_outbox_db()), timeout=10)
-        try:
-            _ensure_outbox(con)
+        with closing(sqlite3.connect(str(_outbox_db()), timeout=10)) as con:
             con.row_factory = sqlite3.Row
-            if force:
-                rows = con.execute(
-                    "SELECT * FROM idh_outbox WHERE status='pending' ORDER BY id ASC"
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT * FROM idh_outbox WHERE status='pending' "
-                    "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY id ASC",
-                    (now,)).fetchall()
-        finally:
-            con.close()
-
-        for row in rows:
-            # 认领：只有把 pending 改成 sending 成功的那一方才发，避免重复回填
-            con = sqlite3.connect(str(_outbox_db()), timeout=10)
-            try:
-                cur = con.execute(
-                    "UPDATE idh_outbox SET status='sending', updated_at=? "
-                    "WHERE id=? AND status='pending'", (now, row["id"]))
-                con.commit()
-                claimed = cur.rowcount == 1
-            finally:
-                con.close()
-            if not claimed:
-                continue
-
-            try:
-                item = json.loads(row["payload_json"])
-            except Exception as e:
-                item, last_error = None, f"报文体损坏: {e}"
-            else:
-                last_error = ""
-
-            if item is not None:
+            for row_id in _pending_ids(con, force):
+                row = _claim_message(con, row_id, force)
+                if not row:
+                    continue
                 try:
-                    if item.get("kind") == "identity":
-                        upload_identity(item.get("items") or [],
-                                        item.get("wo_no", ""), item.get("test_code", ""))
-                    else:
-                        fill_results(
-                            [{"sn": item.get("sn", ""), "passed": bool(item.get("passed", False)),
-                              "result": item.get("result") or {},
-                              "fail_items": item.get("fail_items") or [],
-                              "test_type": item.get("test_type") or ""}],
-                            wo_no=item.get("wo_no", ""), test_code=item.get("test_code", ""),
-                            test_type=item.get("test_type") or "",
-                        )
-                    last_error = ""
-                except Exception as e:
-                    last_error = str(e)
-
-            con = sqlite3.connect(str(_outbox_db()), timeout=10)
-            try:
-                if not last_error:
-                    con.execute(
-                        "UPDATE idh_outbox SET status='sent', attempts=attempts+1, "
-                        "last_error='', updated_at=? WHERE id=?", (now, row["id"]))
-                    sent += 1
-                else:
-                    attempts = int(row["attempts"] or 0) + 1
-                    # 反复失败（工单号错、平台拒绝等）不再无限重试，标 dead 交人工处理
+                    item = _send_message(row["payload_json"])
+                except Exception as exc:
+                    # TimeoutError() 等异常没有文本，不能根据 str(exc) 判断成功。
+                    error = str(exc) or type(exc).__name__
+                    attempts = row["attempts"] + 1
                     status = "dead" if attempts >= MAX_ATTEMPTS else "pending"
-                    nxt = datetime.now().timestamp() + _backoff_seconds(attempts)
-                    nxt_s = datetime.fromtimestamp(nxt).strftime("%Y-%m-%d %H:%M:%S")
-                    con.execute(
-                        "UPDATE idh_outbox SET status=?, attempts=?, last_error=?, "
-                        "next_retry_at=?, updated_at=? WHERE id=?",
-                        (status, attempts, last_error[:500], nxt_s, now, row["id"]))
+                    now = datetime.now()
+                    retry = now + timedelta(seconds=_backoff_seconds(attempts))
+                    with con:
+                        con.execute(
+                            "UPDATE idh_outbox SET status=?, attempts=?, last_error=?, "
+                            "next_retry_at=?, updated_at=? WHERE id=?",
+                            (status, attempts, error[:500], retry.strftime("%Y-%m-%d %H:%M:%S"),
+                             now.strftime("%Y-%m-%d %H:%M:%S"), row_id))
                     failed += 1
-                con.commit()
-            finally:
-                con.close()
+                else:
+                    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    with con:
+                        con.execute(
+                            "UPDATE idh_outbox SET status='sent', attempts=attempts+1, "
+                            "last_error='', updated_at=? WHERE id=?", (now, row_id))
+                        _supersede_older(con, row["sn"], item, before_id=row_id)
+                    sent += 1
     finally:
         _flush_lock.release()
 
@@ -1603,24 +1590,18 @@ def flush_outbox(force: bool = False) -> dict:
             "message": f"补传完成：成功 {sent}，失败 {failed}"}
 
 
-def supersede_pending(sn: str) -> int:
-    """直连回填成功后，把该 SN 在队列里的旧报文体作废，避免旧结果覆盖新结果。"""
-    if not sn:
+def supersede_pending(sn: str, wo_no: str, test_code: str, kind: str) -> int:
+    """只作废同一台设备、同一工单和同一类消息的旧记录。"""
+    if not sn or not test_code:
         return 0
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    con = sqlite3.connect(str(_outbox_db()), timeout=10)
     try:
-        _ensure_outbox(con)
-        cur = con.execute(
-            "UPDATE idh_outbox SET status='superseded', updated_at=? "
-            "WHERE sn=? AND status='pending'", (now, sn))
-        con.commit()
-        return cur.rowcount
+        with closing(sqlite3.connect(str(_outbox_db()), timeout=10)) as con, con:
+            _ensure_outbox(con)
+            con.execute("BEGIN IMMEDIATE")
+            return _supersede_older(con, sn, {"wo_no": wo_no, "test_code": test_code, "kind": kind})
     except Exception as e:
         logger.warning(f"作废旧待回传记录失败（忽略）: {e}")
         return 0
-    finally:
-        con.close()
 
 
 async def outbox_loop(interval: float = 60.0) -> None:
