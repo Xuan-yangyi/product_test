@@ -225,3 +225,9 @@
    - 证据：`reports/rework-b1-backport-20261228/logs/tests-and-repro-hf5-rework-sim-plus-b1.log` → 132 passed + 3 复现场景 passed；`apply-check-hf5-0025e4c.log` 证明直接 apply B1 到 hf5 会因缺 `test_rework_core.py` 失败，必须先打 optional 16 文件范围。
 3. **路径 A（hf6 GO 整体发布）**：hf6 完整发布必须确认包含上述后端范围（返工 16 文件 + B1 2 文件 + `cfg/rework_config.json`）；`/tmp/pt_2227_hf6.tar.gz` overlay 包本身**不含** `idh_service`/`interface_loop`，不能假设 hf6 GO 就自带返工后端。
 4. **结论：方案 C（仅 Qt 覆盖 hf5 后端）不可行**；只 Qt 覆盖 hf5 时返工功能整体不可用。发布须走 B（hf5 源码快照 + 后端 16 文件 + B1 + Qt 补丁 + 开 `rework_config.json`）或 A（hf6 完整后端含返工范围 + Qt 候选）。
+
+### 10.3 运营风险（发布前必须同步产线/IDH 侧）
+
+- **风险：现网 hf5 的 Qt 已显示返工 UI，但生产平台后端没有返工代码。** 现网二进制 `e5b6ab6a…` 已含返工基础 UI（`新 DEVICE_SN`=5、`请重贴标签`=2、`relabel_required`=2、`可自动匹配`=2、`人工确认可用`=3），而 SE9 现网 `2.2.27-hf5` 后端 `grep rework`=0、`idh_service.py` md5 `a3d1766f…`（见 10.1）。同时生产 IDH 侧已具备返工单能力（`order_type=rework`、`rework_of_test_code`、`new_device_sn`、`identity_key`/`claim_identity`）。
+- **后果**：在平台后端发布（路径 A 或 B 完成、`cfg/rework_config.json` 开启）之前，若生产 IDH 创建/下发返工单，现网 hf5 Qt 会按生产单流程处理返工工单——后端 `idh/work-order` 不返回 `order_type/identity_policy/new_device_sn` 等字段、`idh/task` 与 `interface/loop` 不识别返工策略/认领/回填，会出现界面显示与后端行为不一致，存在误操作风险（例如按普通生产单导号/建任务，或 reburn 新号未被识别）。
+- **要求**：平台后端发布前，生产 IDH 不应创建/下发返工单（`order_type=rework` / `RW*` 产测码）；已存在的返工测试单应保持停止/不派发。该条由 VO_product_test 同步 VO_product2/代码开发；测试员只读记录，不操作生产 IDH/平台。
