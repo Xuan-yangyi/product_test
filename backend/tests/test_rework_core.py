@@ -30,16 +30,19 @@ def _install(monkeypatch, mocker, tmp_path, payload, *, line="SE13",
 
 # ---------------------------------------------------------------- 产测码
 def test_normalize_test_code_boundaries_and_chars():
-    assert idh_service.normalize_test_code("A" * 4) == "A" * 4
+    # 边界语义：4/7/8/11/16/17/32 位都必须接受（^[0-9A-Z]{4,32}$）
+    for n in (4, 7, 8, 11, 16, 17, 32):
+        assert idh_service.normalize_test_code("A" * n) == "A" * n
     assert idh_service.normalize_test_code(fx.PROD_CODE) == fx.PROD_CODE
     assert idh_service.normalize_test_code(fx.RW_CODE) == fx.RW_CODE
     assert idh_service.normalize_test_code(fx.RW_CODE_16) == fx.RW_CODE_16
-    assert idh_service.normalize_test_code("A" * 32) == "A" * 32
     assert idh_service.normalize_test_code(" aatekhp8rw1 ") == fx.RW_CODE
     assert idh_service.normalize_test_code("AATEKHP8-RW1") == fx.RW_CODE
     for bad in ("A" * 3, "A" * 33, "AATEKHP8_1", "AATEKHP8!"):
         with pytest.raises(ValueError):
             idh_service.normalize_test_code(bad)
+    with pytest.raises(ValueError, match="4-32"):
+        idh_service.normalize_test_code("A" * 3)
 
 
 # ---------------------------------------------------------------- 归一化
