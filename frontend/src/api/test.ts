@@ -1,8 +1,7 @@
 import http from './http'
-import type { TestType, TestTask, TestCaseConfig } from '@/types'
 
 export interface CreateTestParams {
-  test_type: TestType
+  test_type: string // 测试类型由产品配置动态生成
   product_model: string
   serial_port?: string
   device_ip?: string

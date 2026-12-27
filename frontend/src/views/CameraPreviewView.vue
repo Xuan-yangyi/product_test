@@ -13,14 +13,17 @@
 
       <!-- 板子离线状态条：仅离线时出现。唯一的手动恢复入口，必须显眼。 -->
       <el-tag v-if="boardOffline" type="danger" effect="dark" style="margin-right:8px">板子未连接</el-tag>
-      <el-button v-if="boardOffline" type="warning" size="small" @click="reconnectBoard">重连板子</el-button>
+      <el-tag v-else-if="failed.size" type="warning">{{ failedLabels }}预览未连接</el-tag>
+      <el-button v-if="boardOffline || failed.size" type="warning" size="small" @click="reconnectBoard">
+        {{ boardOffline ? '重连板子' : '重连画面' }}
+      </el-button>
 
       <el-button type="success" @click="finishDialog = true">调节帮助</el-button>
     </div>
 
     <!-- ② 双路实时画面 (WebRTC) -->
     <div class="boards">
-      <el-card v-for="s in ['front','back']" :key="'wr-'+s" shadow="never" class="board-card">
+      <el-card v-for="s in sides" :key="'wr-'+s" shadow="never" class="board-card">
         <template #header>
           <div class="card-head">
             <span class="title">{{ sideLabel(s) }}
@@ -154,14 +157,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { QuestionFilled } from '@element-plus/icons-vue'
 import {
-  cameraApi, streamUrl, latestCaptureImageUrl, RES_OPTIONS,
-  type CamStatus, type CamRes, type CamSide, type LatestCapture,
+  cameraApi, latestCaptureImageUrl,
+  type CamStatus, type CamSide, type LatestCapture,
 } from '@/api/camera'
+import { openCamera, type CameraName } from '@/services/cameraStream'
 
 const router = useRouter()
 const br = ref(0.9)
@@ -170,49 +174,61 @@ const filterStyle = computed(() => ({
   filter: "brightness(" + br.value + ") contrast(" + ct.value + ")"
 }))
 
-// V4.0 WebRTC
-const pcMap = new Map()
-const videoRefs = new Map()
+const sides = ['front', 'back'] as const
+const videoRefs = new Map<CameraName, HTMLVideoElement>()
+const streams = new Map<CameraName, () => void>()
+const failed = ref(new Set<CameraName>())
+const failedLabels = computed(() => [...failed.value]
+  .map(name => name === 'screen' ? '屏幕' : sideLabel(name)).join('、'))
 const webrtcConnecting = ref(true)
+const boardOffline = ref(false)
+const OFFLINE_THRESHOLD = 3
+let session: AbortController | undefined
 
-// —— 板子离线处理：完全停 + 手动恢复（不做任何自动重试）——
-// 为什么不自动重试：板子没接时重试永远不会成功，只会刷日志/刷弹窗。
-// 连续失败到阈值就停手，显示"板子未连接"，由用户点"重连板子"恢复。
-const OFFLINE_THRESHOLD = 3     // 轮询/建流连续失败多少次判定离线并停手
-const boardOffline = ref(false) // 真 => 页面显示离线条，所有轮询/重连已停
-let whepFails = 0               // WebRTC 建流连续失败次数（两路合计）
+function setVideoRef(name: CameraName, el: unknown) {
+  if (el instanceof HTMLVideoElement) videoRefs.set(name, el)
+  else videoRefs.delete(name)
+}
 
-function setVideoRef(c, el) { if (el) videoRefs.set(c, el) }
-function stopWebRTC(c) { const p=pcMap.get(c); if(p){p.close();pcMap.delete(c)} const v=videoRefs.get(c); if(v)v.srcObject=null }
-async function startWebRTC(c, u, delay) {
- if(delay>0) await new Promise(r=>setTimeout(r,delay))
- stopWebRTC(c)
- const pc=new RTCPeerConnection({iceServers:[]}); pcMap.set(c,pc); pc.addTransceiver('video',{direction:'recvonly'})
- pc.oniceconnectionstatechange=()=>{ const s=pc.iceConnectionState; if(s==='failed'||s==='disconnected'){console.warn('WebRTC '+c+' lost');stopWebRTC(c);onWebrtcFail(c,u)} }
- pc.ontrack=(ev)=>{ const v=videoRefs.get(c); if(v&&ev.streams[0]){v.srcObject=ev.streams[0];if(c==='front')webrtcConnecting.value=false} }
- try{ const o=await pc.createOffer(); await pc.setLocalDescription(o)
-  await new Promise(r=>{if(pc.iceGatheringState==='complete')r();else{const ck=()=>{if(pc.iceGatheringState==='complete')r();else setTimeout(ck,200)};ck()}})
-  const r=await fetch('/api/v1/camera/webrtc/whep/cam_'+c,{method:'POST',headers:{'Content-Type':'application/sdp'},body:pc.localDescription.sdp})
-  if(!r.ok)throw new Error('WHEP '+r.status); await pc.setRemoteDescription({type:'answer',sdp:await r.text()})
-  console.log('WebRTC '+c+' connected'); whepFails=0
- }catch(e){console.warn('WebRTC '+c+':',e);stopWebRTC(c);onWebrtcFail(c,u)} }
-// WebRTC 建流失败：累计到阈值就停手判离线，否则有限次温和重试(3s)。
-function onWebrtcFail(c: string, u: string){
-  if(boardOffline.value) return                 // 已判离线：彻底停，等手动重连
-  whepFails++
-  if(whepFails>=OFFLINE_THRESHOLD*2){            // 两路合计，阈值放宽一倍
-    goOffline()                                  // 停所有轮询与重连
-  } else {
-    startWebRTC(c,u,3000)                         // 未到阈值前仍温和重试一次
+async function toggleFullscreen(name: CameraName) {
+  const video = videoRefs.get(name)
+  if (!video) return
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await video.requestFullscreen()
+  } catch {
+    ElMessage.warning('当前窗口无法切换全屏')
   }
 }
-async function initWebRTC(){ try{ const cfg=await(await fetch('/api/v1/camera/webrtc/config')).json()
- for(const cn of cfg.cams) startWebRTC(cn,cfg.boardUrl, cn==='front'?1000:2000) }catch(e){console.error('WebRTC init:',e)} }
 
+async function initWebRTC(controller: AbortController) {
+  const { signal } = controller
+  const timer = window.setTimeout(() => {
+    if (!signal.aborted) goOffline()
+  }, 10000)
+  signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true })
+  try {
+    const response = await fetch('/api/v1/camera/webrtc/config', { signal })
+    if (!response.ok) throw new Error('预览配置读取失败')
+    const { cams } = await response.json()
+    if (signal.aborted) return
+    for (const [name, video] of videoRefs) {
+      if (!cams.includes(name)) continue
+      streams.set(name, openCamera(name, video, state => {
+        if (signal.aborted) return
+        if (name === 'front') webrtcConnecting.value = state === 'connecting'
+        if (state === 'offline') failed.value.add(name)
+        if (failed.value.size === streams.size) goOffline()
+      }))
+    }
+    if (!streams.size) goOffline()
+  } catch {
+    if (!signal.aborted) goOffline()
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
 
-const res = ref<CamRes>('1080p')       // 默认 1080p：4K 单路 84Mbps、编码限速 5.7fps，
-                                       // 观感延迟约 1.5-2s；1080p 约 1s，细节仍够核对 SN。
-                                       // 要看铭牌小字可临时切 4K（上拉框内可选）。
 const cameras = ref<CamStatus[]>([])
 // 第三路（屏幕/HDMI）：直接从预览画面取样算亮度，不额外拉 RTSP 会话
 // （相机并发会话有限，额外拉流会和预览抢连接）
@@ -222,18 +238,23 @@ const screenPass = computed<boolean | null>(() => {
   if (!s) return null
   return s.max >= 200 && s.ratio >= 0.005
 })
-let screenTimer: any = null
+let screenTimer: number | undefined
 function sampleScreen() {
-  const v = videoRefs.get('screen') as HTMLVideoElement | undefined
+  const v = videoRefs.get('screen')
   if (!v || !v.videoWidth || v.readyState < 2) { screenStats.value = null; return }
   const W = 160, H = 120
   const cv = document.createElement('canvas')
   cv.width = W; cv.height = H
-  const ctx = cv.getContext('2d', { willReadFrequently: true } as any)
+  const ctx = cv.getContext('2d', { willReadFrequently: true })
   if (!ctx) return
-  ctx.drawImage(v, 0, 0, W, H)
   let data: Uint8ClampedArray
-  try { data = ctx.getImageData(0, 0, W, H).data } catch { return }
+  try {
+    ctx.drawImage(v, 0, 0, W, H)
+    data = ctx.getImageData(0, 0, W, H).data
+  } catch {
+    screenStats.value = null
+    return
+  }
   // 与后端一致的 ROI：横向 30%~70%，纵向 25%~75%
   let max = 0, bright = 0, sum = 0, n = 0
   for (let y = Math.floor(H * 0.25); y < Math.floor(H * 0.75); y++) {
@@ -247,8 +268,6 @@ function sampleScreen() {
   }
   screenStats.value = n ? { max, ratio: bright / n, mean: Math.round(sum / n) } : null
 }
-const tick = ref(0)                    // 换值即强制 <img> 重连
-const fps = ref(0)
 const finishDialog = ref(false)
 
 // —— 底部回显 ——
@@ -256,29 +275,12 @@ const cap = ref<LatestCapture>({ ok: true, has: false })
 const capTick = ref(0)                 // 每次发现新抓拍就换值，逼 <img> 重取
 let lastCapKey = ''                    // 去重用：SN+时间戳，避免每 2s 白刷一张图
 
-const curResHint = computed(
-  () => RES_OPTIONS.find((o) => o.value === res.value)?.hint ?? '',
-)
-
 // V3.0：不再有"停预览→重启推流"的步骤，一条命令起识别（预览随之内嵌启动）
 const commands = [
   'sudo systemctl restart product-test-sn-monitor',
   'sudo systemctl status product-test-sn-monitor',
   'journalctl -u product-test-sn-monitor -f',
 ]
-
-type ViewState = 'init' | 'running' | 'stalled' | 'stopped'
-
-/** 由 V3.0 板子的 status 字段推导页面状态。
- *  V3.0 没有 state 字段 —— 板子那边只如实报告"这一路解码出没出帧"，
- *  "画面是不是新鲜"由前端按 age 判断（阈值给宽，调机时人不希望标签乱跳）。 */
-function viewState(c: CamStatus | undefined): ViewState {
-  if (!c) return 'init'
-  if (c.err && !c.source_ok) return 'stopped'
-  if (!c.source_ok) return 'init'
-  if (c.age !== null && c.age > 5) return 'stalled'
-  return 'running'
-}
 
 // 正面相机是否在线：离线时不再显示「识别中」，避免误以为正在识别
 const frontOnline = computed<boolean>(() => {
@@ -288,21 +290,6 @@ const frontOnline = computed<boolean>(() => {
 
 function sideLabel(name: CamSide) {
   return name === 'front' ? '正面' : '背面'
-}
-
-function stateLabel(s: ViewState) {
-  return {
-    init: '相机未就绪',
-    running: '已连接',
-    stalled: '画面停滞',
-    stopped: '已停止',
-  }[s] ?? s
-}
-
-function tagType(s: ViewState) {
-  if (s === 'running') return 'success'
-  if (s === 'stalled') return 'warning'
-  return 'info'
 }
 
 function copy(text: string) {
@@ -317,101 +304,63 @@ function goSnCapture() {
   router.push('/sn-captures')
 }
 
-/** 分辨率变化：先告诉板子切档，再重连 <img>（不重连的话浏览器还挂着旧流） */
-async function onResChange(v: CamRes) {
-  try {
-    await cameraApi.setResolution(v)
-    ElMessage.success('档位已切换，画面重连中')
-  } catch (e: unknown) {
-    ElMessage.error(extractErr(e, '档位切换失败'))
-  }
-  tick.value++
-}
-
-function reloadStreams() {
-  tick.value++
-  ElMessage.info('正在重连画面…')
-}
-
-/** 流断掉的那几路：<img> 一旦 error 不会自己重试，由下面的 keepalive 定时重连。 */
-const failed = ref<Set<CamSide>>(new Set())
-
-function onImgError(name: CamSide) {
-  failed.value = new Set(failed.value).add(name)
-}
-
-function extractErr(e: unknown, fallback: string): string {
-  const d = (e as { detail?: unknown })?.detail
-  return typeof d === 'string' ? d : fallback
-}
-
-/** 轮询板子状态。V3.0 板子直接给编码帧数与平均耗时，
- *  比 V2 靠 frames 差值估算更准，所以这里只取结果不再自己算帧率。 */
-async function poll() {
-  if (boardOffline.value) return                 // 已离线：停表，不再轮询
-  try {
-    const r = await cameraApi.status()
-    cameras.value = r.cameras
-    fps.value = Math.round(r.fps_cap ?? 0)
-    pollFails = 0                                 // 成功：清零离线计数
-    // 该路已经能出帧了就把重连标记摘掉，让 <img> 自己接管
-    if (failed.value.size) {
-      const next = new Set(failed.value)
-      for (const c of r.cameras) {
-        if (c.source_ok && c.age !== null && c.age < 5 && next.has(c.name)) {
-          next.delete(c.name)
-        }
-      }
-      failed.value = next
-    }
-  } catch {
-    // 静默：拦截器已跳过弹窗（silent），这里只累计失败
-    cameras.value = cameras.value.map((c) => ({ ...c, source_ok: false, err: '' }))
-    fps.value = 0
-    if (++pollFails >= OFFLINE_THRESHOLD) { goOffline(); return }
-  }
-  pollTimer = window.setTimeout(poll, 2000)       // 在线才排下一轮
-}
-
 let pollTimer: number | undefined
 let capTimer: number | undefined
-let keepAliveTimer: number | undefined
 let pollFails = 0
 
-/** 判定板子离线：停掉所有定时器与 WebRTC 重连，显示离线条。不再发任何自动请求。 */
+async function poll(signal: AbortSignal) {
+  if (signal.aborted) return
+  try {
+    const response = await cameraApi.status(signal)
+    if (signal.aborted) return
+    cameras.value = response.cameras
+    pollFails = 0
+  } catch {
+    if (signal.aborted) return
+    cameras.value = []
+    if (++pollFails >= OFFLINE_THRESHOLD) {
+      goOffline()
+      return
+    }
+  }
+  pollTimer = window.setTimeout(() => poll(signal), 2000)
+}
+
+function stopPreview() {
+  session?.abort()
+  window.clearTimeout(pollTimer)
+  window.clearTimeout(capTimer)
+  window.clearInterval(screenTimer)
+  streams.forEach(stop => stop())
+  streams.clear()
+  cameras.value = []
+  screenStats.value = null
+}
+
 function goOffline() {
+  stopPreview()
   boardOffline.value = true
   webrtcConnecting.value = false
-  if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = undefined }
-  if (capTimer) { window.clearTimeout(capTimer); capTimer = undefined }
-  for (const c of ['front', 'back']) stopWebRTC(c)
-  console.warn('板子判定离线，已停止自动轮询，等待手动重连')
 }
 
-/** 唯一恢复入口：重置计数 + 清离线 + 重启轮询与 WebRTC。
- *  被"重连板子"按钮和 onMounted 调用 —— 保证进页面必探、点按钮必恢复。 */
 function reconnectBoard() {
+  stopPreview()
+  session = new AbortController()
   boardOffline.value = false
   pollFails = 0
-  whepFails = 0
+  failed.value.clear()
   webrtcConnecting.value = true
-  initWebRTC()
-  tick.value++
-  poll()
-  pollCapture()
+  initWebRTC(session)
+  poll(session.signal)
+  pollCapture(session.signal)
+  screenTimer = window.setInterval(sampleScreen, 3000)
 }
 
-/** <img> 一旦 error 就彻底不干活了。定时换 tick 让它重连，直到板子那边恢复。 */
-function keepAlive() {
-  if (failed.value.size) tick.value++
-}
-
-/** 轮询板子上的最新抓拍（只读）。
- *  没抓到图时不报错、不弹消息 —— 调机阶段"还没有抓拍"是常态，不是故障。 */
-async function pollCapture() {
-  if (boardOffline.value) return                 // 已离线：停表
+async function pollCapture(signal: AbortSignal) {
+  if (signal.aborted) return
   try {
-    const r = await cameraApi.latestCapture()
+    const r = await cameraApi.latestCapture(signal)
+    if (signal.aborted) return
     cap.value = r
     if (r.has) {
       const key = `${r.sn}_${r.ts}`     // 只在真的换了新抓拍时才重取图
@@ -421,27 +370,14 @@ async function pollCapture() {
       }
     }
   } catch {
-    // 静默：空态由卡片自行显示；是否离线由 poll 统一判定
+    if (signal.aborted) return
     cap.value = { ok: false, has: false }
   }
-  if (!boardOffline.value) capTimer = window.setTimeout(pollCapture, 2000)
+  capTimer = window.setTimeout(() => pollCapture(signal), 2000)
 }
 
-onMounted(() => {
-  // 进页面即走恢复入口：建流 + 探一次状态/抓拍。失败会自动走 goOffline。
-  reconnectBoard()
-  keepAliveTimer = window.setInterval(keepAlive, 5000)
-  // 屏幕亮度每 3s 从预览画面采一次（无需额外拉流，也不用点按钮）
-  screenTimer = window.setInterval(sampleScreen, 3000)
-})
-
-onBeforeUnmount(() => {
-  boardOffline.value = true          // 阻止在途请求回来后再排下一轮
-  if (pollTimer) window.clearTimeout(pollTimer)
-  if (capTimer) window.clearTimeout(capTimer)
-  if (keepAliveTimer) window.clearInterval(keepAliveTimer)
-  if (screenTimer) window.clearInterval(screenTimer)
-})
+onMounted(reconnectBoard)
+onBeforeUnmount(stopPreview)
 </script>
 
 <style scoped>
