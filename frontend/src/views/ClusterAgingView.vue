@@ -77,7 +77,7 @@
         <!-- Athena2(SE9/EVB): 按循环/重启次数 -->
         <template v-else>
           <el-form-item label="循环次数">
-            <el-input-number v-model="clusterParams.loop" :min="0" :max="9999" />
+            <el-input-number v-model="clusterParams.loop" :min="1" :max="9999" />
           </el-form-item>
           <el-form-item label="重启次数">
             <el-input-number v-model="clusterParams.reboot" :min="0" :max="999" />

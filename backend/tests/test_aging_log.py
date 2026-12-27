@@ -49,6 +49,17 @@ def test_start_checks_command_exit(aging):
     assert not steps["run_aging_test"](ctx)
 
 
+@pytest.mark.parametrize("loop,reboot,expected", [(1, 0, True), (0, 0, False), (1, -1, False)])
+def test_se9_default_allows_aging_without_reboot(aging, monkeypatch, loop, reboot, expected):
+    device, ctx, steps = aging
+    original = device.exec_cmd
+    monkeypatch.setattr(device, "exec_cmd", lambda cmd, **kw: (
+        ("bm1688", "", 0) if "bm_version" in cmd else original(cmd, **kw)))
+    ctx["params"] = {"loop": loop, "reboot": reboot}
+    assert steps["run_aging_test"](ctx) is expected
+    assert device.started is expected
+
+
 @pytest.mark.parametrize("tail,expected", [
     (b"AGING_PASS_ALL\n", True),
     (b"AGING_PASS_ALL\nAGING_FAIL: final\n", False),

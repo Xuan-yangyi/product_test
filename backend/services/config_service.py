@@ -664,8 +664,8 @@ class ConfigService:
                             except (TypeError, ValueError):
                                 _push_syslog(f"loop/reboot 非法: loop={loop!r}, reboot={reboot!r}")
                                 return False
-                            if loop < 1 or reboot < 1:
-                                _push_syslog(f"loop/reboot 必须 >= 1，当前 loop={loop}, reboot={reboot}")
+                            if loop < 1 or reboot < 0:
+                                _push_syslog(f"loop 必须 >= 1，reboot 必须 >= 0，当前 loop={loop}, reboot={reboot}")
                                 return False
 
                         _push_syslog(f"启动老化测试: loop={loop}, reboot={reboot}, chip_type={chip_type}")
