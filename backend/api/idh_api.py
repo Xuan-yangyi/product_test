@@ -29,6 +29,9 @@ class WorkOrderReq(BaseModel):
     wo_no: str = ""
     test_code: str = ""
     line: str = ""              # 导入号池时使用的产品线/批次
+    operator: str = ""
+    allow_attested: bool = False
+    reason: str = ""
 
 
 class ResultItem(BaseModel):
@@ -116,6 +119,21 @@ def work_order(req: WorkOrderReq):
     """拉取工单信息与待测 SN（不导入号池）。"""
     try:
         data = idh_service.fetch_work_order(req.wo_no, req.test_code)
+        try:
+            from ..services import firmware_manager, firmware_prepare
+            fw = data.get("firmware")
+            if (firmware_manager.auto_provision_enabled()
+                    and isinstance(fw, dict) and fw):
+                data["firmware_prepare"] = firmware_prepare.start_job(
+                    req.test_code, req.wo_no,
+                    operator=req.operator or "qt",
+                    allow_attested=req.allow_attested, reason=req.reason,
+                    order=data)
+        except Exception as e:
+            data["firmware_prepare"] = {
+                "status": "failed", "stage": "failed",
+                "error_code": getattr(e, "code", "prepare_failed"),
+                "error_message": str(e)[:300]}
         return {"code": 0, "message": "success", "data": data}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
