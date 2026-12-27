@@ -1511,6 +1511,13 @@ class InterfaceLoopTask:
         self._log(msg)
         self._update(relabel_required=1, message=msg)
 
+    def _relabel_hint(self) -> str:
+        """已置 relabel_required 时给任务结束消息追加提示（失败/停止也不能丢）。"""
+        if not self.cfg.get("relabel_required"):
+            return ""
+        ds = str(self.cfg.get("current_device_sn") or "")
+        return f"；请重贴标签（新 DEVICE_SN={ds}）"
+
     def _version_precheck_warning(self) -> str:
         """P2 版本预检：no_flash 且板端 bm_version 落后目标 manifest → 返回告警文本。
 
@@ -1912,7 +1919,8 @@ class InterfaceLoopTask:
                         self._log(f"板端 DEVICE_SN 已是 {ds}，跳过烧写")
                     else:
                         self._log(burn.get("message") or f"已写入 DEVICE_SN={ds}")
-                    self._mark_relabel_required(ds)
+                        # SE13 reburn 实际烧入新号：立即标记重贴标签（不依赖测试结果）
+                        self._mark_relabel_required(ds)
                     if self._stop.is_set() or getattr(self, "_stop_requested", False):
                         return
                 self._update(current_step="checking_device",
@@ -1945,13 +1953,16 @@ class InterfaceLoopTask:
                         self._log(f"任务已停止，忽略设备检查异常: {e}")
                         return
                     self._update(status="paused", current_step="paused",
-                                 message=f"设备不可用（{ds}）：{e}",
+                                 message=(f"设备不可用（{ds}）：{e}"
+                                          + self._relabel_hint()),
                                  last_error=str(e))
                     self._log(f"设备不可用，任务暂停: {e}")
                     self._play_prompt(False, [f"设备不可用: {e}"])
                     return
                 # SM13 flash reburn：刷机后 OEM 已回读为新号，此时即需重贴标签
-                self._mark_relabel_required(ds)
+                # （SE13 已在 SSH 烧写成功处置位；skipped 不置位）
+                if self._line() != "SE13":
+                    self._mark_relabel_required(ds)
                 if self._stop.is_set() or getattr(self, "_stop_requested", False):
                     return
                 if self._is_rework() and self._flash_policy() == "no_flash":
@@ -1991,29 +2002,18 @@ class InterfaceLoopTask:
                             self._claim_key_for(ds), self.task_id, "passed")
                     except Exception as e:
                         self._log(f"标记工单 SN 通过失败: {e}")
-                    pass_kw = {}
-                    pass_msg = f"Device SN {ds} 测试通过"
-                    if (self._is_rework()
-                            and self._identity_policy() == "reburn"):
-                        # reburn 成功：需重贴标签（SE13/SM13 都置），消息带新 DEVICE_SN
-                        pass_kw["relabel_required"] = 1
-                        pass_msg += f"；请重贴标签（新 DEVICE_SN={ds}）"
-                        self._log(f"reburn 完成，请重贴标签（新 DEVICE_SN={ds}）")
+                    # relabel_required 已在身份写入成功时置位；此处只把提示带进消息
+                    pass_msg = f"Device SN {ds} 测试通过" + self._relabel_hint()
                     self._update(last_passed_sn=ds, consecutive_failures=0,
                                  total_pass=int(self.cfg.get("total_pass") or 0) + 1,
                                  last_result="pass", last_error="",
                                  current_test_id=test_id, current_step="idle",
-                                 message=pass_msg, **pass_kw)
+                                 message=pass_msg)
                     if max_cycles and cycle >= max_cycles:
-                        done_kw = {}
-                        done_msg = f"达到计划轮次 {max_cycles}"
-                        if (self._is_rework()
-                                and self._identity_policy() == "reburn"):
-                            done_kw["relabel_required"] = 1
-                            done_msg += f"；请重贴标签（新 DEVICE_SN={ds}）"
                         self._update(status="stopped", current_step="done",
-                                     message=done_msg, finished_at=_now(),
-                                     **done_kw)
+                                     message=(f"达到计划轮次 {max_cycles}"
+                                              + self._relabel_hint()),
+                                     finished_at=_now())
                         try:
                             self._release_tftp()
                         except Exception:
@@ -2042,7 +2042,8 @@ class InterfaceLoopTask:
                                  current_test_id=test_id, current_step="failed",
                                  status="stopped", finished_at=_now(),
                                  message=(f"Device SN {ds} 测试失败，任务停止"
-                                          + (f"：{fails[0]}" if fails else "")))
+                                          + (f"：{fails[0]}" if fails else "")
+                                          + self._relabel_hint()))
                     self._log(f"Device SN {ds} 测试失败，任务停止")
                     try:
                         self._release_tftp()

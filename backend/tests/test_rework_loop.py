@@ -402,3 +402,104 @@ class _FakeDb:
 
     def close(self):
         pass
+
+
+# ---------------------------------------------------------------- relabel 置位时机
+def test_reburn_boot1_patch_success_then_test_fail_keeps_relabel(monkeypatch):
+    """SM13 reburn+no_flash：写号成功即置 relabel_required=1，测试失败也不清零。"""
+    t = _run_task(identity_policy="reburn")
+    t._claim_item = lambda: {
+        "device_sn": "NEW-DEV-1", "sn": "SN0-1", "mac0": "", "mac1": "",
+        "claim_key": "SN0-1", "ref_device_sn": "SN0-1",
+    }
+    t._write_oem_item = lambda item: None
+    t._boot1_patch_device_sn = lambda item: {"ok": True, "message": "boot1 ok"}
+    t._start_test = lambda ds: "T1"
+    t._wait_test = lambda tid: (False, ["USB检查: fail"], "err")
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda *a, **k: None)
+    monkeypatch.setattr("backend.services.interface_loop._db",
+                        lambda: _FakeDb())
+
+    t._run()
+
+    assert t.cfg["last_result"] == "fail"
+    assert t.cfg["status"] == "stopped"
+    assert t.cfg["relabel_required"] == 1
+    # 写号成功那一刻就已置位，早于测试结果
+    first_relabel = next(i for i, u in enumerate(t.updates)
+                         if u.get("relabel_required") == 1)
+    fail_idx = next(i for i, u in enumerate(t.updates)
+                    if u.get("last_result") == "fail")
+    assert first_relabel < fail_idx
+    assert "请重贴标签" in str(t.cfg.get("message"))
+
+
+def test_reburn_se13_burn_success_then_stop_keeps_relabel(monkeypatch):
+    """SE13 reburn：SSH 烧写成功后立即置 relabel_required=1，任务停止仍保留。"""
+    t = _run_task(test_type="se13_interface_test", product_model="SE13",
+                  flash_policy="flash", identity_policy="reburn")
+    t._claim_item = lambda: {
+        "device_sn": "NEW-DEV-SE13", "sn": "", "mac0": "", "mac1": "",
+        "claim_key": "OLD-DEV-SE13", "ref_device_sn": "OLD-DEV-SE13",
+    }
+    t._write_oem_item = lambda item: None
+    t._burn_device_sn_on_board = lambda item: {
+        "ok": True, "skipped": False, "message": "已写入 DEVICE_SN=NEW-DEV-SE13"}
+    t._check_device = lambda ds, item=None: (_ for _ in ()).throw(
+        RuntimeError("设备不可用"))
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda *a, **k: None)
+
+    t._run()
+
+    assert t.cfg["status"] == "paused"
+    assert t.cfg["relabel_required"] == 1
+    assert "NEW-DEV-SE13" in str(t.cfg.get("message"))
+    assert "请重贴标签" in str(t.cfg.get("message"))
+
+
+def test_reburn_se13_burn_skipped_does_not_set_relabel(monkeypatch):
+    """SE13 reburn 但板端已是新号（skipped）：不置 relabel_required。"""
+    t = _run_task(test_type="se13_interface_test", product_model="SE13",
+                  flash_policy="flash", identity_policy="reburn")
+    t._claim_item = lambda: {
+        "device_sn": "NEW-DEV-SE13", "sn": "", "mac0": "", "mac1": "",
+        "claim_key": "OLD-DEV-SE13", "ref_device_sn": "OLD-DEV-SE13",
+    }
+    t._write_oem_item = lambda item: None
+    t._burn_device_sn_on_board = lambda item: {
+        "ok": True, "skipped": True, "message": "已是新号"}
+    t._start_test = lambda ds: "T1"
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda *a, **k: None)
+    monkeypatch.setattr("backend.services.interface_loop._db",
+                        lambda: _FakeDb())
+
+    t._run()
+
+    assert t.cfg["last_result"] == "pass"
+    assert not t.cfg.get("relabel_required")
+
+
+def test_reburn_se13_keep_does_not_set_relabel(monkeypatch):
+    """SE13 keep：不烧板、不置 relabel_required。"""
+    t = _run_task(test_type="se13_interface_test", product_model="SE13",
+                  flash_policy="no_flash", identity_policy="keep")
+    t._claim_item = lambda: {
+        "device_sn": "DEV-SE13", "sn": "", "mac0": "", "mac1": "",
+        "claim_key": "DEV-SE13", "ref_device_sn": "DEV-SE13",
+    }
+    t._write_oem_item = lambda item: None
+    t._burn_device_sn_on_board = lambda item: (_ for _ in ()).throw(
+        AssertionError("keep 不应烧板"))
+    t._start_test = lambda ds: "T1"
+    monkeypatch.setattr("backend.services.idh_service.set_work_order_sn_claim",
+                        lambda *a, **k: None)
+    monkeypatch.setattr("backend.services.interface_loop._db",
+                        lambda: _FakeDb())
+
+    t._run()
+
+    assert t.cfg["last_result"] == "pass"
+    assert not t.cfg.get("relabel_required")
