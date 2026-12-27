@@ -39,3 +39,21 @@ target_link_libraries(test_rework_ui PRIVATE Qt5::Widgets Qt5::Network Qt5::Test
 add_test(NAME test_rework_ui COMMAND test_rework_ui)
 set_tests_properties(test_rework_ui PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_rework_detail_walkthrough
+    test_rework_detail_walkthrough.cpp
+    ../api_client.cpp
+    ../pages/interface_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/dialogs.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_rework_detail_walkthrough PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_definitions(test_rework_detail_walkthrough PRIVATE
+    PT_REWORK_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+target_link_libraries(test_rework_detail_walkthrough PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_rework_detail_walkthrough COMMAND test_rework_detail_walkthrough)
+set_tests_properties(test_rework_detail_walkthrough PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
