@@ -1,13 +1,13 @@
-# 返工任务详情走查 fixture（只读快照）
+# 返工任务详情真样本（只读走查用）
 
-数据来源：2026-12-27 对 Round 2 独立平台（`http://127.0.0.1:18099/api/v1`）
-的只读 `GET /interface/loop/tasks/{id}` 响应原样保存，未修改平台数据。
+- `rework_task_detail_real.json`：Round 2 平台任务 `0c3865e46060`
+  （`AATEKHP8RW2`，工位2-SM13，reburn + no_flash）在 **Q-01 修复（9f5c86b）之前**
+  的 GET `/api/v1/interface/loop/tasks/{id}` 原样响应。
+  - 该样本中 `relabel_required=1` 是修复前的历史行为；
+  - Q-01 裁决后：SE13（标签=DEVICE_SN）reburn 才置 1，SM13（标签=SN0）保持 0；
+  - 样本仅用于验证 Qt 任务详情对 `order_type/identity_policy/flash_policy/relabel_required`
+    字段的展示逻辑，**不代表修复后的 SM13 期望值**。
+- `production_task_detail_real.json`：同批生产任务 `045b73259c97`
+  （`AATEKHP8`，工位1-SE13，`relabel_required=0`）原样响应，作为对照。
 
-| 文件 | 来源任务 | 说明 |
-|---|---|---|
-| `rework_task_detail_real.json` | `0c3865e46060`（AATEKHP8RW2，工位2-SM13，rework/reburn/no_flash） | **历史样本**：取自 Q-01 修复（commit `9f5c86b`）并重新部署之前。当时后端 `_mark_relabel_required` 对 SM13 reburn 也置了 `relabel_required=1`，与 D6「SM13 标签=SN0，不重贴」不符；Q-01 已裁决并修复：仅 SE13 reburn 置 `relabel_required=1`，SM13 reburn 保持 0。重新部署后应取一份 SM13 reburn `relabel_required=0` 的新样本替换本备注并补截图。 |
-| `production_task_detail_real.json` | `045b73259c97`（AATEKHP8，工位1-SE13，production） | 生产任务对照样本（不显示返工字段与重贴标签提示）。 |
-
-Qt 侧只按后端下发的 `relabel_required` 字段显示，不按产品线推断：
-- `relabel_required=1` → 显示「重贴标签：需要」+「请重贴标签（新 DEVICE_SN=…）」；
-- `relabel_required=0` → 显示「重贴标签：不需要」，不出现重贴提示。
+待平台重新部署 Q-01 修复后，可取一份 SM13 reburn `relabel_required=0` 的新样本替换。
