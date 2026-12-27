@@ -604,10 +604,7 @@ def test_c23_product_model_with_parentheses_still_se13(monkeypatch, mocker, tmp_
 
 
 # ---------------------------------------------------------------- C-21 / C-22
-# 依赖后端第 2 批（ready=false 拒绝建任务 / deduped=1 视为成功）；先按契约写好，
-# 用 strict xfail 标记为预期 red，后端实现后 XPASS 会提醒移除标记。
-@pytest.mark.xfail(reason="待后端第 2 批：ready=false 拒绝建任务并透出 reason",
-                   strict=True)
+# ready=false 拒绝建任务 / deduped=1 视为成功（后端已实现，取消 xfail）。
 def test_c21_ready_false_rejects_task_creation_with_reason(
         monkeypatch, mocker, tmp_path):
     from fastapi import HTTPException
@@ -616,7 +613,7 @@ def test_c21_ready_false_rejects_task_creation_with_reason(
     pending = fx.rework_pending_payload()
     fake = fx.FakeIdh(order_payload=pending)
     fx.install_fake_idh(monkeypatch, mocker, tmp_path, fake,
-                        line="SE13", code=fx.RW_CODE, wo=WO_SE13)
+                        line="SE13", code=fx.RW_CODE, wo_no=WO_SE13)
     mocker.patch.object(api.station_config, "load", return_value={"stations": [
         {"no": 1, "name": "工位1", "ip": "10.0.0.11", "enabled": True},
     ]})
@@ -639,8 +636,6 @@ def test_c21_ready_false_rejects_task_creation_with_reason(
     assert n == 0
 
 
-@pytest.mark.xfail(reason="待后端第 2 批：fill_results 透出 deduped=1",
-                   strict=True)
 def test_c22_fill_200_deduped_is_success(monkeypatch, mocker, tmp_path):
     stub = _HttpIdhStub(
         order_payload=fx.rework_se13_payload(),
