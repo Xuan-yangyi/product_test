@@ -93,7 +93,7 @@ class InterfacePage : public PageWidget {
   void startManualTests();
   void startAutoTests();
   void openOemBurnDialog();
-  void stopAllTests();
+  void stopAllTests(bool confirm = false);
   void startNextTest();
   void beginTest(const QString &ip);
   void pollCurrentTest();

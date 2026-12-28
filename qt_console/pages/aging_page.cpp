@@ -20,6 +20,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QMessageBox>
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -1608,6 +1609,13 @@ void AgingPage::nodeStart(const QString &testId, QPushButton *button) {
 
 void AgingPage::nodeStop(const QString &testId, QPushButton *button) {
   if (testId.isEmpty()) return;
+  if (QMessageBox::question(
+          this, QStringLiteral("确认停止节点老化"),
+          QStringLiteral("停止该节点的老化测试？\n"
+                         "温度/时长记录会中断，已产生的数据保留。"),
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+      QMessageBox::Yes)
+    return;
   runAction(button, QStringLiteral("停止中…"), QStringLiteral("已停止"), this,
             [this, testId](ActionDone done) {
               api()->post(QStringLiteral("tests/%1/stop").arg(testId),

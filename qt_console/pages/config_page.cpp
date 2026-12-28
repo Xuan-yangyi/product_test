@@ -23,6 +23,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -1254,6 +1255,17 @@ void ConfigPage::updateOtaUi(const QJsonObject &status) {
   const QString error = status.value(QStringLiteral("error")).toString();
   const QString currentVersion =
       status.value(QStringLiteral("current_version")).toString();
+  m_otaCurrentVersion = currentVersion;
+  const QJsonArray activeTests =
+      status.value(QStringLiteral("active_tests")).toArray();
+  QStringList activeNames;
+  for (const QJsonValue &value : activeTests) {
+    const QString name = value.toString().trimmed();
+    if (!name.isEmpty()) activeNames << name;
+  }
+  m_otaActiveSummary = activeNames.isEmpty()
+                           ? QStringLiteral("无运行中工位任务")
+                           : activeNames.join(QStringLiteral("、"));
   if (m_otaCurrent && !currentVersion.isEmpty())
     m_otaCurrent->setText(QStringLiteral("当前版本 %1").arg(currentVersion));
 
@@ -1277,6 +1289,9 @@ void ConfigPage::updateOtaUi(const QJsonObject &status) {
       status.value(QStringLiteral("update")).toObject();
   const bool available =
       update.value(QStringLiteral("available")).toBool(false);
+  m_otaLatestVersion =
+      available ? update.value(QStringLiteral("latest_version")).toString()
+                : QString();
   const QString active = status.value(QStringLiteral("active_tests"))
                              .toArray()
                              .isEmpty()
@@ -1384,6 +1399,27 @@ void ConfigPage::checkOta() {
 }
 
 void ConfigPage::startOta() {
+  const QString current = m_otaCurrentVersion.isEmpty()
+                              ? (m_otaCurrent ? m_otaCurrent->text()
+                                              : QStringLiteral("-"))
+                              : m_otaCurrentVersion;
+  const QString target = m_otaLatestVersion.isEmpty()
+                             ? QStringLiteral("未知（请先检查更新）")
+                             : m_otaLatestVersion;
+  const QString confirmText =
+      QStringLiteral("确认立即更新？\n\n"
+                     "当前版本：%1\n"
+                     "目标版本：%2\n"
+                     "影响工位：%3\n\n"
+                     "升级会重启产测服务，期间工位任务会中断。")
+          .arg(current, target,
+               m_otaActiveSummary.isEmpty() ? QStringLiteral("未知")
+                                            : m_otaActiveSummary);
+  if (QMessageBox::question(this, QStringLiteral("确认立即更新"),
+                            confirmText, QMessageBox::Yes | QMessageBox::No,
+                            QMessageBox::No) != QMessageBox::Yes) {
+    return;
+  }
   if (m_otaStart) m_otaStart->setEnabled(false);
   api()->post(
       QStringLiteral("system/update/start"), QJsonObject(),
@@ -1780,6 +1816,15 @@ void ConfigPage::replaceOem() {
   if (filePath.isEmpty()) return;
 
   const QString name = m_selectedName;
+  if (QMessageBox::question(
+          this, QStringLiteral("确认替换 OEM 配置"),
+          QStringLiteral("替换配置「%1」的 OEM 文件？\n"
+                         "将覆盖旧 OEM 配置文件，旧文件不会自动备份。")
+              .arg(name),
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+      QMessageBox::Yes) {
+    return;
+  }
   const QPointer<ConfigPage> self(this);
   api()->putMultipart(
       QStringLiteral("config/profiles/%1/oem").arg(encodePathSegment(name)),

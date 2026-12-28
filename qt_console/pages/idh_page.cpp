@@ -2094,23 +2094,144 @@ void IdhPage::fillResults() {
         QStringLiteral("返工单测试完成自动回填，补传用 outbox"), false);
     return;
   }
-  runAction(m_fillButton, QStringLiteral("回填中…"), QStringLiteral("回填完成"),
-            this, [this](ActionDone done) {
+  int fallbackFail = 0;
+  const int fallbackPass = countLocalFillResults(&fallbackFail);
+  const QString code = orderCode();
+  if (!m_fillButton) {
+    askFillResults(fallbackPass, fallbackFail);
+    return;
+  }
+  // 先用现有 work-order 详情页数据算“预计”；读不到就退回本地快照。
+  m_fillButton->setEnabled(false);
+  m_fillButton->setText(QStringLiteral("读取预计结果…"));
+  const QPointer<IdhPage> self(this);
+  api()->get(
+      QStringLiteral("idh/work-orders/") + code,
+      [self, fallbackPass, fallbackFail](const QJsonDocument &doc, bool ok,
+                                        const QString &) {
+        if (!self) return;
+        int pass = fallbackPass;
+        int fail = fallbackFail;
+        bool any = false;
+        if (ok) {
+          const QJsonArray items =
+              doc.object()
+                  .value(QStringLiteral("data"))
+                  .toObject()
+                  .value(QStringLiteral("items"))
+                  .toArray();
+          int p = 0, f = 0;
+          for (const QJsonValue &value : items) {
+            const QJsonObject item = value.toObject();
+            QString state =
+                item.value(QStringLiteral("interface"))
+                    .toObject()
+                    .value(QStringLiteral("state"))
+                    .toString();
+            if (state.isEmpty())
+              state = item.value(QStringLiteral("production"))
+                          .toObject()
+                          .value(QStringLiteral("state"))
+                          .toString();
+            const QString upper = state.trimmed().toUpper();
+            if (upper == QStringLiteral("PASS") ||
+                upper == QStringLiteral("COMPLETED")) {
+              ++p;
+              any = true;
+            } else if (upper == QStringLiteral("FAIL") ||
+                       upper == QStringLiteral("FAILED")) {
+              ++f;
+              any = true;
+            }
+          }
+          if (any) {
+            pass = p;
+            fail = f;
+          }
+        }
+        if (self->m_fillButton) {
+          self->m_fillButton->setEnabled(true);
+          self->m_fillButton->setText(QStringLiteral("回填结果"));
+        }
+        self->askFillResults(pass, fail);
+      });
+}
+
+int IdhPage::countLocalFillResults(int *expectedFail) const {
+  int pass = 0;
+  int fail = 0;
+  for (const QJsonValue &value :
+       m_order.value(QStringLiteral("items")).toArray()) {
+    const QJsonObject item = value.toObject();
+    QString state =
+        item.value(QStringLiteral("interface"))
+            .toObject()
+            .value(QStringLiteral("state"))
+            .toString();
+    if (state.isEmpty())
+      state = item.value(QStringLiteral("state")).toString();
+    if (state.isEmpty())
+      state = item.value(QStringLiteral("status")).toString();
+    const QString upper = state.trimmed().toUpper();
+    if (upper == QStringLiteral("PASS") || upper == QStringLiteral("COMPLETED"))
+      ++pass;
+    else if (upper == QStringLiteral("FAIL") ||
+             upper == QStringLiteral("FAILED"))
+      ++fail;
+  }
+  if (expectedFail) *expectedFail = fail;
+  return pass;
+}
+
+void IdhPage::askFillResults(int expectedPass, int expectedFail) {
+  const QString woNo = jstr(m_order, "wo_no", QStringLiteral("-"));
+  const QString code = orderCode();
+  const QString confirmText =
+      QStringLiteral("确认回填测试结果？\n\n"
+                     "工单号：%1\n"
+                     "产测码：%2\n"
+                     "写入目标：IDH 工单测试结果（idh/fill）\n"
+                     "预计 %3 条通过 / %4 条失败（以实际提交为准）")
+          .arg(woNo, code)
+          .arg(expectedPass)
+          .arg(expectedFail);
+  if (QMessageBox::question(this, QStringLiteral("确认回填结果"),
+                            confirmText, QMessageBox::Yes | QMessageBox::No,
+                            QMessageBox::No) != QMessageBox::Yes) {
+    return;
+  }
+  runAction(m_fillButton, QStringLiteral("回填中…"), QString(), this,
+            [this, expectedPass, expectedFail](ActionDone done) {
               api()->post(
                   QStringLiteral("idh/fill"),
                   QJsonObject{{QStringLiteral("wo_no"), jstr(m_order, "wo_no")},
                               {QStringLiteral("test_code"), orderCode()}},
-                  [this, done](const QJsonDocument &doc, bool ok,
-                               const QString &error) {
+                  [this, done, expectedPass, expectedFail](
+                      const QJsonDocument &doc, bool ok,
+                      const QString &error) {
                     if (!ok) {
                       done(false, error);
                       return;
                     }
                     const QJsonObject data =
                         doc.object().value(QStringLiteral("data")).toObject();
+                    const int updated = jint(data, "updated");
+                    const int deduped = jint(data, "deduped");
+                    const QString actual =
+                        deduped > 0
+                            ? QStringLiteral("实际提交 %1 条（去重 %2）")
+                                  .arg(updated)
+                                  .arg(deduped)
+                            : QStringLiteral("实际提交 %1 条").arg(updated);
+                    Toast::show(
+                        this,
+                        QStringLiteral("%1；预计 %2 条通过 / %3 条失败")
+                            .arg(actual)
+                            .arg(expectedPass)
+                            .arg(expectedFail),
+                        false, 4000);
                     emit statusMessage(
-                        QStringLiteral("已回填 %1 个 SN 测试结果")
-                            .arg(jint(data, "updated")),
+                        QStringLiteral("已回填 %1 个 SN 测试结果").arg(updated),
                         false);
                     done(true, QString());
                   });

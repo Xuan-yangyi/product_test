@@ -147,6 +147,9 @@ class ConfigPage : public PageWidget {
   QPushButton *m_otaCheck = nullptr;
   QPushButton *m_otaStart = nullptr;
   QTimer *m_otaTimer = nullptr;
+  QString m_otaCurrentVersion;
+  QString m_otaLatestVersion;
+  QString m_otaActiveSummary;
 
   // Detail tab
   QStackedWidget *m_detailStack = nullptr;

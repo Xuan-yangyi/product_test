@@ -913,6 +913,14 @@ void InterfacePage::loopAction(const QString &action, QPushButton *button) {
     }
   }
   const QString label = actionLabel(action);
+  if (action == QStringLiteral("stop") &&
+      QMessageBox::question(
+          this, QStringLiteral("确认停止循环任务"),
+          QStringLiteral("停止该工位循环任务？\n"
+                         "当前 SN/轮次会停在中间，已测结果保留。"),
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+          QMessageBox::Yes)
+    return;
   runAction(button, QStringLiteral("%1中…").arg(label),
             QStringLiteral("循环任务已%1").arg(label), this,
             [this, action, id, body](ActionDone done) {
@@ -1272,7 +1280,7 @@ void InterfacePage::attachActions() {
   connect(m_autoStartButton, &QPushButton::clicked, this,
           &InterfacePage::startAutoTests);
   connect(m_autoStopButton, &QPushButton::clicked, this,
-          &InterfacePage::stopAllTests);
+          [this]() { stopAllTests(true); });
   connect(m_selectAllButton, &QPushButton::clicked, this,
           &InterfacePage::toggleSelectAll);
   connect(m_startButton, &QPushButton::clicked, this,
@@ -1280,7 +1288,7 @@ void InterfacePage::attachActions() {
   connect(m_oemButton, &QPushButton::clicked, this,
           &InterfacePage::openOemBurnDialog);
   connect(m_stopButton, &QPushButton::clicked, this,
-          &InterfacePage::stopAllTests);
+          [this]() { stopAllTests(true); });
   connect(m_profileCombo, &QComboBox::currentTextChanged, this,
           [this](const QString &name) {
             m_profileName = name;
@@ -2267,6 +2275,22 @@ void InterfacePage::openOemBurnDialog() {
       resultLabel->setText(QStringLiteral("SM13 PRODUCT_TYPE 必须为 0x16"));
       return;
     }
+    const QString macText = macEdit->text().trimmed();
+    const QString burnConfirm =
+        QStringLiteral("确认烧录 OEM？\n\n"
+                       "DEVICE_SN：%1\n"
+                       "MAC：%2\n"
+                       "目标工位：%3（%4）\n\n"
+                       "写号不可逆，请核对标签与目标板。")
+            .arg(ds,
+                 macText.isEmpty() ? QStringLiteral("-") : macText,
+                 ip, oemLine);
+    if (QMessageBox::question(this, QStringLiteral("确认烧录 OEM"),
+                              burnConfirm,
+                              QMessageBox::Yes | QMessageBox::No,
+                              QMessageBox::No) != QMessageBox::Yes) {
+      return;
+    }
     QJsonObject body;
     body.insert(QStringLiteral("device_ip"), ip);
     body.insert(QStringLiteral("sn_ids"), snIds);
@@ -2350,7 +2374,15 @@ void InterfacePage::startAutoTests() {
   scheduleAutoTick(500);
 }
 
-void InterfacePage::stopAllTests() {
+void InterfacePage::stopAllTests(bool confirm) {
+  if (confirm &&
+      QMessageBox::question(
+          this, QStringLiteral("确认停止测试"),
+          QStringLiteral("停止当前测试？\n"
+                         "当前步骤会中断，已执行结果可能不完整。"),
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+          QMessageBox::Yes)
+    return;
   m_stopRequested = true;
   m_queue.clear();
   m_interactQueue.clear();

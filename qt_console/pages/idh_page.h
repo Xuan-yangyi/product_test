@@ -61,6 +61,8 @@ class IdhPage : public PageWidget {
   void openHistoryDetail(const QString &testCode);
   void loadSavedOrder(const QString &testCode, QPushButton *button = nullptr);
   void fillResults();
+  void askFillResults(int expectedPass, int expectedFail);
+  int countLocalFillResults(int *expectedFail) const;
   void copySns();
 
   QString orderCode() const;

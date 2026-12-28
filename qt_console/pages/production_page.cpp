@@ -2052,6 +2052,13 @@ void ProductionPage::resumeTask(const QString &taskId, QPushButton *button) {
 }
 
 void ProductionPage::cancelTask(const QString &taskId, QPushButton *button) {
+  if (QMessageBox::question(
+          this, QStringLiteral("确认取消任务"),
+          QStringLiteral("取消该工位任务？\n"
+                         "任务会从列表移除，SN/MAC 按规则释放或保持占用。"),
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+      QMessageBox::Yes)
+    return;
   runAction(button, QStringLiteral("取消中…"), QStringLiteral("任务已取消"), this,
             [this, taskId](ActionDone done) {
               api()->post(QStringLiteral("production/loop/tasks/") + taskId +
@@ -2210,10 +2217,34 @@ void ProductionPage::startFlow() {
   const ProductLine effectiveLine =
       dtsLine == ProductLine::Athena2 ? m_line : dtsLine;
   const bool needsMac = effectiveLine != ProductLine::X2;
-  if (selectedSn().isEmpty() || (needsMac && selectedMac().isEmpty())) {
+  const QJsonObject sn = selectedSn();
+  const QJsonObject mac = selectedMac();
+  if (sn.isEmpty() || (needsMac && mac.isEmpty())) {
     emit statusMessage(needsMac ? QStringLiteral("请选择 SN 与 MAC")
                                 : QStringLiteral("请选择 Device SN"),
                        true);
+    return;
+  }
+
+  QString version = m_firmwareCombo->currentText().trimmed();
+  if (version.isEmpty()) version = m_firmwareCombo->currentData().toString();
+  if (version.isEmpty()) version = QStringLiteral("-");
+  const QString stationNo = m_stationNoEdit->text().trimmed();
+  const QString deviceIp = m_deviceIpEdit->text().trimmed();
+  const QString snText = jstr(sn, "sn0", QStringLiteral("-"));
+  const QString macText = jstr(mac, "mac0", QStringLiteral("-"));
+  const QString confirmText =
+      QStringLiteral("确认开始生产流程？\n\n"
+                     "工位/IP：%1 / %2\n"
+                     "SN：%3\n"
+                     "MAC：%4\n"
+                     "版本：%5\n\n"
+                     "流程会写 OEM/SN/MAC 并开始生产测试，选错不可逆。")
+          .arg(stationNo.isEmpty() ? QStringLiteral("-") : stationNo, deviceIp,
+               snText, macText, version);
+  if (QMessageBox::question(this, QStringLiteral("确认开始生产流程"),
+                            confirmText, QMessageBox::Yes | QMessageBox::No,
+                            QMessageBox::No) != QMessageBox::Yes) {
     return;
   }
 
@@ -2250,6 +2281,13 @@ void ProductionPage::startFlow() {
 void ProductionPage::abortFlow() {
   const QString flowId = jstr(m_flow, "flow_id");
   if (flowId.isEmpty()) return;
+  if (QMessageBox::question(
+          this, QStringLiteral("确认中止流程"),
+          QStringLiteral("中止当前生产流程？\n"
+                         "流程会停在当前步骤，设备可能处于写号/测试中间状态。"),
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+      QMessageBox::Yes)
+    return;
   runAction(m_abortButton, QStringLiteral("中止中…"), QStringLiteral("已请求中止"),
             this, [this, flowId](ActionDone done) {
               api()->post(QStringLiteral("production/flow/") + flowId +
