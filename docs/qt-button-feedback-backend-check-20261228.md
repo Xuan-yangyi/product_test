@@ -66,19 +66,35 @@
   `interface`/`aging` 最新 `state`（PASS/FAIL/STOP），可算“预计 通过 X / 失败 Y”；
   但它按 `serial_number` 取最新 `web_test_records`，与 `_collect_results` 的 `oem_bindings` 范围
   可能不完全一致（例如有测试记录但未烧录绑定、或快照里没有的 SN）。
-- 选项：
-  - **A（零后端改动）**：确认框显示“预计 通过 X / 失败 Y（按当前工单快照结果统计，实际以提交结果为准）”，
-    数据取自现有 detail 接口；不保证与实际提交条数逐条相等。
-  - **B（最小后端改动，1 个只读端点）**：新增 `GET /api/v1/idh/fill/preview?wo_no=&test_code=`
-    （或 `POST /idh/fill` 支持 `dry_run=true`），直接复用 `_collect_results()` 返回
-    `{count, passed, failed, items:[...]}`，不改任何写逻辑。若产品要求“精确条数”就走 B，
-    排下一窗口（属 platform backend，非 Qt 改造范围）。
+- **裁定（VO_product2 2026-12-28）：本轮选 A，零后端改动。**
+  - **A（本轮采用，零后端改动）**：确认框显示“预计 通过 X / 失败 Y（按当前工单快照结果统计，以实际提交为准）”，
+    数据取自现有 `GET /api/v1/idh/work-orders/{code}` 的 `items[].interface/aging.state`；
+    不保证与实际提交条数逐条相等。成功 Toast 用 `POST /api/v1/idh/fill` 响应里的**实际条数**
+    （`data.updated` / `message`），不用预估值。
+  - **B（后续项，随下一次平台窗口；本轮不实现）**：新增只读 `GET /api/v1/idh/fill/preview`，
+    复用 `_collect_results()`，不改任何写逻辑。接口形状（先记文档，待窗口实现）：
+
+    ```text
+    GET /api/v1/idh/fill/preview?test_code=<code>[&wo_no=<wo_no>]
+    入参：test_code（必填，产测码）；wo_no（可选，缺省取 idh_config.wo_no 或由 test_code 反查）
+    出参 200：{"code":0,"data":{
+        "wo_no":"HQSN...", "test_code":"...", "line":"SE13",
+        "count": <int>,          # = passed + failed，本次将回填的条数
+        "passed": <int>,         # _collect_results() 中 passed=true 的条数
+        "failed": <int>,         # passed=false 的条数
+        "items": [{"sn":"...", "device_sn":"...", "passed": true/false,
+                   "test_id":"...", "fail_items":[...]}]   # 与 _collect_results() 同序
+    }}
+    错误：400 缺 code / 参数非法；404 无该工单快照；无结果时 200 count=0 items=[]
+    ```
+    不新增写路径、不改 `/idh/fill` 行为。
 
 ### 4.2 P1「替换文件」的“旧文件无备份”
 
 - `PUT /api/v1/config/profiles/{name}/oem` 直接覆盖 `cfg/oem/<filename>`，无备份、无版本；
   这是后端行为。Qt 确认框只能警示“覆盖后旧 OEM 配置不可恢复，请确认已备份”。
-  若要求服务端自动备份旧文件（如 `*.bak-<ts>`），属后端改动，单独排期；本轮不建议做。
+- **裁定（VO_product2 2026-12-28）**：服务端自动备份旧文件作为**独立后端项**排期，本轮不做；
+  本轮仅 Qt 确认框警示。
 
 ### 4.3 非阻塞备注
 
