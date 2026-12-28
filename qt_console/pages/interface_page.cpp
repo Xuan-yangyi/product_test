@@ -810,7 +810,7 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
   };
   if (button)
     runAction(button, QStringLiteral("刷新中…"), QStringLiteral("循环任务已刷新"),
-              this, request, QStringLiteral("刷新失败"));
+              this, request, QStringLiteral("刷新失败"), 0);
   else
     request(ActionDone());
 }

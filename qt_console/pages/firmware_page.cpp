@@ -1202,7 +1202,7 @@ void FirmwarePage::openUsbImport() {
             for (const QString &f : files) arr.append(f);
             runAction(
                 import, QStringLiteral("导入中…"),
-                QStringLiteral("导入任务已启动"), dlg,
+                QStringLiteral("导入任务已结束"), dlg,
                 [this, dev, status, job, arr](ActionDone done) {
                   api()->post(
                       QStringLiteral("firmware/import"),
@@ -1226,13 +1226,18 @@ void FirmwarePage::openUsbImport() {
                         auto *timer = new QTimer(this);
                         timer->setInterval(1000);
                         connect(timer, &QTimer::timeout, this,
-                                [this, status, job, timer]() {
+                                [this, status, job, timer, done]() {
                                   api()->get(
                                       QStringLiteral("firmware/import/jobs/%1").arg(*job),
-                                      [this, status, timer](const QJsonDocument &d,
-                                                            bool okd,
-                                                            const QString &e) {
-                                        if (!okd) { timer->stop(); status->setText(e); return; }
+                                      [this, status, timer, done](
+                                          const QJsonDocument &d, bool okd,
+                                          const QString &e) {
+                                        if (!okd) {
+                                          timer->stop();
+                                          status->setText(e);
+                                          done(false, e);
+                                          return;
+                                        }
                                         const QJsonObject j =
                                             d.object().value(QStringLiteral("data")).toObject();
                                         status->setText(
@@ -1246,15 +1251,23 @@ void FirmwarePage::openUsbImport() {
                                             st == QStringLiteral("failed") ||
                                             st == QStringLiteral("cancelled")) {
                                           timer->stop();
-                                          if (st == QStringLiteral("success")) load();
+                                          if (st == QStringLiteral("success")) {
+                                            load();
+                                            done(true, QString());
+                                          } else if (st == QStringLiteral("failed")) {
+                                            done(false,
+                                                 j.value(QStringLiteral("error"))
+                                                     .toString());
+                                          } else {
+                                            done(true, QString());
+                                          }
                                         }
                                       });
                                 });
                         timer->start();
-                        done(true, QString());
                       });
                 },
-                QStringLiteral("导入失败"));
+                QStringLiteral("导入失败"), 0);
           });
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
   connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
@@ -1291,14 +1304,24 @@ void FirmwarePage::openRemoteImport() {
   lay->addWidget(status);
 
   auto job = std::make_shared<QString>();
+  auto pendingDone = std::make_shared<ActionDone>();
   auto *timer = new QTimer(dlg);
   timer->setInterval(1000);
-  connect(timer, &QTimer::timeout, dlg, [this, status, job, timer]() {
+  connect(timer, &QTimer::timeout, dlg,
+          [this, status, job, timer, pendingDone]() {
     if (job->isEmpty()) return;
     api()->get(QStringLiteral("firmware/import/jobs/%1").arg(*job),
-               [this, status, timer](const QJsonDocument &doc, bool ok,
-                                     const QString &err) {
-                 if (!ok) { timer->stop(); status->setText(err); return; }
+               [this, status, timer, pendingDone](const QJsonDocument &doc,
+                                                  bool ok, const QString &err) {
+                 if (!ok) {
+                   timer->stop();
+                   status->setText(err);
+                   if (*pendingDone) {
+                     (*pendingDone)(false, err);
+                     *pendingDone = ActionDone();
+                   }
+                   return;
+                 }
                  const QJsonObject j =
                      doc.object().value(QStringLiteral("data")).toObject();
                  status->setText(
@@ -1318,19 +1341,34 @@ void FirmwarePage::openRemoteImport() {
                      st == QStringLiteral("cancelled")) {
                    timer->stop();
                    if (st == QStringLiteral("success")) load();
+                   if (*pendingDone) {
+                     if (st == QStringLiteral("failed")) {
+                       (*pendingDone)(
+                           false,
+                           QStringLiteral("HTTP 200: 下载任务失败：%1")
+                               .arg(j.value(QStringLiteral("error"))
+                                        .toString()));
+                     } else {
+                       (*pendingDone)(true, QString());
+                     }
+                     *pendingDone = ActionDone();
+                   }
                  }
                });
   });
   connect(start, &QPushButton::clicked, this,
-          [this, url, server, reason, status, job, timer, start, dlg]() {
+          [this, url, server, reason, status, job, timer, start, dlg,
+           pendingDone]() {
             if (url->text().trimmed().isEmpty()) {
               status->setText(QStringLiteral("请输入下载地址"));
               return;
             }
             runAction(
-                start, QStringLiteral("启动中…"),
-                QStringLiteral("下载任务已启动"), dlg,
-                [this, url, server, reason, status, job, timer](ActionDone done) {
+                start, QStringLiteral("下载中…"),
+                QStringLiteral("下载任务已结束"), dlg,
+                [this, url, server, reason, status, job, timer,
+                 pendingDone](ActionDone done) {
+                  *pendingDone = done;
                   api()->post(
                       QStringLiteral("firmware/import/remote"),
                       QJsonObject{{QStringLiteral("line"), lineId()},
@@ -1339,9 +1377,11 @@ void FirmwarePage::openRemoteImport() {
                                   {QStringLiteral("operator"), m_operator->text()},
                                   {QStringLiteral("force_server"),
                                    server->currentData().toInt()}},
-                      [status, job, timer, done](const QJsonDocument &doc, bool ok,
-                                                 const QString &err) {
+                      [status, job, timer, pendingDone, done](
+                          const QJsonDocument &doc, bool ok,
+                          const QString &err) {
                         if (!ok) {
+                          *pendingDone = ActionDone();
                           done(false, err);
                           return;
                         }
@@ -1349,13 +1389,19 @@ void FirmwarePage::openRemoteImport() {
                                    .toObject()
                                    .value(QStringLiteral("job_id"))
                                    .toString();
+                        if (job->isEmpty()) {
+                          *pendingDone = ActionDone();
+                          done(false,
+                               QStringLiteral("下载任务缺少 job_id"));
+                          return;
+                        }
                         status->setText(
                             QStringLiteral("任务 %1 已启动").arg(*job));
                         timer->start();
-                        done(true, QString());
+                        // 长任务：按钮保持“下载中…”，等 job 终态再 done()。
                       });
                 },
-                QStringLiteral("启动失败"));
+                QStringLiteral("启动失败"), 0);
           });
   connect(cancel, &QPushButton::clicked, this,
           [this, status, job, cancel, dlg]() {
@@ -1380,7 +1426,7 @@ void FirmwarePage::openRemoteImport() {
                               done(true, QString());
                             });
                       },
-                      QStringLiteral("取消失败"));
+                      QStringLiteral("取消失败"), 0);
           });
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
   connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);

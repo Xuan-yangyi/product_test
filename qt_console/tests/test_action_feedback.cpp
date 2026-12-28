@@ -116,6 +116,27 @@ class TestActionFeedback : public QObject {
     shot(host, QStringLiteral("05_timeout"));
     host->deleteLater();
   }
+
+  void longTaskDisablesWatchdogAndKeepsBusyUntilDone() {
+    QPushButton *button = nullptr;
+    QWidget *host = makeHost(&button, QStringLiteral("长任务示例"));
+    runAction(button, QStringLiteral("处理中…"), QStringLiteral("长任务完成"),
+              host,
+              [](ActionDone done) {
+                QTimer::singleShot(260, [done]() { done(true, QString()); });
+              },
+              QStringLiteral("长任务失败"), 0);  // 0 = 不设 30s 看门狗
+    QTest::qWait(120);
+    QCOMPARE(button->isEnabled(), false);
+    QCOMPARE(button->text(), QStringLiteral("处理中…"));
+    QVERIFY(!findToast(host, QStringLiteral("请求超时")));
+    shot(host, QStringLiteral("06_long_task_busy"));
+    QTest::qWait(220);
+    QCOMPARE(button->isEnabled(), true);
+    QCOMPARE(button->text(), QStringLiteral("长任务示例"));
+    QVERIFY(findToast(host, QStringLiteral("长任务完成")));
+    host->deleteLater();
+  }
 };
 
 QTEST_MAIN(TestActionFeedback)

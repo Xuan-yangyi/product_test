@@ -262,13 +262,19 @@ void runAction(QPushButton *button, const QString &busyText,
                 4000);
   };
   // 30 秒看门狗：request 任何分支漏调 done() 都不能让按钮永久卡在“处理中”。
-  QTimer::singleShot(qMax(1, timeoutMs), [finished, restore, host, timeoutMs]() {
-    if (finished->exchange(true)) return;
-    restore();
-    if (!host) return;
-    Toast::show(host.data(),
-                QStringLiteral("请求超时：%1 ms 无响应").arg(timeoutMs), true,
-                4000);
-  });
+  // timeoutMs=0 表示长任务显式关闭看门狗，由任务终态回调 done() 恢复。
+  if (timeoutMs > 0) {
+    QTimer::singleShot(timeoutMs,
+                       [finished, restore, host, timeoutMs]() {
+                         if (finished->exchange(true)) return;
+                         restore();
+                         if (!host) return;
+                         Toast::show(
+                             host.data(),
+                             QStringLiteral("请求超时：%1 ms 无响应")
+                                 .arg(timeoutMs),
+                             true, 4000);
+                       });
+  }
   request(done);
 }
