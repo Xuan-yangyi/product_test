@@ -1028,16 +1028,56 @@ void FirmwarePage::saveConfig() {
 
 void FirmwarePage::cleanRoot() {
   if (!m_supported) return;
-  if (QMessageBox::question(
-          this, QStringLiteral("确认清理"),
-          QStringLiteral("清理 %1 的 TFTP 根（关烧录线会删包，oem_* 永不删除）？")
-              .arg(lineId())) != QMessageBox::Yes)
-    return;
-  if (QMessageBox::warning(
-          this, QStringLiteral("再次确认"),
-          QStringLiteral("清理后需要重新下发固件，确认继续？"),
-          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-    return;
+  // P1（2026-12-28 17:22 SE13 清理事件）：清理/卸载固件属于不可逆操作，
+  // 二次确认必须给出线 / 版本 / 文件数 / 总字节，并写明重刷需重新准备。
+  const QJsonObject cfg = m_state.value(QStringLiteral("config")).toObject();
+  const QJsonObject root = m_state.value(QStringLiteral("root")).toObject();
+  const QJsonObject applied = root.value(QStringLiteral("applied")).toObject();
+  const bool flashEnabled =
+      cfg.value(QStringLiteral("flash_enabled")).toBool();
+  const QString bound = cfg.value(QStringLiteral("version")).toString();
+  const QString appliedVersion =
+      applied.value(QStringLiteral("version")).toString();
+  QString versionText = bound.isEmpty() ? QStringLiteral("（未绑定版本）") : bound;
+  if (!appliedVersion.isEmpty() && appliedVersion != bound) {
+    versionText += QStringLiteral("（已应用 %1）").arg(appliedVersion);
+  }
+  const bool haveRoot = root.contains(QStringLiteral("files"));
+  const QString filesText =
+      haveRoot ? QString::number(root.value(QStringLiteral("files")).toInt())
+               : QStringLiteral("未知（请先刷新）");
+  const qint64 bytes =
+      static_cast<qint64>(root.value(QStringLiteral("bytes")).toDouble());
+  const QString bytesText = haveRoot
+      ? QStringLiteral("%1 字节（约 %2 MB）")
+            .arg(bytes)
+            .arg(bytes / 1048576.0, 0, 'f', 1)
+      : QStringLiteral("未知（请先刷新）");
+  const QString consequence = flashEnabled
+      ? QStringLiteral("本线已开烧录：保留烧录包，仅清除已应用标记与临时目录。")
+      : QStringLiteral("本线未开烧录：会删除 TFTP 根内的烧录包文件。");
+  const QString summaryText = QStringLiteral(
+      "线：%1\n"
+      "版本：%2\n"
+      "文件数：%3\n"
+      "总字节：%4\n\n"
+      "删除后如要烧录需重新准备（分钟级）。\n"
+      "%5\n"
+      "oem_*.bin / config.txt / fw_version.json 永不删除。")
+      .arg(lineId(), versionText, filesText, bytesText, consequence);
+
+  QMessageBox first(QMessageBox::Question, QStringLiteral("确认清理"),
+                    QStringLiteral("清理 %1 的 TFTP 根目录？").arg(lineId()),
+                    QMessageBox::Yes | QMessageBox::No, this);
+  first.setDefaultButton(QMessageBox::No);
+  if (first.exec() != QMessageBox::Yes) return;
+
+  QMessageBox second(QMessageBox::Warning,
+                     QStringLiteral("再次确认：清理/卸载固件"), summaryText,
+                     QMessageBox::Yes | QMessageBox::No, this);
+  second.setDefaultButton(QMessageBox::No);
+  second.setButtonText(QMessageBox::Yes, QStringLiteral("确认清理"));
+  if (second.exec() != QMessageBox::Yes) return;
   setBusy(true);
   QProgressDialog *progress = makeElapsedProgress(
       this, QStringLiteral("正在清理 TFTP 根"),
