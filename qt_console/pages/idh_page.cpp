@@ -572,7 +572,7 @@ void IdhPage::updateReworkUi() {
   const QString reworkOf = jstr(m_order, "rework_of_test_code");
   if (!reworkOf.isEmpty())
     parts << QStringLiteral("原产测码：%1").arg(reworkOf);
-  parts << QStringLiteral("仅支持接口循环测试");
+  parts << QStringLiteral("仅支持接口测试（循环）");
   m_reworkInfo->setText(parts.join(QStringLiteral(" ｜ ")));
 
   if (m_typeButton) m_typeButton->setEnabled(ready && !m_busy);
@@ -1100,7 +1100,7 @@ QString IdhPage::kindLabel(const QString &kind) const {
   if (kind == QStringLiteral("production")) return QStringLiteral("生产测试");
   if (kind == QStringLiteral("aging")) return QStringLiteral("老化测试");
   if (kind == QStringLiteral("interface_loop"))
-    return QStringLiteral("接口循环测试");
+    return QStringLiteral("接口测试（循环）");
   return QStringLiteral("接口测试");
 }
 
@@ -1123,34 +1123,32 @@ void IdhPage::openTypeDialog() {
     const char *name;
     const char *desc;
   };
+  // 选择测试类型只保留「接口测试（循环）」+「老化测试」（生产/非循环接口入口
+  // 已移除；后端 kind 仍支持 production/interface 以保持兼容）。
   const Option options[] = {
-      {"production", "生产测试",
-       "烧录 OEM、切换 DTS、执行整机生产流程，按工位创建循环任务"},
-      {"interface", "接口测试", "按工位执行接口测试用例，结果自动回填 IDH"},
-      {"interface_loop", "接口循环测试",
-       "按工位循环执行接口测试；同一个 Device SN 不会重复测，换板后继续"},
+      {"interface_loop", "接口测试",
+       "按工位循环执行接口测试，结果自动回填 IDH"},
       {"aging", "老化测试", "按工位启动老化任务，老化结果单独回填 IDH"},
   };
   QString chosen;
   const bool reworkOrder = isReworkOrder();
   if (reworkOrder) {
     auto *reworkHint = mutedLabel(
-        QStringLiteral("当前为返工单（order_type=rework），仅支持「接口循环测试」。"),
+        QStringLiteral("当前为返工单（order_type=rework），仅支持「接口测试（循环）」；"
+                       "老化测试不适用于返工单。"),
         &dialog);
     reworkHint->setWordWrap(true);
     layout->addWidget(reworkHint);
   }
   for (const Option &option : options) {
-    auto *button = new QPushButton(&dialog);
     const QString kind = QString::fromLatin1(option.kind);
-    const bool disabled = reworkOrder && kind != QStringLiteral("interface_loop");
-    button->setText(QStringLiteral("%1\n%2%3")
+    // 返工单只显示接口循环（aging 不显示）
+    if (reworkOrder && kind != QStringLiteral("interface_loop")) continue;
+    auto *button = new QPushButton(&dialog);
+    button->setText(QStringLiteral("%1\n%2")
                         .arg(QString::fromUtf8(option.name),
-                             QString::fromUtf8(option.desc),
-                             disabled ? QStringLiteral("（返工单不可用）")
-                                      : QString()));
+                             QString::fromUtf8(option.desc)));
     button->setStyleSheet(QStringLiteral("text-align:left;padding:10px 14px;"));
-    button->setEnabled(!disabled);
     layout->addWidget(button);
     connect(button, &QPushButton::clicked, &dialog, [&dialog, &chosen, kind]() {
       chosen = kind;
@@ -1419,7 +1417,7 @@ void IdhPage::openStationDialog(const QString &kind) {
   layout->addWidget(tip);
   if (isReworkOrder()) {
     auto *reworkTip = mutedLabel(
-        QStringLiteral("返工单仅支持接口循环测试（order_type=rework）。"),
+        QStringLiteral("返工单仅支持接口测试（循环）（order_type=rework）。"),
         &dialog);
     reworkTip->setObjectName(QStringLiteral("reworkStationHint"));
     reworkTip->setWordWrap(true);
@@ -1500,7 +1498,7 @@ bool IdhPage::confirmReworkCreate() {
   const QString identity = identityPolicy();
   const QString flash = flashPolicy();
   QStringList lines;
-  lines << QStringLiteral("确认创建返工接口循环任务？");
+  lines << QStringLiteral("确认创建返工接口测试（循环）任务？");
   lines << QString();
   lines << QStringLiteral("产测码：%1").arg(orderCode());
   lines << QStringLiteral("工单号：%1")
@@ -1525,7 +1523,7 @@ bool IdhPage::confirmReworkCreate() {
                                        : newSns.join(QStringLiteral("、")));
   }
   lines << QString();
-  lines << QStringLiteral("返工单仅支持接口循环测试。");
+  lines << QStringLiteral("返工单仅支持接口测试（循环）。");
   QMessageBox box(this);
   box.setWindowTitle(QStringLiteral("确认创建返工任务"));
   box.setIcon(QMessageBox::Question);
@@ -1552,7 +1550,7 @@ void IdhPage::createTasks() {
     }
     if (m_testKind == QStringLiteral("production") ||
         m_testKind == QStringLiteral("aging")) {
-      showError(QStringLiteral("返工单请使用接口循环"));
+      showError(QStringLiteral("返工单请使用接口测试（循环）"));
       return;
     }
     const QString identity = identityPolicy();

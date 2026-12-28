@@ -335,7 +335,7 @@ class TestReworkWalkthrough : public QObject {
       const QString title = modal->windowTitle();
       if (title.contains(QStringLiteral("选择测试类型"))) {
         if (typeHandled) return;
-        QPushButton *b = buttonWithText(modal, QStringLiteral("接口循环测试"));
+        QPushButton *b = buttonWithText(modal, QStringLiteral("接口测试"));
         if (b) {
           typeHandled = true;
           b->click();
@@ -362,7 +362,7 @@ class TestReworkWalkthrough : public QObject {
         }
         return;
       }
-      if (title.contains(QStringLiteral("选择接口循环测试工位"))) {
+      if (title.contains(QStringLiteral("选择接口测试（循环）工位"))) {
         if (stationHandled) return;
         stationHandled = true;
         auto *identity = page->findChild<QComboBox *>("identityPolicyCombo");
