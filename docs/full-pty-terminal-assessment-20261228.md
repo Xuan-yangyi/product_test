@@ -159,3 +159,78 @@ qterm cols 124 rows 35                                # KPty/PTY 已起来，res
 2. QTermWidget + ssh 在 LLVMpipe/EGLFS 下跑 `vim`、`top`、窗口缩放是否可用。
 3. CJK 宽字符在终端网格中的对齐（Noto Sans Mono CJK）。
 4. 工位 sshd：`.64:22` 当前可达、`.36:22` 不可达，需确认现场是否应开启。
+
+## 9. 第 0 步验证结果（product_test，2026-12-28 20:1x，只读/一次性容器）
+
+### 9.1 QTermWidget 在 Qt5.15 aarch64 构建环境：**现成（apt 包）**
+
+| 检查 | 结果 |
+|---|---|
+| jammy arm64 包 | `libqtermwidget5-0` / `libqtermwidget5-0-dev` **0.17.0-0ubuntu1**（universe） |
+| 构建镜像 `pt-qtbuilder:arm64` 初始状态 | 未安装（`dpkg -l`/`pkg-config` 均无） |
+| 镜像内安装 | `apt-get install libqtermwidget5-0-dev libutf8proc-dev` **成功**（需加 `libutf8proc-dev`，pkg-config 依赖） |
+| 版本匹配 | `pkg-config --modversion qtermwidget5` = **0.17.0**；`Qt5Widgets` = **5.15.3** |
+| 编译/链接/运行 | 一次性容器内用 `g++ $(pkg-config --cflags --libs qtermwidget5 Qt5Widgets)` 编译最小程序，offscreen 启动成功；`ldd` 显示 `libqtermwidget5.so.0` |
+| 关键 API | `setHistorySize(5000)`、`setShellProgram("/usr/bin/ssh")`、`setArgs({"-tt","linaro@IP"})` 均可用（ssh 作为 KPty 子进程） |
+| 设备运行库 | SE9 **未安装**；需补 `libqtermwidget5-0` + `qtermwidget5-data` + `libutf8proc2`（约 **1.0 MB**）；`fonts-hack` 是 Recommends，可不装（已有 DejaVu Sans Mono / Noto Sans Mono CJK） |
+
+**判定：现成，不需要交叉编译 QTermWidget。** 只需：
+1) 在 `pt-qtbuilder:arm64` 镜像/Dockerfile 增加 `libqtermwidget5-0-dev libutf8proc-dev`；
+2) 在 SE9 增加运行库三个包（apt 或离线 `.deb`）；
+3) CMake 里 `pkg_check_modules(QTERMWIDGET5 qtermwidget5)` 并链接。
+
+风险：包绑定 Ubuntu 22.04/jammy（0.17 是 Qt5 老版本），后续换基座需重新验证；GPL 条款不变。
+
+### 9.2 EGLFS 下 QClipboard：**应用内可用，跨应用不可用**
+
+结论有两条独立证据：
+
+1. **Qt 5.15 源码**：`qeglfsintegration.cpp` **没有**覆盖 `QPlatformIntegration::clipboard()`；
+   基类默认返回进程内的 `QPlatformClipboard`（`qplatformclipboard.cpp`：`setMimeData`
+   写入全局 `q_clipboardData`，`mimeData` 读回；`supportsMode` 只支持 `Clipboard`）。
+   因此 EGLFS 与 offscreen/minimal 一样，**同一进程内 setText→text 有效**，没有系统级 owner。
+2. **SE9 上 arm64 实测**：小程序 `QT_QPA_PLATFORM=offscreen` / `minimal` 下
+   `setText("hello-中文")` 后 `text()` 读回成功，`supportsSelection=false`。
+
+**判定**：
+- 应用内复制/粘贴（选中文本 → `Ctrl+Shift+C` → `Ctrl+Shift+V`）**可用，不需要自建缓冲**；
+- 跨应用/系统剪贴板、PRIMARY selection、中键粘贴**不可用**；
+- 从 Web/文件粘贴命令需要“从文件粘贴”或内部缓冲（0.5–1 人日，可选）；
+- 直接 EGLFS 实例测试需要独占 DRM（console 正在占用），未在不停机的情况下强测；
+  实现后上机 5 分钟复核即可（源码结论已足够支撑设计）。
+
+### 9.3 实施计划（MVP，待放行；不写实现）
+
+| 阶段 | 内容 | 估时 |
+|---|---|---|
+| P0 构建/终端内核 | builder 镜像加 apt 依赖；CMake 链接 qtermwidget5；新 `SshTerminalDialog`（QTermWidget + `ssh -tt` + 密钥 + known_hosts）；PTY/resize/SIGWINCH；字体；`Ctrl+Shift+C/V`、`Shift+Insert`；`Ctrl+C` 保持 0x03 | 1.5 pd |
+| P1 入口/白名单/凭据 | 工位入口（Device/Production 工位行）；后端 `GET /shell/stations`（仅 `station_config` enabled + 管理员临时白名单，带过期）；ed25519 密钥生成/首装 runbook；不可达 3–5s 报错、重连 | 1.5 pd |
+| P2 审计 | 会话元数据（operator/工位/IP/user/start/end/duration/bytes/exit）写本地 JSONL + 后端 `POST /shell/audit`（平台日志 0640）；不记录键盘输入（见风险 2） | 1 pd |
+| P3 验收/文档 | SE9 EGLFS 上机（vim/top/resize/复制粘贴/中文显示/滚回 5000）；验收清单、部署与回滚 runbook、包安装说明 | 1 pd |
+| 合计 | | **5 pd**（含 0.5–1 pd 缓冲 → 5–6 pd） |
+
+改动文件（计划，不含实现）：
+- `qt_console/CMakeLists.txt`（qtermwidget5 链接）
+- `qt_console/ui/shell_terminal_dialog.h/.cpp`（新增，QTermWidget 终端）
+- `qt_console/pages/device_page.cpp` / `production_page.cpp`（工位行入口，复用 `GET /production/stations`）
+- `qt_console/ui/dialogs.cpp`（现有 `SshShellDialog` 保留给研发临时用或后续下线）
+- `backend/api/shell_api.py`（新增：`GET /shell/stations`、`POST /shell/audit`）
+- `backend/services/shell_allowlist.py` + `cfg/shell_allowlist.json`（临时白名单，expires_at）
+- `Dockerfile`（arm64 builder 镜像加依赖）；部署 runbook（SE9 三个运行库包）
+- 不改 `cfg/station_config.json` 结构；不动现有 command console 接口
+
+验收标准（硬）：
+1. 仅 station_config enabled 工位可连；非白名单 IP 前端不可选、后端审计拒绝；
+2. 密钥登录，`ps`/日志/审计无明文密码；host key 走 known_hosts，禁止 `StrictHostKeyChecking=no`；
+3. EGLFS 下 vim/top 可用，窗口缩放后 `vim` 布局正确（SIGWINCH）；
+4. `Ctrl+C` 中断、`Ctrl+Shift+C/V` 复制粘贴、滚回 ≥5000 行；
+5. 中文文件名/日志正常显示，无方块；无中文输入；
+6. 连接/断开/时长/流量写入本地 JSONL + 平台日志；审计 0640；
+7. `.36` 不可达时 5s 内明确报错，不卡 UI；console `NRestarts=0`。
+
+风险/待决策：
+1. **GPL 硬条件**：内部工具可用；一旦对外交付/售卖，必须换 libvterm 或取得商业授权（QTermWidget 无商业授权）——写进文档与发布检查单。
+2. **逐命令审计不可行**：PTY 是加密流；MVP 写的“命令”只能落 **会话元数据**，或额外录原始输入（含密码风险，不建议）。若必须逐命令，应回到命令控制台。请群主确认按“会话级审计”验收。
+3. **sudo**：密钥只解决 SSH 登录；linaro 的 sudo 仍需密码。若在终端里输入 sudo 密码，任何输入录制都会泄露；建议默认非 root，sudo 密码由人手动输入且不做输入录制，或对只读命令配 NOPASSWD（需设备侧改动）。
+4. **密钥首装**：每台工位需一次性把公钥装到 `~linaro/.ssh/authorized_keys`（用现有密码引导）；`.36:22` 当前不可达，需现场确认 sshd。
+5. **性能**：LLVMpipe 全屏终端长输出会卡顿；滚动/重绘需限帧，回滚上限 5000。
