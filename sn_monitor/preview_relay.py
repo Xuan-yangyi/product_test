@@ -40,6 +40,10 @@ FPS = int(os.environ.get("PREVIEW_FPS", "8"))
 #   ② 出帧掉到 2fps 却仍占 ~89% CPU（管道阻塞后空转）。
 # 原逻辑只在 read() 返回空（进程退出）时重拉，这两种都不会触发 -> 预览一直卡。
 STALL_SECONDS = float(os.environ.get("PREVIEW_STALL_SECONDS", "6"))
+# 看门狗反复重拉也救不回来时（进程杀掉了、线程却没退出），整个服务退出交给
+# systemd Restart=always 重启。现场出现过 relay 卡住 18 分钟、自己永远起不来，
+# 而 Qt/网页只能看到一个死画面。
+STALL_EXIT_SECONDS = float(os.environ.get("PREVIEW_STALL_EXIT_SECONDS", "40"))
 BOUNDARY = "snframe"
 # sn_monitor 落盘的正面命中结果（只读，用于调机页回显/弹窗）
 RESULTS_DIR = os.environ.get("PREVIEW_RESULTS_DIR",
@@ -140,12 +144,17 @@ class Camera:
                 at = self.frame_at
             base = at if at else getattr(self, "_proc_started", None)
             if base and time.time() - base > STALL_SECONDS:
-                self.error = f"拉流停滞 {time.time() - base:.0f}s，重拉"
+                stalled = time.time() - base
+                self.error = f"拉流停滞 {stalled:.0f}s，重拉"
                 log.warning("%s: %s", self.name, self.error)
                 try:
                     proc.kill()
                 except Exception:
                     pass
+                if STALL_EXIT_SECONDS > 0 and stalled > STALL_EXIT_SECONDS:
+                    log.error("%s: 停滞 %.0fs 仍未恢复，退出服务交给 systemd 重启",
+                              self.name, stalled)
+                    os._exit(1)      # 交给 Restart=always，比反复杀 ffmpeg 更可靠
 
     def _run(self):
         while not self.stop.is_set():

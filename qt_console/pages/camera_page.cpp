@@ -1452,6 +1452,18 @@ void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
     if (index < 0) continue;
     CamRuntime &cam = cams[index];
     const bool wasOk = cam.sourceOk;
+    // 走 Qt 自建 RTSP 的相机（正面）：后端上报的是 relay 的拉流状态，与本地
+    // 直连无关。曾出现 relay 卡住 -> 后端 source_ok=false -> 这里把本地明明
+    // 正常的画面清掉并显示"拉流停滞"。此路径下只认自己的解码源。
+    if (cam.liveRtsp) {
+      const bool liveOk = (index == Front && frontLive && frontLive->isRunning());
+      cam.sourceOk = liveOk;
+      if (liveOk) {
+        updateCamTag(index);
+        updateCamMode(index);
+        continue;
+      }
+    }
     cam.sourceOk =
         camera.value(QStringLiteral("source_ok")).toBool(false);
     const QString cameraError = camera.value(QStringLiteral("err")).toString();
