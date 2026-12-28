@@ -76,7 +76,8 @@ def get_state(line: str = Query(...)):
 def get_pool(line: str = Query(...)):
     if not firmware_manager.valid_line(line):
         raise HTTPException(status_code=400, detail=f"产品线非法: {line}")
-    return {"line": line, "items": firmware_manager.pool_items(line)}
+    return {"line": line, "items": firmware_manager.pool_items(line),
+            "line_default": firmware_manager.line_default(line)}
 
 @router.get("/pool/resolve")
 def resolve_pool(

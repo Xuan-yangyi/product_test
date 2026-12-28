@@ -558,3 +558,32 @@ def test_api_state_includes_active_tasks(client, monkeypatch):
     r = client.get("/api/v1/firmware/state", params={"line": "SE13"})
     assert r.status_code == 200, r.text
     assert r.json()["active_tasks"] == ["t1(running)"]
+
+
+def test_api_pool_line_default(client):
+    """池接口 line_default 直接来自 cfg/firmware_config.json，未知线为 null。"""
+    (Config.CFG_DIR / "firmware_config.json").write_text(json.dumps({
+        "version_management": {"enabled": True},
+        "lines": {
+            "SE13": {"flash_enabled": False,
+                     "version": "sm13_20261221.tgz"},
+            "SM13": {"flash_enabled": True,
+                     "version": "sm13_20261221.tgz"},
+        },
+    }), encoding="utf-8")
+
+    r = client.get("/api/v1/firmware/pool", params={"line": "SE13"})
+    assert r.status_code == 200, r.text
+    assert r.json()["line_default"] == {
+        "flash_enabled": False, "version": "sm13_20261221.tgz"}
+
+    r = client.get("/api/v1/firmware/pool", params={"line": "SM13"})
+    assert r.status_code == 200, r.text
+    assert r.json()["line_default"] == {
+        "flash_enabled": True, "version": "sm13_20261221.tgz"}
+
+    r = client.get("/api/v1/firmware/pool", params={"line": "NOPE"})
+    assert r.status_code == 200, r.text
+    assert r.json()["line"] == "NOPE"
+    assert r.json()["items"] == []
+    assert r.json()["line_default"] is None
