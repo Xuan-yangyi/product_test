@@ -576,6 +576,11 @@ class InterfaceLoopTask:
         self._resume.clear()
         self._stop_requested = False
         self._tftp_allow_ident = None
+        # 返工 no_flash：启动 worker / 打开 TFTP 前先隔离当前工位旧 oem_<IP>.bin
+        try:
+            self._quarantine_station_oem()
+        except Exception as e:
+            logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
         self._update(status="running", message=message,
                      finished_at=None, last_error="", consecutive_failures=0)
         self._thread = threading.Thread(target=self._run, daemon=True,
@@ -668,6 +673,11 @@ class InterfaceLoopTask:
             cfg.update(updates)
         if changed:
             self._log(f"恢复时刷新工位配置：IP {old_ip} → {new_ip}")
+            # 工位 IP 变更：返工 no_flash 立刻隔离新工位旧 oem_<IP>.bin
+            try:
+                self._quarantine_station_oem()
+            except Exception as e:
+                logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
         return changed
 
     def _regenerate_oem_on_resume(self) -> None:
@@ -814,6 +824,11 @@ class InterfaceLoopTask:
         no_flash_rework = self._is_rework() and self._flash_policy() == "no_flash"
         self._tftp_allow_ident = threading.get_ident()
         try:
+            if no_flash_rework:
+                try:
+                    self._quarantine_station_oem()
+                except Exception as e:
+                    logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
             # 恢复时先把本产品的 TFTP 端口打开（端口被其它产品占用会记录错误）
             if not no_flash_rework:
                 try:
@@ -1037,6 +1052,11 @@ class InterfaceLoopTask:
         from .production.tftp_server import get_tftp_server
 
         line = self._line()
+        # 返工 no_flash：打开 TFTP 前先隔离当前工位旧 oem_<IP>.bin
+        try:
+            self._quarantine_station_oem()
+        except Exception as e:
+            logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
         # 产品专属 TFTP 目录（data/Firmware/<LINE>），按当前任务产品线选择
         root = product_tftp_dir(line).resolve()
         pkg = None
@@ -1169,6 +1189,86 @@ class InterfaceLoopTask:
 
     def _flash_policy(self) -> str:
         return str(self.cfg.get("flash_policy") or "flash").strip().lower()
+
+    def _quarantine_station_oem(self) -> list[str]:
+        """返工 no_flash 在启动/恢复/工位 IP 变更后、打开 TFTP 前隔离当前工位 OEM。
+
+        历史 oem_<IP>.bin 不会被 firmware_manager 清理；工位 IP 复用时 U-Boot
+        可能从 TFTP 拉到旧文件并误烧。仅对 rework + no_flash 生效：把当前
+        station_ip 对应的 oem_<IP>.bin 从产品 TFTP 目录、OEM_TFTP_DIR 及实际
+        TFTP root 原子移动到 DATA_DIR/oem-quarantine/<line>/<task>-<ts>/。
+        不删除、不动其它 IP、不动 oem.bin/固件包/config.txt；无文件静默跳过，
+        任何异常只记日志，不影响任务。
+        """
+        if not (self._is_rework() and self._flash_policy() == "no_flash"):
+            return []
+        try:
+            from .production.flow_manager import (
+                OEM_TFTP_DIR, product_tftp_dir, station_oem_name)
+        except Exception as e:
+            logger.debug("[%s] OEM 隔离跳过（导入失败）: %s", self.task_id, e)
+            return []
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        if not ip:
+            return []
+        name = station_oem_name(ip)
+        line = self._line()
+        dirs: list[Path] = []
+        try:
+            dirs.append(Path(product_tftp_dir(line)))
+        except Exception as e:
+            logger.debug("[%s] 读取产品 TFTP 目录失败: %s", self.task_id, e)
+        try:
+            dirs.append(Path(OEM_TFTP_DIR))
+        except Exception:
+            pass
+        try:
+            from .production.tftp_server import get_tftp_server
+            root = str(get_tftp_server().status().get("root") or "").strip()
+            if root:
+                dirs.append(Path(root))
+        except Exception:
+            pass
+        seen: set[str] = set()
+        srcs: list[Path] = []
+        for d in dirs:
+            try:
+                p = Path(d) / name
+                rp = str(p.resolve())
+                if rp in seen:
+                    continue
+                seen.add(rp)
+                if p.is_file():
+                    srcs.append(p)
+            except Exception:
+                continue
+        if not srcs:
+            logger.debug("[%s] OEM 隔离：当前工位 %s 无 %s，跳过",
+                         self.task_id, ip, name)
+            return []
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dst_dir = (Path(Config.DATA_DIR) / "oem-quarantine" / line
+                   / f"{self.task_id}-{stamp}")
+        moved: list[str] = []
+        for src in srcs:
+            try:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                dst = dst_dir / src.name
+                n = 1
+                while dst.exists():
+                    dst = dst_dir / f"{src.name}.{n}"
+                    n += 1
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    import shutil
+                    shutil.move(str(src), str(dst))
+                moved.append(str(dst))
+                self._log(f"返工 no_flash 隔离旧 OEM：{src} → {dst}")
+            except Exception as e:
+                logger.warning("[%s] 隔离旧 OEM 失败（忽略）: %s → %s: %s",
+                               self.task_id, src, dst_dir, e)
+        return moved
 
     def _claim_key_for(self, device_sn: str) -> str:
         """claim 表里的键：SM13 返工按 SN0 认领，SE13/生产按 DEVICE_SN。"""
@@ -1822,6 +1922,11 @@ class InterfaceLoopTask:
                     self.refresh_station_config()
                 except Exception as e:
                     self._log(f"刷新工位配置失败（忽略）: {e}")
+                # 返工 no_flash：每轮认领/检查设备前隔离当前工位旧 oem_<IP>.bin
+                try:
+                    self._quarantine_station_oem()
+                except Exception as e:
+                    self._log(f"返工 no_flash 隔离旧 OEM 失败（忽略）: {e}")
                 # 每轮续租；工位 IP 被改时先释放旧工位再抢新工位
                 if not self._lease_heartbeat_round():
                     self._play_prompt(False, ["工位租约丢失"])
