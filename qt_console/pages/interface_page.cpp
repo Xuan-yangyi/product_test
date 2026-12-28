@@ -799,7 +799,7 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
         m_loopHint->setText(
             items.isEmpty()
                 ? QStringLiteral("还没有接口循环任务。在「工单任务」里选择"
-                                 "「接口循环测试」创建。")
+                                 "「接口测试（循环）」创建。")
                 : QStringLiteral("%1 个循环任务 · 每 3 秒刷新")
                       .arg(items.size()));
         // 刷机进度：写 OEM 后平台清 ATFT，板子重启由 U-Boot 自动 TFTP；
