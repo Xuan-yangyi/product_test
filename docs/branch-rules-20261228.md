@@ -45,3 +45,20 @@ git log --oneline refs/heads/main ^hf7-20261228        # main 独有提交
 git log --oneline hf7-20261228 ^refs/heads/main        # hf7 独有提交
 git rev-parse --short refs/heads/main refs/remotes/origin/main hf7-20261228
 ```
+
+## 5. 提交噪音（2026-12-28 复盘）
+
+本分支有两次“加了又撤”的历史：
+
+- `d2a9e4a`（pool `line_default`）→ `a921651` revert；
+- `ee7dfc9` / `a978759`（Qt 默认刷机提示）→ `55f8fbe` / `ffd4107` revert。
+
+历史保留，不回写。今后同类反复（方案被否/口径改动）**先在一个提交里做完**，
+或在本地 squash 后再推送；已经推出去的用 revert 留痕，不 force、不改写历史。
+
+## 6. shell 调试终端：文档与代码的落点
+
+- 9 个 shell 评估/补充文档已随 `hf7-20261228` 推送（`docs/shell-debug-feasibility-20261228.md`、
+  `docs/full-pty-terminal-assessment-20261228.md`、`docs/branch-rules-20261228.md` 等）；
+- **代码**仍按第 1 节：新开 `feature/shell-terminal`，从 `hf7-20261228` 切出，
+  不直接改 `hf7-20261228`。
