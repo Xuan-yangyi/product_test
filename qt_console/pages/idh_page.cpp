@@ -811,7 +811,6 @@ void IdhPage::fetchOrder() {
         m_order = data;
         m_order.insert(QStringLiteral("test_code"), code);
         auto continueOrder = [this, data, code]() {
-          loadFwLineConfig();
           m_importInfo = QJsonObject();
           showOrder();
           loadHistory();
@@ -1042,7 +1041,6 @@ void IdhPage::showOrder() {
 
 void IdhPage::clearOrder() {
   m_order = QJsonObject();
-  m_fwLineConfig = QJsonObject();
   m_importInfo = QJsonObject();
   if (m_fwPrepareNote) {
     m_fwPrepareNote->clear();
@@ -1599,26 +1597,6 @@ void IdhPage::createTasks() {
     showError(QStringLiteral("请选择至少一个工位"));
     return;
   }
-  // 本线默认刷机 + 工单未带 firmware 块：开始前确认一次。
-  // 返工单以 flash_policy 为准，no_flash 时线默认不生效，不提示。
-  const QJsonObject orderFw =
-      m_order.value(QStringLiteral("firmware")).toObject();
-  const bool reworkSkipsFlash =
-      isReworkOrder() && flashPolicy() != QStringLiteral("flash");
-  if (orderFw.isEmpty() && !reworkSkipsFlash &&
-      m_fwLineConfig.value(QStringLiteral("flash_enabled")).toBool()) {
-    QString version =
-        m_fwLineConfig.value(QStringLiteral("version")).toString();
-    if (version.isEmpty()) version = QStringLiteral("（未绑定版本）");
-    if (QMessageBox::question(
-            this, QStringLiteral("确认产线默认刷机"),
-            QStringLiteral("本线默认刷机：工单未带 firmware 块，"
-                           "将按产线默认刷 %1，是否继续？").arg(version),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
-        QMessageBox::Yes) {
-      return;
-    }
-  }
   setBusy(true);
   const QString code = orderCode();
   const QString kind = m_testKind;
@@ -2100,29 +2078,12 @@ void IdhPage::loadSavedOrder(const QString &testCode, QPushButton *button) {
                     m_importInfo = QJsonObject();
                     m_codeInput->setText(code);
                     showOrder();
-                    loadFwLineConfig();
                     emit statusMessage(
                         QStringLiteral("已载入工单 %1").arg(code), false);
                     done(true, QString());
                   });
             },
             QStringLiteral("载入失败"));
-}
-
-void IdhPage::loadFwLineConfig() {
-  const QString line = poolLine();
-  if (line.isEmpty()) {
-    m_fwLineConfig = QJsonObject();
-    return;
-  }
-  const QPointer<IdhPage> self(this);
-  api()->get(QStringLiteral("firmware/state?line=%1").arg(line),
-             [self](const QJsonDocument &doc, bool ok, const QString &) {
-               if (!self) return;
-               self->m_fwLineConfig =
-                   ok ? doc.object().value(QStringLiteral("config")).toObject()
-                      : QJsonObject();
-             });
 }
 
 void IdhPage::fillResults() {

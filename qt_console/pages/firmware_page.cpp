@@ -337,11 +337,6 @@ FirmwarePage::FirmwarePage(ApiClient *api, QWidget *parent)
   flashNote->setWordWrap(true);
   adv->addWidget(flashNote);
 
-  m_defaultFlashHint = mutedLabel(QString(), m_advanced);
-  m_defaultFlashHint->setObjectName(QStringLiteral("defaultFlashHint"));
-  m_defaultFlashHint->setWordWrap(true);
-  adv->addWidget(m_defaultFlashHint);
-
   auto *advRow2 = new QHBoxLayout();
   advRow2->setSpacing(12);
   m_allow = new QCheckBox(QStringLiteral("允许使用未验证固件"), m_advanced);
@@ -579,16 +574,6 @@ void FirmwarePage::renderState(const QJsonObject &state) {
   m_flashHint->hide();
   m_flashHint->setStyleSheet(QStringLiteral("color:#c62828;"));
   const QString bound = cfg.value(QStringLiteral("version")).toString();
-  if (m_defaultFlashHint) {
-    const QString version =
-        bound.isEmpty() ? QStringLiteral("（未绑定版本）") : bound;
-    m_defaultFlashHint->setText(
-        flashEnabled
-            ? QStringLiteral("本线默认刷机：工单未带 firmware 块时按 %1 自动刷机")
-                  .arg(version)
-            : QStringLiteral("本线默认不刷机：工单未带 firmware 块时不会自动刷机，"
-                             "需要刷机请在工单显式指定固件"));
-  }
   const QJsonObject pool = state.value(QStringLiteral("pool")).toObject();
   const QString warning = state.value(QStringLiteral("warning")).toString();
   m_status->setText(warning.isEmpty() ? QStringLiteral("已刷新") : warning);

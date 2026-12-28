@@ -57,7 +57,6 @@ class FirmwarePage : public PageWidget {
   QPushButton *m_advancedToggle = nullptr;
   QCheckBox *m_flash = nullptr;
   QComboBox *m_version = nullptr;
-  QLabel *m_defaultFlashHint = nullptr;
   QCheckBox *m_allow = nullptr;
   QLineEdit *m_reason = nullptr;  // 仅用于弹窗内部
   QLineEdit *m_operator = nullptr;

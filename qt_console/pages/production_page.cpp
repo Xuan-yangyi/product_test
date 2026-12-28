@@ -21,7 +21,6 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
-#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
@@ -1077,7 +1076,6 @@ void ProductionPage::loadConfig() {
                  return;
                }
                m_cfg = doc.object();
-               loadFirmwareLineConfig();
                const QJsonObject serial =
                    m_cfg.value(QStringLiteral("serial")).toObject();
                const QJsonObject ports =
@@ -1095,23 +1093,6 @@ void ProductionPage::loadConfig() {
                                 ? QStringLiteral("无")
                                 : available.join(QStringLiteral(", "))));
                updateFlashHint();
-             });
-}
-
-void ProductionPage::loadFirmwareLineConfig() {
-  const QString line = lineKey();
-  if (line.isEmpty()) {
-    m_fwLineConfig = QJsonObject();
-    return;
-  }
-  const QPointer<ProductionPage> self(this);
-  api()->get(QStringLiteral("firmware/state?line=%1").arg(line),
-             [self](const QJsonDocument &doc, bool ok, const QString &) {
-               if (!self) return;
-               self->m_fwLineConfig =
-                   ok ? doc.object().value(QStringLiteral("config")).toObject()
-                      : QJsonObject();
-               self->updateFirmwareHint();
              });
 }
 
@@ -1443,19 +1424,15 @@ void ProductionPage::updateSelectionLabels() {
 void ProductionPage::updateFirmwareHint() {
   if (!m_flashTip) return;
   QString policyHint;
-  if (!m_fwLineConfig.isEmpty()) {
-    const bool flash =
-        m_fwLineConfig.value(QStringLiteral("flash_enabled")).toBool();
-    QString version =
-        m_fwLineConfig.value(QStringLiteral("version")).toString();
-    if (version.isEmpty()) version = QStringLiteral("（未绑定版本）");
-    policyHint =
-        flash
-            ? QStringLiteral("注意：本线默认刷机；工单未带 firmware 块时按 %1 "
-                             "自动刷机。")
-                  .arg(version)
-            : QStringLiteral("注意：本线默认不刷机；工单未带 firmware 块时不会"
-                             "自动刷机，需要刷机请在工单显式指定固件。");
+  if (m_line == ProductLine::SM13) {
+    policyHint = QStringLiteral(
+        "注意：SM13 线默认会刷机；未显式指定固件时将使用线默认包。");
+  } else if (m_line == ProductLine::X2) {
+    policyHint = QStringLiteral(
+        "注意：SE13 线默认不刷机；需要刷机请在固件下拉框显式选择。");
+  } else {
+    policyHint = QStringLiteral(
+        "注意：未显式指定固件时将使用产线默认包。");
   }
   if (m_firmwareItems.isEmpty()) {
     m_flashTip->setText(policyHint);
@@ -2268,21 +2245,12 @@ void ProductionPage::startFlow() {
   const QString deviceIp = m_deviceIpEdit->text().trimmed();
   const QString snText = jstr(sn, "sn0", QStringLiteral("-"));
   const QString macText = jstr(mac, "mac0", QStringLiteral("-"));
-  QString flashPolicyNote;
-  if (!m_fwLineConfig.isEmpty()) {
-    const bool flash =
-        m_fwLineConfig.value(QStringLiteral("flash_enabled")).toBool();
-    QString defVersion =
-        m_fwLineConfig.value(QStringLiteral("version")).toString();
-    if (defVersion.isEmpty()) defVersion = QStringLiteral("（未绑定版本）");
-    flashPolicyNote =
-        flash
-            ? QStringLiteral("注意：本线默认刷机；工单未带 firmware 块时按 %1 "
-                             "自动刷机。")
-                  .arg(defVersion)
-            : QStringLiteral("注意：本线默认不刷机；工单未带 firmware 块时不会"
-                             "自动刷机，需要刷机请在工单显式指定固件。");
-  }
+  const QString flashPolicyNote =
+      m_line == ProductLine::SM13
+          ? QStringLiteral("注意：SM13 默认会刷机；未显式指定固件时使用线默认包。")
+          : (m_line == ProductLine::X2
+                 ? QStringLiteral("注意：SE13 默认不刷机；需要刷机请显式选择固件。")
+                 : QStringLiteral("注意：未显式指定固件时使用产线默认包。"));
   const QString confirmText =
       QStringLiteral("确认开始生产流程？\n\n"
                      "工位/IP：%1 / %2\n"

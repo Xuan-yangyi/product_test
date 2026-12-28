@@ -60,7 +60,6 @@ class IdhPage : public PageWidget {
   void createTasks();
   void openHistoryDetail(const QString &testCode);
   void loadSavedOrder(const QString &testCode, QPushButton *button = nullptr);
-  void loadFwLineConfig();
   void fillResults();
   void askFillResults(int expectedPass, int expectedFail);
   int countLocalFillResults(int *expectedFail) const;
@@ -131,7 +130,6 @@ class IdhPage : public PageWidget {
   QJsonArray m_stations;
   QJsonArray m_profiles;
   QJsonObject m_prodConfig;
-  QJsonObject m_fwLineConfig;
   QJsonObject m_importInfo;
   QJsonObject m_createdInfo;
   QString m_testKind;  // production / interface / aging
