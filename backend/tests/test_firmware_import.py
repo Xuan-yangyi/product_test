@@ -1,7 +1,9 @@
 """U 盘 / SD 固件导入：设备过滤、只读挂载、路径逃逸、拷贝入池。"""
 import hashlib
+import io
 import json
 import os
+import tarfile
 import time
 from pathlib import Path
 
@@ -18,11 +20,14 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "CFG_DIR", tmp_path / "cfg")
     monkeypatch.setattr(Config, "ATHENA2_ROOT", tmp_path)
     monkeypatch.setattr(fi, "MOUNT_ROOT", tmp_path / "mnt")
+    monkeypatch.setattr(fi, "SD_MOUNT_ROOT", tmp_path / "sd")
     (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
     (tmp_path / "data").mkdir(parents=True, exist_ok=True)
     fi._ACTIVE_MOUNTS.clear()
+    fm._INDEX_BOOTSTRAPPED.clear()
     yield
     fi._ACTIVE_MOUNTS.clear()
+    fm._INDEX_BOOTSTRAPPED.clear()
 
 
 LSBLK = {
@@ -140,6 +145,101 @@ def test_mount_rejects_non_removable(monkeypatch):
         fi.mount_device("/dev/sda1")
 
 
+def test_mmcblk_uses_fixed_sd_mountpoint(monkeypatch, tmp_path):
+    calls = []
+
+    def fake(cmd, timeout=30):
+        calls.append(cmd)
+        if cmd[0] == "lsblk":
+            return 0, json.dumps(LSBLK), ""
+        if cmd[0] == "findmnt":
+            return 1, "", ""
+        if cmd[0] == "mount":
+            return 0, "", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(fi, "_run", fake)
+    assert fi._device_mountpoint("/dev/mmcblk1p1") == tmp_path / "sd"
+    res = fi.mount_device("/dev/mmcblk1p1")
+    assert res["mountpoint"] == str(tmp_path / "sd")
+    mount_calls = [c for c in calls if c[0] == "mount"]
+    assert mount_calls and mount_calls[0][-1] == str(tmp_path / "sd")
+
+
+def test_sd_already_mounted_rw_remounts_readonly(monkeypatch, tmp_path):
+    calls = []
+
+    def fake(cmd, timeout=30):
+        calls.append(cmd)
+        if cmd[0] == "lsblk":
+            return 0, json.dumps(LSBLK), ""
+        if cmd[0] == "findmnt":
+            return 0, "/dev/mmcblk1p1 rw,relatime\n", ""
+        if cmd[0] == "mount":
+            return 0, "", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(fi, "_run", fake)
+    res = fi.mount_device("/dev/mmcblk1p1")
+    assert res["mountpoint"] == str(tmp_path / "sd")
+    assert res["already"] is True and res["readonly"] is True
+    remounts = [c for c in calls if c[0] == "mount" and "remount" in c[2]]
+    assert remounts and "ro,nosuid,nodev,noexec" in remounts[0][2]
+    assert remounts[0][-1] == str(tmp_path / "sd")
+
+
+def test_sd_mounted_ro_missing_hardening_remounts(monkeypatch, tmp_path):
+    calls = []
+
+    def fake(cmd, timeout=30):
+        calls.append(cmd)
+        if cmd[0] == "lsblk":
+            return 0, json.dumps(LSBLK), ""
+        if cmd[0] == "findmnt":
+            return 0, "/dev/mmcblk1p1 ro,relatime\n", ""
+        if cmd[0] == "mount":
+            return 0, "", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(fi, "_run", fake)
+    res = fi.mount_device("/dev/mmcblk1p1")
+    assert res["mountpoint"] == str(tmp_path / "sd")
+    assert res["readonly"] is True
+    assert res["options"] == "ro,nosuid,nodev,noexec"
+    remounts = [c for c in calls if c[0] == "mount" and "remount" in c[2]]
+    assert remounts and "ro,nosuid,nodev,noexec" in remounts[0][2]
+
+
+def test_sd_mount_source_mismatch_rejected(monkeypatch, tmp_path):
+    def fake(cmd, timeout=30):
+        if cmd[0] == "lsblk":
+            return 0, json.dumps(LSBLK), ""
+        if cmd[0] == "findmnt":
+            return 0, "/dev/sdb1 rw,relatime\n", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(fi, "_run", fake)
+    with pytest.raises(ValueError, match="不是本次选中的设备|占用"):
+        fi.mount_device("/dev/mmcblk1p1")
+
+
+def test_umount_sd_keeps_fixed_directory(monkeypatch, tmp_path):
+    target = tmp_path / "sd"
+    target.mkdir()
+
+    def fake(cmd, timeout=30):
+        if cmd[0] == "findmnt":
+            return 0, str(target) + "\n", ""
+        if cmd[0] == "umount":
+            return 0, "", ""
+        return 1, "", ""
+
+    monkeypatch.setattr(fi, "_run", fake)
+    res = fi.umount_device("/dev/mmcblk1p1")
+    assert res["mounted"] is False
+    assert target.is_dir()          # /mnt/sd 固定目录不能 rmdir
+
+
 def _mount_with_file(tmp_path, name="fw.tgz", data=b"hello"):
     base = fi.MOUNT_ROOT / "sdb1"
     base.mkdir(parents=True, exist_ok=True)
@@ -184,6 +284,119 @@ def test_import_copies_hashes_and_writes_meta(monkeypatch):
     assert meta["sha256"] == hashlib.sha256(data).hexdigest()
     assert meta["source"] == "usb:/dev/sdb1"
     assert meta["reason"] == "U 盘导入"
+
+
+def _fw_tar_bytes(manifest: dict) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        data = json.dumps(manifest, ensure_ascii=False).encode()
+        ti = tarfile.TarInfo("tftp/fw_version.json")
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_import_reads_manifest_and_writes_index(monkeypatch):
+    manifest = {
+        "line": "SE13", "release_version": "SE13_V2.4.0_20261221",
+        "build_id": "20261221-001",
+        "build_time": "2026-12-21T10:00:00+08:00",
+        "sdk": "2.4", "libsophon": "0.4.16",
+        "uboot": "2021.10", "kernel": "5.10.4",
+    }
+    _mount_with_file(Path("/tmp"), "fw.tgz", _fw_tar_bytes(manifest))
+    res = fi.import_files("SE13", "/dev/sdb1", ["fw.tgz"],
+                          reason="U 盘导入", operator="pm")
+    job = {}
+    for _ in range(100):
+        job = fi.job_progress(res["job_id"])
+        if job["state"] in ("success", "failed"):
+            break
+        time.sleep(0.02)
+    assert job["state"] == "success", job
+    target = fm.pool_root() / "SE13" / "fw.tgz"
+    meta = json.loads((target.with_name(target.name + ".meta.json"))
+                      .read_text(encoding="utf-8"))
+    assert meta["fw_version"]["release_version"] == "SE13_V2.4.0_20261221"
+    items = fm.pool_items("SE13")
+    item = next(i for i in items if i["filename"] == "fw.tgz")
+    assert item["release_version"] == "SE13_V2.4.0_20261221"
+    assert item["build_id"] == "20261221-001"
+    assert item["build_time"] == "2026-12-21T10:00:00+08:00"
+    assert item["manifest"]["uboot"] == "2021.10"
+    rows = fm.pool_index_items("SE13")
+    assert rows and rows[0]["filename"] == "fw.tgz"
+    assert rows[0]["release_version"] == "SE13_V2.4.0_20261221"
+
+
+def _valid_fw_tar_bytes(manifest: dict) -> bytes:
+    buf = io.BytesIO()
+    body = {
+        "fw_version.json": json.dumps(manifest, ensure_ascii=False).encode(),
+        "boot_fip.scr": b"fip",
+        "boot_emmc.scr": b"emmc",
+        "kernel.bin": b"kernel",
+    }
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel, data in body.items():
+            ti = tarfile.TarInfo(f"tftp/{rel}")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        blob = "\n".join(
+            f"{hashlib.md5(data).hexdigest()}  {rel}"
+            for rel, data in body.items()) + "\n"
+        ti = tarfile.TarInfo("tftp/md5.txt")
+        ti.size = len(blob.encode())
+        tf.addfile(ti, io.BytesIO(blob.encode()))
+    return buf.getvalue()
+
+
+def test_import_auto_inspect_then_resolve(monkeypatch):
+    manifest = {
+        "line": "SE13", "release_version": "AUTO_R1",
+        "build_id": "B1", "build_time": "2026-12-21T10:00:00+08:00",
+        "sdk": "2.4", "libsophon": "0.4.16",
+        "uboot": "u1", "kernel": "k1",
+    }
+    _mount_with_file(Path("/tmp"), "auto.tgz", _valid_fw_tar_bytes(manifest))
+    res = fi.import_files("SE13", "/dev/sdb1", ["auto.tgz"])
+    job = {}
+    for _ in range(100):
+        job = fi.job_progress(res["job_id"])
+        if job["state"] in ("success", "failed"):
+            break
+        time.sleep(0.02)
+    assert job["state"] == "success", job
+    # 导入后后台自动 inspect；轮询索引直到 ok
+    for _ in range(100):
+        rows = fm.pool_index_items("SE13")
+        hit = [r for r in rows if r["filename"] == "auto.tgz"]
+        if hit and hit[0]["identity"] == "ok" and hit[0]["eligible_auto"]:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"auto inspect not ready: {rows}")
+    got = fm.resolve_pool_package("SE13", release_version="AUTO_R1")
+    assert got["status"] == "ok", got
+    assert got["item"]["filename"] == "auto.tgz"
+
+
+def test_pool_items_reads_old_meta_without_manifest():
+    manifest = {"line": "SE13", "release_version": "OLD_R1",
+                "uboot": "u", "kernel": "k"}
+    pool = fm.pool_root() / "SE13"
+    pool.mkdir(parents=True, exist_ok=True)
+    target = pool / "old.tgz"
+    target.write_bytes(_fw_tar_bytes(manifest))
+    fm._meta_path(target).write_text(json.dumps({
+        "version": "old.tgz", "sha256": hashlib.sha256(
+            target.read_bytes()).hexdigest(), "source": "manual"}),
+        encoding="utf-8")
+    fm.rebuild_pool_index("SE13")
+    item = next(i for i in fm.pool_items("SE13") if i["filename"] == "old.tgz")
+    assert item["release_version"] == "OLD_R1"
+    assert item["manifest"]["uboot"] == "u"
+    assert item["eligible_auto"] is False  # 旧 meta 无 identity，不能自动匹配
 
 
 def test_import_refuses_overwrite(monkeypatch):

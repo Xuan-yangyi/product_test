@@ -5,7 +5,7 @@ PM 决策（2026-12-26）：
 - skip 记 SKIP（可见，不计 passed，也不判整机失败）；
 - cancel / 空 / 未知 action / 超时一律 FAIL；
 - 人工兜底等待时间取 min(900, step.timeout)；
-- interface_loop 无人值守直接跳过 HDMI 相机检查，不探测、不等待。
+- SE13/SM13 接口循环无人值守都实际执行 HDMI 相机检查。
 """
 import pytest
 
@@ -115,24 +115,29 @@ async def test_manual_confirm_wait_capped_by_step_timeout():
     ex.shutdown()
 
 
-def test_interface_loop_hdmi_skips_without_probing_camera(monkeypatch, tmp_path):
-    """接口循环无人值守：直接 SKIP，不能 ping/抓帧/等人工。"""
+def test_sm13_interface_loop_executes_hdmi_camera_check(monkeypatch, tmp_path):
+    """SM13 接口循环无人值守也要实际 ping/抓帧，不弹人工确认。"""
     monkeypatch.setattr(Config, "LOG_DIR", tmp_path)
+    called = {"probe": 0, "check": 0}
 
-    def _boom(*a, **kw):
-        raise AssertionError("interface_loop 不应探测相机")
+    def _probe(rtsp, attempts=5):
+        called["probe"] += 1
+        return True
 
-    monkeypatch.setattr(hdmi_camera_service, "probe_camera", _boom)
-    monkeypatch.setattr(hdmi_camera_service, "check_once", _boom)
-    monkeypatch.setattr(hdmi_camera_service, "wait_for_screen", _boom)
+    def _check():
+        called["check"] += 1
+        return {"pass": True, "max": 200, "bright_ratio": 0.7}
+
+    monkeypatch.setattr(hdmi_camera_service, "probe_camera", _probe)
+    monkeypatch.setattr(hdmi_camera_service, "check_once", _check)
 
     cs = ConfigService()
     steps = cs.build_test_steps(
-        "se13_interface_test", "SE13", {"params": {"source": "interface_loop"}})
+        "se13_interface_test", "SM13", {"params": {"source": "interface_loop"}})
     step = next(s for s in steps if s.name == "hdmi_camera_check")
     ctx = {"test_id": "t", "params": {"source": "interface_loop"}}
 
     result = step.execute(ctx)
 
-    assert isinstance(result, dict) and result.get("_skip") is True
-    assert "接口循环" in result.get("message", "")
+    assert result is True
+    assert called == {"probe": 1, "check": 1}

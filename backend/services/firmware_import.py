@@ -2,7 +2,7 @@
 
 安全约束（PM 2026-12-26 21:45）：
 - 只列可移动设备（/sys/block/<dev>/removable=1 或 SD mmcblk），系统盘禁止出现；
-- 只读挂载 `ro,nosuid,nodev,noexec` 到 /mnt/fw-import/<device>；
+- U 盘只读挂载 `ro,nosuid,nodev,noexec` 到 /mnt/fw-import/<device>；SD 卡固定挂载到 /mnt/sd；
 - 文件浏览只返回目录 + 白名单后缀，单文件 ≤8GB，realpath 必须在挂载点内；
 - 导入只做拷贝，不执行包内任何脚本；先落 pool/.incoming-<uuid>，sha256 后 rename。
 """
@@ -26,6 +26,7 @@ from ..config import Config
 from . import firmware_manager as fm
 
 MOUNT_ROOT = Path("/mnt/fw-import")
+SD_MOUNT_ROOT = Path("/mnt/sd")
 ARCHIVE_SUFFIXES = (".tgz", ".tar.gz", ".tar")
 MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024
 REMOTE_TIMEOUT = 3 * 60 * 60   # 慢链路下 1.4G 可能 >1h；支持断点续传          # dfss 远程导入单次超时（PM：≥30 分钟）
@@ -129,9 +130,31 @@ def _device_mountpoint(device: str) -> Path:
     name = Path(str(device)).name
     if not name or "/" in name:
         raise ValueError(f"设备名非法: {device!r}")
+    if _sd_device(name):
+        return SD_MOUNT_ROOT
     with _MOUNT_LOCK:
         active = _ACTIVE_MOUNTS.get(device)
     return Path(active) if active else MOUNT_ROOT / name
+
+
+def _mounted_source_options(mountpoint: Path):
+    """返回 (source, options)；未挂载返回 None。"""
+    rc, out, err = _run([
+        "findmnt", "-n", "-o", "SOURCE,OPTIONS",
+        "--mountpoint", str(mountpoint)])
+    if rc != 0 or not (out or "").strip():
+        return None
+    line = out.strip().splitlines()[0].strip()
+    source, _, options = line.partition(" ")
+    if not source:
+        return None
+    return source.strip(), options.strip()
+
+
+def _same_device(source: str, device: str) -> bool:
+    src = str(source or "").split("[")[0].rstrip("/")
+    return (src == str(device).rstrip("/")
+            or Path(src).name == Path(str(device)).name)
 
 
 def mount_device(device: str) -> dict:
@@ -140,9 +163,31 @@ def mount_device(device: str) -> dict:
         raise ValueError(f"不允许挂载：设备不在可移动设备列表里: {device}")
     target = _device_mountpoint(device)
     target.mkdir(parents=True, exist_ok=True)
-    rc, out, err = _run(["findmnt", "-n", "-o", "TARGET", "--mountpoint", str(target)])
-    if rc == 0 and out.strip():
-        return {"device": device, "mountpoint": str(target), "already": True}
+    is_sd = _sd_device(Path(device).name)
+    mounted = _mounted_source_options(target)
+    if mounted:
+        source, options = mounted
+        if not _same_device(source, device):
+            raise ValueError(
+                f"挂载点 {target} 已被 {source} 占用，"
+                f"不是本次选中的设备 {device}，拒绝使用")
+        required = {"ro", "nosuid", "nodev", "noexec"}
+        present = {x.strip() for x in options.split(",") if x.strip()}
+        if not required.issubset(present):
+            # 已挂载但安全选项不完整（例如只有 ro,relatime）：必须全量 remount。
+            rrc, rout, rerr = _run([
+                "mount", "-o", "remount,ro,nosuid,nodev,noexec", str(target)],
+                timeout=60)
+            if rrc != 0:
+                raise ValueError(
+                    f"挂载点 {target} 已挂载但 remount 只读/安全选项失败:"
+                    f" {rerr or rout}")
+            options = "ro,nosuid,nodev,noexec"
+        with _MOUNT_LOCK:
+            _ACTIVE_MOUNTS[device] = str(target)
+        return {"device": device, "mountpoint": str(target),
+                "already": True, "readonly": True, "reused": True,
+                "options": options or "ro,nosuid,nodev,noexec"}
     # 插盘后 OS 常自动挂到 /media/storage-hot-*：优先自动 umount 后以只读
     # 重新挂到受控目录（PM 选 b，行为最可控）。
     remounted_from: list[str] = []
@@ -154,6 +199,11 @@ def mount_device(device: str) -> dict:
                 continue
             urc, uout, uerr = _run(["umount", mp], timeout=60)
             if urc != 0:
+                if is_sd:
+                    # SD 必须使用固定 /mnt/sd；不能退回复用 /media 等临时挂载点。
+                    raise ValueError(
+                        f"SD 已挂载在 {mp}，自动 umount 失败，"
+                        f"拒绝改用非 {target} 的挂载点: {uerr or uout}")
                 # 现场常见：盘被某个 shell cwd 占用。退回 a：复用现有
                 # 挂载点并 remount 为只读（PM 允许 a/b 二选一）。
                 rrc, rout, rerr = _run([
@@ -177,6 +227,7 @@ def mount_device(device: str) -> dict:
     with _MOUNT_LOCK:
         _ACTIVE_MOUNTS[device] = str(target)
     return {"device": device, "mountpoint": str(target), "already": False,
+            "readonly": True, "reused": False,
             "remounted_from": remounted_from,
             "options": "ro,nosuid,nodev,noexec"}
 
@@ -197,10 +248,12 @@ def umount_device(device: str) -> dict:
                 "warning": f"卸载失败（可能被占用），已停止使用: {err or out}"}
     with _MOUNT_LOCK:
         _ACTIVE_MOUNTS.pop(device, None)
-    try:
-        target.rmdir()
-    except Exception:
-        pass
+    # /mnt/sd 是固定目录，不能 rmdir；只清 USB 的动态目录。
+    if not _sd_device(Path(device).name):
+        try:
+            target.rmdir()
+        except Exception:
+            pass
     return {"device": device, "mountpoint": str(target), "mounted": False}
 
 
@@ -415,13 +468,13 @@ def import_remote(line: str, url: str, reason: str = "",
             if target.exists():
                 raise ValueError(f"池里已有同名版本，拒绝覆盖: {src.name}")
             os.replace(src, target)
-            fm._meta_path(target).write_text(json.dumps({
+            fm.finalize_import(line, target, {
                 "version": src.name, "bytes": target.stat().st_size,
                 "sha256": sha, "imported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "source": "dfss", "url": url, "declared_line": line,
                 "reason": str(reason or "")[:500],
                 "operator": str(operator or "")[:64],
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            })
             _job_update(job_id, state="success", stage="done", progress=100.0,
                         bytes=target.stat().st_size,
                         total_bytes=target.stat().st_size,
@@ -521,12 +574,12 @@ def import_files(line: str, device: str, files: list[str], reason: str = "",
                     os.replace(dst, target)
                 except OSError:
                     shutil.copy2(dst, target)
-                fm._meta_path(target).write_text(json.dumps({
+                fm.finalize_import(line, target, {
                     "version": name, "bytes": target.stat().st_size,
                     "sha256": sha, "imported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "source": f"usb:{device}", "reason": str(reason or "")[:500],
                     "operator": str(operator or "")[:64],
-                }, ensure_ascii=False, indent=2), encoding="utf-8")
+                })
                 with _JOB_LOCK:
                     job = _JOBS.get(job_id) or {}
                     results = list(job.get("results") or [])

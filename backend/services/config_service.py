@@ -1628,18 +1628,22 @@ class ConfigService:
                             except Exception:
                                 pass
 
-                        # 接口循环无人值守：没有操作员能确认弹窗，也不应该
-                        # 反复 ping/抓帧占用工位；直接记 SKIP（可见但不判整机失败）。
-                        if str(_params.get("source") or "") == "interface_loop":
-                            msg = "接口循环无人值守，跳过 HDMI 相机检查"
-                            _push_log(msg)
-                            return {"_skip": True, "message": msg}
+                        # 接口循环无人值守：SE13/SM13 都实际执行 HDMI 自动检测；
+                        # 基础设施故障记 SKIP，屏幕无画面记 FAIL，永不弹人工确认。
+                        _source = str(_params.get("source") or "")
+                        _unattended = (_source == "interface_loop")
 
                         def _fail(reason: str, timeout: int = 900):
-                            """自动识别不可用时返回哨兵，由 executor 弹一次人工确认。"""
-                            _push_log(f"HDMI自动识别失败，转人工确认: {reason}")
-                            # 人工也判异常时，把具体原因写进失败详情
+                            """自动识别不可用时返回哨兵。
+
+                            人工工位转一次人工确认；SE13 接口循环无人值守时
+                            基础设施故障记 SKIP，不弹窗、不判整机失败。
+                            """
+                            _push_log(f"HDMI自动识别失败: {reason}")
                             context.setdefault("_step_details", {})[case_name] = reason
+                            if _unattended:
+                                return {"_skip": True,
+                                        "message": f"HDMI 自动识别跳过：{reason}"}
                             return {
                                 "_manual_confirm": True,
                                 "message": (
@@ -1685,10 +1689,17 @@ class ConfigService:
                         _tries = res.get("attempts", 0)
                         _why = ("连续检测次数已达上限" if res.get("reason") == "max_attempts"
                                 else "累计等待已达上限")
-                        return _fail(
+                        _detail = (
                             f"{_why}（{_tries} 次未检测到画面），"
                             f"最后 max={res.get('max')} "
                             f"ratio={float(res.get('bright_ratio', 0)) * 100:.2f}%")
+                        if _unattended:
+                            # 相机正常但屏幕始终无画面属于产品/装配问题，
+                            # 无人值守也必须判 FAIL，不能弹人工确认。
+                            context.setdefault("_step_details", {})[case_name] = _detail
+                            _push_log(f"HDMI自动识别失败: {_detail}")
+                            return False
+                        return _fail(_detail)
                     return execute
 
                 step = TestStep(
@@ -2154,10 +2165,28 @@ class ConfigService:
                             actual_gb = int(m.group(1))
                             if m.group(2).upper() == "MB":
                                 actual_gb = -(-int(m.group(1)) // 1024)
-                        # 部分板卡（如 SM13）show_ddr 返回 SIZE:0GB。
-                        # 先读内核启动打印的 DRAM 总量（dmesg "Memory: avail/total"，
-                        # total 含 TPU/CMA 保留内存）；再退 /proc/meminfo（只含可用内存，
-                        # SM13 32G 板 MemTotal 仅 2.5G，用它会把容量算小 30G）。
+                        # 部分板卡（如 SM13/SE13）show_ddr 返回 SIZE:0GB。
+                        # 首选设备树 memory 节点：DDR 总量（含 TPU/CMA 保留内存），
+                        # 且不受 dmesg 环形缓冲轮转影响（长稳后段 boot 日志会被冲掉，
+                        # 2026-12-27 SE13 cycle55 即因 dmesg 无 "Memory:" 误判 FAIL）。
+                        if actual_gb <= 0:
+                            try:
+                                dt_out, _, _ = ssh.exec_cmd(
+                                    "for f in /proc/device-tree/memory*/reg; "
+                                    "do od -An -tx8 --endian=big -v \"$f\" 2>/dev/null; done",
+                                    timeout=10, sudo=True, sudo_password="linaro"
+                                )
+                                toks = _re_ddr.findall(
+                                    r"\b[0-9a-fA-F]{8,16}\b", dt_out or "")
+                                # 每个 memory 节点按 (base, size) 交替输出
+                                total_b = sum(int(t, 16) for t in toks[1::2])
+                                if total_b > 0:
+                                    actual_gb = int(round(total_b / (1024 ** 3)))
+                                    _push_log(
+                                        f"DDR检查: 设备树 DRAM 总量 = {total_b} B"
+                                        f"（含保留内存）")
+                            except Exception as e:
+                                _push_log(f"DDR检查: 读取设备树 DRAM 总量异常: {e}")
                         if actual_gb <= 0:
                             _push_log(f"DDR检查: show_ddr 未给出有效容量（{output.strip()[:120]}），回退读内核 DRAM 总量")
                             try:
@@ -2223,6 +2252,14 @@ class ConfigService:
                             _push_log(f"DDR检查通过: 实际 {actual_gb}GB ≈ 期望 {expected_gb}GB")
                             return True
                         else:
+                            if from_meminfo:
+                                # MemTotal 只含内核可用内存（32G 板可能仅 2.6G），
+                                # 与标称容量不可比；数据源不足时按 SKIP 处理，不得误判 FAIL。
+                                detail = (
+                                    f"DDR检查无法判定: 设备树/dmesg 均无总量，"
+                                    f"MemTotal={actual_gb}GB 不可与期望 {expected_gb}GB 比较")
+                                _push_log(detail)
+                                return {"_skip": detail}
                             _push_log(f"DDR检查失败: 实际 {actual_gb}GB 不在期望 {expected_gb}GB"
                                       f"（允许 -2GB/+1GB）范围内 (DTS_TYPE={dts_type})")
                             return False
