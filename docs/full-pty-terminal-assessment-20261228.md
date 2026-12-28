@@ -78,7 +78,7 @@ qterm cols 124 rows 35                                # KPty/PTY 已起来，res
   **跨进程/跨应用不可用**，需要时用“从文件粘贴”兜底（0.5–1 人日）。
   不需要在 EGLFS 上再冒停 console 的风险做专门验证。
 
-
+## 1. 终端能力清单（必须 / 可选）
 
 | 能力 | 级别 | 说明 |
 |---|---|---|
@@ -160,46 +160,19 @@ qterm cols 124 rows 35                                # KPty/PTY 已起来，res
 3. CJK 宽字符在终端网格中的对齐（Noto Sans Mono CJK）。
 4. 工位 sshd：`.64:22` 当前可达、`.36:22` 不可达，需确认现场是否应开启。
 
-## 9. 第 0 步验证结果（product_test，2026-12-28 20:1x，只读/一次性容器）
+## 9. 第 0 步复核与实施计划（product_test，2026-12-28 20:1x）
 
-### 9.1 QTermWidget 在 Qt5.15 aarch64 构建环境：**现成（apt 包）**
+### 9.1 两个前置（与 §0.3 一致，复核结论）
 
-| 检查 | 结果 |
-|---|---|
-| jammy arm64 包 | `libqtermwidget5-0` / `libqtermwidget5-0-dev` **0.17.0-0ubuntu1**（universe） |
-| 构建镜像 `pt-qtbuilder:arm64` 初始状态 | 未安装（`dpkg -l`/`pkg-config` 均无） |
-| 镜像内安装 | `apt-get install libqtermwidget5-0-dev libutf8proc-dev` **成功**（需加 `libutf8proc-dev`，pkg-config 依赖） |
-| 版本匹配 | `pkg-config --modversion qtermwidget5` = **0.17.0**；`Qt5Widgets` = **5.15.3** |
-| 编译/链接/运行 | 一次性容器内用 `g++ $(pkg-config --cflags --libs qtermwidget5 Qt5Widgets)` 编译最小程序，offscreen 启动成功；`ldd` 显示 `libqtermwidget5.so.0` |
-| 关键 API | `setHistorySize(5000)`、`setShellProgram("/usr/bin/ssh")`、`setArgs({"-tt","linaro@IP"})` 均可用（ssh 作为 KPty 子进程） |
-| 设备运行库 | SE9 **未安装**；需补 `libqtermwidget5-0` + `qtermwidget5-data` + `libutf8proc2`（约 **1.0 MB**）；`fonts-hack` 是 Recommends，可不装（已有 DejaVu Sans Mono / Noto Sans Mono CJK） |
+- **QTermWidget：现成（apt 包）。** builder 镜像内 `apt-get install libqtermwidget5-0-dev libutf8proc-dev`
+  后，`pkg-config qtermwidget5` = 0.17.0、`Qt5Widgets` = 5.15.3；最小程序编译/链接/offscreen 启动通过，
+  `setHistorySize/setShellProgram/setArgs` 可用。设备补 `libqtermwidget5-0` + `qtermwidget5-data` +
+  `libutf8proc2`（约 1.0MB）。无需交叉编译 QTermWidget。
+- **QClipboard：应用内可用，跨应用不可用。** Qt 5.15 EGLFS 未覆盖 `clipboard()`，基类默认
+  `QPlatformClipboard` 为进程内存储（只支持 Clipboard 模式）；SE9 arm64 测试 `setText→text` 成功。
+  因此 `Ctrl+Shift+C/V` 直接用 QClipboard，不需要自建缓冲；从文件/Web 粘贴才需要兜底。
 
-**判定：现成，不需要交叉编译 QTermWidget。** 只需：
-1) 在 `pt-qtbuilder:arm64` 镜像/Dockerfile 增加 `libqtermwidget5-0-dev libutf8proc-dev`；
-2) 在 SE9 增加运行库三个包（apt 或离线 `.deb`）；
-3) CMake 里 `pkg_check_modules(QTERMWIDGET5 qtermwidget5)` 并链接。
-
-风险：包绑定 Ubuntu 22.04/jammy（0.17 是 Qt5 老版本），后续换基座需重新验证；GPL 条款不变。
-
-### 9.2 EGLFS 下 QClipboard：**应用内可用，跨应用不可用**
-
-结论有两条独立证据：
-
-1. **Qt 5.15 源码**：`qeglfsintegration.cpp` **没有**覆盖 `QPlatformIntegration::clipboard()`；
-   基类默认返回进程内的 `QPlatformClipboard`（`qplatformclipboard.cpp`：`setMimeData`
-   写入全局 `q_clipboardData`，`mimeData` 读回；`supportsMode` 只支持 `Clipboard`）。
-   因此 EGLFS 与 offscreen/minimal 一样，**同一进程内 setText→text 有效**，没有系统级 owner。
-2. **SE9 上 arm64 实测**：小程序 `QT_QPA_PLATFORM=offscreen` / `minimal` 下
-   `setText("hello-中文")` 后 `text()` 读回成功，`supportsSelection=false`。
-
-**判定**：
-- 应用内复制/粘贴（选中文本 → `Ctrl+Shift+C` → `Ctrl+Shift+V`）**可用，不需要自建缓冲**；
-- 跨应用/系统剪贴板、PRIMARY selection、中键粘贴**不可用**；
-- 从 Web/文件粘贴命令需要“从文件粘贴”或内部缓冲（0.5–1 人日，可选）；
-- 直接 EGLFS 实例测试需要独占 DRM（console 正在占用），未在不停机的情况下强测；
-  实现后上机 5 分钟复核即可（源码结论已足够支撑设计）。
-
-### 9.3 实施计划（MVP，待放行；不写实现）
+### 9.2 实施计划（MVP，待放行；不写实现）
 
 | 阶段 | 内容 | 估时 |
 |---|---|---|
