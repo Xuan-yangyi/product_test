@@ -146,7 +146,8 @@ class TestReworkDetailWalkthrough : public QObject {
 
   static QTableWidget *loopTable(QWidget *page) {
     for (QTableWidget *table : page->findChildren<QTableWidget *>()) {
-      if (table->columnCount() == 9) return table;
+      // 工位/状态/当前SN/上次通过/轮次/步骤/最近结果/返工/重贴标签/任务/操作
+      if (table->columnCount() == 11) return table;
     }
     return nullptr;
   }
@@ -154,7 +155,7 @@ class TestReworkDetailWalkthrough : public QObject {
   static bool clickDetailForRow(QWidget *page, int row) {
     QTableWidget *table = loopTable(page);
     if (!table || row >= table->rowCount()) return false;
-    QWidget *ops = table->cellWidget(row, 8);
+    QWidget *ops = table->cellWidget(row, 10);
     if (!ops) return false;
     for (QPushButton *button : ops->findChildren<QPushButton *>()) {
       if (button->text().contains(QStringLiteral("详情"))) {
@@ -213,6 +214,20 @@ class TestReworkDetailWalkthrough : public QObject {
         "PT_REWORK_SHOT_DIR", QStringLiteral("/tmp/rework-qt-shots"));
     QDir().mkpath(shotDir);
 
+    // G5：任务列表返工标识 + relabel 状态列
+    QVERIFY2(table->item(0, 7) &&
+                 table->item(0, 7)->text().contains(QStringLiteral("返工")),
+             "返工任务列表应有返工标识");
+    QVERIFY2(table->item(0, 8) &&
+                 table->item(0, 8)->text().contains(QStringLiteral("需要")),
+             "relabel_required=1 列表应显示需要重贴");
+    QVERIFY2(table->item(1, 7) && table->item(1, 7)->text() == QStringLiteral("-"),
+             "生产任务不应显示返工标识");
+    // 多余：版本告警在列表 step 列可见（包含“固件版本告警”提示）
+    QVERIFY2(table->item(0, 5) &&
+                 table->item(0, 5)->text().contains(QStringLiteral("固件版本告警")),
+             "列表应渲染 version_warning");
+
     // 1) 真实返工任务详情（order_type=rework、reburn、no_flash、relabel_required=1）
     QVERIFY(clickDetailForRow(&page, 0));
     QDialog *detail = waitDialog(QStringLiteral("接口循环任务详情"));
@@ -236,9 +251,20 @@ class TestReworkDetailWalkthrough : public QObject {
              qPrintable(reworkText));
     QVERIFY2(reworkText.contains(QStringLiteral("请重贴标签（新 DEVICE_SN=HQDZTM0BFABBG9038）")),
              qPrintable(reworkText));
+    // G3：任务详情渲染 version_warning（告警色 label）
+    QVERIFY2(reworkText.contains(QStringLiteral("固件版本告警")),
+             qPrintable(reworkText));
+    QVERIFY2(reworkText.contains(QStringLiteral("version_warning")),
+             qPrintable(reworkText));
+    QVERIFY2(reworkText.contains(QStringLiteral("claim_key")),
+             qPrintable(reworkText));
     detail->grab().save(shotDir +
                         QStringLiteral("/task-detail-rework-real-json.png"));
     detail->close();
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+      if (w->isVisible() && w->windowTitle().contains(QStringLiteral("请重贴标签")))
+        w->close();
+    }
     QTest::qWait(100);
 
     // 2) 同批真生产任务详情：不显示返工字段
@@ -324,6 +350,19 @@ class TestReworkDetailWalkthrough : public QObject {
     QTableWidget *table = nullptr;
     QTRY_VERIFY_WITH_TIMEOUT(
         (table = loopTable(&page)) != nullptr && table->rowCount() >= 2, 8000);
+    // relabel_required=1 的已完成任务：列表中直接提示“请重贴标签（新 DEVICE_SN=…）”
+    bool promptFound = false;
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+      if (w->isVisible() && w->windowTitle().contains(QStringLiteral("请重贴标签"))) {
+        for (QLabel *ml : w->findChildren<QLabel *>()) {
+          if (ml->text().contains(
+                  QStringLiteral("请重贴标签（新 DEVICE_SN=HQDZTE0BFABBF0201）")))
+            promptFound = true;
+        }
+        w->close();
+      }
+    }
+    QVERIFY2(promptFound, "relabel_required=1 完成任务应弹出重贴标签提示");
     QVERIFY(clickDetailForRow(&page, 0));
     QDialog *detail = waitDialog(QStringLiteral("接口循环任务详情"));
     QVERIFY2(detail, "修复后 SE13 返工任务详情弹窗未打开");

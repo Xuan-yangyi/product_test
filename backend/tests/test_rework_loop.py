@@ -99,7 +99,8 @@ def test_create_batch_dry_run_carries_rework_policies(monkeypatch):
     res = api.create_batch(api.InterfaceLoopBatchReq(
         station_nos=[1], test_code="AATEKHP8RW1",
         test_type="se13_interface_test", product_model="SE13",
-        identity_policy="keep", flash_policy="no_flash", dry_run=True))
+        identity_policy="keep", flash_policy="no_flash",
+        test_options={"chip_type_check": True}, dry_run=True))
     plan = res["data"]["items"][0]
     assert plan["order_type"] == "rework"
     assert plan["identity_policy"] == "keep"
@@ -161,7 +162,8 @@ def test_create_batch_reburn_new_device_sn_17_ok_18_rejected(monkeypatch):
     res = api.create_batch(api.InterfaceLoopBatchReq(
         station_nos=[1], test_code="AATEKHP8RW1",
         test_type="se13_interface_test", product_model="SE13",
-        identity_policy="reburn", flash_policy="no_flash", dry_run=True))
+        identity_policy="reburn", flash_policy="no_flash",
+        test_options={"chip_type_check": True}, dry_run=True))
     assert res["data"]["items"][0]["identity_policy"] == "reburn"
 
     _patch_api(monkeypatch, {
@@ -267,7 +269,8 @@ def test_create_batch_sm13_reburn_no_flash_allowed(monkeypatch):
     res = api.create_batch(api.InterfaceLoopBatchReq(
         station_nos=[1], test_code="AATEKHP8RW1",
         test_type="sm13_interface_test", product_model="SM13",
-        identity_policy="reburn", flash_policy="no_flash", dry_run=True))
+        identity_policy="reburn", flash_policy="no_flash",
+        test_options={"chip_type_check": True}, dry_run=True))
     plan = res["data"]["items"][0]
     assert plan["identity_policy"] == "reburn"
     assert plan["flash_policy"] == "no_flash"

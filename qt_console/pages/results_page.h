@@ -41,6 +41,9 @@ class ResultsPage : public PageWidget {
   QString dateQuery() const;
 
   QLineEdit *m_serial = nullptr;
+  QLineEdit *m_testCode = nullptr;
+  QLineEdit *m_woNo = nullptr;
+  QLineEdit *m_deviceSn = nullptr;
   QComboBox *m_testType = nullptr;
   QComboBox *m_status = nullptr;
   QComboBox *m_batch = nullptr;

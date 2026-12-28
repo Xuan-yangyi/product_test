@@ -29,6 +29,7 @@ add_executable(test_rework_ui
     test_rework_ui.cpp
     ../api_client.cpp
     ../pages/idh_page.cpp
+    ../pages/firmware_prepare_dialog.cpp
     ../pages/page_widget.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
@@ -56,4 +57,78 @@ target_compile_definitions(test_rework_detail_walkthrough PRIVATE
 target_link_libraries(test_rework_detail_walkthrough PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
 add_test(NAME test_rework_detail_walkthrough COMMAND test_rework_detail_walkthrough)
 set_tests_properties(test_rework_detail_walkthrough PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_rework_results_ui
+    test_rework_results_ui.cpp
+    ../api_client.cpp
+    ../pages/results_page.cpp
+    ../pages/result_detail_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_rework_results_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_rework_results_ui PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_rework_results_ui COMMAND test_rework_results_ui)
+set_tests_properties(test_rework_results_ui PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_rework_walkthrough
+    test_rework_walkthrough.cpp
+    ../api_client.cpp
+    ../pages/idh_page.cpp
+    ../pages/firmware_prepare_dialog.cpp
+    ../pages/interface_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/dialogs.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_rework_walkthrough PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_rework_walkthrough PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_rework_walkthrough COMMAND test_rework_walkthrough)
+set_tests_properties(test_rework_walkthrough PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_interface_resume
+    test_interface_resume.cpp
+    ../api_client.cpp
+    ../pages/interface_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/dialogs.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_interface_resume PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_interface_resume PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_interface_resume COMMAND test_interface_resume)
+set_tests_properties(test_interface_resume PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_action_feedback
+    test_action_feedback.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+)
+target_include_directories(test_action_feedback PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_action_feedback PRIVATE Qt5::Widgets Qt5::Test)
+add_test(NAME test_action_feedback COMMAND test_action_feedback)
+set_tests_properties(test_action_feedback PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_platform_shell
+    test_platform_shell.cpp
+    ../ui/platform_shell_dialog.cpp
+    ../ui/shell_audit.cpp
+    ../ui/theme.cpp
+)
+target_include_directories(test_platform_shell PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_platform_shell PRIVATE
+    Qt5::Widgets Qt5::Network Qt5::Test PkgConfig::QTERMWIDGET5 util)
+add_test(NAME test_platform_shell COMMAND test_platform_shell)
+set_tests_properties(test_platform_shell PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

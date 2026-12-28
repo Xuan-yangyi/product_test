@@ -48,6 +48,9 @@ class TestManager:
         "se9_interface_test": "/data/SE9_test_files",
         "evb_interface_test": "/data/EVB_test_files",
     }
+    # 测试终态：一旦进入终态，stop_test 不得改写 status/stop_reason/finished_at
+    # （例如接口循环 PASS 进入 waiting_unplug 后操作员点「停止」）。
+    TERMINAL_STATUSES = ("completed", "failed", "stopped", "interrupted")
 
     def __init__(self, resource_pool: ResourcePool, config_service: ConfigService,
                  result_service: ResultService):
@@ -922,7 +925,16 @@ class TestManager:
         """停止测试：立即中止当前 SSH/串口长脚本，再等 executor 收尾。
 
         reason="timeout" 表示是等待超时被动停止，IDH 日志原因应记为 timeout。
+        已进入终态（completed/failed/stopped/interrupted）的任务直接 no-op：
+        接口循环 PASS 后进入 waiting_unplug 再点「停止」时，不能把 completed
+        结果覆盖成 stopped/aborted，也不能改写 finished_at。
         """
+        task = self._tests.get(test_id)
+        if isinstance(task, dict) and str(task.get("status") or "") in self.TERMINAL_STATUSES:
+            logger.info(
+                f"[{test_id}] 停止忽略：测试已处于终态 {task.get('status')}"
+                f"（reason={reason!r}）")
+            return
         self.executor.stop(test_id)
         pending = getattr(self, "_pending_interactions", None)
         if pending is not None:

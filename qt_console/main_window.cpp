@@ -16,11 +16,15 @@
 #include "pages/results_page.h"
 #include "pages/sn_capture_page.h"
 #include "ui/nav_menu.h"
+#include "ui/platform_shell_dialog.h"
 #include "ui/status_bar.h"
 #include "ui/widgets.h"
 
+#include <QAction>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QMenu>
+#include <QMenuBar>
 #include <QScreen>
 #include <QSettings>
 #include <QStackedWidget>
@@ -93,6 +97,27 @@ void MainWindow::buildUi() {
             m_productLine = line;
             applyProductLine(line);
           });
+
+  // 平台终端入口：顶部菜单「工具 → 平台终端」（不占用导航页）。
+  auto *toolsMenu = menuBar()->addMenu(QStringLiteral("工具"));
+  toolsMenu->setObjectName(QStringLiteral("toolsMenu"));
+  auto *shellAction = toolsMenu->addAction(QStringLiteral("平台终端"));
+  shellAction->setObjectName(QStringLiteral("platformShellAction"));
+  connect(shellAction, &QAction::triggered, this,
+          &MainWindow::openPlatformShell);
+}
+
+void MainWindow::openPlatformShell() {
+  if (m_shell) {
+    m_shell->show();
+    m_shell->raise();
+    m_shell->activateWindow();
+    return;
+  }
+  m_shell = new PlatformShellDialog(QString(), QString(), QStringLiteral("/data/product_test"), this);
+  m_shell->setAttribute(Qt::WA_DeleteOnClose);
+  connect(m_shell, &QObject::destroyed, this, [this]() { m_shell = nullptr; });
+  m_shell->show();
 }
 
 void MainWindow::registerPage(Route route, PageWidget *page) {
@@ -117,9 +142,14 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
     route = Route::InterfaceTest;
   }
   // 「软件升级」不是独立页：打开配置管理并切到 OTA tab。
-  const bool softwareTab = (route == Route::Software);
-  const Route navRoute = softwareTab ? Route::Software : route;
-  if (softwareTab) route = Route::Config;
+  if (route == Route::Software) {
+    if (auto *cfg = qobject_cast<ConfigPage *>(
+            m_pages.value(static_cast<int>(Route::Config))))
+      cfg->showOtaDialog();
+    m_nav->setCurrent(Route::Software);
+    return;
+  }
+  const Route navRoute = route;
   auto *page = m_pages.value(static_cast<int>(route));
   if (!page) return;
 
@@ -132,9 +162,6 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
   m_stack->setCurrentWidget(page);
   m_nav->setCurrent(navRoute);
   page->activate();
-  if (softwareTab) {
-    if (auto *cfg = qobject_cast<ConfigPage *>(page)) cfg->showOtaTab();
-  }
   saveSession();
 }
 

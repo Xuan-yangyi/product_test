@@ -126,9 +126,11 @@ async def start_test(test_id: str, tm: TestManager = Depends(get_test_manager)):
 @router.post("/tests/{test_id}/stop")
 async def stop_test(test_id: str, reason: str = Query("", description="停止原因，如 timeout"),
                     tm: TestManager = Depends(get_test_manager)):
-    """停止测试"""
+    """停止测试（已终态任务 no-op，返回现状状态，不改写结果）"""
     await tm.stop_test(test_id, reason=reason)
-    return {"test_id": test_id, "status": "stopped"}
+    detail = tm.get_test(test_id) or {}
+    return {"test_id": test_id,
+            "status": str(detail.get("status") or "stopped")}
 
 
 @router.post("/tests/{test_id}/pause")

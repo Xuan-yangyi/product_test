@@ -43,10 +43,17 @@ class ResultDetailPage : public PageWidget {
 
   QLabel *m_testIdValue = nullptr;
   QLabel *m_testTypeValue = nullptr;
+  QLabel *m_testCodeValue = nullptr;
+  QLabel *m_woNoValue = nullptr;
   QLabel *m_productValue = nullptr;
   QLabel *m_serialValue = nullptr;
+  QLabel *m_deviceSnValue = nullptr;
+  QLabel *m_refSnValue = nullptr;
+  QLabel *m_claimKeyValue = nullptr;
   QLabel *m_boardSnValue = nullptr;
   QLabel *m_deviceIpValue = nullptr;
+  QLabel *m_stopReasonValue = nullptr;
+  QLabel *m_skipAlert = nullptr;
   StatusTag *m_statusTag = nullptr;
   QLabel *m_countsValue = nullptr;
   QLabel *m_durationValue = nullptr;

@@ -166,6 +166,37 @@ class TestApiClient : public QObject {
     QVERIFY(server.body.contains("filename=\"sample.csv\""));
   }
 
+  void httpErrorSurfacesServerDetail() {
+    FakeHttpServer server;
+    QVERIFY(server.start());
+    server.status = 409;
+    server.responseBody =
+        "{\"detail\":\"任务已完成计划轮次（1/1），不能再恢复\"}";
+    ApiClient api(QStringLiteral("http://127.0.0.1:%1/api/v1/")
+                      .arg(server.port()));
+
+    QEventLoop loop;
+    bool ok = true;
+    QString error;
+    QJsonDocument doc;
+    api.post(QStringLiteral("interface/loop/tasks/t1/resume"), QJsonObject(),
+             [&](const QJsonDocument &d, bool success, const QString &err) {
+               doc = d;
+               ok = success;
+               error = err;
+               loop.quit();
+             });
+    QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+    loop.exec();
+
+    QVERIFY(!ok);
+    QVERIFY2(!error.contains(QStringLiteral("Error transferring")),
+             qPrintable(error));
+    QVERIFY2(error.startsWith(QStringLiteral("HTTP 409:")), qPrintable(error));
+    QCOMPARE(doc.object().value(QStringLiteral("detail")).toString(),
+             QStringLiteral("任务已完成计划轮次（1/1），不能再恢复"));
+  }
+
   void downloadWritesFile() {
     FakeHttpServer server;
     QVERIFY(server.start());

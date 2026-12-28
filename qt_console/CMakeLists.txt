@@ -15,6 +15,7 @@ set(FFMPEG_LIB_DIR "" CACHE PATH "sophon-ffmpeg library directory")
 find_package(Qt5 5.12 REQUIRED COMPONENTS Widgets Network)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBDRM REQUIRED libdrm)
+pkg_check_modules(QTERMWIDGET5 REQUIRED IMPORTED_TARGET qtermwidget5)
 
 add_executable(product-test-console
     main.cpp
@@ -29,6 +30,8 @@ add_executable(product-test-console
     ui/image_decode.cpp
     ui/network_info.cpp
     ui/dialogs.cpp
+    ui/shell_audit.cpp
+    ui/platform_shell_dialog.cpp
     ui/charts.cpp
     pages/page_widget.cpp
     pages/production_page.cpp
@@ -57,6 +60,8 @@ target_include_directories(product-test-console PRIVATE
 target_link_libraries(product-test-console PRIVATE
     Qt5::Widgets
     Qt5::Network
+    PkgConfig::QTERMWIDGET5
+    util
     ${LIBDRM_LIBRARIES}
 )
 

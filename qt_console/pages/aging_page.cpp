@@ -20,6 +20,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QMessageBox>
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -793,7 +794,9 @@ void AgingPage::addClusterCard(const QString &clusterId,
   connect(cluster->stop, &QPushButton::clicked, this,
           [this, clusterId]() { stopCluster(clusterId); });
   connect(cluster->resume, &QPushButton::clicked, this,
-          [this, clusterId]() { resumeCluster(clusterId); });
+          [this, clusterId, resumeBtn = cluster->resume]() {
+            resumeCluster(clusterId, resumeBtn);
+          });
   connect(cluster->reage, &QPushButton::clicked, this,
           [this, clusterId]() { reageCluster(clusterId, {}); });
   connect(cluster->dismiss, &QPushButton::clicked, this,
@@ -951,11 +954,17 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
       const QString nodeDeviceSn =
           nodeParams.value(QStringLiteral("device_sn")).toString();
       connect(nodeUi.start, &QPushButton::clicked, this,
-              [this, testIdCopy]() { nodeStart(testIdCopy); });
+              [this, testIdCopy, startBtn = nodeUi.start]() {
+                nodeStart(testIdCopy, startBtn);
+              });
       connect(nodeUi.stop, &QPushButton::clicked, this,
-              [this, testIdCopy]() { nodeStop(testIdCopy); });
+              [this, testIdCopy, stopBtn = nodeUi.stop]() {
+                nodeStop(testIdCopy, stopBtn);
+              });
       connect(nodeUi.resume, &QPushButton::clicked, this,
-              [this, clusterIdCopy]() { resumeCluster(clusterIdCopy); });
+              [this, clusterIdCopy, resumeBtn = nodeUi.resume]() {
+                resumeCluster(clusterIdCopy, resumeBtn);
+              });
       connect(nodeUi.chart, &QPushButton::clicked, this,
               [this, testIdCopy, ipCopy]() {
                 selectChartNode(testIdCopy, ipCopy);
@@ -1535,22 +1544,27 @@ void AgingPage::stopCluster(const QString &clusterId) {
               });
 }
 
-void AgingPage::resumeCluster(const QString &clusterId) {
-  api()->post(QStringLiteral("tests/cluster/%1/resume").arg(clusterId),
-              QJsonObject(),
-              [this, clusterId](const QJsonDocument &, bool ok,
-                                const QString &error) {
-                if (!ok) {
-                  Toast::show(
-                      this, QStringLiteral("恢复失败：%1").arg(error), true);
-                  return;
-                }
-                Toast::show(this, QStringLiteral("监控已恢复"));
-                if (!m_clusterTimer->isActive()) m_clusterTimer->start(5000);
-                QTimer::singleShot(500, this, [this, clusterId]() {
-                  refreshSingleCluster(clusterId);
-                });
-              });
+void AgingPage::resumeCluster(const QString &clusterId, QPushButton *button) {
+  runAction(button, QStringLiteral("恢复中…"), QStringLiteral("监控已恢复"), this,
+            [this, clusterId](ActionDone done) {
+              api()->post(QStringLiteral("tests/cluster/%1/resume").arg(clusterId),
+                          QJsonObject(),
+                          [this, clusterId, done](const QJsonDocument &, bool ok,
+                                                  const QString &error) {
+                            if (!ok) {
+                              done(false, error.isEmpty()
+                                             ? QStringLiteral("恢复失败")
+                                             : error);
+                              return;
+                            }
+                            if (!m_clusterTimer->isActive())
+                              m_clusterTimer->start(5000);
+                            QTimer::singleShot(500, this, [this, clusterId]() {
+                              refreshSingleCluster(clusterId);
+                            });
+                            done(true, QString());
+                          });
+            }, QStringLiteral("恢复失败"));
 }
 
 void AgingPage::dismissCluster(const QString &clusterId) {
@@ -1572,34 +1586,53 @@ void AgingPage::dismissCluster(const QString &clusterId) {
              });
 }
 
-void AgingPage::nodeStart(const QString &testId) {
+void AgingPage::nodeStart(const QString &testId, QPushButton *button) {
   if (testId.isEmpty()) return;
-  api()->post(QStringLiteral("tests/%1/start").arg(testId), QJsonObject(),
-              [this, testId](const QJsonDocument &, bool ok,
-                             const QString &error) {
-                Toast::show(
-                    this,
-                    ok ? QStringLiteral("已启动 %1").arg(testId)
-                       : QStringLiteral("启动失败：%1").arg(error),
-                    !ok);
-                QTimer::singleShot(800, this,
-                                   [this]() { refreshAllClusters(); });
-              });
+  runAction(button, QStringLiteral("启动中…"), QStringLiteral("已启动"), this,
+            [this, testId](ActionDone done) {
+              api()->post(QStringLiteral("tests/%1/start").arg(testId),
+                          QJsonObject(),
+                          [this, done](const QJsonDocument &, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error.isEmpty()
+                                             ? QStringLiteral("启动失败")
+                                             : error);
+                              return;
+                            }
+                            QTimer::singleShot(800, this,
+                                               [this]() { refreshAllClusters(); });
+                            done(true, QString());
+                          });
+            }, QStringLiteral("启动失败"));
 }
 
-void AgingPage::nodeStop(const QString &testId) {
+void AgingPage::nodeStop(const QString &testId, QPushButton *button) {
   if (testId.isEmpty()) return;
-  api()->post(QStringLiteral("tests/%1/stop").arg(testId), QJsonObject(),
-              [this, testId](const QJsonDocument &, bool ok,
-                             const QString &error) {
-                Toast::show(
-                    this,
-                    ok ? QStringLiteral("已停止 %1").arg(testId)
-                       : QStringLiteral("停止失败：%1").arg(error),
-                    !ok);
-                QTimer::singleShot(800, this,
-                                   [this]() { refreshAllClusters(); });
-              });
+  if (QMessageBox::question(
+          this, QStringLiteral("确认停止节点老化"),
+          QStringLiteral("停止该节点的老化测试？\n"
+                         "温度/时长记录会中断，已产生的数据保留。"),
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+      QMessageBox::Yes)
+    return;
+  runAction(button, QStringLiteral("停止中…"), QStringLiteral("已停止"), this,
+            [this, testId](ActionDone done) {
+              api()->post(QStringLiteral("tests/%1/stop").arg(testId),
+                          QJsonObject(),
+                          [this, done](const QJsonDocument &, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error.isEmpty()
+                                             ? QStringLiteral("停止失败")
+                                             : error);
+                              return;
+                            }
+                            QTimer::singleShot(800, this,
+                                               [this]() { refreshAllClusters(); });
+                            done(true, QString());
+                          });
+            }, QStringLiteral("停止失败"));
 }
 
 void AgingPage::updateClusterEmptyState() {

@@ -106,7 +106,7 @@ class AgingPage : public PageWidget {
   void applyClusterDetail(ClusterUi *cluster, const QJsonObject &detail);
   void removeClusterCard(const QString &clusterId);
   void stopCluster(const QString &clusterId);
-  void resumeCluster(const QString &clusterId);
+  void resumeCluster(const QString &clusterId, QPushButton *button = nullptr);
   void reageCluster(const QString &clusterId, const QStringList &ips);
   void openSshDialog(const QString &ip, const QString &model,
                      const QString &deviceSn);
@@ -115,8 +115,8 @@ class AgingPage : public PageWidget {
   void openAgingAiDialog(const QString &testId, const QString &ip);
   void openHistoryDialog();
   void dismissCluster(const QString &clusterId);
-  void nodeStart(const QString &testId);
-  void nodeStop(const QString &testId);
+  void nodeStart(const QString &testId, QPushButton *button = nullptr);
+  void nodeStop(const QString &testId, QPushButton *button = nullptr);
   void updateClusterEmptyState();
   void updateButtons();
 

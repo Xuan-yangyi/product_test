@@ -34,6 +34,7 @@ class InterfacePage : public PageWidget {
 
   void activate() override;
   void deactivate() override;
+  void setParams(const QJsonObject &params) override;
   void onProductLineChanged(ProductLine line) override;
 
  protected:
@@ -46,9 +47,9 @@ class InterfacePage : public PageWidget {
   void buildUi();
   void attachActions();
   void buildLoopCard(QVBoxLayout *layout);
-  void loadLoopTasks();
+  void loadLoopTasks(QPushButton *button = nullptr);
   void loadTftpProgress();
-  void loopAction(const QString &action);
+  void loopAction(const QString &action, QPushButton *button = nullptr);
   void loopDelete();
   void loopDefective();
   void loopForceRelease();
@@ -56,6 +57,7 @@ class InterfacePage : public PageWidget {
   QString selectedLoopId() const;
   int loopRowById(const QString &id) const;
   bool selectLoopTask(const QString &id);
+  void maybePromptRelabel(const QJsonArray &items);
 
   bool isCv84x6() const;
   ProductLine currentLineFromDisk() const;
@@ -91,7 +93,7 @@ class InterfacePage : public PageWidget {
   void startManualTests();
   void startAutoTests();
   void openOemBurnDialog();
-  void stopAllTests();
+  void stopAllTests(bool confirm = false);
   void startNextTest();
   void beginTest(const QString &ip);
   void pollCurrentTest();
@@ -132,6 +134,8 @@ class InterfacePage : public PageWidget {
   QPushButton *m_loopRefresh = nullptr;
   QTimer *m_loopTimer = nullptr;
   QVector<QJsonObject> m_loopTasks;
+  QString m_pendingLoopSelect;
+  QSet<QString> m_relabelPrompted;
 
   Card *m_deviceCard = nullptr;
   DataTable *m_deviceTable = nullptr;

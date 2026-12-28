@@ -37,6 +37,11 @@ class IdhPage : public PageWidget {
   Card *buildReworkCard();
   void updateReworkUi();
   bool isReworkOrder() const;
+  bool isOrderReady() const;
+  QString orderReasonText() const;
+  void configureSnTable(bool rework);
+  bool confirmReworkCreate();
+  void repositionReworkCard(bool rework);
   QString identityPolicy() const;
   QString flashPolicy() const;
 
@@ -54,8 +59,10 @@ class IdhPage : public PageWidget {
   void createAgingFromIps(const QStringList &ips);
   void createTasks();
   void openHistoryDetail(const QString &testCode);
-  void loadSavedOrder(const QString &testCode);
+  void loadSavedOrder(const QString &testCode, QPushButton *button = nullptr);
   void fillResults();
+  void askFillResults(int expectedPass, int expectedFail);
+  int countLocalFillResults(int *expectedFail) const;
   void copySns();
 
   QString orderCode() const;
@@ -68,6 +75,7 @@ class IdhPage : public PageWidget {
 
   void setBusy(bool busy);
   void setHistoryState(const QString &text, bool error = false);
+  void setFwPrepareNote(const QString &text, bool error = false);
   void addInfoRow(class QGridLayout *grid, int row, int column,
                   const QString &label, QLabel **valueOut);
   void showError(const QString &text);
@@ -94,6 +102,8 @@ class IdhPage : public PageWidget {
   QLabel *m_infoFirmware = nullptr;
   QLabel *m_infoImport = nullptr;
   QLabel *m_oemConfig = nullptr;
+  QLabel *m_fwPrepareNote = nullptr;
+  QLabel *m_fillHint = nullptr;
   QLabel *m_snHead = nullptr;
   DataTable *m_snTable = nullptr;
   QPushButton *m_fillButton = nullptr;
@@ -102,10 +112,17 @@ class IdhPage : public PageWidget {
 
   // 返工批次策略（仅 order_type=rework 时显示）
   Card *m_reworkCard = nullptr;
+  QLabel *m_reworkReady = nullptr;
   QLabel *m_reworkInfo = nullptr;
   QComboBox *m_identityPolicy = nullptr;
   QComboBox *m_flashPolicy = nullptr;
   QLabel *m_reworkHint = nullptr;
+  QLabel *m_reworkWarn = nullptr;
+  QVBoxLayout *m_contentLayout = nullptr;
+  Card *m_codeCard = nullptr;
+  Card *m_historyCard = nullptr;
+  bool m_reworkAtTop = false;
+  bool m_snTableRework = false;
 
   // 数据
   QJsonObject m_order;

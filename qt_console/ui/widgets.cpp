@@ -4,11 +4,15 @@
 
 #include <QAbstractItemView>
 #include <QHeaderView>
+#include <QPushButton>
 #include <QStyle>
 #include <QHBoxLayout>
 #include <QPointer>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#include <memory>
+#include <atomic>
 
 PageHeader::PageHeader(const QString &title, QWidget *parent)
     : QWidget(parent) {
@@ -203,4 +207,74 @@ QLabel *mutedLabel(const QString &text, QWidget *parent) {
   auto *label = new QLabel(text, parent);
   label->setObjectName(QStringLiteral("muted"));
   return label;
+}
+
+void runAction(QPushButton *button, const QString &busyText,
+               const QString &successText, QWidget *anchor,
+               const std::function<void(ActionDone)> &request,
+               const QString &failureLabel, int timeoutMs) {
+  if (!request || (button && button->property("pt_action_busy").toBool()))
+    return;
+  QPointer<QPushButton> btn(button);
+  QPointer<QWidget> host(anchor ? anchor : (button ? button->window() : nullptr));
+  const QString oldText = button ? button->text() : QString();
+  const bool oldEnabled = button ? button->isEnabled() : true;
+  if (button) {
+    button->setProperty("pt_action_busy", true);
+    button->setText(busyText);
+    button->setEnabled(false);
+  }
+  auto finished = std::make_shared<std::atomic_bool>(false);
+  auto restore = [btn, busyText, oldText, oldEnabled]() {
+    if (!btn) return;
+    btn->setProperty("pt_action_busy", false);
+    // 调用方若在请求期间主动改了文案，不要覆盖。
+    if (btn->text() == busyText) btn->setText(oldText);
+    btn->setEnabled(oldEnabled);
+  };
+  auto done = [host, successText, failureLabel, finished,
+               restore](bool ok, const QString &error) {
+    if (finished->exchange(true)) return;
+    restore();
+    QWidget *anchorWidget = host ? host.data() : nullptr;
+    if (ok) {
+      if (anchorWidget && !successText.isEmpty())
+        Toast::show(anchorWidget, successText, false, 2500);
+      return;
+    }
+    if (!anchorWidget) return;
+    QString text = error.trimmed();
+    if (text.isEmpty()) text = QStringLiteral("未知错误");
+    QString kind;
+    if (text.startsWith(QStringLiteral("HTTP "))) {
+      kind = QStringLiteral("业务错误");
+    } else if (text.startsWith(QStringLiteral("JSON:"))) {
+      kind = QStringLiteral("响应错误");
+    } else {
+      kind = QStringLiteral("网络错误");
+    }
+    const QString prefix =
+        failureLabel.isEmpty()
+            ? kind
+            : QStringLiteral("%1（%2）").arg(failureLabel, kind);
+    Toast::show(anchorWidget,
+                QStringLiteral("%1：%2").arg(prefix, text.left(300)), true,
+                4000);
+  };
+  // 30 秒看门狗：request 任何分支漏调 done() 都不能让按钮永久卡在“处理中”。
+  // timeoutMs=0 表示长任务显式关闭看门狗，由任务终态回调 done() 恢复。
+  if (timeoutMs > 0) {
+    QTimer::singleShot(timeoutMs,
+                       [finished, restore, host, timeoutMs]() {
+                         if (finished->exchange(true)) return;
+                         restore();
+                         if (!host) return;
+                         Toast::show(
+                             host.data(),
+                             QStringLiteral("请求超时：%1 ms 无响应")
+                                 .arg(timeoutMs),
+                             true, 4000);
+                       });
+  }
+  request(done);
 }

@@ -26,6 +26,7 @@ class QTimer;
 class QStackedWidget;
 class QTabWidget;
 class FirmwarePage;
+class QDialog;
 class QWidget;
 
 // Native port of frontend/src/views/ConfigManageView.vue.
@@ -43,7 +44,7 @@ class ConfigPage : public PageWidget {
   void activate() override;
   void deactivate() override;
   void onProductLineChanged(ProductLine line) override;
-  void showOtaTab();
+  void showOtaDialog();
 
  private:
   void buildUi();
@@ -129,7 +130,7 @@ class ConfigPage : public PageWidget {
   QPushButton *m_deleteBtn = nullptr;
   QTabWidget *m_tabs = nullptr;
   FirmwarePage *m_firmwareTab = nullptr;
-  int m_otaIndex = -1;
+  QWidget *m_otaWidget = nullptr;
   DataTable *m_stationTable = nullptr;
   QLineEdit *m_idhBaseUrl = nullptr;
   QCheckBox *m_idhEnabled = nullptr;
@@ -146,6 +147,9 @@ class ConfigPage : public PageWidget {
   QPushButton *m_otaCheck = nullptr;
   QPushButton *m_otaStart = nullptr;
   QTimer *m_otaTimer = nullptr;
+  QString m_otaCurrentVersion;
+  QString m_otaLatestVersion;
+  QString m_otaActiveSummary;
 
   // Detail tab
   QStackedWidget *m_detailStack = nullptr;
