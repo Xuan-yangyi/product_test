@@ -129,3 +129,74 @@
 1. EGLFS 下应用内 `QClipboard::setText/text` 是否与 offscreen/minimal 一致（复制一段输出再粘贴回命令框）。
 2. 现有“SSH 控制台”对 `10.80.40.64:22`（SM13 工位）能否连通；`10.80.40.36:22` 当前从 SE9 访问是 **closed**，需要确认 DUT 是否开 sshd。
 3. 若考虑 QTermWidget/VK，先在独立 rootfs 或测试板验证包依赖与 LLVMpipe 性能，不直接装到产测机。
+
+---
+
+## 9. 补充（product_test，2026-12-28 20:05）：键鼠确认 + 三处设计约束
+
+### 9.1 输入设备已确认，不构成阻塞
+
+工位已确认有 USB 键盘 + 鼠标（`/dev/input` 实测 LITEON HP 125 Keyboard、SIGMACHIP Usb Mouse），
+EGLFS 经 libinput/evdev 接收；完整终端在输入侧可行。**唯一的输入缺口是中文输入法**（见 9.3）。
+
+### 9.2 复制粘贴快捷键（必须按此实现）
+
+| 操作 | 键位 | 说明 |
+|---|---|---|
+| 中断当前命令 | **`Ctrl+C`** | 必须保持发送 `0x03`（SIGINT），**不能**被复制占用 |
+| 复制 | **`Ctrl+Shift+C`** | 现有 `ShellTerminal` 未实现；且其 `ControlModifier` 分支会把 `Ctrl+Shift+C` 误发成 `0x03`，**必须修** |
+| 粘贴 | **`Ctrl+Shift+V`** | 现有实现走 `QKeySequence::Paste` + `QApplication::clipboard()`，EGLFS 下仅能粘贴本进程内复制的内容 |
+| 选中即复制 | 可选（默认关） | EGLFS 无 PRIMARY selection（实测 `supportsSelection=false`），需要自己把选中文本写入 `QClipboard` |
+| 中键 / `Shift+Insert` 粘贴 | 建议支持 | 映射为“读应用内剪贴板 → 写入 PTY” |
+
+EGLFS 下 **QClipboard 可用性**：无系统剪贴板；Qt 在无平台剪贴板时走**进程内回退**，
+已在 offscreen/minimal 实测 `setText→text` 往返成功，`supportsSelection=false`。
+结论：**应用内复制/粘贴不需要自建缓冲**；只有“从 Web/文件/别的应用复制进来”才需要
+“从文件粘贴”（读 `/data` 或 U 盘文本）或内部缓冲，0.5–1 人日。
+
+### 9.3 中文：显示做，输入不做（与本文 §5 一致）
+
+- 显示：Noto CJK 已装、`LANG=C.UTF-8`，成本≈0。
+- 输入：即使有物理键盘，EGLFS 无系统输入法框架；仍需 **QtVirtualKeyboard + pinyin**
+  （EGLFS 可在应用内渲染），代价 **+5.3 MB、GPL-3+、2–3 人日**，且 LLVMpipe 软渲染下
+  弹出/输入延迟、与物理键盘焦点冲突、QTermWidget preedit 未实测。
+- **结论：不值得做输入，只做显示。** 命令都是 ASCII；需要中文备注时用“从文件粘贴”。
+
+### 9.4 选中 / 滚回 / resize（必须项）
+
+1. **鼠标选中复制**：拖选 + `Ctrl+Shift+C`；终端里 `Ctrl+C` 永远是 SIGINT。
+2. **滚轮回看**：完整终端建议 scrollback **5000–10000 行**；现有 `ShellTerminal`
+   是 `QPlainTextEdit` + `setMaximumBlockCount(5000)`，只能算“输出留底”，不是终端 scrollback。
+3. **resize / SIGWINCH**：PTY 会话在窗口尺寸变化时必须对 pty 做 `ioctl(TIOCSWINSZ)`，
+   内核才会给 `ssh` 子进程发 `SIGWINCH`；QTermWidget/KPty 已处理。
+   **现有 `SshShellDialog` 没有本地 PTY、也没有 resize 传播**，`vim/top` 会按默认 80×24 错位。
+
+### 9.5 许可证：方案 A（QTermWidget）vs B（libvterm 自绘）
+
+| 项 | A. QTermWidget 0.17 | B. libvterm 0.1.4 + 自绘 |
+|---|---|---|
+| 许可 | **GPL-2+**（Debian copyright 个别文件 LGPL-2+/BSD/public-domain，但含 GPL-2+ 文件，整体按 GPL-2+ 处理） | **MIT**（已核对 Debian copyright：License: MIT） |
+| 体积 | 425 KB + data 189 KB + utf8proc 363 KB ≈ **1.0 MB**（fonts-hack 是 Recommends，可省 2.5 MB） | **77 KB** + 自绘代码 |
+| 交互终端 | 开箱即用（VT100/ANSI、vim/top、选中、滚回、SIGWINCH） | 解析有，**渲染/选中/滚回/resize 全自己做** |
+| 工作量（估） | **3–5 人日**（含打包/快捷键/审计入口） | **6–10 人日**（约为 A 的 2 倍） |
+| 对外交付 | **不可直接链接**（会把 console 整体拖成 GPL-2+；除非 GPL 发布或换商业授权） | 可用（MIT 无传染） |
+| 维护 | 上游 Konsole 血统，成熟；但 Qt5 0.17 版本较老 | 自研终端模拟，长期维护成本高 |
+
+**B 的 VT100 覆盖风险（写清楚）**：libvterm 的解析层覆盖 VT220/xterm 大部分序列，
+但**宽字符/CJK 对齐、组合字符、bracketed paste、鼠标上报、alternate screen、scrollback、
+选中模型、窗口 resize** 都在自绘层；这些正是“看起来能用、边界场景崩”的高发区，
+回归面约为 A 的 2 倍。**只有“对外交付且不能 GPL”时才选 B。**
+
+### 9.6 对本文 §3/§7 工作量表的修正
+
+- §3 的 “libssh2 + 自研终端 5–8 人日” 是“传输 + 终端”合在一起的粗估；
+  按终端组件拆开：**QTermWidget 3–5 人日**，**libvterm 自绘 6–10 人日**（不含 SSH 传输）。
+- 现有 `SshShellDialog` 是“伪终端”（ANSI 被剥离、无 resize、密码在 argv、无白名单/审计），
+  **不能算完整终端资产**；要么整改，要么只保留给研发临时用。
+
+### 9.7 结论（不变）
+
+- **首选**：扩展现有命令控制台（`SshExecDialog` + `/devices/{ip}/exec`）到工位/设备页，
+  白名单收紧为 `station_config` 的 enabled 工位，补 operator 审计与文件粘贴兜底：**2–3 人日**。
+- 完整终端：**内部工具**可选 A（QTermWidget，3–5 人日）；**对外交付**只能选 B（libvterm，6–10 人日）。
+- 中文输入：**不做**。
