@@ -35,6 +35,15 @@ CAMERAS = {
 RES_HEIGHT = {"4k": 1080, "1080p": 1080, "720p": 720, "360p": 360}
 DEFAULT_RES = os.environ.get("PREVIEW_RES", "720p")
 FPS = int(os.environ.get("PREVIEW_FPS", "8"))
+# 拉流看门狗：ffmpeg 进程活着但长时间不出帧时必须重拉。现场实测两种形态：
+#   ① 帧龄 2.5 天不动（进程存活、画面永久冻结）；
+#   ② 出帧掉到 2fps 却仍占 ~89% CPU（管道阻塞后空转）。
+# 原逻辑只在 read() 返回空（进程退出）时重拉，这两种都不会触发 -> 预览一直卡。
+STALL_SECONDS = float(os.environ.get("PREVIEW_STALL_SECONDS", "6"))
+# 看门狗反复重拉也救不回来时（进程杀掉了、线程却没退出），整个服务退出交给
+# systemd Restart=always 重启。现场出现过 relay 卡住 18 分钟、自己永远起不来，
+# 而 Qt/网页只能看到一个死画面。
+STALL_EXIT_SECONDS = float(os.environ.get("PREVIEW_STALL_EXIT_SECONDS", "40"))
 BOUNDARY = "snframe"
 # sn_monitor 落盘的正面命中结果（只读，用于调机页回显/弹窗）
 RESULTS_DIR = os.environ.get("PREVIEW_RESULTS_DIR",
@@ -106,11 +115,16 @@ class Camera:
         self.error = ""
         self.proc = None
         self.lock = threading.Lock()
+        self.seq = 0                      # 帧序号：每产出一帧 +1
+        # 推送端用它精确等"有新帧"，避免固定 sleep 与生产节奏互相踩点丢帧
+        self.cond = threading.Condition(self.lock)
         self.stop = threading.Event()
         self.res = DEFAULT_RES
         self.thread = threading.Thread(target=self._run, daemon=True,
                                        name=f"cam-{name}")
         self.thread.start()
+        threading.Thread(target=self._watchdog, daemon=True,
+                         name=f"cam-wd-{name}").start()
 
     def _cmd(self):
         height = RES_HEIGHT.get(self.res, 720)
@@ -118,10 +132,44 @@ class Camera:
         scale = f"scale=-2:min({height}\\,ih)" if height else "null"
         return [
             FFMPEG, "-hide_banner", "-loglevel", "error",
-            "-rtsp_transport", "tcp", "-i", self.url,
+            # ★ 强制软件解码：640x480 这种小流用 BM1688 硬解(h264_bm)反而极贵——
+            #   实测 124% CPU / 12fps，跟不上 25fps 输入 -> 帧在解码队列里堆积 ->
+            #   画面延迟持续增长（实测中继这一跳就 2.2 秒）。软解只要 30% CPU / 10fps。
+            "-c:v", "h264",
+            # 低延迟：关掉解复用缓冲，避免再攒一段数据才出帧
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-rtsp_transport", "tcp",
+            # 输入超时：源不吐数据时让 ffmpeg 自己报错退出，交给外层重拉
+            "-timeout", "5000000",
+            "-i", self.url,
             "-vf", scale, "-r", str(FPS), "-an",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "7", "-",
         ]
+
+    def _watchdog(self):
+        """独立线程盯住"进程活着但不出帧"。命中就 kill，主循环随之重拉。"""
+        while not self.stop.is_set():
+            self.stop.wait(2.0)
+            if STALL_SECONDS <= 0:
+                continue
+            proc = self.proc
+            if proc is None or proc.poll() is not None:
+                continue
+            with self.lock:
+                at = self.frame_at
+            base = at if at else getattr(self, "_proc_started", None)
+            if base and time.time() - base > STALL_SECONDS:
+                stalled = time.time() - base
+                self.error = f"拉流停滞 {stalled:.0f}s，重拉"
+                log.warning("%s: %s", self.name, self.error)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                if STALL_EXIT_SECONDS > 0 and stalled > STALL_EXIT_SECONDS:
+                    log.error("%s: 停滞 %.0fs 仍未恢复，退出服务交给 systemd 重启",
+                              self.name, stalled)
+                    os._exit(1)      # 交给 Restart=always，比反复杀 ffmpeg 更可靠
 
     def _run(self):
         while not self.stop.is_set():
@@ -130,6 +178,7 @@ class Camera:
                 self.proc = subprocess.Popen(
                     self._cmd(), stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, bufsize=0)
+                self._proc_started = time.time()
                 buf = b""
                 while not self.stop.is_set():
                     chunk = self.proc.stdout.read(65536)
@@ -148,6 +197,8 @@ class Camera:
                         with self.lock:
                             self.frame = jpg
                             self.frame_at = time.time()
+                            self.seq += 1
+                            self.cond.notify_all()
             except Exception as e:
                 self.error = str(e)
             finally:
@@ -266,16 +317,21 @@ def stream():
         return jsonify({"error": "cam 必须是 front/back"}), 400
 
     def gen():
-        last = None
+        # 按帧序号推送：来一帧发一帧，不再用固定 sleep(1/FPS)。
+        # 原来生产(ffmpeg 8fps)与消费(每 125ms 轮询)两个同频时钟不同步，
+        # 大量帧落在两次轮询之间被跳过 —— 实测 8fps 的流只能出 4~6fps。
+        last_seq = -1
         while True:
-            frame = cam.latest()
-            if frame and frame is not last:
-                last = frame
-                yield (b"--" + BOUNDARY.encode() + b"\r\n"
-                       b"Content-Type: image/jpeg\r\n"
-                       b"Content-Length: " + str(len(frame)).encode() +
-                       b"\r\n\r\n" + frame + b"\r\n")
-            time.sleep(1.0 / max(1, FPS))
+            with cam.cond:
+                cam.cond.wait(timeout=1.0)
+                if cam.frame is None or cam.seq == last_seq:
+                    continue
+                last_seq = cam.seq
+                frame = cam.frame
+            yield (b"--" + BOUNDARY.encode() + b"\r\n"
+                   b"Content-Type: image/jpeg\r\n"
+                   b"Content-Length: " + str(len(frame)).encode() +
+                   b"\r\n\r\n" + frame + b"\r\n")
 
     return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=" + BOUNDARY,
                     headers={"Cache-Control": "no-cache",

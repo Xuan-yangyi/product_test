@@ -485,6 +485,12 @@ class FrameReader:
                     self.frame = f
                     self.ts = time.time()
                     self.fail = 0
+                # 取帧节流（见文件顶部 _CAPTURE_MAX_FPS 注释）：读得再快也没用，
+                # 下游只要最新帧；限速能把整机 CPU 让给 Qt 渲染。
+                if _CAPTURE_MAX_FPS > 0:
+                    _gap = 1.0 / _CAPTURE_MAX_FPS - _dt
+                    if _gap > 0:
+                        time.sleep(_gap)
             else:
                 with self.lock:
                     self.fail += 1
@@ -531,6 +537,27 @@ def save_hit_image(results_dir, sn, ts, frame):
     return path
 
 
+def grab_snapshot(url, timeout=3.0):
+    """HTTP 抓一张图（背面相机专用）。
+
+    背面只做留证：识别到 SN 的那一刻需要一张背面照，没必要为此把相机的
+    第二路 RTSP 码流以 25fps 持续解码（实测 1440p 背面流要额外 ~160% CPU）。
+    相机的 /cgi-bin/snapshot 单帧抓取不占 RTSP 会话，正好用来顶替。
+    """
+    try:
+        import urllib.request
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as r:
+            data = r.read()
+    except Exception:
+        return None
+    if not data:
+        return None
+    try:
+        return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
 def save_back_result(results_dir, sn, ts, ts_iso, frame, score):
     """v2.1 背面(第二路)留证: 存图 sn_{sn}_{ts}_back.jpg + 配对 JSON(side=back)。
     背面不识别, sn/ts/score 继承正面; ts_iso 与正面同值 -> .57 captured_at 一致, 前端按(sn,captured_at)配对成对显示。
@@ -543,8 +570,114 @@ def save_back_result(results_dir, sn, ts, ts_iso, frame, score):
     return jpg
 
 
+class SailSource:
+    """sail 硬件解码的取流句柄，接口对齐 cv2.VideoCapture 里用到的那几个方法。
+
+    为什么要有它：4K(3840x2160) H.264 用 cv2 软解要 330% CPU，把整机顶满，Qt 预览
+    抢不到 CPU 就卡顿。改用 BM1688 硬解后实测：纯解码 16%、转彩色 BGR 55%，帧率还更高。
+
+    彩色/灰度：转 FORMAT_BGR_PACKED（(H,W,3) 连续内存）保持和 cv2 完全一致的下游语义，
+    存下来的抓拍图仍是彩色。若哪天只保留灰度可以再降到 39%，但存图会变成黑白。
+    """
+
+    def __init__(self, rtsp):
+        import sophon.sail as sail          # 延迟导入：没有 sail 的环境回退 cv2
+        self._sail = sail
+        self._handle = sail.Handle(0)
+        self._bmcv = sail.Bmcv(self._handle)
+        # Decoder(file, compressed_nv12=True, dev_id)：True 表示压缩码流直接进硬解
+        self._dec = sail.Decoder(rtsp, True, 0)
+        self._w = self._h = 0
+        self._opened = False
+        self._pending = None
+        self._last_read = 0.0
+        # 首帧校验：只"打开成功"不够，死流也会返回成功，必须真读出一帧
+        bm = sail.BMImage()
+        if self._dec.read(self._handle, bm) == 0 and bm.width() > 0:
+            self._w, self._h = bm.width(), bm.height()
+            self._opened = True
+            self._pending = bm               # 首帧留到第一次 read() 用掉
+
+    # ---- cv2.VideoCapture 兼容接口 ----
+    def isOpened(self):
+        return self._opened
+
+    def get(self, prop):
+        if prop == cv2.CAP_PROP_FRAME_WIDTH:
+            return float(self._w)
+        if prop == cv2.CAP_PROP_FRAME_HEIGHT:
+            return float(self._h)
+        return 0.0
+
+    def set(self, *_a, **_k):
+        return True                          # cv2 的 BUFFERSIZE 之类，硬解不需要
+
+    def grab(self):
+        return self.read()[0]
+
+    def read(self):
+        bm = self._pending
+        self._pending = None
+        if bm is None:
+            bm = self._sail.BMImage()
+            if self._dec.read(self._handle, bm) != 0:
+                return False, None
+        try:
+            packed = self._bmcv.convert_format(bm, self._sail.Format.FORMAT_BGR_PACKED)
+            arr = packed.asnumpy()
+        except Exception:
+            return False, None
+        if arr is None or getattr(arr, "size", 0) == 0:
+            return False, None
+        # 限速（见文件顶部 _DECODE_MAX_FPS 注释）
+        if _DECODE_MAX_FPS > 0:
+            gap = 1.0 / _DECODE_MAX_FPS - (time.time() - self._last_read)
+            if gap > 0:
+                time.sleep(gap)
+        self._last_read = time.time()
+        return True, arr
+
+    def release(self):
+        dec, self._dec = self._dec, None
+        self._pending = None
+        self._opened = False
+        if dec is not None:
+            try:
+                del dec
+            except Exception:
+                pass
+
+
+# 取流后端：sail(硬解) / cv2(软解) / auto(有 sail 就用硬解，失败回退)
+# 默认 auto：有 sail 就用 BM1688 硬解，否则回退 cv2。
+# 实测（相机主码流 2560x1440@25 原生档）：硬解 29% CPU vs 软解 75%。
+#
+# ★ 前提：相机码流参数必须落在传感器原生能力内（用 tools/camera_tune.py 检查）。
+#   曾出现把 4MP 传感器配成 4K 上采样，硬解把主码流拉满 -> 子码流被挤到
+#   3 秒一卡；那种情况下软解反而更好。相机参数正常时硬解明显更优。
+_DECODE_BACKEND = os.environ.get("SN_DECODE_BACKEND", "auto").lower()
+# 硬解限速：sail 能跑到 25fps 满速，但那样会把相机的上行/编码能力占满，
+# 同一个相机的子码流（预览用）被挤压 —— 实测预览从 7.8fps 掉到 4.3fps。
+# 识别是"等画面稳定再扫一遍"，12fps 完全够用；限速后预览恢复且 CPU 更低。
+_DECODE_MAX_FPS = float(os.environ.get("SN_DECODE_MAX_FPS", "0"))    # 0=不限速
+# 取流帧率上限：FrameReader 原本满速排空码流（4K@25fps），光解码就吃满 4 个核，
+# 把 Qt 控制台挤到拿不到 CPU -> 预览卡顿。识别只需要"画面稳定时的一帧"，
+# 10fps 完全够用；限速后解码开销按比例下降（实测 394% -> ~170%）。
+# 注意：只限制 FrameReader 的取帧节奏（睡眠在 read() 之外），不做解码器内部限速，
+# 避免 sail 解码器内部堆积（上次那样内存涨到 800MB）。
+_CAPTURE_MAX_FPS = float(os.environ.get("SN_CAPTURE_MAX_FPS", "0"))   # 0=不限速（相机参数正常的默认）
+
+
 def open_cap(rtsp):
-    """统一建流入口: FFMPEG 后端 + 小缓冲(取最新帧)。"""
+    """统一建流入口：优先 sail 硬解，不可用或失败时回退 cv2 软解。"""
+    if _DECODE_BACKEND != "cv2":
+        try:
+            cap = SailSource(rtsp)
+            if cap.isOpened():
+                return cap
+            cap.release()
+        except Exception:
+            pass                            # 没装 sail / 建流失败 -> 回退
     cap = cv2.VideoCapture(rtsp, cv2.CAP_FFMPEG)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
@@ -1055,7 +1188,14 @@ def main():
 
     # v2.1 第二路(背面)只拉流: 复用 FrameReader; 空 --rtsp2 = 双路关(reader2=None, 全程 if reader2 守卫, 单路路径不变)
     reader2 = None
-    if args.rtsp2:
+    # --rtsp2 支持两种形态：
+    #   http(s)://...  按需抓拍（背面留证推荐，不占相机 RTSP 会话、不持续解码）
+    #   rtsp://...     持续拉流（旧行为）
+    back_snapshot_url = ""
+    if args.rtsp2 and args.rtsp2.lower().startswith(("http://", "https://")):
+        back_snapshot_url = args.rtsp2
+        print(f"  第二路(背面): HTTP 抓拍模式 {back_snapshot_url}")
+    elif args.rtsp2:
         reader2 = FrameReader("back")      # 先挂空, 由下面的低频重探/启动开流补上
 
     print("\n[监控启动]\n")
@@ -1272,7 +1412,9 @@ def main():
             #   (见 back_health_tick + probe_and_recover)。原先在命中分支里 reconnect(),
             #   对已垂死的单客户端源再补一刀, 且源不回就永久阻塞 —— 正是现场 3h43m 卡死的成因。
             back_frame = None
-            if reader2:
+            if back_snapshot_url:
+                back_frame = grab_snapshot(back_snapshot_url)
+            elif reader2:
                 # 背面离线时不再白等 rtsp2_grab_wait（0.5s/次）
                 _bwait = args.rtsp2_grab_wait if (not back_offline and reader2.last_age() is not None) else 0.0
                 bf, bage, _ = reader2.latest(wait=_bwait)
