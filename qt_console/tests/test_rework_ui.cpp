@@ -263,7 +263,7 @@ class TestReworkUi : public QObject {
     return found;
   }
 
-  // 自动点击模态弹窗：type dialog -> 接口循环测试；station dialog -> 可选设置
+  // 自动点击模态弹窗：type dialog -> 接口测试（循环）；station dialog -> 可选设置
   // 返工策略 -> 创建任务。QDialog::exec() 会阻塞在网络回调里，因此必须用
   // 定时器在嵌套事件循环内操作。
   struct AutoPilot {
@@ -276,10 +276,13 @@ class TestReworkUi : public QObject {
     bool flashVisible = false;
     bool hintHasRelabel = false;
     bool hintHasNoFlash = false;
-    bool reworkTypeLocked = false;
-    bool reworkTypeHasInterfaceLoop = false;
-    bool productionEntryDisabled = false;
-    bool productionEntryMarkedUnavailable = false;
+    // 测试类型弹窗：只保留接口测试（循环）+ 老化测试；无生产测试入口
+    bool typeEntryChecked = false;
+    bool typeHasOnlyTwoEntries = false;
+    bool typeHasNoProductionEntry = false;
+    bool typeInterfaceDescHasLoop = false;
+    bool typeHasAgingEntry = true;
+    bool typeReworkShowsAging = false;
     QString identityValue;
     QString flashValue;
     QString shotDir;
@@ -329,51 +332,47 @@ class TestReworkUi : public QObject {
       const QString title = modal->windowTitle();
       if (title.contains(QStringLiteral("选择测试类型"))) {
         if (typeHandled) return;
-        // 返工单只允许接口循环：其余类型按钮应禁用
+        typeHandled = true;
+        QList<QPushButton *> entries;
+        for (QPushButton *candidate : modal->findChildren<QPushButton *>()) {
+          if (candidate->text().contains(QStringLiteral("取消"))) continue;
+          entries.append(candidate);
+        }
+        bool hasProduction = false;
+        bool hasInterface = false;
+        bool hasAging = false;
+        bool interfaceDescLoop = false;
+        for (QPushButton *btn : entries) {
+          const QString text = btn->text();
+          if (text.startsWith(QStringLiteral("生产测试"))) hasProduction = true;
+          if (text.startsWith(QStringLiteral("接口测试"))) {
+            hasInterface = true;
+            interfaceDescLoop = text.contains(QStringLiteral("循环"));
+          }
+          if (text.startsWith(QStringLiteral("老化测试"))) hasAging = true;
+        }
         if (rework) {
-          const struct {
-            const char *name;
-            bool expectEnabled;
-          } kinds[] = {
-              {"生产测试", false},
-              {"接口测试", false},
-              {"接口循环测试", true},
-              {"老化测试", false},
-          };
-          bool locked = true;
-          bool loopEnabled = false;
-          for (const auto &k : kinds) {
-            QPushButton *btn = nullptr;
-            for (QPushButton *candidate : modal->findChildren<QPushButton *>()) {
-              if (candidate->text().startsWith(QString::fromUtf8(k.name)))
-                btn = candidate;
-            }
-            if (!btn) { locked = false; continue; }
-            if (btn->isEnabled() != k.expectEnabled) locked = false;
-            if (QString::fromUtf8(k.name) == QStringLiteral("接口循环测试") &&
-                btn->isEnabled())
-              loopEnabled = true;
-            if (QString::fromUtf8(k.name) == QStringLiteral("生产测试")) {
-              productionEntryDisabled = !btn->isEnabled();
-              productionEntryMarkedUnavailable =
-                  btn->text().contains(QStringLiteral("返工单不可用"));
-            }
-          }
-          reworkTypeLocked = locked;
-          reworkTypeHasInterfaceLoop = loopEnabled;
-          if (!shotDir.isEmpty()) {
-            QDir().mkpath(shotDir);
-            modal->grab().save(shotDir + "/idh-rework-type-dialog.png");
-          }
+          // 返工单：不显示老化入口
+          typeReworkShowsAging = hasAging;
+        } else {
+          typeEntryChecked = true;
+          typeHasOnlyTwoEntries = entries.size() == 2;
+          typeHasNoProductionEntry = !hasProduction;
+          typeInterfaceDescHasLoop = interfaceDescLoop;
+          typeHasAgingEntry = hasAging;
         }
-        QPushButton *b = buttonWithText(modal, QStringLiteral("接口循环测试"));
-        if (b) {
-          typeHandled = true;
-          b->click();
+        if (!shotDir.isEmpty()) {
+          QDir().mkpath(shotDir);
+          modal->grab().save(
+              shotDir +
+              (rework ? QStringLiteral("/idh-rework-type-dialog.png")
+                      : QStringLiteral("/idh-type-dialog.png")));
         }
+        QPushButton *b = buttonWithText(modal, QStringLiteral("接口测试"));
+        if (b) b->click();
         return;
       }
-      if (title.contains(QStringLiteral("选择接口循环测试工位"))) {
+      if (title.contains(QStringLiteral("选择接口测试（循环）工位"))) {
         if (stationHandled) return;
         stationHandled = true;
         auto *card = page->findChild<QWidget *>("reworkCard");
@@ -429,12 +428,21 @@ class TestReworkUi : public QObject {
       // 返工单：获取工单后不再弹“选择测试类型”，直接进工位选择；创建前有确认弹窗
       QTRY_VERIFY_WITH_TIMEOUT(backend->batchBodies.size() > before, 8000);
       QVERIFY2(!pilot.typeHandled, "返工单不应再弹测试类型对话框");
+      QVERIFY2(!pilot.typeReworkShowsAging, "返工单不应显示老化测试入口");
       QVERIFY2(pilot.stationHandled, "未弹出/处理工位对话框");
       QVERIFY2(pilot.confirmShown, "返工单创建前应弹出确认弹窗");
     } else {
       QTRY_VERIFY_WITH_TIMEOUT(backend->batchBodies.size() > before, 8000);
       QVERIFY2(pilot.typeHandled, "未弹出/处理测试类型对话框");
       QVERIFY2(pilot.stationHandled, "未弹出/处理工位对话框");
+      QVERIFY2(pilot.typeEntryChecked, "未校验测试类型弹窗入口");
+      QVERIFY2(pilot.typeHasOnlyTwoEntries,
+               "测试类型弹窗应只保留接口测试（循环）+ 老化测试两项");
+      QVERIFY2(pilot.typeHasNoProductionEntry,
+               "测试类型弹窗不应再出现生产测试入口");
+      QVERIFY2(pilot.typeInterfaceDescHasLoop,
+               "接口测试按钮描述应保留「循环」字样避免误解");
+      QVERIFY2(pilot.typeHasAgingEntry, "测试类型弹窗应保留老化测试入口");
     }
     timer.stop();
 
@@ -511,7 +519,8 @@ class TestReworkUi : public QObject {
 
     // 1) 非返工单：隐藏返工批次控件，提交字段不变
     backend.orderData = productionOrder();
-    runFlow(&page, input, &backend, QStringLiteral("AATEKHP8"), false);
+    runFlow(&page, input, &backend, QStringLiteral("AATEKHP8"), false,
+            shotDir);
 
     // 2) 返工单：显示身份/固件两个批次选项并提交 identity_policy/flash_policy
     backend.orderData = reworkOrder();
@@ -619,7 +628,7 @@ class TestReworkUi : public QObject {
     connect(&closer, &QTimer::timeout, &closer, [&]() {
       for (QWidget *w : QApplication::topLevelWidgets()) {
         if (w->isVisible() && w->isWindow() &&
-            w->windowTitle().contains(QStringLiteral("选择接口循环测试工位"))) {
+            w->windowTitle().contains(QStringLiteral("选择接口测试（循环）工位"))) {
           if (auto *d = qobject_cast<QDialog *>(w)) d->reject();
         }
       }
@@ -759,7 +768,7 @@ class TestReworkUi : public QObject {
     connect(&closer, &QTimer::timeout, &closer, [&]() {
       for (QWidget *w : QApplication::topLevelWidgets()) {
         if (!w->isVisible() || !w->isWindow()) continue;
-        if (w->windowTitle().contains(QStringLiteral("选择接口循环测试工位"))) {
+        if (w->windowTitle().contains(QStringLiteral("选择接口测试（循环）工位"))) {
           if (auto *d = qobject_cast<QDialog *>(w)) d->reject();
           continue;
         }
@@ -798,6 +807,80 @@ class TestReworkUi : public QObject {
     QVERIFY2(historyText.contains(QStringLiteral("HQDZTE0BFABBF0281")),
              qPrintable(historyText));
     QVERIFY2(historyText.contains(QStringLiteral("PASS")), qPrintable(historyText));
+  }
+
+  void reworkTypeDialogOnlyInterfaceLoop() {
+    MockBackend backend;
+    ApiClient api(backend.baseUrl());
+    IdhPage page(&api);
+    page.resize(1500, 1200);
+    page.show();
+    page.activate();
+    QTest::qWait(200);
+    backend.orderData = reworkOrder();
+    QLineEdit *input = page.findChild<QLineEdit *>("idhCodeInput");
+    QVERIFY(input);
+    input->setText(QStringLiteral("AATEKHP8RW1"));
+
+    const QString shotDir = qEnvironmentVariable(
+        "PT_REWORK_SHOT_DIR", QStringLiteral("/tmp/rework-qt-shots"));
+    bool typeChecked = false;
+    bool hasInterface = false;
+    bool descHasLoop = false;
+    bool hasAging = false;
+    QString hintText;
+    QTimer timer;
+    timer.setInterval(30);
+    connect(&timer, &QTimer::timeout, &timer, [&]() {
+      for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (!w->isVisible() || !w->isWindow()) continue;
+        const QString title = w->windowTitle();
+        if (title.contains(QStringLiteral("选择接口测试（循环）工位"))) {
+          if (auto *d = qobject_cast<QDialog *>(w)) d->reject();
+          continue;
+        }
+        if (title.contains(QStringLiteral("选择测试类型")) && !typeChecked) {
+          typeChecked = true;
+          for (QPushButton *b : w->findChildren<QPushButton *>()) {
+            const QString text = b->text();
+            if (text.contains(QStringLiteral("取消"))) continue;
+            if (text.startsWith(QStringLiteral("接口测试"))) {
+              hasInterface = true;
+              descHasLoop = text.contains(QStringLiteral("循环"));
+            }
+            if (text.startsWith(QStringLiteral("老化测试"))) hasAging = true;
+          }
+          for (QLabel *l : w->findChildren<QLabel *>()) {
+            if (l->text().contains(QStringLiteral("返工单")))
+              hintText = l->text();
+          }
+          if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            w->grab().save(shotDir + "/idh-type-dialog-rework.png");
+          }
+          if (auto *d = qobject_cast<QDialog *>(w)) d->reject();
+        }
+      }
+    });
+    timer.start();
+    QPushButton *fetch = buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("获取工单"));
+    QVERIFY(fetch);
+    fetch->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        page.findChild<QWidget *>("reworkCard")->isVisible(), 5000);
+    QTest::qWait(150);
+    QPushButton *typeButton =
+        buttonWithText(static_cast<QWidget *>(&page), QStringLiteral("选择测试类型"));
+    QVERIFY(typeButton);
+    QVERIFY2(typeButton->isEnabled(), "ready=true 返工单应允许打开选择测试类型");
+    typeButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(typeChecked, 5000);
+    timer.stop();
+    QVERIFY2(hasInterface, "返工单测试类型弹窗应显示「接口测试（循环）」");
+    QVERIFY2(descHasLoop, "接口测试描述应保留「循环」字样");
+    QVERIFY2(!hasAging, "返工单测试类型弹窗不应显示老化测试入口");
+    QVERIFY2(hintText.contains(QStringLiteral("仅支持「接口测试（循环）」")),
+             qPrintable(hintText));
   }
 
   void relabelFieldPreference() {
