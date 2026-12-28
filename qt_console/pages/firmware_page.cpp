@@ -1122,10 +1122,17 @@ void FirmwarePage::openUsbImport() {
   lay->addLayout(top);
 
   auto *table = new QTableWidget(0, 3, dlg);
+  // 选择列放最前，紧贴文件名：原来的“选择”在最右且要精确点到小方块，
+  // 现场只会点文件名，表现为“能看到文件但选不了”。
   table->setHorizontalHeaderLabels(
-      {QStringLiteral("文件"), QStringLiteral("大小"), QStringLiteral("选择")});
+      {QStringLiteral("选择"), QStringLiteral("文件"), QStringLiteral("大小")});
   table->verticalHeader()->setVisible(false);
-  table->horizontalHeader()->setStretchLastSection(true);
+  table->horizontalHeader()->setStretchLastSection(false);
+  table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+  table->setColumnWidth(0, 64);
+  table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
+  table->setColumnWidth(2, 110);
   lay->addWidget(table, 1);
   auto *status = new QLabel(QStringLiteral("选择设备后先挂载"), dlg);
   lay->addWidget(status);
@@ -1149,12 +1156,42 @@ void FirmwarePage::openUsbImport() {
                                                : QStringLiteral("请先挂载"));
              });
 
-  auto browseNow = [this, dev, table, status]() {
+  // 勾选/汇总：整行点击即切换（itemClicked），不要求精确点到勾选框。
+  auto updateSel = [table, status]() {
+    int n = 0;
+    double bytes = 0;
+    for (int row = 0; row < table->rowCount(); ++row) {
+      auto *chk = table->item(row, 0);
+      if (chk && (chk->flags() & Qt::ItemIsUserCheckable) &&
+          chk->checkState() == Qt::Checked) {
+        ++n;
+        bytes += chk->data(Qt::UserRole + 1).toDouble();
+      }
+    }
+    status->setText(
+        n == 0 ? QStringLiteral("共 %1 个文件，已选 0 个").arg(table->rowCount())
+               : QStringLiteral("共 %1 个文件，已选 %2 个 / 合计 %3 MB")
+                     .arg(table->rowCount())
+                     .arg(n)
+                     .arg(bytes / 1048576.0, 0, 'f', 1));
+  };
+  connect(table, &QTableWidget::itemClicked, this,
+          [table, updateSel](QTableWidgetItem *it) {
+            if (!it) return;
+            auto *chk = table->item(it->row(), 0);
+            if (!chk || !(chk->flags() & Qt::ItemIsUserCheckable)) return;
+            chk->setCheckState(chk->checkState() == Qt::Checked ? Qt::Unchecked
+                                                                : Qt::Checked);
+            updateSel();
+          });
+
+  auto browseNow = [this, dev, table, status, updateSel]() {
     const QString device = dev->currentData().toString();
     if (device.isEmpty()) return;
     api()->get(QStringLiteral("firmware/import/files?device=%1&path=/")
                    .arg(QString::fromUtf8(QUrl::toPercentEncoding(device))),
-               [table, status](const QJsonDocument &doc, bool ok, const QString &err) {
+               [table, status, updateSel](const QJsonDocument &doc, bool ok,
+                                          const QString &err) {
                  if (!ok) { status->setText(err); return; }
                  const QJsonArray files =
                      doc.object().value(QStringLiteral("items")).toArray();
@@ -1164,24 +1201,52 @@ void FirmwarePage::openUsbImport() {
                    if (f.value(QStringLiteral("is_dir")).toBool()) continue;
                    const int row = table->rowCount();
                    table->insertRow(row);
-                   table->setItem(row, 0,
-                                  cell(f.value(QStringLiteral("name")).toString()));
-                   table->setItem(row, 1,
-                                  cell(QStringLiteral("%1 MB").arg(
-                                      f.value(QStringLiteral("size")).toDouble() /
-                                          1048576.0, 0, 'f', 1)));
+                   const QString name =
+                       f.value(QStringLiteral("name")).toString();
+                   const double sizeBytes =
+                       f.value(QStringLiteral("size")).toDouble();
+                   const bool selectable =
+                       f.value(QStringLiteral("selectable")).toBool();
+                   // 不可选时必须说明原因：只把勾选框置灰，现场只会认为“坏了”。
+                   QString reason;
+                   if (!selectable) {
+                     const QString lower = name.toLower();
+                     const bool okSuffix =
+                         lower.endsWith(QStringLiteral(".tgz")) ||
+                         lower.endsWith(QStringLiteral(".tar.gz")) ||
+                         lower.endsWith(QStringLiteral(".tar"));
+                     reason = okSuffix
+                                  ? QStringLiteral("超过 8GB")
+                                  : QStringLiteral("后缀不支持（仅 .tgz/.tar.gz/.tar）");
+                   }
                    auto *chk = new QTableWidgetItem();
-                   if (f.value(QStringLiteral("selectable")).toBool()) {
-                     chk->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
+                   if (selectable) {
+                     chk->setFlags(Qt::ItemIsUserCheckable |
+                                   Qt::ItemIsEnabled | Qt::ItemIsSelectable);
                      chk->setCheckState(Qt::Unchecked);
                    } else {
                      chk->setFlags(Qt::NoItemFlags);
+                     chk->setToolTip(reason);
                    }
                    chk->setData(Qt::UserRole,
                                 f.value(QStringLiteral("path")).toString());
-                   table->setItem(row, 2, chk);
+                   chk->setData(Qt::UserRole + 1, sizeBytes);
+                   table->setItem(row, 0, chk);
+                   QString nameText = name;
+                   if (!reason.isEmpty())
+                     nameText += QStringLiteral("  （%1）").arg(reason);
+                   auto *nameItem = cell(nameText);
+                   if (!reason.isEmpty()) {
+                     nameItem->setForeground(QColor(150, 150, 150));
+                     nameItem->setToolTip(reason);
+                   }
+                   table->setItem(row, 1, nameItem);
+                   table->setItem(
+                       row, 2,
+                       cell(QStringLiteral("%1 MB").arg(sizeBytes / 1048576.0, 0,
+                                                        'f', 1)));
                  }
-                 status->setText(QStringLiteral("共 %1 个文件").arg(table->rowCount()));
+                 updateSel();
                });
   };
 
@@ -1233,8 +1298,9 @@ void FirmwarePage::openUsbImport() {
           [this, dev, table, status, job, import, dlg]() {
             QStringList files;
             for (int row = 0; row < table->rowCount(); ++row) {
-              auto *chk = table->item(row, 2);
-              if (chk && chk->checkState() == Qt::Checked)
+              auto *chk = table->item(row, 0);
+              if (chk && (chk->flags() & Qt::ItemIsUserCheckable) &&
+                  chk->checkState() == Qt::Checked)
                 files << chk->data(Qt::UserRole).toString();
             }
             if (files.isEmpty()) { status->setText(QStringLiteral("先勾选文件")); return; }
