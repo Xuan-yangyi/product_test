@@ -1423,13 +1423,24 @@ void ProductionPage::updateSelectionLabels() {
 
 void ProductionPage::updateFirmwareHint() {
   if (!m_flashTip) return;
+  QString policyHint;
+  if (m_line == ProductLine::SM13) {
+    policyHint = QStringLiteral(
+        "注意：SM13 线默认会刷机；未显式指定固件时将使用线默认包。");
+  } else if (m_line == ProductLine::X2) {
+    policyHint = QStringLiteral(
+        "注意：SE13 线默认不刷机；需要刷机请在固件下拉框显式选择。");
+  } else {
+    policyHint = QStringLiteral(
+        "注意：未显式指定固件时将使用产线默认包。");
+  }
   if (m_firmwareItems.isEmpty()) {
-    m_flashTip->clear();
+    m_flashTip->setText(policyHint);
     return;
   }
   const QString name = m_firmwareCombo->currentData().toString();
   if (name.isEmpty()) {
-    m_flashTip->clear();
+    m_flashTip->setText(policyHint);
     return;
   }
   for (const QJsonValue &value : m_firmwareItems) {
@@ -1447,17 +1458,18 @@ void ProductionPage::updateFirmwareHint() {
         const int minutes =
             qMax(1, static_cast<int>(seconds / 60.0) + 2);
         m_flashTip->setText(
-            QStringLiteral("固件 %1MB，按实测 %2 MiB/s 预计刷机约 %3 分钟（含重启）")
+            QStringLiteral("固件 %1MB，按实测 %2 MiB/s 预计刷机约 %3 分钟（含重启）\n%4")
                 .arg(mb)
                 .arg(rate, 0, 'f', 1)
-                .arg(minutes));
+                .arg(minutes)
+                .arg(policyHint));
       } else {
-        m_flashTip->clear();
+        m_flashTip->setText(policyHint);
       }
       return;
     }
   }
-  m_flashTip->clear();
+  m_flashTip->setText(policyHint);
 }
 
 void ProductionPage::updateFlashHint() { updateFirmwareHint(); }
@@ -2233,15 +2245,22 @@ void ProductionPage::startFlow() {
   const QString deviceIp = m_deviceIpEdit->text().trimmed();
   const QString snText = jstr(sn, "sn0", QStringLiteral("-"));
   const QString macText = jstr(mac, "mac0", QStringLiteral("-"));
+  const QString flashPolicyNote =
+      m_line == ProductLine::SM13
+          ? QStringLiteral("注意：SM13 默认会刷机；未显式指定固件时使用线默认包。")
+          : (m_line == ProductLine::X2
+                 ? QStringLiteral("注意：SE13 默认不刷机；需要刷机请显式选择固件。")
+                 : QStringLiteral("注意：未显式指定固件时使用产线默认包。"));
   const QString confirmText =
       QStringLiteral("确认开始生产流程？\n\n"
                      "工位/IP：%1 / %2\n"
                      "SN：%3\n"
                      "MAC：%4\n"
                      "版本：%5\n\n"
+                     "%6\n"
                      "流程会写 OEM/SN/MAC 并开始生产测试，选错不可逆。")
           .arg(stationNo.isEmpty() ? QStringLiteral("-") : stationNo, deviceIp,
-               snText, macText, version);
+               snText, macText, version, flashPolicyNote);
   if (QMessageBox::question(this, QStringLiteral("确认开始生产流程"),
                             confirmText, QMessageBox::Yes | QMessageBox::No,
                             QMessageBox::No) != QMessageBox::Yes) {
