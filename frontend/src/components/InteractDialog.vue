@@ -21,7 +21,7 @@
     <template #footer>
       <el-button @click="respond('cancel')">取消（异常）</el-button>
       <el-button @click="respond('skip')">跳过</el-button>
-      <el-button type="primary" @click="respond('confirm')">
+      <el-button type="primary" @click="respond(request?.dialog_type === 'input' ? 'input' : 'confirm')">
         {{ request?.dialog_type === 'input' ? '提交' : '确认（正常）' }}
       </el-button>
     </template>
@@ -49,11 +49,11 @@ const visible = ref(false)
 const inputValue = ref('')
 
 watch(() => props.request, (val) => {
+  visible.value = !!val
   if (val) {
-    visible.value = true
     inputValue.value = ''
   }
-})
+}, { immediate: true })
 
 function respond(action: string) {
   visible.value = false

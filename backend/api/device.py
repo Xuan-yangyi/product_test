@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from typing import List
 from ..services.device_manager import DeviceManager
-from ..services.resource_pool import ResourcePool
+from ..services.test_manager import TestManager
+from .dependencies import get_test_manager
 
 logger = logging.getLogger(__name__)
 
@@ -20,10 +21,6 @@ class ScanRequest(BaseModel):
 
 def get_device_manager() -> DeviceManager:
     return DeviceManager()
-
-
-def get_resource_pool() -> ResourcePool:
-    return ResourcePool()
 
 
 @router.get("/devices/serials")
@@ -55,6 +52,6 @@ def get_device_info(ip: str, dm: DeviceManager = Depends(get_device_manager)):
 
 
 @router.get("/resource-pool/status")
-def get_resource_status(rp: ResourcePool = Depends(get_resource_pool)):
+def get_resource_status(tm: TestManager = Depends(get_test_manager)):
     """获取资源池使用状态"""
-    return rp.get_usage_status()
+    return tm.resource_pool.get_usage_status()

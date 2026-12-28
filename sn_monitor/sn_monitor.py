@@ -23,6 +23,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sncore.sn_extract import vote, SNConfig
 from sncore.result_gate import ResultGate
+from sncore.evidence import save_image
 from sncore.qr_decode import decode_qr
 
 # V3.0 调机预览(可选): 与识别同进程, 共享同一路解码 -> 相机源仍只占用一次。
@@ -510,7 +511,7 @@ class FrameReader:
 def save_hit_image(results_dir, sn, ts, frame):
     """存命中帧作为该 SN 的绑定图；返回文件路径。cv2 已在本模块导入。"""
     path = os.path.join(results_dir, f"sn_{sn}_{ts}.jpg")
-    cv2.imwrite(path, frame)
+    save_image(path, frame, cv2.imwrite)
     return path
 
 
@@ -519,7 +520,7 @@ def save_back_result(results_dir, sn, ts, ts_iso, frame, score):
     背面不识别, sn/ts/score 继承正面; ts_iso 与正面同值 -> .57 captured_at 一致, 前端按(sn,captured_at)配对成对显示。
     命名带 _back 后缀, 不与正面 sn_{sn}_{ts}.* 冲突; uploader 的 glob sn_*.jpg 天然拾取, 同名 _back.json 配对上传。"""
     jpg = os.path.join(results_dir, f"sn_{sn}_{ts}_back.jpg")
-    cv2.imwrite(jpg, frame)
+    save_image(jpg, frame, cv2.imwrite)
     meta = {"sn": sn, "score": float(score), "ts": ts_iso, "side": "back"}
     with open(os.path.join(results_dir, f"sn_{sn}_{ts}_back.json"), 'w') as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -1302,13 +1303,14 @@ def main():
                         print(f"\n  ✅ 确认 SN={voted['sn']} score={voted['score']:.3f} "
                               f"命中={voted['frames_hit']}/{voted['total_frames']} "
                               f"合并={voted['merged']} (确认{cnt}次)")
-                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        ts_iso = datetime.now().isoformat()   # v2.1 正反共用同一 ISO 时刻 -> .57 captured_at 一致, 前端可配对
+                        captured_at = datetime.now()
+                        ts = captured_at.strftime("%Y%m%d_%H%M%S_%f")
+                        ts_iso = captured_at.isoformat()  # 正反面共用同一时间，避免同秒抓拍覆盖
                         with open(os.path.join(RESULTS_DIR, f"sn_{voted['sn']}_{ts}.json"),'w') as f:
                             json.dump(jsonable({**voted, "ts":ts_iso, "side":"front",
                                                 "frame_texts":frame_texts}), f, ensure_ascii=False, indent=2)
                         with open(os.path.join(RESULTS_DIR,"sn_list.txt"),'a') as f:
-                            f.write(f"{voted['sn']}\t{voted['score']:.3f}\t{ts}\n")
+                            f.write(f"{voted['sn']}\t{voted['score']:.3f}\t{captured_at:%Y%m%d_%H%M%S}\n")
                         # 存正面命中帧作为绑定图（供产测系统展示；失败不影响落库）
                         try:
                             if frames:

@@ -36,8 +36,8 @@
         <template v-if="isAgingTest">
           <el-divider content-position="left">老化测试参数</el-divider>
           <el-form-item label="循环次数 (loop)">
-            <el-input-number v-model="form.params.loop" :min="0" :max="9999"
-              placeholder="0 表示不循环" style="width: 200px" />
+            <el-input-number v-model="form.params.loop" :min="1" :max="9999"
+              placeholder="至少 1 轮" style="width: 200px" />
             <span class="param-hint">每轮运行全部子测试（cpu/dpu/jpu/tpu/vpss/vpu）</span>
           </el-form-item>
           <el-form-item label="重启次数 (reboot)">
@@ -118,7 +118,7 @@ const form = reactive({
   serial_port: '',
   device_ip: '',
   device_count: 1,
-  params: { loop: 0, reboot: 0 } as Record<string, any>,
+  params: { loop: 1, reboot: 0 } as Record<string, any>,
 })
 
 const testCases = ref<any[]>([])

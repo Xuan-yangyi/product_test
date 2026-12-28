@@ -1,7 +1,8 @@
 """集群老化 API"""
 import logging
+from threading import Lock
 from fastapi import APIRouter, Depends, HTTPException, Query
-from ..models.schemas import ClusterTestRequest, ClusterDevice
+from ..models.schemas import ClusterTestRequest
 from ..services.cluster_manager import ClusterManager
 from ..config import Config
 from .dependencies import get_test_manager
@@ -12,13 +13,22 @@ router = APIRouter(prefix="/api/v1", tags=["cluster"])
 
 # 全局单例
 cluster_manager: ClusterManager = None
+_manager_lock = Lock()
 
 
 def get_cluster_manager() -> ClusterManager:
     global cluster_manager
-    if cluster_manager is None:
-        cluster_manager = ClusterManager(get_test_manager())
-    return cluster_manager
+    with _manager_lock:
+        if cluster_manager is None:
+            cluster_manager = ClusterManager(get_test_manager())
+        return cluster_manager
+
+
+def _state(cm: ClusterManager, cluster_id: str):
+    cluster = cm.get_cluster(cluster_id)
+    if not cluster:
+        raise HTTPException(status_code=404, detail="集群已删除")
+    return {"cluster_id": cluster_id, "status": cluster["status"]}
 
 
 @router.post("/tests/cluster")
@@ -36,6 +46,8 @@ async def create_cluster_test(
             oem_profile=req.oem_profile,
         )
         return cluster
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -48,9 +60,11 @@ async def start_cluster_test(
     """启动集群老化测试"""
     try:
         await cm.start_cluster(cluster_id)
-        return {"cluster_id": cluster_id, "status": "running"}
+        return _state(cm, cluster_id)
+    except HTTPException:
+        raise
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=409 if cm.get_cluster(cluster_id) else 404, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -63,7 +77,7 @@ async def stop_cluster_test(
     """停止集群老化测试"""
     try:
         await cm.stop_cluster(cluster_id)
-        return {"cluster_id": cluster_id, "status": "stopped"}
+        return _state(cm, cluster_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
@@ -73,10 +87,10 @@ async def resume_cluster_test(
     cluster_id: str,
     cm: ClusterManager = Depends(get_cluster_manager),
 ):
-    """恢复中断的集群测试（重新连接 SSH 并启动监控）"""
+    """恢复中断的老化监控，或重新执行未结束的接口测试。"""
     try:
         await cm.resume_cluster(cluster_id)
-        return {"cluster_id": cluster_id, "status": "running"}
+        return _state(cm, cluster_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -125,7 +139,7 @@ def get_temperature_data(test_id: str):
 
 
 @router.get("/tests/{test_id}/loop-timing")
-async def get_loop_timing(test_id: str):
+def get_loop_timing(test_id: str):
     """获取每轮时间分布（含运行中状态和重启检测）"""
     from ..services.log_parser import parse_loop_timing
     return parse_loop_timing(test_id, Config.LOG_DIR)

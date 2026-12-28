@@ -502,43 +502,37 @@ test_edid() {
     log_info "EDID 大小: $size bytes"
     [ "$size" -lt 128 ] && { add_result "EDID" "FAIL" "size=$size"; return 1; }
 
-    local hex_cmd=""
+    local edata
     if command -v xxd >/dev/null 2>&1; then
-        hex_cmd="xxd -p"
+        edata=$(xxd -p -l 128 "$ef" | tr -d '[:space:]')
     elif command -v od >/dev/null 2>&1; then
-        hex_cmd="od -A n -t x1 -v | tr -d ' \n'"
+        edata=$(od -An -tx1 -v -N128 "$ef" | tr -d '[:space:]')
     else
         add_result "EDID" "SKIP" "缺少解析工具"
         return 1
     fi
-
-    local edata=$(eval "$hex_cmd < $ef" | tr -d '\n' | head -c 256)
-
-    local header=$(echo "$edata" | head -c 16)
-    [ "$header" = "00ffffffffffff00" ] && log_info "Header: 正确" || log_warn "Header: 异常"
-
-    local mfg_hi=$((16#$(echo "$edata" | cut -c17-18) 2>/dev/null))
-    local mfg_lo=$((16#$(echo "$edata" | cut -c19-20) 2>/dev/null))
-    if [ -n "$mfg_hi" ] && [ -n "$mfg_lo" ]; then
-        local c1=$(( ((mfg_hi >> 2) & 0x1F) + 64 ))
-        local c2=$(( (((mfg_hi & 0x03) << 3) | ((mfg_lo >> 5) & 0x07)) + 64 ))
-        local c3=$(( (mfg_lo & 0x1F) + 64 ))
-        printf -v mfg "\\x$(printf %x $c1)\\x$(printf %x $c2)\\x$(printf %x $c3)"
-        log_info "厂商: $mfg"
+    if [[ ! "$edata" =~ ^[[:xdigit:]]{256}$ ]]; then
+        add_result "EDID" "FAIL" "无法读取完整的 128 字节基本块"
+        return 1
     fi
 
-    local plo=$((16#$(echo "$edata" | cut -c21-22) 2>/dev/null))
-    local phi=$((16#$(echo "$edata" | cut -c23-24) 2>/dev/null))
-    [ -n "$plo" ] && [ -n "$phi" ] && \
-        log_info "产品代码: 0x$(printf '%04x' $(( (phi<<8)|plo )))"
+    [[ "${edata:0:16}" == "00ffffffffffff00" ]] && log_info "Header: 正确" || log_warn "Header: 异常"
 
-    local yb=$((16#$(echo "$edata" | cut -c35-36) 2>/dev/null))
-    [ -n "$yb" ] && log_info "制造年份: $((1990 + yb))"
+    local mfg_hi=$((16#${edata:16:2})) mfg_lo=$((16#${edata:18:2}))
+    local c1=$(( ((mfg_hi >> 2) & 0x1F) + 64 ))
+    local c2=$(( (((mfg_hi & 0x03) << 3) | ((mfg_lo >> 5) & 0x07)) + 64 ))
+    local c3=$(( (mfg_lo & 0x1F) + 64 ))
+    local mfg
+    printf -v mfg '%b' "$(printf '\\x%02x\\x%02x\\x%02x' "$c1" "$c2" "$c3")"
+    log_info "厂商: $mfg"
+    log_info "产品代码: 0x${edata:22:2}${edata:20:2}"
+    log_info "制造年份: $((1990 + 16#${edata:34:2}))"
+    log_info "Extension blocks: $((16#${edata:252:2}))"
 
-    log_info "Extension blocks: $((16#$(echo "$edata" | cut -c253-254) 2>/dev/null))"
-
-    local cksum=$(echo "$edata" | head -c 256 | fold -w2 | \
-        awk '{s+=strtonum("0x"$1)} END {print s % 256}')
+    local i cksum=0
+    for ((i=0; i<256; i+=2)); do
+        cksum=$(( (cksum + 16#${edata:i:2}) % 256 ))
+    done
     if [ "$cksum" -eq 0 ]; then
         log_pass "Checksum 正确"
         add_result "EDID" "PASS" "$size bytes, checksum OK"

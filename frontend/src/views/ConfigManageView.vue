@@ -416,6 +416,8 @@ async function saveNetwork() {
 interface Profile {
   name: string
   product_model: string
+  module_type?: string
+  dts_type?: string
   created_at: string
   updated_at: string
   oem_size: number

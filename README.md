@@ -3,7 +3,7 @@
 > 嵌入式设备产测平台 —— 从 Qt 桌面程序迁移到 Web，支持 **SE9 / SE13 / SM13 / EVB** 等 CVITEK 平台。
 > 一台 SE9 盒子即可同时跑 Web 产测 + SN 抓拍 + 调机预览，浏览器访问 `http://<盒子IP>:8099`。
 
-[![Release](https://img.shields.io/badge/release-v2.1.17-blue)](https://github.com/Xuan-yangyi/product_test/releases)
+[![Version](https://img.shields.io/badge/version-v2.2.1-blue)](VERSION)
 [![Main](https://img.shields.io/badge/main-development-orange)](https://github.com/Xuan-yangyi/product_test)
 
 ---
@@ -65,6 +65,8 @@ sudo ./install.sh
 - `deploy/mediamtx_v1.8.0_linux_arm64v8.tar.gz`
 - `install.sh`（`--offline` 模式）
 
+打包脚本会按架构和 Python ABI 解析 `deploy/wheels/`，缓存不足时联网补齐。默认目标是 CPython 3.10。制作部署包时请使用干净的检出目录，并按需补齐硬件测试资源。换架构复用同一缓存时，归档只包含目标依赖。数据库、抓拍、日志、AI 报告和 OTA 备份不随包分发。
+
 目标机：
 
 ```bash
@@ -115,7 +117,7 @@ curl -s http://127.0.0.1:8099/api/health
 sudo systemctl restart product-test              # 后端 :8099
 sudo systemctl restart product-test-mediamtx     # 预览中继（需要时）
 systemctl status product-test --no-pager
-curl -s http://127.0.0.1:8099/api/health         # {"status":"ok","version":"2.1.17"}
+curl -s http://127.0.0.1:8099/api/health         # version 与安装目录的 VERSION 一致
 ```
 
 > ⚠️ **不要用仓库里的 `init.sh` / `start.sh` 在生产盒子上启动**：
@@ -141,9 +143,10 @@ sudo bash /data/product_test_upgrade/upgrade.sh --restart-only # 仅重启服务
 ### 接口测试
 - 扫描/静态网段一键测试：芯片、固件、DDR、eMMC、以太网、USB、音频、CAN/RS232/RS485（凤凰端子合并）、IO、4G、WiFi、HDMI、硬盘、存储等
 - **步骤并行**：上传/烧录串行，自动检查最多 2 路并行，USB/网络/音频等独占项单独跑（`TEST_PARALLEL_WORKERS=1` 可退回全串行）
-- **HDMI 合并检查**：一个开关，相机优先判屏 → 相机不可达 / 抓帧失败自动转人工确认（取消勾选时两个底层开关同步关闭）
+- **HDMI 检查**有两个独立开关。`hdmi_camera_check` 自动判屏，相机不可达或抓帧失败时记失败。`hdmi_check` 需要人工确认。
 - 以太网测试使用**固定 IP 打产测网段**（SM13 `.2` / SE13 `.3`），不再依赖 DHCP 网关
 - 人工确认项（LED/电源键/复位键/RTC 电池）逐项弹窗
+- 人工跳过单独计入 `skipped`，后续步骤仍可执行。暂停在步骤边界生效。停止会取消排队中的命令，已发出的同步命令须等底层 I/O 返回后才会释放设备。
 
 ### 生产测试（SM13）
 - **单工位流程**：上电 → u-boot 刷机 → 测试 → 结果 → 恢复 DTS；OEM 选号复用号池弹窗，结束时显示绑定 SN/MAC 并提示换板
@@ -155,6 +158,7 @@ sudo bash /data/product_test_upgrade/upgrade.sh --restart-only # 仅重启服务
 ### 老化测试
 - 按芯片自动选包：SE13/SM13 用 `data/AGING_test_files/se13_aging/cv84x6_soc_aging.tgz`；SE9 用 `soc_aging/athena2_soc_aging_v1_2_5.tgz`
 - 上传幂等（按 MD5 跳过）、实时日志、结果回传
+- 服务中断后，老化集群只恢复有启动成功记录且无失败步骤的监控，不重复烧录或启动老化。缺少记录时先核对板端状态。接口集群的“重新测试”会对未结束节点重跑原配置，包括启用的写入步骤。
 
 ### IDH 工单
 - 填平台地址 + 工单号 + 产测码拉取待测 SN → 导入号池（批次 `IDH-{工单号}`）→ 测试结果自动/手动回填
@@ -172,7 +176,7 @@ sudo bash /data/product_test_upgrade/upgrade.sh --restart-only # 仅重启服务
 
 ```text
 backend/        FastAPI 后端（api / services / engine / models）
-frontend/       Vue3 + Vite 前端（dist 为构建产物，不入库）
+frontend/       Vue3 + Vite 前端（dist 随代码入库，供盒子直接部署）
 cfg/            配置（profiles、*_cfg、test_case_config.ini、production_config.json…）
 data/           测试脚本与运行数据（results.db、抓拍、固件包、老化包）
 deploy/         systemd 单元、cp210x 驱动包（build.sh/install.sh）
@@ -194,9 +198,32 @@ oem_cfg_data/   OEM 配置数据
 
 ## 测试脚本
 
+> **仅在专用测试工装上运行磁盘用例。** 部分 SE9 / EVB 脚本会卸载、重新分区和格式化目标设备。设备数量相符无法证明盘符正确。操作前请断开无关存储并逐一核对专用空盘，避免丢失数据。
+
 `data/<产品线>_test_files/`：接口测试脚本（上传到 DUT 执行），判据通过输出 `QA_PASS_*` / `QA_FAIL_*` 哨兵。
 - 外设检测不到时按**失败**处理并写明「未检测到」，与功能失败区分
 - `data/SE9_test_files/data.bin`、`EVB_test_files/data.bin`（USB/硬盘读写校验用，47MB，不在 git 中，随部署包提供）
+
+## 开发机回归
+
+在独立 Python 3.10 虚拟环境中，从仓库根目录执行以下命令。pytest 使用临时配置、模拟设备和临时 SQLite。生产自检使用本机回环 UDP，测试不需要连接工装。完整检查需要 Bash、pip、GNU tar、`xxd` 和 `od`。
+
+```bash
+python -m pip install -r backend/requirements-dev.txt
+python -m pytest -q
+python -I scripts/selftest_production.py
+(cd frontend && npm ci && npm run typecheck && npm run build)
+```
+
+浏览器回归使用构建后的 `frontend/dist`，由 Playwright 拦截 HTTP 并模拟 WebSocket 和 WebRTC。首次使用前在开发机安装测试工具，已有 Chromium 可用 `CHROMIUM_PATH` 指定可执行文件。
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python frontend/tests/smoke.py
+```
+
+提交前端变更时同步提交 `frontend/dist`。离线回归不覆盖真实串口、刷机、OEM 写入、介质读写、相机画质或断电恢复。上述项目需要在隔离工位单独验收。
 
 ## 版本历史
 
@@ -204,7 +231,8 @@ oem_cfg_data/   OEM 配置数据
 
 | Tag | 主题 |
 |-----|------|
-| **v2.1.17** | 合入 fan-pwm 分支：多工位并行产测、auto TFTP 刷机、SM13 风扇/PCIe/音频数字回环/SD 等新用例；保留 HDMI 合并检查 |
+| **v2.2.1** | 软件 OTA、工单任务、TFTP 进度、OEM 校验与多失败语音 |
+| v2.1.17 | 合入 fan-pwm 分支：多工位并行产测、auto TFTP 刷机、SM13 风扇/PCIe/音频数字回环/SD 等新用例；保留 HDMI 合并检查 |
 | v2.1.16 | 以太网测试改固定 IP；生产页显示接口测试进度；流程结束弹窗 |
 | v2.1.15 | 接口测试按 `oem_profile` 应用配置模板 |
 | v2.1.13 | 生产流稳定性专项 + 自检/压测工具 |
@@ -220,7 +248,7 @@ oem_cfg_data/   OEM 配置数据
 | 生产流程一直等设备上线 | 检查外部 TFTP：`ss -ulnp \| grep :69`、`/data/tftp`、`dnsmasq` 状态 |
 | 串口设备 `/dev/ttyUSB*` 不存在 | 安装 cp210x：`deploy/cp210x/install.sh`（换了内核要先用 `build.sh` 重编） |
 | 老化测试点就失败 | 缺老化包，见上文路径；校验 `md5sum -c *.MD5`（需在包所在子目录执行） |
-| 取消 HDMI 后仍抓帧 | 本版本已修复（合并开关 + 双键同写）；旧版本需升级 |
+| 取消 HDMI 人工检查后仍抓帧 | 检查工单、配置模板和用例中的独立“HDMI 自动识别”开关 |
 
 ## 许可
 

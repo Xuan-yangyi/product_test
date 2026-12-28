@@ -1,8 +1,7 @@
 import http from './http'
-import type { TestType, TestTask, TestCaseConfig } from '@/types'
 
 export interface CreateTestParams {
-  test_type: TestType
+  test_type: string // 测试类型由产品配置动态生成
   product_model: string
   serial_port?: string
   device_ip?: string
@@ -27,7 +26,7 @@ export const testApi = {
   getTest: (id: string) => http.get(`/tests/${id}`),
   listTests: () => http.get('/tests'),
 
-  sendInteraction: (id: string, data: { action: string; value?: string }) =>
+  sendInteraction: (id: string, data: { action: string; value?: string; request_id?: string }) =>
     http.post(`/tests/${id}/interact`, data),
 
   getResults: (params: Record<string, any>) => http.get('/results', { params }),

@@ -37,7 +37,7 @@ const props = defineProps<{
 const containerRef = ref<HTMLElement>()
 const contentRef = ref<HTMLElement>()
 
-watch(() => props.logs.length, async () => {
+watch(() => props.logs[props.logs.length - 1], async () => {
   await nextTick()
   if (contentRef.value) {
     contentRef.value.scrollTop = contentRef.value.scrollHeight

@@ -1,6 +1,6 @@
 """Pydantic 请求/响应模型"""
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Optional, List, Literal
 from datetime import datetime
 from enum import Enum
 
@@ -8,9 +8,11 @@ from enum import Enum
 class TestStatus(str, Enum):
     pending = "pending"
     running = "running"
+    paused = "paused"
     completed = "completed"
     failed = "failed"
     stopped = "stopped"
+    interrupted = "interrupted"
 
 
 class StepResult(str, Enum):
@@ -63,7 +65,12 @@ class TestInfo(BaseModel):
     current_step: int = 0
     current_step_name: str = ""
     total_steps: int = 0
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    duration_seconds: float = 0
     steps: List[dict] = Field(default_factory=list)
+    pending_interaction: Optional[dict] = None
 
 class TestStepResult(BaseModel):
     step_index: int
@@ -89,7 +96,8 @@ class InteractionRequest(BaseModel):
     options: Optional[List[str]] = None
 
 class InteractionResponse(BaseModel):
-    action: str  # confirm, cancel, skip, input
+    action: Literal["confirm", "cancel", "skip", "input"]
+    request_id: Optional[str] = None
     value: Optional[str] = None
 
 

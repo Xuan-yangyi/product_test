@@ -4,11 +4,11 @@
 16136cf4481a8224ced9c88167b797f0  ./test_4g.sh
 22a8a1ed6073afd6effd37eed5b3cf94  ./test_audio.sh
 22dec7d760d342accbc869187615001a  ./burn_mac.sh
-29ac8c39c01ad4ec372fc2f23e9ee183  ./test_usb.sh
+67dbdfb8a1a45f0ef8e831b3746b1971  ./test_usb.sh
 34333c0d795074c4f76fba3f74802e49  ./test_rs232.sh
 37412e34140014faf22db36e0183cead  ./test_phoenix/echo_service.sh
 39d475f491575b5e468f7c2c8e8e517f  ./test_audio/audio_to_txt
-429b7c62340f007b90204ed6c2fa6a48  ./test_eth.sh
+05e67a9e5bba3002f80ae5a4c2ca1df7  ./test_eth.sh
 48d0993d870ece3c03031e591d87ff67  ./burn_oem.sh
 639b0118f3e35098517d8ed25d954153  ./burn_sn.sh
 6536654158a55a2ea7f2933f8a56ec62  ./check_emmc.sh
@@ -20,7 +20,7 @@
 9f33a4378b2005fe4490d3883b647b12  ./test_5g/80-net-setup-link.rules
 a91febdd5a5a614ea09b2bdfa1a31ec3  ./data.bin
 bf58d9ba3631fef7c3452d576c34b1a3  ./test_5g/lteModemCfg.ini
-ca21fe40d947e0cc3ed34a7a738cedb5  ./test_drive.sh
+e45b102ab4d18e23e511fd4cb4de304b  ./test_drive.sh
 dd3a6361401018a4d9a953ef1c0d4db5  ./test_audio/16k2ch.wav
 e2ebf78a272f4719f68fa10dfd9f41d2  ./test_audio/tinycap
 e355da9be8938d791f0f1521455a0abb  ./test_rs485.sh

@@ -2,6 +2,8 @@
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
 from typing import Optional
 from fastapi import APIRouter, UploadFile, File, Form, Query, HTTPException
 from ..config import Config
@@ -12,7 +14,9 @@ router = APIRouter(prefix="/api/v1", tags=["captures"])
 
 _ALLOWED_CT = {"image/jpeg", "image/png"}
 _MAX_BYTES = 20 * 1024 * 1024  # 20MB 上限
-_READ_CHUNK = 1024 * 1024      # 分块读取，避免把超大文件全量读进内存
+_service_lock = Lock()
+_service = None
+_service_dir = None
 # SN 只允许字母/数字/下划线/连字符，长度 1-64；防止拼路径时穿越
 _SN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -26,23 +30,14 @@ def _ensure_within(base: Path, target: Path) -> Path:
     return target
 
 
-async def _read_limited(image: UploadFile, max_bytes: int) -> bytes:
-    """分块读取上传内容，累计超过上限立即抛 413，不先全量入内存。"""
-    chunks = []
-    total = 0
-    while True:
-        chunk = await image.read(_READ_CHUNK)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(status_code=413, detail="图片过大")
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
 def get_service() -> SnCaptureService:
-    return SnCaptureService()
+    """同一数据库只初始化一次，避免并发首次上传重复建表。"""
+    global _service, _service_dir
+    with _service_lock:
+        if _service is None or _service_dir != Config.DATA_DIR:
+            _service = SnCaptureService()
+            _service_dir = Config.DATA_DIR
+        return _service
 
 
 def parse_ts(ts: str) -> Optional[datetime]:
@@ -61,7 +56,7 @@ def parse_ts(ts: str) -> Optional[datetime]:
 
 
 @router.post("/captures")
-async def upload_capture(
+def upload_capture(
     sn: str = Form(""),
     score: float = Form(0.0),
     ts: str = Form(""),
@@ -80,26 +75,34 @@ async def upload_capture(
     if image.content_type not in _ALLOWED_CT:
         raise HTTPException(status_code=400, detail=f"仅支持图片: {_ALLOWED_CT}")
 
-    data = await _read_limited(image, _MAX_BYTES)
+    # 同步路由由 FastAPI 在工作线程中执行，避免磁盘和 SQLite 写入阻塞事件循环。
+    data = image.file.read(_MAX_BYTES + 1)
+    if len(data) > _MAX_BYTES:
+        raise HTTPException(status_code=413, detail="图片过大")
     if len(data) == 0:
         raise HTTPException(status_code=400, detail="空图片")
 
     captured_at = parse_ts(ts)
     stamp = (captured_at or datetime.now()).strftime("%Y%m%d_%H%M%S")
     ext = ".png" if image.content_type == "image/png" else ".jpg"
-    rel = Path("sn_captures") / sn / f"{stamp}_{side}{ext}"   # v2.1 带 side, 正反同秒不覆盖
+    rel = Path("sn_captures") / sn / f"{stamp}_{uuid4().hex}_{side}{ext}"
     data_dir = storage_service.data_root().resolve()
     abs_path = _ensure_within(data_dir, (data_dir / rel).resolve())
     abs_path.parent.mkdir(parents=True, exist_ok=True)
-    abs_path.write_bytes(data)
-
-    svc = get_service()
-    return svc.add(sn=sn, image_path=str(rel), score=score,
-                   captured_at=captured_at, source="SE9", side=side)   # v2.1 落 side
+    # 每条记录有自己的图片。独占创建，回滚也只清理本次创建的文件。
+    output = abs_path.open("xb")
+    try:
+        with output:
+            output.write(data)
+        return get_service().add(sn=sn, image_path=str(rel), score=score,
+                                 captured_at=captured_at, source="SE9", side=side)
+    except Exception:
+        abs_path.unlink(missing_ok=True)
+        raise
 
 
 @router.get("/captures")
-async def list_captures(
+def list_captures(
     sn: Optional[str] = Query(None),
     start: Optional[str] = Query(None, description="入库时间起(含)，YYYY-MM-DD"),
     end: Optional[str] = Query(None, description="入库时间止(含当天)，YYYY-MM-DD"),
@@ -119,7 +122,7 @@ async def list_captures(
 
 
 @router.get("/captures/{cap_id}/image")
-async def get_capture_image(cap_id: int):
+def get_capture_image(cap_id: int):
     """返回某条抓拍的图片文件。"""
     from fastapi.responses import FileResponse
     svc = get_service()

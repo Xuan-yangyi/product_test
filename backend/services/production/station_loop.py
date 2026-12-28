@@ -105,6 +105,7 @@ def _work_order_sns(con, wo_no: str, test_code: str) -> set[str]:
 
 
 def ensure_task_tables() -> None:
+    Config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     con = _db()
     try:
         con.execute("""

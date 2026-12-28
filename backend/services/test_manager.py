@@ -27,13 +27,14 @@ class TestManager:
         self.result_service = result_service
         self._tests: Dict[str, dict] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
+        self._starting: set[str] = set()
         self._loop = None  # 主事件循环引用，由 start_test 延迟设置
         self._pending_interactions: Dict[str, dict] = {}  # test_id -> 待人工确认请求
 
     async def create_test(self, test_type: str, product_model: str,
                           serial_port: str = None, device_ip: str = None,
                           device_count: int = 1, params: dict = None,
-                          cluster_id: str = None) -> dict:
+                          cluster_id: str = None, resume_aging: bool = False) -> dict:
         """创建测试任务"""
         test_id = str(uuid.uuid4())[:12]
 
@@ -66,6 +67,10 @@ class TestManager:
         }
 
         self._tests[test_id] = task
+        if resume_aging:
+            # 恢复任务沿用原设备，不重新关联烧录绑定。
+            task["_resume_aging"] = True
+            return task
         # 烧录发生在建测试之前（选号弹窗先烧再启动），这里把本次绑定关联到 test_id，
         # 供结果页按批次筛选与 IDH 回填使用；关联失败不影响测试主流程
         try:
@@ -84,20 +89,31 @@ class TestManager:
         if not task:
             raise ValueError(f"测试任务不存在: {test_id}")
 
-        # 幂等守卫：已在运行的任务不允许重复启动
-        existing_task = self._tasks.get(test_id)
-        if existing_task is not None and not existing_task.done():
-            raise ValueError("测试已在运行")
+        # 首次 await 前登记。连接和设备信息采集期间，_tasks 里还没有执行器。
+        if task["status"] != "pending" or test_id in self._starting or test_id in self._tasks:
+            raise ValueError(f"测试已启动或结束: {test_id}")
+        ip = task.get("device_ip")
+        if ip and any(self._tests[tid].get("device_ip") == ip
+                      for tid in self._starting.union(self._tasks)):
+            raise ValueError(f"设备正在测试中: {ip}")
 
-        # 保存主事件循环引用（供线程中的日志回调使用）
-        import asyncio
+        self._starting.add(test_id)
+        try:
+            await self._prepare_test(test_id, task)
+        finally:
+            self._starting.discard(test_id)
+
+    async def _prepare_test(self, test_id: str, task: dict):
         self._loop = asyncio.get_running_loop()
-
         test_type = task["test_type"]
         product_model = task["product_model"]
 
         # 构建测试步骤
         steps = self.config_service.build_test_steps(test_type, product_model, task)
+        if task.get("_resume_aging"):
+            steps = [s for s in steps if s.name == "monitor_aging"]
+        if not steps:
+            raise ValueError(f"{test_type} 没有可执行的测试步骤，请检查测试类型和配置")
         task["total_steps"] = len(steps)
 
         # 构建执行上下文
@@ -111,65 +127,33 @@ class TestManager:
             "resource_pool": self.resource_pool,
             "_on_log_callback": self._on_log_sync_helper,
             "_start_syslog_monitor": self._start_syslog_monitor,
+            "_aging_log_start": task.get("_aging_log_start"),
         }
 
-        # 设置 SSH 连接（网络测试，如老化测试）
-        if task["device_ip"]:
-            import asyncio as _asyncio
-            from ..engine.ssh_client import SSHClient
-            ssh_client = SSHClient()
-            # SE9 设备使用 linaro 用户；放线程池执行，避免阻塞事件循环
-            if await _asyncio.to_thread(
-                ssh_client.connect, task["device_ip"], user="linaro", password="linaro", timeout=10
-            ):
-                logger.info(f"SSH 连接成功: {task['device_ip']}")
-                context["ssh_client"] = ssh_client
-                # SSH 连接建立后立即启动 syslog 监控（独立于测试步骤）
-                # 监控内部会建连接/起线程，放线程池避免阻塞事件循环
-                try:
-                    await _asyncio.to_thread(
-                        self._start_syslog_monitor, test_id, ssh_client, task["device_ip"]
-                    )
-                except BaseException:
-                    # 监控启动失败：关闭已建立的 SSH，避免连接泄漏
-                    try:
-                        ssh_client.close()
-                    except Exception:
-                        pass
-                    raise
-            else:
-                logger.error(f"SSH 连接失败: {task['device_ip']}")
-                raise ValueError(f"无法连接到设备 {task['device_ip']}")
-
-        # 设置串口连接（串口测试）
-        if task["serial_port"]:
-            try:
-                serial_client = await self.resource_pool.acquire_serial(task["serial_port"])
-            except BaseException:
-                # 串口获取异常：关闭已建立的 SSH，避免连接泄漏
-                _ssh = context.get("ssh_client")
-                if _ssh:
-                    try:
-                        _ssh.close()
-                    except Exception:
-                        pass
-                raise
-            if serial_client:
-                context["serial_client"] = serial_client
-            else:
-                # 串口获取失败：关闭已建立的 SSH，避免连接泄漏
-                _ssh = context.get("ssh_client")
-                if _ssh:
-                    try:
-                        _ssh.close()
-                    except Exception:
-                        pass
-                raise ValueError(f"无法获取串口 {task['serial_port']}")
-
-        # 采集设备信息（SN、主板SN、芯片类型）；串行 SSH 命令，移入线程池
-        import asyncio as _asyncio
         try:
-            await _asyncio.to_thread(self._collect_device_info, test_id, context)
+            if task["device_ip"]:
+                from ..engine.ssh_client import SSHClient
+                ssh_client = context["ssh_client"] = SSHClient()
+                if not await asyncio.to_thread(
+                    ssh_client.connect, task["device_ip"], user="linaro", password="linaro", timeout=10
+                ):
+                    raise ValueError(f"无法连接到设备 {task['device_ip']}")
+
+            if task["serial_port"]:
+                serial_client = await self.resource_pool.acquire_serial(task["serial_port"])
+                if not serial_client:
+                    raise ValueError(f"无法获取串口 {task['serial_port']}")
+                context["serial_client"] = serial_client
+
+            if task["status"] == "stopped":
+                raise ValueError("测试已停止")
+            await asyncio.to_thread(self._collect_device_info, test_id, context)
+            # 所需资源都已就绪才启动独立日志线程，避免串口占用时留下监控。
+            if task["device_ip"] and task["status"] != "stopped":
+                await asyncio.to_thread(self._start_syslog_monitor, test_id,
+                                        context["ssh_client"], task["device_ip"])
+            if task["status"] == "stopped":
+                raise ValueError("测试已停止")
 
             # 注册回调
             self.executor.register_callbacks(test_id, {
@@ -181,39 +165,43 @@ class TestManager:
             })
 
             # 异步执行
-            self._tests[test_id]["status"] = "running"
-            self._tests[test_id]["_context"] = context  # 保存上下文用于清理
-            # 立即持久化到 SQLite，使测试结果页面能看到运行中的测试
-            self.result_service.save_test_result(self._tests[test_id])
-            task = asyncio.create_task(self.executor.run(test_id, steps, context))
-            self._tasks[test_id] = task
-            # 任务结束后统一清理并处理异常，避免 _tasks 泄漏/状态卡在 running
-            task.add_done_callback(
-                lambda t, tid=test_id: self._task_done_callback(tid, t)
-            )
+            task["status"] = "running"
+            task["_context"] = context
+            self.result_service.save_test_result(task)
+            runner = asyncio.create_task(self.executor.run(test_id, steps, context))
+            self._tasks[test_id] = runner
+            runner.add_done_callback(lambda t: self._task_done_callback(test_id, t))
         except BaseException:
-            # 启动阶段失败/取消：释放已占用的串口与 SSH，避免串口锁永久占用
-            current = self._tests.get(test_id) or {}
-            if current.get("serial_port"):
-                self.resource_pool.release_serial(current["serial_port"])
-            ssh_client = context.get("ssh_client")
-            if ssh_client:
-                try:
-                    ssh_client.close()
-                except Exception:
-                    pass
+            task.pop("_context", None)
+            self._release_resources(task, context)
             raise
+
+    def _release_resources(self, task: dict, context: dict):
+        """只释放本次成功获取的资源。"""
+        if context.get("serial_client"):
+            self.resource_pool.release_serial(task["serial_port"])
+        if context.get("ssh_client"):
+            try:
+                context["ssh_client"].close()
+            except Exception as e:
+                logger.warning("关闭 SSH 失败: %s", e)
 
     def _task_done_callback(self, test_id: str, exec_task: asyncio.Task):
         """任务结束统一清理：移除 _tasks，异常时标记失败并广播"""
         self._tasks.pop(test_id, None)
+        # 未进入 run 即被取消时，终态回调没有机会清理。
+        task = self._tests.get(test_id)
+        if task:
+            self._release_resources(task, task.pop("_context", {}))
         try:
             exc = exec_task.exception()
         except asyncio.CancelledError:
             # 被取消也算终态，避免内存中一直停留在 running
             task = self._tests.get(test_id)
-            if task and task.get("status") not in ("completed", "failed", "stopped"):
-                task["status"] = "stopped"
+            if task and task.get("status") not in ("completed", "failed", "stopped", "interrupted"):
+                task["status"] = "interrupted"
+                task["finished_at"] = datetime.now()
+                self.result_service.save_test_result(task)
             return
         if exc is None:
             return
@@ -299,7 +287,7 @@ class TestManager:
             nonlocal last_ts, last_line, initialized
             while True:
                 task = self._tests.get(test_id)
-                if not task or task.get("status") in ("completed", "failed", "stopped"):
+                if not task or task.get("status") in ("completed", "failed", "stopped", "interrupted"):
                     logger.info(f"[{test_id}] syslog 监控线程退出")
                     break
 
@@ -480,19 +468,20 @@ class TestManager:
                 logger.warning(f"[{test_id}] SSH 采集设备信息失败: {e}")
 
     async def stop_test(self, test_id: str):
-        """停止测试"""
-        self.executor.stop(test_id)
-        if test_id in self._tests:
-            self._tests[test_id]["status"] = "stopped"
-            self._tests[test_id]["finished_at"] = datetime.now()
-            try:
-                self.result_service.save_test_result(self._tests[test_id])
-            except Exception as e:
-                logger.warning(f"停止后保存测试记录失败: {e}")
+        """停止活跃任务。删除集群等重复清理不能覆盖已完成的记录。"""
+        task = self._tests.get(test_id)
+        if not task or task["status"] in ("completed", "failed", "stopped", "interrupted"):
+            return
+        if test_id in self._tasks:
+            self.executor.stop(test_id)
+        self._pending_interactions.pop(test_id, None)
+        task["status"] = "stopped"
+        task["finished_at"] = datetime.now()
+        self.result_service.save_test_result(task)
 
     def mark_test_failed(self, test_id: str, error_message: str):
         """标记测试为失败（用于启动失败等无法进入执行器流程的场景）"""
-        if test_id in self._tests:
+        if test_id in self._tests and self._tests[test_id]["status"] not in ("completed", "stopped"):
             self._tests[test_id]["status"] = "failed"
             self._tests[test_id]["error_message"] = error_message
             self._tests[test_id]["finished_at"] = datetime.now()
@@ -502,16 +491,23 @@ class TestManager:
 
     async def pause_test(self, test_id: str):
         """暂停测试"""
+        if (self._tests.get(test_id) or {}).get("status") != "running":
+            raise ValueError("只能暂停运行中的测试")
         self.executor.pause(test_id)
-        if test_id in self._tests:
-            self._tests[test_id]["status"] = "paused"
+        await self._on_status_change(test_id, "running", "paused")
 
     async def resume_test(self, test_id: str):
         """恢复测试"""
+        if (self._tests.get(test_id) or {}).get("status") != "paused":
+            raise ValueError("只能恢复已暂停的测试")
         self.executor.resume(test_id)
+        await self._on_status_change(test_id, "paused", "running")
 
     async def resolve_interaction(self, test_id: str, response: dict):
         """解析交互响应"""
+        pending = self._pending_interactions.get(test_id)
+        if not pending or (response.get("request_id") and response["request_id"] != pending["request_id"]):
+            raise ValueError("人工检查已结束或已切换到下一项，请刷新")
         self._pending_interactions.pop(test_id, None)
         self.executor.resolve_interaction(test_id, response)
 
@@ -525,9 +521,9 @@ class TestManager:
         exec_status = self.executor.get_status(test_id)
         if exec_status:
             result["current_step"] = exec_status["current_step"]
-            result["status"] = exec_status["status"]
             result["steps"] = exec_status.get("results", [])
         result["current_step_name"] = task.get("_current_step_name", "")
+        result["pending_interaction"] = self._pending_interactions.get(test_id)
         return result
 
     def _clean_task(self, task: dict) -> dict:
@@ -569,7 +565,7 @@ class TestManager:
         # 更新 current_step 和当前步骤名
         if test_id in self._tests:
             task = self._tests[test_id]
-            task["current_step"] = step_index + 1
+            task["current_step"] = max(task["current_step"], step_index + 1)
             task["_current_step_name"] = step_name
             task.setdefault("_step_names", {})[step_index] = step_name
 
@@ -579,12 +575,20 @@ class TestManager:
         task = self._tests.get(test_id, {})
         step_name = (task.get("_step_names") or {}).get(
             step_index, task.get("_current_step_name", ""))
+        if (self._pending_interactions.get(test_id) or {}).get("step_name") == step_name:
+            self._pending_interactions.pop(test_id, None)
+        if step_name == "run_aging_test" and result == "pass":
+            offset = (task.get("_context") or {}).get("_aging_log_start")
+            if offset is not None:
+                task.setdefault("extra_info", {})["aging_log_start"] = offset
+                self.result_service.save_test_result(task)
         self.result_service.save_step_result(
             test_id, step_index, step_name, result, message, duration
         )
         from ..api.ws import broadcast_to_test
         await broadcast_to_test(test_id, "step_update", {
             "step_index": step_index,
+            "step_name": step_name,
             "result": result,
             "step_label": message,
             "duration_ms": duration,
@@ -592,7 +596,7 @@ class TestManager:
         # 更新 current_step
         if test_id in self._tests:
             task = self._tests[test_id]
-            task["current_step"] = step_index + 1
+            task["current_step"] = max(task["current_step"], step_index + 1)
             # 同步 steps 列表
             status = self.executor.get_status(test_id)
             if status:
@@ -600,29 +604,34 @@ class TestManager:
 
     async def _on_status_change(self, test_id, old_status, new_status):
         if test_id in self._tests:
+            if new_status == "interrupted" and self._tests[test_id]["status"] == "stopped":
+                new_status = "stopped"
             self._tests[test_id]["status"] = new_status
         from ..api.ws import broadcast_to_test
-        await broadcast_to_test(test_id, "status_change", {
-            "old": old_status,
-            "new": new_status,
-        })
+        change = {"old": old_status, "new": new_status}
         # 保存到 SQLite（running 状态也需要持久化，以便测试结果页面显示运行中的测试）
         task = self._tests.get(test_id, {})
-        if task:
+        if not task:
+            return
+        if new_status not in ("completed", "failed", "stopped", "interrupted"):
             self.result_service.save_test_result(task)
-        if new_status in ("completed", "failed", "stopped"):
-            if task:
-                task["finished_at"] = datetime.now()
-                # 统计 passed/failed/skipped
-                status = self.executor.get_status(test_id)
-                if status:
-                    results = status.get("results", [])
-                    task["passed"] = sum(1 for r in results if r["result"] == "pass")
-                    task["failed"] = sum(1 for r in results if r["result"] == "fail")
-                    task["skipped"] = sum(1 for r in results if r["result"] == "skip")
-                # 记录 log 文件路径
-                task.setdefault("extra_info", {})["aging_log"] = f"log/aging_{test_id}.log"
-                task.setdefault("extra_info", {})["syslog_log"] = f"log/syslog_{test_id}.log"
+            await broadcast_to_test(test_id, "status_change", change)
+            return
+        self._pending_interactions.pop(test_id, None)
+        try:
+            task["finished_at"] = task.get("finished_at") or datetime.now()
+            task["duration_seconds"] = (task["finished_at"] - task["created_at"]).total_seconds()
+            # 统计 passed/failed/skipped
+            status = self.executor.get_status(test_id)
+            if status:
+                results = status.get("results", [])
+                task["steps"] = results
+                task["passed"] = sum(1 for r in results if r["result"] == "pass")
+                task["failed"] = sum(1 for r in results if r["result"] == "fail")
+                task["skipped"] = sum(1 for r in results if r["result"] == "skip")
+            # 记录 log 文件路径
+            task.setdefault("extra_info", {})["aging_log"] = f"log/aging_{test_id}.log"
+            task.setdefault("extra_info", {})["syslog_log"] = f"log/syslog_{test_id}.log"
             self.result_service.save_test_result(task)
             # 额外落一份结果文件到「数据保存位置」（换机/清库后仍可带走）
             try:
@@ -630,29 +639,15 @@ class TestManager:
                 _export(task, self.executor.get_status(test_id))
             except Exception as _e:
                 logger.warning(f"测试结果落盘失败: {_e}")
-            # 清理 SSH/串口连接
-            task = self._tests.get(test_id, {})
-            context = task.get("_context", {})
-            ssh_client = context.get("ssh_client")
-            if ssh_client:
-                # 不再用厂商 .bak 覆盖 netplan：SD 卡 sd-net-config 服务会在启动时
-                # 根据 config.txt 生成 eth0 静态 IP，测试脚本只临时改 eth1 并自行恢复。
-                # 用 .bak（DHCP 原厂配置）覆盖会导致 eth0 重新 DHCP，IP 变成 .55 等。
-                ssh_client.close()
-            if task.get("serial_port"):
-                self.resource_pool.release_serial(task["serial_port"])
-            # IDH 协同平台自动回填（可选）：先释放连接再后台执行，
-            # 避免平台不可达时把资源释放拖到超时之后
-            try:
-                from .idh_service import auto_fill_on_complete
-                # 生产流程（flow_manager）完成后会带任务级工单/产测码自行回填，
-                # 这里跳过，避免同一结果在 IDH 历史里重复两条。
-                if (task.get("params") or {}).get("source") == "production":
-                    logger.info(f"[{test_id}] 生产流程任务，跳过 IDH 自动回填")
-                else:
-                    asyncio.create_task(asyncio.to_thread(auto_fill_on_complete, task))
-            except Exception as _e:
-                logger.warning(f"IDH 自动回填调度失败: {_e}")
+        finally:
+            self._release_resources(task, task.pop("_context", {}))
+
+        # 终态广播后前端立即查询详情，计数和持久化必须先完成。
+        await broadcast_to_test(test_id, "status_change", change)
+        # 生产流程带任务级工单自行回填。停止的任务不上传结果或重连设备。
+        if new_status in ("completed", "failed") and (task.get("params") or {}).get("source") != "production":
+            from .idh_service import auto_fill_on_complete
+            asyncio.create_task(asyncio.to_thread(auto_fill_on_complete, self._clean_task(task)))
 
     async def _on_log(self, test_id, level, source, message):
         from ..api.ws import broadcast_to_test
@@ -679,6 +674,7 @@ class TestManager:
         """记录待人工确认请求，并推送 WebSocket（前端会轮询/推送后弹窗）"""
         payload = {
             "test_id": test_id,
+            "request_id": uuid.uuid4().hex,
             "step_name": step_name,
             "message": message,
             "dialog_type": dialog_type,

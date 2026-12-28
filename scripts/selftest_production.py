@@ -9,19 +9,28 @@
 5. TFTP 能正确提供 oem.bin 和 <包>/boot.scr，停止后能重建
 6. OEM 二进制布局
 
-在盒子 10.80.40.68 上运行：
-    python3 /tmp/selftest_production.py
+在仓库根目录运行（使用临时目录、模拟设备和本机回环）：
+    python3 scripts/selftest_production.py
 """
-import json
+import shutil
+import threading
 import os
 import re
 import sys
 import tempfile
-import time
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, "/data/product_test")
+project = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(project))
+workspace = tempfile.TemporaryDirectory(prefix="production-selftest-")
+root = Path(workspace.name)
+(root / "cfg").mkdir()
+(root / "data").mkdir()
+shutil.copy2(project / "cfg/production_config.json", root / "cfg")
+os.environ["ATHENA2_ROOT"] = str(root)
+
 from backend.services.production import flow_manager as fm
 from backend.services.production.oem_bin import build_oem_bin, parse_oem_bin
 from backend.services.production.tftp_server import TFTPServer
@@ -43,11 +52,6 @@ check("ready_regex: Linux login 算启动", bool(rx.search("sophon login:")), rx
 check("mac normalize", fm.FlowManager._mac_colon("E0A5099A003D") == "e0:a5:09:9a:00:3d")
 
 # 3. 按 MAC 反查 IP
-orig_run = fm.subprocess.run if hasattr(fm, "subprocess") else None
-import subprocess as _sp
-orig = _sp.run
-
-
 def fake_run(args, **kw):
     if args[:2] == ["ip", "neigh"]:
         return SimpleNamespace(stdout="10.80.40.53 dev eth0 lladdr e0:a5:09:9a:00:3d REACHABLE\n",
@@ -55,12 +59,9 @@ def fake_run(args, **kw):
     return SimpleNamespace(stdout="", returncode=0, stderr="")
 
 
-_sp.run = fake_run
-try:
+with patch("subprocess.run", fake_run):
     dummy = object.__new__(fm.FlowManager)          # 不跑 __init__（会清理会话/DB）
     ip = fm.FlowManager._discover_ip_by_mac(dummy, "E0A5099A003D")
-finally:
-    _sp.run = orig
 check("discover_ip_by_mac", ip == "10.80.40.53", ip)
 
 # 4. booting 阶段：SSH 失败 -> 按 MAC 找到新 IP -> 成功
@@ -74,35 +75,18 @@ class DummyMcu:
 flow = {"flow_id": "selftest", "params": {"device_ip": "192.168.150.1",
                                           "mac0": "E0A5099A003D"},
         "cfg": fm.load_config(), "logs": [], "steps": [], "step": "booting",
-        "status": "running", "abort": __import__("threading").Event()}
-calls = {"n": 0}
+        "status": "running", "abort": threading.Event()}
+flow["cfg"]["uboot"]["auto_tftp"] = False
+flow["cfg"]["verify"] = {"post_boot_cmd": "version", "post_boot_expect": "SophonSDK"}
 
 
-def fake_ssh(self, ip, cmd):
-    calls["n"] += 1
-    if calls["n"] <= 2:
-        return "[ssh 失败] timeout"
-    return "SophonSDK(CV84X6) 2.4"
-
-
-orig_wait = fm.wait_ready
-orig_mcu = fm.McuRecorder
-orig_ssh = fm.FlowManager._ssh_cmd
-orig_disc = fm.FlowManager._discover_ip_by_mac
-orig_should = fm.FlowManager._should_stop
-try:
-    fm.wait_ready = lambda *a, **k: (True, "sophon login:")
-    fm.McuRecorder = DummyMcu
-    fm.FlowManager._ssh_cmd = fake_ssh
-    fm.FlowManager._discover_ip_by_mac = lambda self, mac: "10.80.40.53"
-    fm.FlowManager._should_stop = lambda self, f: False
-    ok = fm.FlowManager._booting(dummy, flow, flow["cfg"])
-finally:
-    fm.wait_ready = orig_wait
-    fm.McuRecorder = orig_mcu
-    fm.FlowManager._ssh_cmd = orig_ssh
-    fm.FlowManager._discover_ip_by_mac = orig_disc
-    fm.FlowManager._should_stop = orig_should
+with (patch("subprocess.run", fake_run),
+      patch.object(fm, "wait_ready", return_value=(True, "sophon login:")),
+      patch.object(fm, "McuRecorder", DummyMcu),
+      patch.object(dummy, "_ssh_cmd", side_effect=["[ssh 失败] timeout", "SophonSDK(CV84X6) 2.4"]),
+      patch.object(dummy, "_persist"),
+      patch.object(fm.audio_prompt, "play_result")):
+    ok = dummy._booting(flow, flow["cfg"])
 check("booting 按 MAC 切换 IP 后成功", ok and flow["params"]["device_ip"] == "10.80.40.53",
       flow["params"]["device_ip"])
 
@@ -133,18 +117,15 @@ class FakeClient:
 flow2 = {"flow_id": "selftest2", "test_id": "", "params": {"device_ip": "10.80.40.53",
           "test_type": "sm13_interface_test", "product": "SM13", "test_timeout": 10},
          "cfg": fm.load_config(), "logs": [], "steps": [], "step": "testing",
-         "status": "running", "abort": __import__("threading").Event()}
-orig_client = fm.httpx.Client
-try:
-    fm.httpx.Client = FakeClient
-    ok2 = fm.FlowManager._testing(dummy, flow2, flow2["cfg"])
-finally:
-    fm.httpx.Client = orig_client
+         "status": "running", "abort": threading.Event()}
+with (patch.object(fm.httpx, "Client", FakeClient),
+      patch.object(dummy, "_persist"),
+      patch.object(fm.audio_prompt, "play_result")):
+    ok2 = dummy._testing(flow2, flow2["cfg"])
 check("testing 409 带响应体", (not ok2) and "设备正在测试中" in (flow2.get("error") or ""),
       (flow2.get("error") or "")[:60])
 
 # 6. TFTP 提供 oem.bin 与 <包>/boot.scr，stop/start 可重建
-root = Path(tempfile.mkdtemp())
 pkg = root / "pkg"; pkg.mkdir()
 (pkg / "boot.scr").write_bytes(b"S" * 972)
 sess = root / "sess"; sess.mkdir()
@@ -179,15 +160,18 @@ def fetch(port, name):
         s.close()
 
 
-srv = TFTPServer(root=sess, bind="127.0.0.1", port=6980)
-srv.set_extra_root(pkg); assert srv.start()
-time.sleep(0.2)
-n1 = fetch(6980, "pkg/boot.scr")
-n2 = fetch(6980, "oem.bin")
-srv.stop()
-ok3 = srv.start(); time.sleep(0.2)
-n3 = fetch(6980, "pkg/boot.scr") if ok3 else -1
-srv.stop()
+srv = TFTPServer(root=sess, bind="127.0.0.1", port=0)
+srv.set_extra_root(pkg)
+try:
+    if not srv.start():
+        raise RuntimeError("无法启动回环 TFTP")
+    port = srv._sock.getsockname()[1]
+    n1 = fetch(port, "pkg/boot.scr")
+    n2 = fetch(port, "oem.bin")
+    srv.stop()
+    n3 = fetch(srv._sock.getsockname()[1], "pkg/boot.scr") if srv.start() else -1
+finally:
+    srv.stop()
 check("TFTP 服务 boot.scr/oem.bin + 重启可重建", (n1 == 972 and n2 == 512 and n3 == 972),
       f"{n1}/{n2}/{n3}")
 
@@ -204,4 +188,5 @@ check("OEM bin 512B 布局", len(blob) == 512 and back["MAC0"] == "e0a5099a0001"
 # 汇总
 failed = [r for r in RESULTS if not r[1]]
 print("\n==== SELFTEST:", "ALL PASS" if not failed else f"{len(failed)} FAILED", "====")
+workspace.cleanup()
 sys.exit(0 if not failed else 1)

@@ -9,10 +9,12 @@ import logging
 import shutil
 import uuid
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional, List
 from ..config import Config
+from . import log_parser
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,7 @@ RUNTIME_DIR = Config.CFG_DIR / "runtime"
 
 # 日志尾部读取上限（与 ai_service 保持一致）
 LOG_TAIL_BYTES = 64 * 1024
+_TERMINAL = {"completed", "failed", "stopped"}
 
 
 def _read_tail_lines(path, max_bytes: int = LOG_TAIL_BYTES) -> list:
@@ -74,7 +77,10 @@ class ClusterManager:
             cluster 信息字典
         """
         # 重复检测：检查是否有设备已在运行中或中断的集群中
+        devices = [dict(d, ip=str(d.get("ip") or "").strip()) for d in devices]
         new_ips = {d["ip"] for d in devices}
+        if not new_ips or "" in new_ips or len(new_ips) != len(devices):
+            raise ValueError("设备列表不能为空，设备地址不能为空或重复")
         conflicts = self._find_conflicts(new_ips)
         if conflicts:
             conflict_ips = [c[0] for c in conflicts]
@@ -84,7 +90,7 @@ class ClusterManager:
         sub_tests = []
 
         for device in devices:
-            device_params = device.get("params", {})
+            device_params = dict(device.get("params") or {})
             logger.info(f"创建集群节点: ip={device.get('ip')}, params={device_params}")
             if write_oem:
                 device_params["write_oem"] = True
@@ -124,25 +130,46 @@ class ClusterManager:
         if not cluster:
             raise ValueError(f"集群不存在: {cluster_id}")
 
+        if cluster["status"] != "pending":
+            raise ValueError(f"只能启动待执行的集群，当前状态: {cluster['status']}")
+        await self._start_nodes(cluster, resume=False)
+
+    async def _start_nodes(self, cluster: dict, resume: bool):
+        cid = cluster["cluster_id"]
+        aging = "aging" in cluster["test_type"]
+        pending = [n for n in cluster["sub_tests"] if n.get("status") not in _TERMINAL]
+        if resume and aging and any(not n.get("monitor_source") for n in pending):
+            raise ValueError("缺少老化启动成功记录，无法恢复监控。请核对设备后清除中断集群")
         cluster["status"] = "running"
         self._save_to_disk()
 
-        for sub in cluster["sub_tests"]:
+        for sub in pending:
+            # 连接期间可能收到停止或删除，不能继续启动下一台。
+            if self._clusters.get(cid) is not cluster or cluster["status"] != "running":
+                return
             try:
+                if resume:
+                    task = await self._test_manager.create_test(
+                        test_type=cluster["test_type"], product_model=cluster["product_model"],
+                        device_ip=sub["device_ip"], params=dict(sub.get("params") or {}),
+                        cluster_id=cid, resume_aging=aging)
+                    if aging:
+                        task["_aging_log_start"] = sub.get("aging_log_start")
+                    sub["test_id"] = task["test_id"]
+                    sub.pop("error_message", None)
+                    sub["status"] = "pending"
+                    self._save_to_disk()
                 await self._test_manager.start_test(sub["test_id"])
                 logger.info(f"集群节点启动: {sub['device_ip']} -> {sub['test_id']}")
             except Exception as e:
-                error_msg = str(e)
-                logger.error(f"集群节点启动失败 {sub['device_ip']}: {error_msg}")
-                # 标记子测试为失败，并持久化到 SQLite，让用户能看到失败原因
-                sub["status"] = "failed"
-                sub["error_message"] = error_msg
-                self._test_manager.mark_test_failed(sub["test_id"], error_msg)
+                if self._clusters.get(cid) is not cluster or cluster["status"] != "running":
+                    return
+                logger.error(f"集群节点启动失败 {sub['device_ip']}: {e}")
+                sub.update(status="failed", error_message=str(e))
+                self._test_manager.mark_test_failed(sub["test_id"], str(e))
 
-        # 如果所有子测试都启动失败，标记集群为失败
-        if all(sub.get("status") == "failed" for sub in cluster["sub_tests"]):
-            cluster["status"] = "failed"
-            self._save_to_disk()
+        if self._clusters.get(cid) is cluster:
+            self.get_cluster_status(cid)
 
     async def stop_cluster(self, cluster_id: str):
         """停止集群中所有子测试"""
@@ -150,13 +177,15 @@ class ClusterManager:
         if not cluster:
             raise ValueError(f"集群不存在: {cluster_id}")
 
+        if cluster["status"] in _TERMINAL:
+            return
+        cluster["status"] = "stopped"
         for sub in cluster["sub_tests"]:
             try:
                 await self._test_manager.stop_test(sub["test_id"])
             except Exception as e:
                 logger.error(f"停止节点失败 {sub['device_ip']}: {e}")
 
-        cluster["status"] = "stopped"
         self._save_to_disk()
 
     def get_cluster(self, cluster_id: str) -> Optional[dict]:
@@ -183,50 +212,46 @@ class ClusterManager:
             raise ValueError(f"集群不存在: {cluster_id}")
 
         nodes = []
-        completed_count = 0
-        failed_count = 0
-        running_count = 0
+        completed_count = failed_count = running_count = stopped_count = 0
 
         for sub in cluster["sub_tests"]:
             task = self._test_manager.get_test(sub["test_id"]) or {}
-            status = task.get("status", None)
-            # 测试不在内存中（如后端重启后）则回退到 sub 记录的状态
-            if status is None:
-                status = sub.get("status", "unknown")
+            status = task.get("status") or sub.get("status", "interrupted")
+            if cluster["status"] == "stopped" and status not in _TERMINAL:
+                status = "stopped"
 
-            if status == "running":
+            if status in ("running", "paused"):
                 running_count += 1
             elif status == "completed":
                 completed_count += 1
-            elif status in ("failed", "unknown", "stopped"):
+            elif status == "failed":
                 failed_count += 1
+            elif status == "stopped":
+                stopped_count += 1
 
-            # 解析 loop 进度
-            loop_progress = 0
             loop_completed = 0
             try:
                 total_loop = int(sub.get("params", {}).get("loop") or 0)
             except (TypeError, ValueError):
                 total_loop = 0
-            if total_loop > 0 and task.get("steps"):
-                # 从 monitor_aging 步骤的日志中解析 loop 进度
-                for step in task.get("steps", []):
-                    if step.get("step_name") == "monitor_aging":
-                        continue
-
-            # 解析当前温度（大日志只读尾部 64KB，避免整文件读入内存）
             current_temp = None
-            if task.get("steps"):
+            # 不依赖步骤完成回调，长时间运行的监控也需要展示实时温度。
+            if "aging" in cluster["test_type"]:
                 log_file = Config.LOG_DIR / f"aging_{sub['test_id']}.log"
-                if log_file.exists():
-                    try:
-                        for line in reversed(_read_tail_lines(log_file)):
-                            match = __import__("re").search(r"chip temp: (\d+)", line)
-                            if match:
-                                current_temp = round(int(match.group(1)) / 1000.0, 1)
-                                break
-                    except Exception:
-                        pass
+                for line in reversed(_read_tail_lines(log_file)):
+                    line = log_parser.RE_ANSI.sub("", line)
+                    if current_temp is None:
+                        if match := log_parser.RE_TEMP_LINE_SE13.search(line):
+                            current_temp = float(match.group(2))
+                        elif match := re.search(r"chip temp: (\d+)", line):
+                            current_temp = round(int(match.group(1)) / 1000.0, 1)
+                    if not loop_completed:
+                        match = log_parser.RE_LOOP_DONE.search(line) or log_parser.RE_LOOP_PASS.search(line)
+                        if match:
+                            loop_completed = int(match.group(1))
+                    if current_temp is not None and (loop_completed or not total_loop):
+                        break
+            loop_progress = min(100, loop_completed * 100 // total_loop) if total_loop > 0 else 0
 
             nodes.append({
                 "test_id": sub["test_id"],
@@ -245,14 +270,13 @@ class ClusterManager:
         # 更新集群整体状态
         total = len(cluster["sub_tests"])
         old_status = cluster.get("status")
-        if running_count > 0:
-            # 有节点正在运行，集群保持 running（防止因 unknown 节点误判为终端）
-            if cluster.get("status") != "running":
-                cluster["status"] = "running"
-        elif completed_count == total:
-            cluster["status"] = "completed"
-        elif failed_count > 0 and (completed_count + failed_count) >= total:
-            cluster["status"] = "failed"
+        if old_status not in _TERMINAL and completed_count + failed_count + stopped_count == total:
+            if failed_count:
+                cluster["status"] = "failed"
+            elif stopped_count:
+                cluster["status"] = "stopped"
+            else:
+                cluster["status"] = "completed"
 
         # 状态变更时持久化并记录日志
         if cluster["status"] != old_status:
@@ -275,7 +299,8 @@ class ClusterManager:
                 "total": total,
                 "completed": completed_count,
                 "failed": failed_count,
-                "running": total - completed_count - failed_count,
+                "running": running_count,
+                "stopped": stopped_count,
             },
         }
 
@@ -296,48 +321,22 @@ class ClusterManager:
         return clusters
 
     async def resume_cluster(self, cluster_id: str):
-        """恢复中断的集群测试
-
-        重新建立 SSH 连接，用原有参数重建测试并启动监控。
-        设备上的老化程序可能仍在运行，monitor_aging 步骤会检测并继续监控。
-        """
+        """老化仅接回监控，接口测试重新执行未结束的节点。"""
         cluster = self._clusters.get(cluster_id)
         if not cluster:
             raise ValueError(f"集群不存在: {cluster_id}")
         if cluster["status"] != "interrupted":
             raise ValueError(f"只能恢复「中断」状态的集群，当前状态: {cluster['status']}")
-
-        logger.info(f"恢复集群: {cluster_id}, test_type={cluster['test_type']}, {len(cluster['sub_tests'])} 台设备")
-
-        for sub in cluster["sub_tests"]:
-            device_ip = sub["device_ip"]
-            params = sub.get("params", {})
-            try:
-                # 用原有的 params 创建新测试（会分配新的 test_id）
-                task = await self._test_manager.create_test(
-                    test_type=cluster["test_type"],
-                    product_model=cluster["product_model"],
-                    device_ip=device_ip,
-                    device_count=1,
-                    params=params,
-                    cluster_id=cluster_id,
-                )
-                # 启动测试（SSH 重连 + 重建 steps + 启动 executor）
-                await self._test_manager.start_test(task["test_id"])
-                # 更新 sub_tests 中的 test_id
-                sub["test_id"] = task["test_id"]
-                logger.info(f"集群节点恢复: {device_ip} -> {task['test_id']}")
-            except Exception as e:
-                logger.error(f"集群节点恢复失败 {device_ip}: {e}")
-
-        cluster["status"] = "running"
-        self._save_to_disk()
-        logger.info(f"集群恢复完成: {cluster_id}")
+        await self._start_nodes(cluster, resume=True)
 
     def _find_conflicts(self, new_ips: set) -> list:
         """查找与给定 IP 冲突的正在运行/中断的集群设备"""
         conflicts = []
         for cid, c in self._clusters.items():
+            # 没有客户端轮询时，集群可能还没汇总最后一个节点的终态。
+            if c["status"] == "running" and any(
+                    n.get("device_ip") in new_ips for n in c.get("sub_tests", [])):
+                self.get_cluster_status(cid)
             if c["status"] in ("running", "interrupted", "pending"):
                 for sub in c.get("sub_tests", []):
                     ip = sub.get("device_ip", "")
@@ -398,6 +397,16 @@ class ClusterManager:
             for c in data:
                 # SSH 连接和 executor 线程已随进程终止而断开，标记为 interrupted
                 c["status"] = "interrupted"
+                for sub in c.get("sub_tests", []):
+                    record = self._test_manager.result_service.get_test_detail(sub["test_id"]) or {}
+                    state = record.get("status") or sub.get("status")
+                    sub["status"] = state if state in _TERMINAL else "interrupted"
+                    steps = record.get("steps") or []
+                    if any(s["result"] == "fail" for s in steps):
+                        sub.pop("monitor_source", None)
+                    elif any(s["step_name"] == "run_aging_test" and s["result"] == "pass" for s in steps):
+                        sub["monitor_source"] = sub["test_id"]
+                        sub["aging_log_start"] = (record.get("extra_info") or {}).get("aging_log_start")
                 self._clusters[c["cluster_id"]] = c
             logger.info(f"从磁盘恢复 {len(data)} 个集群（状态已标记为 interrupted）")
         except Exception as e:

@@ -9,22 +9,27 @@ else
 	drive_num=$1
 fi
 
-all_disk=$(ls /dev/ | grep ^sd[a-f]$)
+# 在任何卸载或格式化之前，先核对候选设备类型和数量。
+all_disk=()
+while IFS= read -r candidate; do
+	remove_flag=$(cat "/sys/block/$candidate/removable") || continue
+	[[ "$remove_flag" == "0" ]] && all_disk+=("$candidate")
+done < <(ls /dev/ | grep '^sd[a-f]$')
+if [[ "${#all_disk[@]}" != "$drive_num" ]]; then
+	echo "Unexpected device count: ${#all_disk[@]}, expected $drive_num"
+	echo "QA_FAIL_DRIVE"
+	exit 1
+fi
+
 drive_cnt=0
-for device in ${all_disk[@]}
+for device in "${all_disk[@]}"
 do
 	echo "Current device: $device"
-	remove_flag=$(cat /sys/block/$device/removable)
-	if [ $remove_flag -ne 0 ];then
-		echo "$device is not a hard drive, continue"
-		continue
-	fi
-	echo "$device is a hard drive"
 	drive_addr=/dev/$device
-	all_part=$(fdisk -l $drive_addr | grep "^$drive_addr" | awk '{print $1}')
-	for partition in ${all_part[@]}
+	mapfile -t all_part < <(fdisk -l "$drive_addr" | awk -v disk="$drive_addr" 'index($1, disk) == 1 && substr($1, length(disk)+1) ~ /^p?[0-9]+$/ {print $1}')
+	for partition in "${all_part[@]}"
 	do
-		sudo umount -f $partition
+		sudo umount -f "$partition"
 	done
 
 	sudo umount -f $drive_addr

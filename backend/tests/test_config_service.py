@@ -1,10 +1,5 @@
 """ConfigService unit tests"""
 import pytest
-import sys
-from pathlib import Path
-
-web_dir = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(web_dir))
 
 
 class TestConfigService:
@@ -65,12 +60,16 @@ class TestConfigService:
         case_names = [c["name"] for c in cases]
         assert "run_aging_test" in case_names
 
-    def test_disabled_cases(self, cs):
-        """禁用的测试用例标记正确"""
+    def test_disabled_cases(self, cs, monkeypatch, tmp_path):
+        """用确定的配置验证开关，不依赖产线当前勾选项。"""
+        from backend.config import Config
+        monkeypatch.setattr(Config, "CFG_DIR", tmp_path)
+        (tmp_path / "test_case_config.ini").write_text(
+            "[SE9_interface_test]\n4g_check = 1\nwifi_check = 0\n", encoding="utf-8")
         cases = cs.get_test_cases("se9_interface_test")
-        for c in cases:
-            if c["name"] in ("drive_check", "4g_check", "5g_check", "wifi_check", "bluetooth_check"):
-                assert c["enabled"] is False, f"{c['name']} should be disabled"
+        assert {c["name"]: c["enabled"] for c in cases} == {"4g_check": True, "wifi_check": False}
+        cs.update_test_case_enabled("se9_interface_test", "4g_check", False)
+        assert not any(c["enabled"] for c in cs.get_test_cases("se9_interface_test"))
 
     def test_get_templates(self, cs):
         """模板数据"""

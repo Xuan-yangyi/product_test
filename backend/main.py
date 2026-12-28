@@ -87,7 +87,7 @@ async def startup_event():
         from .config import Config as _Cfg
         _con = _sqlite3.connect(str(_Cfg.DATA_DIR / "results.db"), timeout=10)
         _con.execute("UPDATE web_test_records SET status='interrupted', "
-                     "finished_at=datetime('now','localtime') WHERE status='running'")
+                     "finished_at=datetime('now','localtime') WHERE status IN ('running','paused')")
         _con.commit()
         _con.close()
     except Exception:

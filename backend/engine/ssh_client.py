@@ -3,6 +3,7 @@ import paramiko
 import logging
 import time
 import os
+from contextlib import suppress
 from pathlib import Path
 from typing import Optional
 
@@ -94,11 +95,36 @@ class SSHClient:
             logger.warning(f"SSH 自动重连 {self.ip} 失败: {e}")
             return False
 
-    def exec_cmd(self, cmd: str, timeout: int = 30, sudo: bool = False, sudo_password: str = "") -> tuple:
+    @staticmethod
+    def _read_output(channel, deadline: float, raw_stdout: bool = False) -> tuple:
+        """交替读取两个流，避免接收窗口被写满后远端无法退出。"""
+        output, errors = bytearray(), bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("命令执行超时")
+            ready = channel.exit_status_ready()
+            received = False
+            if channel.recv_ready():
+                output.extend(channel.recv(65536))
+                received = True
+            if channel.recv_stderr_ready():
+                errors.extend(channel.recv_stderr(65536))
+                received = True
+            if received:
+                continue
+            if ready:
+                break
+            channel.status_event.wait(min(0.05, remaining))
+        return (bytes(output) if raw_stdout else output.decode(errors="ignore"),
+                errors.decode(errors="ignore"), channel.recv_exit_status())
+
+    def exec_cmd(self, cmd: str, timeout: int = 30, sudo: bool = False, sudo_password: str = "",
+                 *, raw_stdout: bool = False) -> tuple:
         """执行命令
 
         Returns:
-            (stdout: str, stderr: str, exit_code: int)
+            (stdout, stderr, exit_code)，raw_stdout 用于按字节偏移读取日志。
         """
         if not self.is_connected and not self._try_reconnect():
             raise RuntimeError(f"SSH 未连接到 {self.ip}")
@@ -111,31 +137,25 @@ class SSHClient:
             stdout = None
             channel = None
             try:
+                deadline = time.monotonic() + timeout
                 stdin, stdout, stderr = self._client.exec_command(cmd, timeout=timeout)
                 channel = stdout.channel
                 channel.settimeout(timeout)
-                # recv_exit_status 本身没有超时：远端命令不退出会永久占住线程
-                if not channel.status_event.wait(timeout):
-                    channel.close()
-                    logger.error(f"SSH 命令执行超时({timeout}s) [{self.ip}]: {cmd[:120]}")
-                    return "", f"命令执行超时({timeout}s)", -1
-                exit_code = channel.recv_exit_status()
-                stdout_str = stdout.read().decode(errors="ignore")
-                stderr_str = stderr.read().decode(errors="ignore")
-                return stdout_str, stderr_str, exit_code
+                return self._read_output(channel, deadline, raw_stdout)
+            except TimeoutError:
+                logger.error("SSH 命令执行超时(%ss) [%s]", timeout, self.ip)
+                return b"" if raw_stdout else "", f"命令执行超时({timeout}s)", -1
             except Exception as e:
                 logger.error(f"SSH 执行命令失败 [{self.ip}]: {e}")
                 # 连接已断：重连一次后重试（仅重试一次）
                 if not reattempted and not self.is_connected and self._try_reconnect():
                     reattempted = True
                     continue
-                # 尝试关闭 channel 终止远程命令
-                try:
-                    if channel is not None:
+                return b"" if raw_stdout else "", str(e), -1
+            finally:
+                if channel is not None:
+                    with suppress(Exception):
                         channel.close()
-                except Exception:
-                    pass
-                return "", str(e), -1
 
     def open_sftp(self) -> Optional[paramiko.SFTPClient]:
         """打开 SFTP 通道（失败返回 None，不向外抛异常）"""
@@ -145,6 +165,7 @@ class SSHClient:
             return self._sftp
         try:
             self._sftp = self._client.open_sftp()
+            self._sftp.get_channel().settimeout(60)
             return self._sftp
         except Exception as e:
             logger.error(f"打开 SFTP 通道失败 [{self.ip}]: {e}")
@@ -177,8 +198,11 @@ class SSHClient:
         import os as _os
         total_bytes = _os.path.getsize(local_file)
 
+        channel = None
+        deadline = time.monotonic() + timeout
         try:
             stdin, stdout, stderr = self._client.exec_command(remote_cmd, timeout=timeout)
+            channel = stdout.channel
             with open(local_file, "rb") as f:
                 chunk_size = 1024 * 1024  # 1MB chunks
                 total = 0
@@ -187,6 +211,10 @@ class SSHClient:
                     chunk = f.read(chunk_size)
                     if not chunk:
                         break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("管道传输超时")
+                    channel.settimeout(remaining)
                     stdin.write(chunk)
                     total += len(chunk)
                     # 每 100MB 报告一次进度
@@ -201,13 +229,16 @@ class SSHClient:
             logger.info(f"管道传输完成: {total / 1024**2:.0f} MB")
             if on_progress:
                 on_progress(total, total_bytes)
-            exit_code = stdout.channel.recv_exit_status()
-            stdout_str = stdout.read().decode(errors="ignore")
-            stderr_str = stderr.read().decode(errors="ignore")
-            return stdout_str, stderr_str, exit_code
+            return self._read_output(channel, deadline)
+        except TimeoutError:
+            return "", f"管道传输或命令执行超时({timeout}s)", -1
         except Exception as e:
             logger.error(f"管道传输失败: {e}")
             return "", str(e), -1
+        finally:
+            if channel is not None:
+                with suppress(Exception):
+                    channel.close()
 
     def upload_file(self, local_file: str, remote_file: str) -> bool:
         """通过 SFTP 上传单个文件到远程设备
@@ -283,7 +314,8 @@ class SSHClient:
     def close(self):
         """关闭连接"""
         if self._sftp:
-            self._sftp.close()
+            with suppress(Exception):
+                self._sftp.close()
             self._sftp = None
         if self._client:
             self._client.close()

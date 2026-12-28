@@ -21,7 +21,8 @@ from pathlib import Path
 import httpx
 import serial
 
-sys.path.insert(0, "/data/product_test")
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.engine.ssh_client import SSHClient
 
 API = "http://127.0.0.1:8099/api/v1"
@@ -212,6 +213,9 @@ def main():
             with open(out / "results.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             log("进入 u-boot 失败，本轮记失败", out)
+            if len(results) >= 3 and all(r["status"] == "prep_failed" for r in results[-3:]):
+                log("连续 3 轮无法进入 u-boot，暂停压测", out)
+                break
             time.sleep(20)   # 给板子/操作员一点恢复时间
             continue
 
@@ -245,12 +249,6 @@ def main():
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         log(f"本轮结果: {rec['status']} step={rec['step']} {rec['seconds']}s", out)
 
-        # 连续 3 轮准备阶段失败先停，避免盲跑
-        recent = results[-3:]
-        if len(recent) == 3 and all(x.get("status") == "prep_failed" for x in recent):
-            log("连续 3 轮无法进入 u-boot，暂停压测", out)
-            break
-
     # 汇总报告
     ok = [r for r in results if r.get("status") == "done"]
     fail = [r for r in results if r.get("status") != "done"]
@@ -272,8 +270,8 @@ def main():
         for r in fail:
             lines.append(f"- 第 {r['cycle']} 轮：{r.get('status')} / {r.get('step')} / {r.get('error')}")
     lines += ["", "## 说明", "",
-              "- 压测期间 USB 未接入，`usb_check` 临时关闭；HDMI/LED 为人工检查，不参与自动测试。",
-              "- 号源使用合成 SOAK 批次，压测后可清理。"]
+              f"- 测试类型 `{FLOW_BODY['test_type']}`，配置模板 `{FLOW_BODY['profile']}`。",
+              f"- 号源批次 `{SOAK_BATCH}`。具体用例及执行结果见逐轮日志。"]
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     log(f"压测结束，报告：{out / 'report.md'}", out)
 

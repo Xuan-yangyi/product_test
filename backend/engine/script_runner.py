@@ -6,39 +6,28 @@
 import configparser
 import logging
 import re
-from pathlib import Path
+import time
 from typing import Optional, Dict
 from ..config import Config
 
 logger = logging.getLogger(__name__)
 
-# 测试类型 → 脚本子目录映射
-TEST_TYPE_TO_CFG_SUBDIR = {
-    "se9_interface_test": "SE9_cfg",
-    "se9_aging_test": "SE9_cfg",
-    "se9_mac_check": "SE9_cfg",
-    "evb_interface_test": "EVB_cfg",
-    "evb_aging_test": "EVB_cfg",
-    "se13_interface_test": "SE13_cfg",
-    "se13_aging_test": "SE13_cfg",
-    "sm13_interface_test": "SM13_cfg",
-    "sm13_aging_test": "SM13_cfg",
-}
-# case_name (test_case_config.ini key) → section_name (script_cmd_cfg.ini [section])
-# 旧 PyQt5 代码在 _run() 中手动映射，Web 端需要此表统一转换
-# test_type → DUT 测试文件目录名（/data/{name}/）
-TEST_TYPE_TO_DATA_SUBDIR = {
-    "se9_interface_test": "SE9_test_files",
-    "se9_aging_test": "SE9_test_files",
-    "se9_mac_check": "SE9_test_files",
-    "evb_interface_test": "EVB_test_files",
-    "evb_aging_test": "EVB_test_files",
-    "se13_interface_test": "SE13_test_files",
-    "se13_aging_test": "SE13_test_files",
-    "sm13_interface_test": "SM13_test_files",
-    "sm13_aging_test": "SM13_test_files",
-}
 
+def product_for_test(test_type: str) -> str:
+    """按最长已配置型号前缀匹配，支持带下划线的自定义产品。"""
+    key = (test_type or "SE9").lower()
+    folders = (d.name[:-4] for d in Config.CFG_DIR.glob("*_cfg") if d.is_dir())
+    matches = [name for name in folders if re.fullmatch(r"[A-Za-z0-9_]+", name)
+               and key.startswith(name.lower() + "_")]
+    if matches:
+        return max(matches, key=len)
+    product = key.split("_", 1)[0].upper()
+    if not re.fullmatch(r"[A-Z0-9]+", product):
+        raise ValueError(f"无效的测试类型: {test_type}")
+    return product
+
+
+# case_name (test_case_config.ini key) → section_name (script_cmd_cfg.ini [section])
 CASE_TO_SECTION = {
     "audio_check": "AUDIO",
     "usb_check": "USB",
@@ -58,8 +47,6 @@ CASE_TO_SECTION = {
     "rs232_check": "RS232",
     "rs485_check": "RS485",
     "io_check": "IO",
-    "4g_check": "4G",
-    "wifi_check": "WIFI",
     "can_check": "CAN",
     "ssd_check": "SSD",
     "hdmi_resolution_check": "HDMI_RESOLUTION",
@@ -70,6 +57,7 @@ CASE_TO_SECTION = {
     "i2c_pmbus_check": "I2C_PMBUS",
     "i2c_rtc_check": "I2C_RTC",
     "sdcard_check": "SDCARD",
+    "uart_check": "UART",
     "uart_loopback_check": "UART_LOOPBACK",
     "can_loopback_check": "CAN_LOOPBACK",
     "fan_tach_check": "FAN_TACH",
@@ -96,8 +84,10 @@ class ScriptRunner:
     """
 
     def __init__(self, test_type: str = None):
-        self._test_type = test_type
+        self.product = product_for_test(test_type)
+        self.data_dir = f"{self.product}_test_files"
         self._config = self._load_config(test_type)
+        self._cases = self.get_test_cases()
 
     def _load_config(self, test_type: str = None) -> configparser.ConfigParser:
         """加载脚本命令配置
@@ -106,12 +96,12 @@ class ScriptRunner:
         SE9 → SE9_cfg/, EVB → EVB_cfg/
         """
         if test_type:
-            subdir = TEST_TYPE_TO_CFG_SUBDIR.get(test_type, "SE9_cfg")
+            subdir = f"{self.product}_cfg"
             cfg_path = Config.CFG_DIR / subdir / "script_cmd_cfg.ini"
         else:
             cfg_path = Config.CFG_DIR / "script_cmd_cfg.ini"
 
-        parser = configparser.ConfigParser()
+        parser = configparser.ConfigParser(interpolation=None)
         parser.optionxform = str  # 保留原始大小写
         if cfg_path.exists():
             parser.read(str(cfg_path), encoding="utf-8")
@@ -127,8 +117,11 @@ class ScriptRunner:
         """
         cases = {}
         for section in self._config.sections():
+            cmd = self._config.get(section, "exec_cmd", fallback="").strip()
+            if len(cmd) >= 2 and cmd.startswith('"') and cmd.endswith('"'):
+                cmd = cmd[1:-1]
             cases[section] = {
-                "cmd": self._config.get(section, "exec_cmd", fallback="").strip('"'),
+                "cmd": cmd,
                 "pass_flag": self._config.get(section, "pass_flag", fallback="PASS"),
                 "fail_flag": self._config.get(section, "fail_flag", fallback="FAIL"),
                 "timeout": self._config.getint(section, "case_timeout", fallback=30),
@@ -136,6 +129,23 @@ class ScriptRunner:
                 "sudo_password": self._config.get(section, "sudo_password", fallback=""),
             }
         return cases
+
+    def get_case(self, name: str) -> Optional[dict]:
+        # 预置产品用别名（USB），产品创建页按用例名大写（USB_CHECK）保存。
+        for section in (CASE_TO_SECTION.get(name), name, name.upper()):
+            if section in self._cases:
+                return self._cases[section]
+        return None
+
+    def _command(self, case: dict) -> str:
+        cmd = case["cmd"]
+        return f"cd /data/{self.data_dir} && {cmd}" if cmd.startswith("./") else cmd
+
+    @staticmethod
+    def _result(case: dict, output: str, exit_code: int = 0) -> str:
+        if exit_code != 0 or (case["fail_flag"] and case["fail_flag"] in output):
+            return "fail"
+        return "pass" if case["pass_flag"] and case["pass_flag"] in output else "fail"
 
     def run_serial(self, serial_client, case_name: str, timeout: int = None) -> dict:
         """通过串口执行测试用例
@@ -148,20 +158,12 @@ class ScriptRunner:
         Returns:
             {result: "pass"/"fail", output: str, duration: float}
         """
-        import time
-
-        section_name = CASE_TO_SECTION.get(case_name, case_name)
-        case = self.get_test_cases().get(section_name)
+        case = self.get_case(case_name)
         if not case:
-            return {"result": "fail", "output": f"未找到测试用例: {case_name} (section={section_name})", "duration": 0}
+            return {"result": "fail", "output": f"未找到测试用例: {case_name}", "duration": 0}
 
-        cmd = case["cmd"]
-        if cmd.startswith("./"):
-            data_dir = TEST_TYPE_TO_DATA_SUBDIR.get(self._test_type, "SE9_test_files")
-            cmd = f"cd /data/{data_dir} && {cmd}"
+        cmd = self._command(case)
         timeout = timeout or case["timeout"]
-        pass_flag = case["pass_flag"]
-        fail_flag = case["fail_flag"]
 
         logger.info(f"执行测试用例 [{case_name}]: {cmd}")
         start = time.time()
@@ -173,12 +175,10 @@ class ScriptRunner:
 
         duration = time.time() - start
 
-        if pass_flag in output:
-            result = "pass"
-        elif fail_flag in output:
-            result = "fail"
-        else:
-            result = "fail"  # 超时或无标志，默认失败
+        # 串口可能回显整条命令，其中的 echo 文本不能当作测试结果。
+        first, _, rest = output.partition("\n")
+        response = rest if first.rstrip().endswith(cmd) else output
+        result = self._result(case, response)
 
         logger.info(f"测试用例 [{case_name}] 结果: {result}, 耗时: {duration:.1f}s")
         return {"result": result, "output": output, "duration": duration}
@@ -194,20 +194,12 @@ class ScriptRunner:
         Returns:
             {result: "pass"/"fail", output: str, duration: float}
         """
-        import time
-
-        section_name = CASE_TO_SECTION.get(case_name, case_name)
-        case = self.get_test_cases().get(section_name)
+        case = self.get_case(case_name)
         if not case:
-            return {"result": "fail", "output": f"未找到测试用例: {case_name} (section={section_name})", "duration": 0}
+            return {"result": "fail", "output": f"未找到测试用例: {case_name}", "duration": 0}
 
-        cmd = case["cmd"]
-        if cmd.startswith("./"):
-            data_dir = TEST_TYPE_TO_DATA_SUBDIR.get(self._test_type, "SE9_test_files")
-            cmd = f"cd /data/{data_dir} && {cmd}"
+        cmd = self._command(case)
         timeout = timeout or case["timeout"]
-        pass_flag = case["pass_flag"]
-        fail_flag = case["fail_flag"]
         use_sudo = case.get("sudo", False)
         sudo_password = case.get("sudo_password", "")
 
@@ -224,11 +216,7 @@ class ScriptRunner:
 
         duration = time.time() - start
 
-        if pass_flag in output:
-            result = "pass"
-        elif fail_flag in output:
-            result = "fail"
-        else:
-            result = "fail"
-
+        result = self._result(case, output, exit_code)
+        if exit_code:
+            output += f"\n命令退出码 {exit_code}"
         return {"result": result, "output": output, "duration": duration}

@@ -51,7 +51,10 @@ def upload_one(url, jpg, js, timeout):
     req.add_header("Content-Type", content_type)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
-    return json.loads(raw.decode("utf-8"))
+    result = json.loads(raw.decode("utf-8"))
+    if not isinstance(result, dict) or type(result.get("id")) is not int or result["id"] <= 0:
+        raise ValueError("上传结果缺少有效的抓拍 id")
+    return result
 
 
 def main():
@@ -69,8 +72,9 @@ def main():
         for jpg, js, base in iter_pending(a.results_dir):
             try:
                 resp = upload_one(a.url, jpg, js, a.timeout)
-                with open(base + ".uploaded", "w") as f:
+                with open(base + ".uploaded.tmp", "w") as f:
                     f.write(json.dumps(resp))
+                os.replace(base + ".uploaded.tmp", base + ".uploaded")
                 print("[uploader] OK %s -> id=%s" % (os.path.basename(jpg), resp.get("id")), flush=True)
             except Exception as e:
                 print("[uploader] retry later %s: %s" % (os.path.basename(jpg), e), flush=True)

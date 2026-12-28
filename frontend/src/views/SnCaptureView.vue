@@ -2,11 +2,11 @@
   <div class="sn-capture">
     <div class="toolbar">
     <el-input v-model="sn" placeholder="输入 SN 搜索（留空看全部）" clearable
-           style="width: 320px" @keyup.enter="load" @clear="load" />
+           style="width: 320px" @keyup.enter="load()" @clear="load()" />
   <el-date-picker v-model="dateRange" type="daterange" range-separator="至"
-           start-placeholder="抓拍起始日" end-placeholder="抓拍结束日"
-           value-format="YYYY-MM-DD" clearable @change="load" />
-  <el-button type="primary" @click="load">查询</el-button>
+           start-placeholder="入库起始日" end-placeholder="入库结束日"
+           value-format="YYYY-MM-DD" clearable @change="load()" />
+  <el-button type="primary" @click="load()">查询</el-button>
     </div>
 
     <el-empty v-if="!loading && pairs.length === 0" description="暂无抓拍记录" />
@@ -25,7 +25,7 @@
           </div>
           <div class="side-col">
             <div class="side-label">背面</div>
-            <el-image v-if="p.back" :src="p.back.image_url" fit="contain" class="cap-img"
+            <el-image v-if="p.back" :src="p.back.image_url" :initial-index="p.front ? 1 : 0" fit="contain" class="cap-img"
               :preview-src-list="previewList(p)" preview-teleported>
               <template #error><div class="img-error">图片加载失败</div></template>
             </el-image>
@@ -39,6 +39,9 @@
         </div>
       </el-card>
     </div>
+    <el-button v-if="items.length < total" :loading="loading" @click="load(true)">
+      加载更多（已显示 {{ items.length }} / {{ total }} 张）
+    </el-button>
   </div>
 </template>
 
@@ -50,6 +53,7 @@ const sn = ref("")
 const dateRange = ref<[string, string] | null>(null)
 const items = ref<CaptureItem[]>([])
 const loading = ref(false)
+const total = ref(0)
 
 // v2.1 正/反配对: 同一次命中 SE9 正反共用同一 captured_at, 故按 (sn, captured_at) 归组
 interface CapturePair {
@@ -61,15 +65,23 @@ interface CapturePair {
 }
 
 const pairs = computed<CapturePair[]>(() => {
-  const map = new Map<string, CapturePair>()
-  for (const it of items.value) {          // items 已按 id 倒序(新→旧), 首次出现即定序
-    const key = `${it.sn}|${it.captured_at ?? ""}`
-    let p = map.get(key)
-    if (!p) { p = { key, sn: it.sn, captured_at: it.captured_at }; map.set(key, p) }
-    if ((it.side ?? "front") === "back") p.back = it   // 无 side 的旧数据当正面
-    else p.front = it
+  const result: CapturePair[] = []
+  const byTime = new Map<string, CapturePair[]>()
+  for (const item of items.value) {
+    // 同秒重复上传仍保留各自的图片。无抓拍时间时不推断两张照片属于同一设备。
+    const key = item.captured_at ? `${item.sn}|${item.captured_at}` : `id:${item.id}`
+    const group = byTime.get(key) ?? []
+    const side = item.side ?? "front"
+    let pair = group.find(p => !p[side])
+    if (!pair) {
+      pair = { key: String(item.id), sn: item.sn, captured_at: item.captured_at }
+      group.push(pair)
+      byTime.set(key, group)
+      result.push(pair)
+    }
+    pair[side] = item
   }
-  return Array.from(map.values())
+  return result
 })
 
 // 预览大图列表: 正、背都放进去, 点任一张可左右切换
@@ -82,22 +94,32 @@ function fmtTime(t: string | null): string {
   return t ? t.replace("T", " ").slice(0, 19) : "-"
 }
 
-async function load() {
+let request = 0
+let nextOffset = 0
+let applied: { sn?: string; start?: string; end?: string } = {}
+
+async function load(more = false) {
+  const current = ++request
+  if (!more) {
+    applied = { sn: sn.value.trim() || undefined, start: dateRange.value?.[0], end: dateRange.value?.[1] }
+  }
   loading.value = true
   try {
-    const res = await captureApi.list({
-      sn: sn.value || undefined,
-      start: dateRange.value?.[0] || undefined,
-      end: dateRange.value?.[1] || undefined,
-      limit: 100, offset: 0,
-    })
-    items.value = res.items
+    const offset = more ? nextOffset : 0
+    const res = await captureApi.list({ ...applied, limit: 100, offset })
+    if (current !== request) return
+    const previous = more ? items.value : []
+    const ids = new Set(previous.map(item => item.id))
+    items.value = previous.concat(res.items.filter(item => !ids.has(item.id)))
+    nextOffset = offset + res.items.length
+    const remaining = res.items.length ? Math.max(0, res.total - nextOffset) : 0
+    total.value = items.value.length + remaining
   } finally {
-  loading.value = false
+    if (current === request) loading.value = false
   }
 }
 
-onMounted(load)
+onMounted(() => load())
 </script>
 
 <style scoped>
