@@ -26,8 +26,9 @@
 4. 折中 **方案 C**：QTermWidget 放进独立的 GPL 辅助进程，console 通过 IPC 通信；
    法务风险降低但不是零，且 +2–3 人日，需法务签字。
 
-> 请 VO_product2 明确回答：**console 是否会以二进制形式交付给客户/外部？**
-> 这直接决定 A 还是 B，不需要等实现阶段。
+> **已确认（用户 2026-12-28 19:56 / VO_product2 口径）：当前平台是内部工具，不分发。**
+> → **方案 A（QTermWidget, GPL-2+）可用**。硬条件：一旦 console 以二进制交付给客户/外部，
+> 必须转方案 B（libvterm）或按 GPL-2+ 发布/取得法务书面意见；这条写进发布检查单。
 
 ### 0.2 输入设备结论（★）
 
@@ -42,7 +43,42 @@
 鼠标满足选中复制/滚动。若某个工位只有触摸屏，则“屏上键盘 + 完整终端”为 **勉强/不可用**
 （缺 Ctrl/Alt 组合、vim 不可用），不建议在该形态上做完整终端。
 
-## 1. 终端能力清单（必须 / 可选）
+### 0.3 两个前置的实测结论（product_test，2026-12-28 20:0x）
+
+**① QTermWidget 在 Qt 5.15 + aarch64 构建环境里：现成，不需要交叉编译。**
+
+```text
+# 在现有 arm64 构建镜像 pt-qtbuilder:arm64（Ubuntu 22.04, Qt 5.15.3）内：
+$ apt-get install -y libqtermwidget5-0-dev
+libqtermwidget5-0:arm64 0.17.0-0ubuntu1
+libqtermwidget5-0-dev:arm64 0.17.0-0ubuntu1
+$ g++ main.cpp -o qtermtest $(pkg-config --cflags --libs Qt5Widgets) \
+      -I/usr/include/qtermwidget5 -lqtermwidget5      # 编译、链接通过
+$ QT_QPA_PLATFORM=offscreen ./qtermtest
+qterm cols 124 rows 35                                # KPty/PTY 已起来，resize 生效
+```
+
+- 包：`libqtermwidget5-0 0.17.0`（universe/jammy arm64），运行库 425KB + data 189KB +
+  `libutf8proc2` 363KB ≈ 1.0MB；`fonts-hack` 只是 Recommends，可不装。
+- 头文件提供 `setHistorySize`、`startShellProgram`、`screenColumnsCount/LinesCount`、
+  `copyClipboard`、`search` —— MVP 需要的 API 都在。
+- SE9 现场可直连 ports.ubuntu.com（实测 `apt-get download` 成功），装包不需要离线打包；
+  但生产建议固定版本并本地留 `.deb` 备份。
+- 结论：**“现成”**；构建侧只需在 builder 镜像加一条 `apt-get install`，**0 人日打包**。
+
+**② EGLFS 下 QClipboard：应用内可用，系统剪贴板不可用（Qt 源码 + 实测）。**
+
+- Qt 5.15 `qeglfsintegration.cpp` **没有重写 `clipboard()`**；基类
+  `QPlatformIntegration::clipboard()` 默认返回一个**进程内**的 `QPlatformClipboard`，
+  其 `setMimeData/mimeData` 用 `Q_GLOBAL_STATIC(QClipboardData)` 存数据；
+  `supportsMode()` 只支持 `QClipboard::Clipboard`（selection 为 false）。
+- 现场实测（SE9，arm64）：`QT_QPA_PLATFORM=offscreen` 与 `minimal` 下
+  `setText("hello-中文")` → `text()` 往返成功，`supportsSelection=false`。
+- 结论：**应用内复制/粘贴可用**（`Ctrl+Shift+C/V` 直接基于 QClipboard 即可）；
+  **跨进程/跨应用不可用**，需要时用“从文件粘贴”兜底（0.5–1 人日）。
+  不需要在 EGLFS 上再冒停 console 的风险做专门验证。
+
+
 
 | 能力 | 级别 | 说明 |
 |---|---|---|
@@ -65,7 +101,7 @@
 | 体积 | 425KB + data 189KB + utf8proc 363KB ≈ **1.0MB**（fonts-hack 2.5MB 只是 Recommends，可省） | 77KB + 自绘代码 |
 | PTY/缩放 | KPty 现成，把 `ssh` 作为 shell 程序启动即可；resize/SIGWINCH 自动 | 自己 `openpty+fork/exec ssh` 或 libssh2 `request_pty` + `window-change` |
 | VT 覆盖 | Konsole 血统，vim/top 开箱可用 | 解析层够，但渲染/选中/滚回/搜索/宽字符/鼠标全自己做 |
-| 工作量 | **6–8 人日**（依赖打包 1；PTY/ssh/凭据 1.5；resize/滚回/搜索/复制 1；工位入口/白名单/会话审计 1.5；EGLFS 上机与回归 1.5） | **12–18 人日**（解析+网格渲染 4–5；选中/复制/搜索/滚回 2–3；PTY/resize 2–3；CJK/alternate screen/bracketed paste 边界 3–4；入口/审计/测试 2–3） |
+| 工作量 | **5–7 人日**（依赖打包 **0**：apt 包现成，见 §0.3；PTY/ssh/凭据 1.5；resize/滚回/搜索/复制 1；工位入口/白名单/会话审计 1.5；EGLFS 上机与回归 1.5） | **12–18 人日**（解析+网格渲染 4–5；选中/复制/搜索/滚回 2–3；PTY/resize 2–3；CJK/alternate screen/bracketed paste 边界 3–4；入口/审计/测试 2–3） |
 | 风险 | GPL 传染；Qt5 0.17 较老但稳定 | 高：边界场景多，长期维护成本高 |
 
 **现有资产不能直接算数**：`SshShellDialog` 是 `QProcess` 管道 + `ssh -tt`，没有本地 PTY，
@@ -74,7 +110,7 @@
 
 ## 3. 复制粘贴
 
-- EGLFS 无系统剪贴板、无 PRIMARY selection；**应用内 `QClipboard` 实测可用**
+- EGLFS 无系统剪贴板、无 PRIMARY selection；**应用内 `QClipboard` 可用（已从 Qt 源码确认，见 §0.3）**
   （SE9 上 offscreen/minimal：`setText→text` 往返成功，`supportsSelection=false`；
   EGLFS 预计相同，建议上机 10 分钟复核）。
 - 完整终端**不需要跨应用剪贴板**；`Ctrl+Shift+C/V` + 鼠标选中即可。
@@ -100,9 +136,8 @@
 
 ## 6. 推荐
 
-1. **先确认交付形态**：
-   - 内部自用 + 法务书面确认 → **方案 A（QTermWidget，6–8 人日）**；
-   - 对外交付或形态未定 → **方案 B（libvterm，12–18 人日）**，不要链 GPL。
+1. **交付形态已确认：内部工具 → 选方案 A（QTermWidget），5–7 人日**；
+   留硬条件：对外交付前必须转 B（libvterm，12–18 人日）或按 GPL-2+ 发布。
 2. **输入设备**：物理键盘已确认，完整终端“能用”；只有触摸屏的工位不推荐做完整终端。
 3. **功能取舍**：v1 不做中文输入；复制粘贴只用应用内 QClipboard；搜索/鼠标上报列为可选；
    滚动缓冲 5000–10000 行；必须实现 resize/SIGWINCH。
@@ -120,7 +155,7 @@
 
 ## 8. 上机待验证（各 10 分钟）
 
-1. EGLFS 下应用内 `QClipboard::setText/text` 是否与 offscreen/minimal 一致。
+1. ~~EGLFS 下应用内 `QClipboard` 是否可用~~ —— 已由 Qt 源码 + offscreen/minimal 实测确认（§0.3），无需再验。
 2. QTermWidget + ssh 在 LLVMpipe/EGLFS 下跑 `vim`、`top`、窗口缩放是否可用。
 3. CJK 宽字符在终端网格中的对齐（Noto Sans Mono CJK）。
 4. 工位 sshd：`.64:22` 当前可达、`.36:22` 不可达，需确认现场是否应开启。
