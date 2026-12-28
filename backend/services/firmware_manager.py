@@ -1079,27 +1079,6 @@ def _load_or_init(persist: bool = True) -> dict:
     return raw
 
 
-def line_default(line: str) -> Optional[dict]:
-    """池接口用：直接读 cfg/firmware_config.json 的 lines[line]。
-
-    不合并 DEFAULT_LINE_CONFIG、不落盘；cfg 里没有该线返回 None。
-    值只取 flash_enabled / version，供建单侧提示“产线默认刷/不刷”。
-    """
-    if not valid_line(line):
-        return None
-    raw = _read_raw_config()
-    lines = raw.get("lines")
-    if not isinstance(lines, dict):
-        return None
-    cfg = lines.get(line)
-    if not isinstance(cfg, dict):
-        return None
-    return {
-        "flash_enabled": bool(cfg.get("flash_enabled", False)),
-        "version": str(cfg.get("version") or ""),
-    }
-
-
 def line_config(line: str, persist: bool = True) -> dict:
     if not valid_line(line):
         raise ValueError(f"产品线非法: {line!r}")
