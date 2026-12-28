@@ -119,3 +119,16 @@ target_link_libraries(test_action_feedback PRIVATE Qt5::Widgets Qt5::Test)
 add_test(NAME test_action_feedback COMMAND test_action_feedback)
 set_tests_properties(test_action_feedback PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_platform_shell
+    test_platform_shell.cpp
+    ../ui/platform_shell_dialog.cpp
+    ../ui/shell_audit.cpp
+    ../ui/theme.cpp
+)
+target_include_directories(test_platform_shell PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_platform_shell PRIVATE
+    Qt5::Widgets Qt5::Network Qt5::Test PkgConfig::QTERMWIDGET5 util)
+add_test(NAME test_platform_shell COMMAND test_platform_shell)
+set_tests_properties(test_platform_shell PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

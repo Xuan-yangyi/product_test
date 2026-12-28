@@ -12,6 +12,7 @@ class NavMenu;
 class PageWidget;
 class QStackedWidget;
 class StatusBar;
+class PlatformShellDialog;
 
 // Application shell: 200px navigation + 36px status bar + page stack.
 class MainWindow : public QMainWindow {
@@ -29,12 +30,14 @@ class MainWindow : public QMainWindow {
   void applyProductLine(ProductLine line);
   void restoreSession();
   void saveSession();
+  void openPlatformShell();
 
   ApiClient *m_api = nullptr;
   NavMenu *m_nav = nullptr;
   StatusBar *m_status = nullptr;
   QStackedWidget *m_stack = nullptr;
   QHash<int, PageWidget *> m_pages;
+  PlatformShellDialog *m_shell = nullptr;
   Route m_current = Route::Production;
   ProductLine m_productLine = ProductLine::SM13;
 };
