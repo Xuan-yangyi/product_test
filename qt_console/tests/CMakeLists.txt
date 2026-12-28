@@ -108,3 +108,14 @@ target_link_libraries(test_interface_resume PRIVATE Qt5::Widgets Qt5::Network Qt
 add_test(NAME test_interface_resume COMMAND test_interface_resume)
 set_tests_properties(test_interface_resume PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_action_feedback
+    test_action_feedback.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+)
+target_include_directories(test_action_feedback PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_action_feedback PRIVATE Qt5::Widgets Qt5::Test)
+add_test(NAME test_action_feedback COMMAND test_action_feedback)
+set_tests_properties(test_action_feedback PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

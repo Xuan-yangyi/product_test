@@ -1854,7 +1854,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
       auto *pause = new QPushButton(QStringLiteral("暂停"), ops);
       pause->setObjectName(QStringLiteral("linkButton"));
       connect(pause, &QPushButton::clicked, this,
-              [this, id]() { pauseTask(id); });
+              [this, id, pause]() { pauseTask(id, pause); });
       opsLayout->addWidget(pause);
     }
     if (status == QStringLiteral("paused") ||
@@ -1863,7 +1863,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
       auto *resume = new QPushButton(QStringLiteral("恢复"), ops);
       resume->setObjectName(QStringLiteral("linkButton"));
       connect(resume, &QPushButton::clicked, this,
-              [this, id]() { resumeTask(id); });
+              [this, id, resume]() { resumeTask(id, resume); });
       opsLayout->addWidget(resume);
     }
     if (status != QStringLiteral("stopped")) {
@@ -1873,7 +1873,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
           QStringLiteral("color:%1;")
               .arg(QString::fromLatin1(Theme::Danger)));
       connect(cancel, &QPushButton::clicked, this,
-              [this, id]() { cancelTask(id); });
+              [this, id, cancel]() { cancelTask(id, cancel); });
       opsLayout->addWidget(cancel);
     }
     if (status == QStringLiteral("failed") &&
@@ -2003,57 +2003,75 @@ void ProductionPage::renderTaskDetail() {
   updateLogView(context, jsonStringList(logs));
 }
 
-void ProductionPage::pauseTask(const QString &taskId) {
-  api()->post(QStringLiteral("production/loop/tasks/") + taskId +
-                  QStringLiteral("/pause"),
-              QJsonObject(),
-              [this](const QJsonDocument &, bool ok, const QString &error) {
-                if (!ok) {
-                  emit statusMessage(
-                      error.isEmpty() ? QStringLiteral("暂停失败") : error, true);
-                  return;
-                }
-                emit statusMessage(
-                    QStringLiteral("已请求暂停（当前设备完成后暂停）"), false);
-                loadTasks();
-                if (!m_detailTaskId.isEmpty()) pollTaskDetail();
-              });
+void ProductionPage::pauseTask(const QString &taskId, QPushButton *button) {
+  runAction(button, QStringLiteral("暂停中…"), QStringLiteral("已请求暂停"), this,
+            [this, taskId](ActionDone done) {
+              api()->post(QStringLiteral("production/loop/tasks/") + taskId +
+                              QStringLiteral("/pause"),
+                          QJsonObject(),
+                          [this, done](const QJsonDocument &, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error.isEmpty()
+                                             ? QStringLiteral("暂停失败")
+                                             : error);
+                              return;
+                            }
+                            emit statusMessage(
+                                QStringLiteral("已请求暂停（当前设备完成后暂停）"),
+                                false);
+                            loadTasks();
+                            if (!m_detailTaskId.isEmpty()) pollTaskDetail();
+                            done(true, QString());
+                          });
+            }, QStringLiteral("暂停失败"));
 }
 
-void ProductionPage::resumeTask(const QString &taskId) {
-  api()->post(QStringLiteral("production/loop/tasks/") + taskId +
-                  QStringLiteral("/resume"),
-              QJsonObject(),
-              [this](const QJsonDocument &, bool ok, const QString &error) {
-                if (!ok) {
-                  emit statusMessage(
-                      error.isEmpty() ? QStringLiteral("恢复失败") : error, true);
-                  return;
-                }
-                m_detailTest = QJsonObject();
-                emit statusMessage(QStringLiteral("任务已恢复，测试用例已重置"),
-                                   false);
-                loadTasks();
-                if (!m_detailTaskId.isEmpty()) pollTaskDetail();
-              });
+void ProductionPage::resumeTask(const QString &taskId, QPushButton *button) {
+  runAction(button, QStringLiteral("恢复中…"), QStringLiteral("任务已恢复"), this,
+            [this, taskId](ActionDone done) {
+              api()->post(QStringLiteral("production/loop/tasks/") + taskId +
+                              QStringLiteral("/resume"),
+                          QJsonObject(),
+                          [this, done](const QJsonDocument &, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error.isEmpty()
+                                             ? QStringLiteral("恢复失败")
+                                             : error);
+                              return;
+                            }
+                            m_detailTest = QJsonObject();
+                            emit statusMessage(
+                                QStringLiteral("任务已恢复，测试用例已重置"), false);
+                            loadTasks();
+                            if (!m_detailTaskId.isEmpty()) pollTaskDetail();
+                            done(true, QString());
+                          });
+            }, QStringLiteral("恢复失败"));
 }
 
-void ProductionPage::cancelTask(const QString &taskId) {
-  api()->post(QStringLiteral("production/loop/tasks/") + taskId +
-                  QStringLiteral("/cancel"),
-              QJsonObject(),
-              [this, taskId](const QJsonDocument &, bool ok,
-                             const QString &error) {
-                if (!ok) {
-                  emit statusMessage(
-                      error.isEmpty() ? QStringLiteral("取消失败") : error, true);
-                  return;
-                }
-                if (m_detailTaskId == taskId) closeTaskDetail();
-                emit statusMessage(QStringLiteral("任务已取消并从列表移除"),
-                                   false);
-                loadTasks();
-              });
+void ProductionPage::cancelTask(const QString &taskId, QPushButton *button) {
+  runAction(button, QStringLiteral("取消中…"), QStringLiteral("任务已取消"), this,
+            [this, taskId](ActionDone done) {
+              api()->post(QStringLiteral("production/loop/tasks/") + taskId +
+                              QStringLiteral("/cancel"),
+                          QJsonObject(),
+                          [this, taskId, done](const QJsonDocument &, bool ok,
+                                               const QString &error) {
+                            if (!ok) {
+                              done(false, error.isEmpty()
+                                             ? QStringLiteral("取消失败")
+                                             : error);
+                              return;
+                            }
+                            if (m_detailTaskId == taskId) closeTaskDetail();
+                            emit statusMessage(
+                                QStringLiteral("任务已取消并从列表移除"), false);
+                            loadTasks();
+                            done(true, QString());
+                          });
+            }, QStringLiteral("取消失败"));
 }
 
 void ProductionPage::markDefective(const QString &taskId) {
@@ -2232,18 +2250,24 @@ void ProductionPage::startFlow() {
 void ProductionPage::abortFlow() {
   const QString flowId = jstr(m_flow, "flow_id");
   if (flowId.isEmpty()) return;
-  api()->post(QStringLiteral("production/flow/") + flowId +
-                  QStringLiteral("/abort"),
-              QJsonObject(),
-              [this](const QJsonDocument &, bool ok, const QString &error) {
-                if (!ok) {
-                  emit statusMessage(
-                      error.isEmpty() ? QStringLiteral("中止失败") : error,
-                      true);
-                  return;
-                }
-                emit statusMessage(QStringLiteral("已请求中止"), false);
-              });
+  runAction(m_abortButton, QStringLiteral("中止中…"), QStringLiteral("已请求中止"),
+            this, [this, flowId](ActionDone done) {
+              api()->post(QStringLiteral("production/flow/") + flowId +
+                              QStringLiteral("/abort"),
+                          QJsonObject(),
+                          [this, done](const QJsonDocument &, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error.isEmpty()
+                                             ? QStringLiteral("中止失败")
+                                             : error);
+                              return;
+                            }
+                            emit statusMessage(QStringLiteral("已请求中止"),
+                                               false);
+                            done(true, QString());
+                          });
+            }, QStringLiteral("中止失败"));
 }
 
 void ProductionPage::pollFlow() {

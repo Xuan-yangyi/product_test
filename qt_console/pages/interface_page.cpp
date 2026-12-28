@@ -710,13 +710,14 @@ void InterfacePage::loadLoopTasks() {
           opsLayout->setContentsMargins(2, 2, 2, 2);
           opsLayout->setSpacing(2);
           auto addOp = [&](const QString &text, const QString &color,
-                           const std::function<void()> &fn) {
+                           const std::function<void(QPushButton *)> &fn) {
             auto *button = new QPushButton(text, ops);
             button->setObjectName(QStringLiteral("linkButton"));
             if (!color.isEmpty())
               button->setStyleSheet(
                   QStringLiteral("color:%1;").arg(color));
-            connect(button, &QPushButton::clicked, this, fn);
+            connect(button, &QPushButton::clicked, this,
+                    [fn, button]() { fn(button); });
             opsLayout->addWidget(button);
           };
           auto selectOrToast = [this, taskId]() -> bool {
@@ -726,29 +727,29 @@ void InterfacePage::loadLoopTasks() {
             return false;
           };
           addOp(QStringLiteral("详情"), QString(),
-                [this, selectOrToast]() {
+                [this, selectOrToast](QPushButton *) {
                   if (selectOrToast()) showLoopTest();
                 });
           if (status == QStringLiteral("running") ||
               status == QStringLiteral("pausing")) {
             addOp(QStringLiteral("暂停"),
                   QString::fromLatin1(Theme::Warning),
-                  [this, selectOrToast]() {
-                    if (selectOrToast()) loopAction(QStringLiteral("pause"));
+                  [this, selectOrToast](QPushButton *btn) {
+                    if (selectOrToast()) loopAction(QStringLiteral("pause"), btn);
                   });
           }
           if (status == QStringLiteral("paused") ||
               status == QStringLiteral("stopped")) {
             addOp(QStringLiteral("恢复"), QString(),
-                  [this, selectOrToast]() {
-                    if (selectOrToast()) loopAction(QStringLiteral("resume"));
+                  [this, selectOrToast](QPushButton *btn) {
+                    if (selectOrToast()) loopAction(QStringLiteral("resume"), btn);
                   });
           }
           if (status != QStringLiteral("stopped")) {
             addOp(QStringLiteral("停止"),
                   QString::fromLatin1(Theme::Danger),
-                  [this, selectOrToast]() {
-                    if (selectOrToast()) loopAction(QStringLiteral("stop"));
+                  [this, selectOrToast](QPushButton *btn) {
+                    if (selectOrToast()) loopAction(QStringLiteral("stop"), btn);
                   });
           }
           if (status == QStringLiteral("stopped") &&
@@ -757,7 +758,7 @@ void InterfacePage::loadLoopTasks() {
                   QStringLiteral("oem_failed")) {
             addOp(QStringLiteral("不良品"),
                   QString::fromLatin1(Theme::Danger),
-                  [this, selectOrToast]() {
+                  [this, selectOrToast](QPushButton *) {
                     if (selectOrToast()) loopDefective();
                   });
           }
@@ -768,7 +769,7 @@ void InterfacePage::loadLoopTasks() {
               !currentSn.isEmpty()) {
             addOp(QStringLiteral("释放SN"),
                   QString::fromLatin1(Theme::Warning),
-                  [this, selectOrToast]() {
+                  [this, selectOrToast](QPushButton *) {
                     if (selectOrToast()) loopForceRelease();
                   });
           }
@@ -776,7 +777,7 @@ void InterfacePage::loadLoopTasks() {
               status == QStringLiteral("paused")) {
             addOp(QStringLiteral("删除"),
                   QString::fromLatin1(Theme::Danger),
-                  [this, selectOrToast]() {
+                  [this, selectOrToast](QPushButton *) {
                     if (selectOrToast()) loopDelete();
                   });
           }
@@ -871,7 +872,7 @@ void InterfacePage::maybePromptRelabel(const QJsonArray &items) {
   }
 }
 
-void InterfacePage::loopAction(const QString &action) {
+void InterfacePage::loopAction(const QString &action, QPushButton *button) {
   const QString id = selectedLoopId();
   if (id.isEmpty()) {
     Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
@@ -899,24 +900,24 @@ void InterfacePage::loopAction(const QString &action) {
       }
     }
   }
-  api()->post(
-      QStringLiteral("interface/loop/tasks/") + id + QLatin1Char('/') + action,
-      body,
-      [this, action](const QJsonDocument &doc, bool ok,
-                     const QString &error) {
-        if (!ok) {
-          Toast::show(this,
-                      QStringLiteral("%1失败：%2")
-                          .arg(actionLabel(action),
-                               detailOf(doc, error).left(160)),
-                      true);
-          return;
-        }
-        Toast::show(this, QStringLiteral("循环任务已%1")
-                              .arg(actionLabel(action)),
-                    false);
-        loadLoopTasks();
-      });
+  const QString label = actionLabel(action);
+  runAction(button, QStringLiteral("%1中…").arg(label),
+            QStringLiteral("循环任务已%1").arg(label), this,
+            [this, action, id, body](ActionDone done) {
+              api()->post(
+                  QStringLiteral("interface/loop/tasks/") + id +
+                      QLatin1Char('/') + action,
+                  body,
+                  [this, done](const QJsonDocument &, bool ok,
+                               const QString &error) {
+                    if (!ok) {
+                      done(false, error);
+                      return;
+                    }
+                    loadLoopTasks();
+                    done(true, QString());
+                  });
+            }, QStringLiteral("%1失败").arg(label));
 }
 
 void InterfacePage::loopDefective() {

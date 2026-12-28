@@ -49,7 +49,7 @@ class InterfacePage : public PageWidget {
   void buildLoopCard(QVBoxLayout *layout);
   void loadLoopTasks();
   void loadTftpProgress();
-  void loopAction(const QString &action);
+  void loopAction(const QString &action, QPushButton *button = nullptr);
   void loopDelete();
   void loopDefective();
   void loopForceRelease();

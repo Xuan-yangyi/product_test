@@ -5,7 +5,10 @@
 #include <QTableWidget>
 #include <QWidget>
 
+#include <functional>
+
 class QHBoxLayout;
+class QPushButton;
 class QVBoxLayout;
 
 // Page title + optional subtitle + right-aligned action widgets.
@@ -95,6 +98,16 @@ class Toast {
   static void show(QWidget *anchor, const QString &text, bool error = false,
                    int milliseconds = 2500);
 };
+
+// 统一动作按钮反馈：点击即禁用并改成 busyText，请求结束后恢复。
+// request 必须在所有成功/失败分支调用 done(ok, error)。
+// 网络错误（QNetworkReply 错误）与业务错误（HTTP 4xx/5xx）分开提示；
+// 处理中按钮不会被重复触发。
+using ActionDone = std::function<void(bool ok, const QString &error)>;
+void runAction(QPushButton *button, const QString &busyText,
+               const QString &successText, QWidget *anchor,
+               const std::function<void(ActionDone)> &request,
+               const QString &failureLabel = QString());
 
 // Convenience constructor for a muted label.
 QLabel *mutedLabel(const QString &text, QWidget *parent = nullptr);
