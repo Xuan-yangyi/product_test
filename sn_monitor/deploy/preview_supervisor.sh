@@ -48,8 +48,11 @@ log() { echo "[supervisor] $(date '+%H:%M:%S') $*"; }
 #   现场实测: 收尾挂死 60s+，两路子进程全部残留。
 #   直接 `cmd &` 时 $! 就是 ffmpeg 本身，TERM 与 wait 都作用在正确对象上。
 start_front() {
-  "$FFMPEG" -rtsp_transport tcp -i "${URL[front]}" \
-    -an -c:v h264_bm -b:v 2M -g 30 -bf 0 -flvflags no_duration_filesize \
+  # 低延迟：nobuffer/low_delay 关掉解复用缓冲，probesize/analyzeduration 压到最小；
+  # GOP 30->10 让下游（mediamtx/relay）等 IDR 的时间从 1.2s 降到 0.4s
+  "$FFMPEG" -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 \
+    -rtsp_transport tcp -i "${URL[front]}" \
+    -an -c:v h264_bm -b:v 2M -g 10 -bf 0 -flvflags no_duration_filesize \
     -f flv "${RTMP[front]}" &
   PID[front]=$!
   STARTED[front]=$(date +%s)
@@ -57,8 +60,9 @@ start_front() {
   log "front 已拉起 (pid=${PID[front]}) <- ${URL[front]}"
 }
 start_back() {
-  "$FFMPEG" -rtsp_transport tcp -i "${URL[back]}" \
-    -an -c:v h264_bm -b:v 2M -g 30 -bf 0 -flvflags no_duration_filesize \
+  "$FFMPEG" -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 \
+    -rtsp_transport tcp -i "${URL[back]}" \
+    -an -c:v h264_bm -b:v 2M -g 10 -bf 0 -flvflags no_duration_filesize \
     -f flv "${RTMP[back]}" &
   PID[back]=$!
   STARTED[back]=$(date +%s)
