@@ -537,6 +537,27 @@ def save_hit_image(results_dir, sn, ts, frame):
     return path
 
 
+def grab_snapshot(url, timeout=3.0):
+    """HTTP 抓一张图（背面相机专用）。
+
+    背面只做留证：识别到 SN 的那一刻需要一张背面照，没必要为此把相机的
+    第二路 RTSP 码流以 25fps 持续解码（实测 1440p 背面流要额外 ~160% CPU）。
+    相机的 /cgi-bin/snapshot 单帧抓取不占 RTSP 会话，正好用来顶替。
+    """
+    try:
+        import urllib.request
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as r:
+            data = r.read()
+    except Exception:
+        return None
+    if not data:
+        return None
+    try:
+        return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
 def save_back_result(results_dir, sn, ts, ts_iso, frame, score):
     """v2.1 背面(第二路)留证: 存图 sn_{sn}_{ts}_back.jpg + 配对 JSON(side=back)。
     背面不识别, sn/ts/score 继承正面; ts_iso 与正面同值 -> .57 captured_at 一致, 前端按(sn,captured_at)配对成对显示。
@@ -1167,7 +1188,14 @@ def main():
 
     # v2.1 第二路(背面)只拉流: 复用 FrameReader; 空 --rtsp2 = 双路关(reader2=None, 全程 if reader2 守卫, 单路路径不变)
     reader2 = None
-    if args.rtsp2:
+    # --rtsp2 支持两种形态：
+    #   http(s)://...  按需抓拍（背面留证推荐，不占相机 RTSP 会话、不持续解码）
+    #   rtsp://...     持续拉流（旧行为）
+    back_snapshot_url = ""
+    if args.rtsp2 and args.rtsp2.lower().startswith(("http://", "https://")):
+        back_snapshot_url = args.rtsp2
+        print(f"  第二路(背面): HTTP 抓拍模式 {back_snapshot_url}")
+    elif args.rtsp2:
         reader2 = FrameReader("back")      # 先挂空, 由下面的低频重探/启动开流补上
 
     print("\n[监控启动]\n")
@@ -1384,7 +1412,9 @@ def main():
             #   (见 back_health_tick + probe_and_recover)。原先在命中分支里 reconnect(),
             #   对已垂死的单客户端源再补一刀, 且源不回就永久阻塞 —— 正是现场 3h43m 卡死的成因。
             back_frame = None
-            if reader2:
+            if back_snapshot_url:
+                back_frame = grab_snapshot(back_snapshot_url)
+            elif reader2:
                 # 背面离线时不再白等 rtsp2_grab_wait（0.5s/次）
                 _bwait = args.rtsp2_grab_wait if (not back_offline and reader2.last_age() is not None) else 0.0
                 bf, bage, _ = reader2.latest(wait=_bwait)

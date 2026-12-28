@@ -170,6 +170,23 @@ QString resolutionText(const QString &value) {
 // ---------------------------------------------------------------------------
 class QResizeEvent;
 
+// 渲染负载统计：每秒真实重绘次数与像素量。排查 llvmpipe 软渲染瓶颈时，
+// setFrame 次数（previewFps）不等于重绘次数 —— Qt 会合并同一轮事件里的 update()。
+static int g_paintEvents = 0;
+static qint64 g_paintPixels = 0;
+
+// 卡片重绘上限，单位 ms；0 = 不限。用环境变量便于现场 A/B，不用重编。
+static qint64 cardPaintIntervalMs() {
+  static qint64 cached = -1;
+  if (cached < 0) {
+    const QByteArray raw = qgetenv("PT_CARD_PAINT_MS").trimmed();
+    bool ok = false;
+    const int value = raw.isEmpty() ? 100 : raw.toInt(&ok);
+    cached = (raw.isEmpty() || !ok || value < 0) ? 100 : value;
+  }
+  return cached;
+}
+
 class VideoWidget : public QWidget {
  public:
   explicit VideoWidget(QWidget *parent = nullptr);
@@ -276,6 +293,8 @@ void VideoWidget::rebuild() {
 }
 
 void VideoWidget::paintEvent(QPaintEvent *) {
+  ++g_paintEvents;
+  g_paintPixels += qint64(width()) * height();
   QPainter painter(this);
   painter.fillRect(rect(), Qt::black);
   painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
@@ -397,8 +416,8 @@ struct CameraPage::Impl {
 
   void fetchScreenConfig();
   void startScreenLive();
-  bool startFrontLive();
-  void stopFrontLive();
+  bool startCardLive(int index);
+  void stopCardLive(int index);
   void stopScreenLive();
   void requestScreenSnapshot();
   void onScreenSnapshot(QNetworkReply *reply);
@@ -498,9 +517,16 @@ struct CameraPage::Impl {
   // 正面相机直连：原来要经过 supervisor 编码 -> mediamtx -> relay 解码+MJPEG
   // -> HTTP -> 后端代理 共 4 跳，延迟 0.5~1s。这里直连 mediamtx 的 RTSP，
   // 与屏幕相机同一套 BmcvVideoSource，只省到 2 跳。
-  std::unique_ptr<BmcvVideoSource> frontLive;
-  QString frontRtsp;
-  bool frontRtspLoaded = false;
+  // Front/Back 的自建 RTSP 源（下标同 CamIndex）。屏幕另有 screenLive。
+  // 预览卡片刷新上限：源是 25fps，但三路同时用 llvmpipe 软渲染很吃 CPU。
+  // 实测（`.68`，8 核）不限速时 70 帧/秒灌进去，Qt 会把同一轮事件里的 update()
+  // 合并，真正只画 6~9 次/秒 -> 每张卡片实际约 3fps，看着卡；按 100ms 节流后
+  // 每张卡片约 8fps，体感明显更顺。间隔可用 PT_CARD_PAINT_MS 调整（0=不限）。
+  qint64 cardLastPaint[3] = {0, 0, 0};
+
+  std::unique_ptr<BmcvVideoSource> cardLive[3];
+  QString cardRtsp[3];
+  bool cardRtspLoaded[3] = {false, false, false};
   QTimer *screenLiveWatch = nullptr;
   QTimer *screenLiveRetry = nullptr;
   int liveStatTicks = 0;
@@ -792,6 +818,7 @@ void CameraPage::Impl::buildTimers() {
   uiTimer = new QTimer(owner);
   uiTimer->setInterval(1000);
   connect(uiTimer, &QTimer::timeout, owner, [this]() { updateStats(); });
+
 
   for (int index = Front; index <= Back; ++index) {
     CamRuntime &cam = cams[index];
@@ -1127,7 +1154,7 @@ void CameraPage::Impl::updateCamMode(int index) {
 void CameraPage::Impl::startStream(int index) {
   if (!active || offline) return;
   CamRuntime &cam = cams[index];
-  if (index == Front && startFrontLive()) return;   // 直连成功就不走 MJPEG/快照
+  if (index <= Back && startCardLive(index)) return;   // 直连成功就不走 MJPEG/快照
   stopStream(index);
   cam.snapshotTimer->stop();
   cam.useSnapshot = false;
@@ -1197,7 +1224,7 @@ void CameraPage::Impl::releaseReply(QNetworkReply *reply, bool abortIfRunning) {
 
 void CameraPage::Impl::stopStream(int index) {
   CamRuntime &cam = cams[index];
-  if (index == Front) stopFrontLive();
+  stopCardLive(index);
   if (cam.stream) {
     QNetworkReply *reply = cam.stream;
     cam.stream = nullptr;
@@ -1452,11 +1479,11 @@ void CameraPage::Impl::onStatus(const QJsonDocument &doc, bool ok,
     if (index < 0) continue;
     CamRuntime &cam = cams[index];
     const bool wasOk = cam.sourceOk;
-    // 走 Qt 自建 RTSP 的相机（正面）：后端上报的是 relay 的拉流状态，与本地
+    // 走 Qt 自建 RTSP 的相机（正面/背面）：后端上报的是 relay 的拉流状态，与本地
     // 直连无关。曾出现 relay 卡住 -> 后端 source_ok=false -> 这里把本地明明
     // 正常的画面清掉并显示"拉流停滞"。此路径下只认自己的解码源。
     if (cam.liveRtsp) {
-      const bool liveOk = (index == Front && frontLive && frontLive->isRunning());
+      const bool liveOk = (index <= Back && cardLive[index] && cardLive[index]->isRunning());
       cam.sourceOk = liveOk;
       if (liveOk) {
         updateCamTag(index);
@@ -1709,6 +1736,11 @@ void CameraPage::Impl::startScreenLive() {
                 owner,
                 [this, image]() {
                   if (!active) return;
+                  const qint64 interval = cardPaintIntervalMs();
+                  const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                  if (interval > 0 && now - cardLastPaint[Screen] < interval)
+                    return;
+                  cardLastPaint[Screen] = now;
                   setFrame(Screen, image);
                   if (!screenOk) {
                     screenOk = true;
@@ -1744,53 +1776,66 @@ void CameraPage::Impl::startScreenLive() {
           << "x" << liveHeight;
 }
 
-bool CameraPage::Impl::startFrontLive() {
-  CamRuntime &cam = cams[Front];
-  if (frontLive && frontLive->isRunning()) return true;
+bool CameraPage::Impl::startCardLive(int index) {
+  if (index < Front || index > Back) return false;
+  CamRuntime &cam = cams[index];
+  if (cardLive[index] && cardLive[index]->isRunning()) return true;
   if (!BmcvVideoSource::available()) return false;
-  if (!frontRtspLoaded) {
-    frontRtsp = QString::fromLocal8Bit(qgetenv("PT_CAMERA_FRONT_RTSP")).trimmed();
-    if (frontRtsp.isEmpty())
-      frontRtsp = QStringLiteral("rtsp://127.0.0.1:8554/cam_front");
-    frontRtspLoaded = true;
+  if (!cardRtspLoaded[index]) {
+    const char *env = (index == Front) ? "PT_CAMERA_FRONT_RTSP"
+                                       : "PT_CAMERA_BACK_RTSP";
+    cardRtsp[index] = QString::fromLocal8Bit(qgetenv(env)).trimmed();
+    if (cardRtsp[index].isEmpty())
+      cardRtsp[index] = (index == Front)
+                            ? QStringLiteral("rtsp://127.0.0.1:8554/cam_front")
+                            : QStringLiteral("rtsp://127.0.0.1:8554/cam_back");
+    cardRtspLoaded[index] = true;
   }
   auto source = std::make_unique<BmcvVideoSource>();
   QString error;
   if (!source->startFrames(
-          frontRtsp, 640, 480,
-          [this](const QImage &image) {
+          cardRtsp[index], 640, 480,
+          [this, index](const QImage &image) {
             QMetaObject::invokeMethod(
                 owner,
-                [this, image]() {
+                [this, index, image]() {
                   if (!active) return;
-                  setFrame(Front, image);
+                  const qint64 interval = cardPaintIntervalMs();
+                  const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                  if (interval > 0 && now - cardLastPaint[index] < interval)
+                    return;
+                  cardLastPaint[index] = now;
+                  setFrame(index, image);
                 },
                 Qt::QueuedConnection);
           },
           &error)) {
-    qInfo() << "CameraPage: front RTSP live unavailable, 回退 MJPEG:" << error;
+    qInfo() << "CameraPage:" << cam.name
+            << "RTSP live unavailable, 回退 MJPEG:" << error;
     return false;                       // 回退原来的 MJPEG/快照路径
   }
-  frontLive = std::move(source);
+  cardLive[index] = std::move(source);
   cam.snapshotTimer->stop();
   cam.useSnapshot = false;
   cam.liveRtsp = true;
   cam.streamOk = true;
-  updateCamMode(Front);
-  updateCamTag(Front);
-  qInfo() << "CameraPage: front RTSP live started" << frontRtsp;
+  updateCamMode(index);
+  updateCamTag(index);
+  qInfo() << "CameraPage:" << cam.name << "RTSP live started"
+          << cardRtsp[index];
   return true;
 }
 
-void CameraPage::Impl::stopFrontLive() {
-  if (frontLive) {
-    frontLive->stop();
-    frontLive.reset();
+void CameraPage::Impl::stopCardLive(int index) {
+  if (index < Front || index > Back) return;
+  if (cardLive[index]) {
+    cardLive[index]->stop();
+    cardLive[index].reset();
   }
-  CamRuntime &cam = cams[Front];
+  CamRuntime &cam = cams[index];
   if (cam.liveRtsp) {
     cam.liveRtsp = false;
-    updateCamMode(Front);
+    updateCamMode(index);
   }
 }
 
@@ -1968,13 +2013,18 @@ void CameraPage::Impl::onResolutionChanged(const QString &newResolution) {
 void CameraPage::Impl::updateStats() {
   previewFps = frameCounter;
   frameCounter = 0;
+  const int paints = g_paintEvents;
+  const qint64 pixels = g_paintPixels;
+  g_paintEvents = 0;
+  g_paintPixels = 0;
   cpuPercent = systemCpuPercent();
 
   if (screenLive && screenLive->isRunning()) {
     if (++liveStatTicks >= 5) {
       liveStatTicks = 0;
-      qInfo() << "CameraPage: live fps" << previewFps << "cpu" << cpuPercent
-              << "rtsp" << screenRtsp;
+      qInfo() << "CameraPage: live fps" << previewFps << "paint" << paints
+              << "mpx" << (pixels / 1000000) << "cpu" << cpuPercent << "rtsp"
+              << screenRtsp;
     }
   } else {
     liveStatTicks = 0;
