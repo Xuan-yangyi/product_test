@@ -69,20 +69,30 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 ## 5. 打开自动准备（仅本窗口，E2E 必需）
 
 > 默认 `auto_provision.enabled=false`；开启后未配 `lines` 只放 SE13。
-> **SM13 E2E 必须显式加白名单**，否则 `POST /firmware/jobs` 返回 409。
+> **白名单先只放 SE13，不要 `["SE13", "SM13"]`。**
 
 编辑 `/data/product_test/cfg/firmware_config.json`，保留现有字段，新增：
 
 ```json
-"auto_provision": { "enabled": true, "lines": ["SE13", "SM13"] }
+"auto_provision": { "enabled": true, "lines": ["SE13"] }
 ```
 
 然后 `sudo systemctl restart product-test.service`。
+
+### 5.1 为什么先只放 SE13（2026-12-28 11:2x VO_product2 裁定）
+
+- `.34` 上 `cfg/firmware_config.json` 实测（root 直读）：
+  - `SE13`: `flash_enabled = false`，`version = sm13_20261221.tgz`，`verify_work_order_fw = true`
+  - `SM13`: `flash_enabled = **true**`，`version = sm13_20261221.tgz`，`verify_work_order_fw = true`
+- 按“无 firmware 块走产线默认”的规则，若白名单写 `["SE13", "SM13"]`，任何不带 `firmware` 块的 SM13 拉单都会默认刷 `sm13_20261221.tgz`。另一个群正在这台平台上做返工测试，风险不可接受。
+- **SM13 待 SE13 全链路跑通、且现场确认无其他测试后方可加入**；加入前必须先确认 SM13 `flash_enabled` 的取值是否仍是 `true`，以及是否需要改为 `false`。
+- **风险说明**：`flash_enabled=true` 的产线在 `auto_provision` 开启后，无 `firmware` 块的工单会被默认刷机——这是产线默认策略，不是 bug，但开白名单前必须逐条核对每条线的 `flash_enabled` 字段。
 
 本次只写入 runbook；**窗口前不得提前改该文件**。
 
 ## 6. E2E 前置
 
+- **SE13 的 `flash_enabled=false`**，因此 E2E 工单必须**显式带 `firmware.mode=flash` + `firmware.target.package_sha256`**，否则不会触发准备（不会走产线默认刷机）。
 - 工单必须带 `firmware.mode=flash` 且 `firmware.target.package_sha256`
   （`sm13_20261221.tgz` 的 `release_version` 为空，只给版本号无法定位）。
 - 该包 `identity=attested`（SE13/SM13 共享），job 会走 attested 背书路径；
