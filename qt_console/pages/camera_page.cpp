@@ -346,6 +346,7 @@ struct CameraPage::Impl {
     QTimer *snapshotTimer = nullptr;
     QNetworkReply *snapshotReply = nullptr;
     bool useSnapshot = false;
+    bool liveRtsp = false;      // true = Qt 直连 RTSP（正面），不轮询快照
     bool streamOk = false;
     bool sourceOk = false;
     int snapshotFailures = 0;
@@ -396,6 +397,8 @@ struct CameraPage::Impl {
 
   void fetchScreenConfig();
   void startScreenLive();
+  bool startFrontLive();
+  void stopFrontLive();
   void stopScreenLive();
   void requestScreenSnapshot();
   void onScreenSnapshot(QNetworkReply *reply);
@@ -492,6 +495,12 @@ struct CameraPage::Impl {
 
   // Embedded live preview for the screen camera (hardware H.264 decode).
   std::unique_ptr<BmcvVideoSource> screenLive;
+  // 正面相机直连：原来要经过 supervisor 编码 -> mediamtx -> relay 解码+MJPEG
+  // -> HTTP -> 后端代理 共 4 跳，延迟 0.5~1s。这里直连 mediamtx 的 RTSP，
+  // 与屏幕相机同一套 BmcvVideoSource，只省到 2 跳。
+  std::unique_ptr<BmcvVideoSource> frontLive;
+  QString frontRtsp;
+  bool frontRtspLoaded = false;
   QTimer *screenLiveWatch = nullptr;
   QTimer *screenLiveRetry = nullptr;
   int liveStatTicks = 0;
@@ -787,7 +796,7 @@ void CameraPage::Impl::buildTimers() {
   for (int index = Front; index <= Back; ++index) {
     CamRuntime &cam = cams[index];
     cam.snapshotTimer = new QTimer(owner);
-    cam.snapshotTimer->setInterval(200);
+    cam.snapshotTimer->setInterval(125);
     connect(cam.snapshotTimer, &QTimer::timeout, owner,
             [this, index]() { requestSnapshot(index); });
   }
@@ -1103,6 +1112,8 @@ void CameraPage::Impl::updateCamMode(int index) {
     text = QStringLiteral("离线");
   } else if (statusUnavailable) {
     text = QStringLiteral("预览服务不可达");
+  } else if (cam.liveRtsp) {
+    text = QStringLiteral("直连 H.264 · 低延迟");
   } else if (cam.useSnapshot) {
     text = QStringLiteral("%1 · 快照回退").arg(resolutionText(resolution));
   } else if (cam.streamOk) {
@@ -1116,6 +1127,7 @@ void CameraPage::Impl::updateCamMode(int index) {
 void CameraPage::Impl::startStream(int index) {
   if (!active || offline) return;
   CamRuntime &cam = cams[index];
+  if (index == Front && startFrontLive()) return;   // 直连成功就不走 MJPEG/快照
   stopStream(index);
   cam.snapshotTimer->stop();
   cam.useSnapshot = false;
@@ -1185,6 +1197,7 @@ void CameraPage::Impl::releaseReply(QNetworkReply *reply, bool abortIfRunning) {
 
 void CameraPage::Impl::stopStream(int index) {
   CamRuntime &cam = cams[index];
+  if (index == Front) stopFrontLive();
   if (cam.stream) {
     QNetworkReply *reply = cam.stream;
     cam.stream = nullptr;
@@ -1324,7 +1337,7 @@ void CameraPage::Impl::fallbackToSnapshot(int index, const QString &reason) {
   qWarning() << "CameraPage:" << cam.name << "MJPEG fallback:" << reason;
   cam.useSnapshot = true;
   stopStream(index);
-  cam.snapshotTimer->setInterval(200);
+  cam.snapshotTimer->setInterval(125);
   cam.snapshotTimer->start();
   updateCamMode(index);
   updateCamTag(index);
@@ -1383,7 +1396,7 @@ void CameraPage::Impl::onSnapshotFinished(int index, QNetworkReply *reply) {
     cam.decodeFailures = 0;
     cam.snapshotFailures = 0;
     if (cam.snapshotTimer->interval() != 200)
-      cam.snapshotTimer->setInterval(200);
+      cam.snapshotTimer->setInterval(125);
     setFrame(index, image);
     updateCamMode(index);
     updateCamTag(index);
@@ -1717,6 +1730,56 @@ void CameraPage::Impl::startScreenLive() {
                           .arg(liveHeight));
   qInfo() << "CameraPage: screen RTSP live started" << screenRtsp << liveWidth
           << "x" << liveHeight;
+}
+
+bool CameraPage::Impl::startFrontLive() {
+  CamRuntime &cam = cams[Front];
+  if (frontLive && frontLive->isRunning()) return true;
+  if (!BmcvVideoSource::available()) return false;
+  if (!frontRtspLoaded) {
+    frontRtsp = QString::fromLocal8Bit(qgetenv("PT_CAMERA_FRONT_RTSP")).trimmed();
+    if (frontRtsp.isEmpty())
+      frontRtsp = QStringLiteral("rtsp://127.0.0.1:8554/cam_front");
+    frontRtspLoaded = true;
+  }
+  auto source = std::make_unique<BmcvVideoSource>();
+  QString error;
+  if (!source->startFrames(
+          frontRtsp, 640, 480,
+          [this](const QImage &image) {
+            QMetaObject::invokeMethod(
+                owner,
+                [this, image]() {
+                  if (!active) return;
+                  setFrame(Front, image);
+                },
+                Qt::QueuedConnection);
+          },
+          &error)) {
+    qInfo() << "CameraPage: front RTSP live unavailable, 回退 MJPEG:" << error;
+    return false;                       // 回退原来的 MJPEG/快照路径
+  }
+  frontLive = std::move(source);
+  cam.snapshotTimer->stop();
+  cam.useSnapshot = false;
+  cam.liveRtsp = true;
+  cam.streamOk = true;
+  updateCamMode(Front);
+  updateCamTag(Front);
+  qInfo() << "CameraPage: front RTSP live started" << frontRtsp;
+  return true;
+}
+
+void CameraPage::Impl::stopFrontLive() {
+  if (frontLive) {
+    frontLive->stop();
+    frontLive.reset();
+  }
+  CamRuntime &cam = cams[Front];
+  if (cam.liveRtsp) {
+    cam.liveRtsp = false;
+    updateCamMode(Front);
+  }
 }
 
 void CameraPage::Impl::stopScreenLive() {
