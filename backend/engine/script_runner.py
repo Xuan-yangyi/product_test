@@ -57,6 +57,7 @@ CASE_TO_SECTION = {
     "i2c_pmbus_check": "I2C_PMBUS",
     "i2c_rtc_check": "I2C_RTC",
     "sdcard_check": "SDCARD",
+    "uart_check": "UART",
     "uart_loopback_check": "UART_LOOPBACK",
     "can_loopback_check": "CAN_LOOPBACK",
     "fan_tach_check": "FAN_TACH",

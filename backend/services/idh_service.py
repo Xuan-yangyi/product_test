@@ -24,7 +24,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from typing import List, Optional
 
-from ..config import Config
+from ..config import Config, option_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -250,7 +250,7 @@ def _canonical_items(data: dict) -> List[dict]:
 def _canonical_test_options(raw) -> dict:
     """test_options 统一成 {case_name: bool}；数组形式也兼容。"""
     if isinstance(raw, dict):
-        return {str(k).strip(): bool(v) for k, v in raw.items() if str(k).strip()}
+        return {str(k).strip(): option_enabled(v) for k, v in raw.items() if str(k).strip()}
     if isinstance(raw, list):
         out = {}
         for v in raw:
@@ -259,7 +259,7 @@ def _canonical_test_options(raw) -> dict:
             elif isinstance(v, dict):
                 name = (v.get("code") or v.get("name") or v.get("case") or v.get("key"))
                 if name:
-                    out[str(name).strip()] = bool(v.get("enabled", v.get("value", True)))
+                    out[str(name).strip()] = option_enabled(v.get("enabled", v.get("value", True)))
         return out
     return {}
 

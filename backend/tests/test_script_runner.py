@@ -1,4 +1,6 @@
 """Real INI definitions with stubbed serial and SSH transports."""
+import shutil
+import subprocess
 from unittest.mock import Mock
 
 import pytest
@@ -72,3 +74,39 @@ def test_custom_product_uses_own_commands_and_directory(tmp_path, monkeypatch):
 def test_no_interface_upload_for_builtin_commands(typ):
     steps = ConfigService().build_test_steps(typ, "", {})
     assert steps and "upload_test_files" not in [s.name for s in steps]
+
+
+@pytest.mark.parametrize("value", ["false", "0", " OFF ", "No", 0, False])
+def test_disabled_work_order_flags_stay_disabled(value, monkeypatch):
+    from backend.services.idh_service import _canonical_test_options
+
+    expected = {"usb_check": False, "emmc_check": True}
+    assert _canonical_test_options({"usb_check": value, "emmc_check": "1"}) == expected
+    assert _canonical_test_options([{"name": "usb_check", "enabled": value}, "emmc_check"]) == expected
+    cfg = ConfigService()
+    monkeypatch.setattr(cfg, "get_profile", lambda name: {"test_options": {"usb_check": value}})
+    for params in ({"profile": "example"}, {"test_options": {"usb_check": value}}):
+        steps = cfg.build_test_steps("sm13_interface_test", "SM13", {"params": params})
+        assert "usb_check" not in {step.name for step in steps}
+
+
+def test_evb_uart_uses_the_configured_loopback_script():
+    runner = ScriptRunner("evb_interface_test")
+    assert runner.get_case("uart_check")["cmd"] == "./test_uart.sh"
+
+
+@pytest.mark.parametrize("log,expected", [
+    ("initializing", "AGING_FAIL"),
+    ("AGING_FAIL_TEST", "AGING_FAIL"),
+    ("AGING_PASS_TEST\nAGING_REBOOT_FAIL", "AGING_FAIL"),
+    ("AGING_REBOOT_PASS", "AGING_PASS"),
+])
+def test_legacy_monitor_requires_a_pass_marker(log, expected):
+    if not all(shutil.which(tool) for tool in ("bash", "awk")):
+        pytest.skip("requires bash and awk")
+    cmd = ScriptRunner("se9_aging_test").get_case("monitor_aging")["cmd"]
+    # Replace the file reader with stdin. Never access a board log.
+    assert cmd.startswith("tail -200 /data/aging.log 2>/dev/null | ")
+    program = cmd.split(" | ", 1)[1]
+    result = subprocess.run(["bash", "-c", program], input=log, text=True, capture_output=True, timeout=2)
+    assert result.stdout.strip() == expected

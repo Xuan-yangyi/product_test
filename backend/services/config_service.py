@@ -10,7 +10,7 @@ import os
 import re
 from pathlib import Path
 from typing import List, Dict
-from ..config import Config
+from ..config import Config, option_enabled
 from ..engine.script_runner import ScriptRunner, product_for_test
 from .aging_log import AgingLogReader, log_size
 
@@ -225,7 +225,7 @@ class ConfigService:
                 if opts:
                     for c in test_cases:
                         if c["name"] in opts:
-                            c["enabled"] = bool(opts[c["name"]])
+                            c["enabled"] = option_enabled(opts[c["name"]])
                     logger.info(f"按 profile「{profile_name}」覆盖测试选项: "
                                 f"{sum(1 for c in test_cases if c['enabled'])} 项启用")
             except Exception as e:
@@ -241,7 +241,7 @@ class ConfigService:
         if isinstance(task_opts, dict) and task_opts:
             for c in test_cases:
                 if c["name"] in task_opts:
-                    c["enabled"] = bool(task_opts[c["name"]])
+                    c["enabled"] = option_enabled(task_opts[c["name"]])
             logger.info(f"按任务 test_options 覆盖: "
                         f"{sum(1 for c in test_cases if c['enabled'])} 项启用")
 
@@ -1967,6 +1967,7 @@ class ConfigService:
         """
         from datetime import datetime
 
+        test_options = {k: option_enabled(v) for k, v in (test_options or {}).items()}
         profiles = self._load_profiles_index()
         for p in profiles:
             if p["name"] == name:
@@ -1996,7 +1997,7 @@ class ConfigService:
                         for case_name, enabled in (test_options or {}).items():
                             try:
                                 self.update_test_case_enabled(
-                                    test_type, case_name, bool(enabled))
+                                    test_type, case_name, enabled)
                                 synced += 1
                             except ValueError:
                                 # profile 里有、但当前测试类型配置里没有的项，跳过
