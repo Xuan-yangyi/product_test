@@ -1162,19 +1162,35 @@ void FirmwarePage::openUsbImport() {
                 });
   });
   connect(browse, &QPushButton::clicked, this, browseNow);
-  connect(umount, &QPushButton::clicked, this, [this, dev, status]() {
-    const QString device = dev->currentData().toString();
-    if (device.isEmpty()) return;
-    api()->post(QStringLiteral("firmware/import/umount"),
-                QJsonObject{{QStringLiteral("device"), device}},
-                [status](const QJsonDocument &, bool ok, const QString &err) {
-                  status->setText(ok ? QStringLiteral("已卸载") : err);
-                });
-  });
+  connect(umount, &QPushButton::clicked, this,
+          [this, dev, status, umount, dlg]() {
+            const QString device = dev->currentData().toString();
+            if (device.isEmpty()) {
+              status->setText(QStringLiteral("请选择设备"));
+              return;
+            }
+            runAction(umount, QStringLiteral("卸载中…"),
+                      QStringLiteral("已卸载"), dlg,
+                      [this, device, status](ActionDone done) {
+                        api()->post(
+                            QStringLiteral("firmware/import/umount"),
+                            QJsonObject{{QStringLiteral("device"), device}},
+                            [status, done](const QJsonDocument &, bool ok,
+                                           const QString &err) {
+                              if (!ok) {
+                                done(false, err);
+                                return;
+                              }
+                              status->setText(QStringLiteral("已卸载"));
+                              done(true, QString());
+                            });
+                      },
+                      QStringLiteral("卸载失败"));
+          });
 
   auto job = std::make_shared<QString>();
   connect(import, &QPushButton::clicked, this,
-          [this, dev, table, status, job]() {
+          [this, dev, table, status, job, import, dlg]() {
             QStringList files;
             for (int row = 0; row < table->rowCount(); ++row) {
               auto *chk = table->item(row, 2);
@@ -1184,47 +1200,61 @@ void FirmwarePage::openUsbImport() {
             if (files.isEmpty()) { status->setText(QStringLiteral("先勾选文件")); return; }
             QJsonArray arr;
             for (const QString &f : files) arr.append(f);
-            api()->post(QStringLiteral("firmware/import"),
-                        QJsonObject{{QStringLiteral("line"), lineId()},
-                                    {QStringLiteral("device"),
-                                     dev->currentData().toString()},
-                                    {QStringLiteral("files"), arr},
-                                    {QStringLiteral("reason"), QStringLiteral("U盘导入")},
-                                    {QStringLiteral("operator"), m_operator->text()}},
-                        [this, status, job](const QJsonDocument &doc, bool ok,
-                                            const QString &err) {
-                          if (!ok) { status->setText(err); return; }
-                          *job = doc.object().value(QStringLiteral("data"))
-                                     .toObject()
-                                     .value(QStringLiteral("job_id"))
-                                     .toString();
-                          status->setText(QStringLiteral("导入中… %1").arg(*job));
-                          auto *timer = new QTimer(this);
-                          timer->setInterval(1000);
-                          connect(timer, &QTimer::timeout, this,
-                                  [this, status, job, timer]() {
-                                    api()->get(QStringLiteral("firmware/import/jobs/%1").arg(*job),
-                                               [this, status, timer](const QJsonDocument &d,
-                                                                     bool okd, const QString &e) {
-                                                 if (!okd) { timer->stop(); status->setText(e); return; }
-                                                 const QJsonObject j =
-                                                     d.object().value(QStringLiteral("data")).toObject();
-                                                 status->setText(QStringLiteral("%1 %2 %3%")
-                                                                     .arg(j.value(QStringLiteral("state")).toString(),
-                                                                          j.value(QStringLiteral("stage")).toString())
-                                                                     .arg(j.value(QStringLiteral("progress")).toDouble(), 0, 'f', 1));
-                                                 const QString st =
-                                                     j.value(QStringLiteral("state")).toString();
-                                                 if (st == QStringLiteral("success") ||
-                                                     st == QStringLiteral("failed") ||
-                                                     st == QStringLiteral("cancelled")) {
-                                                   timer->stop();
-                                                   if (st == QStringLiteral("success")) load();
-                                                 }
-                                               });
-                                  });
-                          timer->start();
-                        });
+            runAction(
+                import, QStringLiteral("导入中…"),
+                QStringLiteral("导入任务已启动"), dlg,
+                [this, dev, status, job, arr](ActionDone done) {
+                  api()->post(
+                      QStringLiteral("firmware/import"),
+                      QJsonObject{{QStringLiteral("line"), lineId()},
+                                  {QStringLiteral("device"),
+                                   dev->currentData().toString()},
+                                  {QStringLiteral("files"), arr},
+                                  {QStringLiteral("reason"), QStringLiteral("U盘导入")},
+                                  {QStringLiteral("operator"), m_operator->text()}},
+                      [this, status, job, done](const QJsonDocument &doc, bool ok,
+                                                const QString &err) {
+                        if (!ok) {
+                          done(false, err);
+                          return;
+                        }
+                        *job = doc.object().value(QStringLiteral("data"))
+                                   .toObject()
+                                   .value(QStringLiteral("job_id"))
+                                   .toString();
+                        status->setText(QStringLiteral("导入中… %1").arg(*job));
+                        auto *timer = new QTimer(this);
+                        timer->setInterval(1000);
+                        connect(timer, &QTimer::timeout, this,
+                                [this, status, job, timer]() {
+                                  api()->get(
+                                      QStringLiteral("firmware/import/jobs/%1").arg(*job),
+                                      [this, status, timer](const QJsonDocument &d,
+                                                            bool okd,
+                                                            const QString &e) {
+                                        if (!okd) { timer->stop(); status->setText(e); return; }
+                                        const QJsonObject j =
+                                            d.object().value(QStringLiteral("data")).toObject();
+                                        status->setText(
+                                            QStringLiteral("%1 %2 %3%")
+                                                .arg(j.value(QStringLiteral("state")).toString(),
+                                                     j.value(QStringLiteral("stage")).toString())
+                                                .arg(j.value(QStringLiteral("progress")).toDouble(), 0, 'f', 1));
+                                        const QString st =
+                                            j.value(QStringLiteral("state")).toString();
+                                        if (st == QStringLiteral("success") ||
+                                            st == QStringLiteral("failed") ||
+                                            st == QStringLiteral("cancelled")) {
+                                          timer->stop();
+                                          if (st == QStringLiteral("success")) load();
+                                        }
+                                      });
+                                });
+                        timer->start();
+                        done(true, QString());
+                      });
+                },
+                QStringLiteral("导入失败"));
           });
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
   connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
@@ -1292,34 +1322,66 @@ void FirmwarePage::openRemoteImport() {
                });
   });
   connect(start, &QPushButton::clicked, this,
-          [this, url, server, reason, status, job, timer]() {
-            if (url->text().trimmed().isEmpty()) return;
-            api()->post(QStringLiteral("firmware/import/remote"),
-                        QJsonObject{{QStringLiteral("line"), lineId()},
-                                    {QStringLiteral("url"), url->text().trimmed()},
-                                    {QStringLiteral("reason"), reason->text()},
-                                    {QStringLiteral("operator"), m_operator->text()},
-                                    {QStringLiteral("force_server"),
-                                     server->currentData().toInt()}},
-                        [status, job, timer](const QJsonDocument &doc, bool ok,
-                                             const QString &err) {
-                          if (!ok) { status->setText(err); return; }
-                          *job = doc.object().value(QStringLiteral("data"))
-                                     .toObject()
-                                     .value(QStringLiteral("job_id"))
-                                     .toString();
-                          status->setText(QStringLiteral("任务 %1 已启动").arg(*job));
-                          timer->start();
-                        });
+          [this, url, server, reason, status, job, timer, start, dlg]() {
+            if (url->text().trimmed().isEmpty()) {
+              status->setText(QStringLiteral("请输入下载地址"));
+              return;
+            }
+            runAction(
+                start, QStringLiteral("启动中…"),
+                QStringLiteral("下载任务已启动"), dlg,
+                [this, url, server, reason, status, job, timer](ActionDone done) {
+                  api()->post(
+                      QStringLiteral("firmware/import/remote"),
+                      QJsonObject{{QStringLiteral("line"), lineId()},
+                                  {QStringLiteral("url"), url->text().trimmed()},
+                                  {QStringLiteral("reason"), reason->text()},
+                                  {QStringLiteral("operator"), m_operator->text()},
+                                  {QStringLiteral("force_server"),
+                                   server->currentData().toInt()}},
+                      [status, job, timer, done](const QJsonDocument &doc, bool ok,
+                                                 const QString &err) {
+                        if (!ok) {
+                          done(false, err);
+                          return;
+                        }
+                        *job = doc.object().value(QStringLiteral("data"))
+                                   .toObject()
+                                   .value(QStringLiteral("job_id"))
+                                   .toString();
+                        status->setText(
+                            QStringLiteral("任务 %1 已启动").arg(*job));
+                        timer->start();
+                        done(true, QString());
+                      });
+                },
+                QStringLiteral("启动失败"));
           });
-  connect(cancel, &QPushButton::clicked, this, [this, status, job]() {
-    if (job->isEmpty()) return;
-    api()->post(QStringLiteral("firmware/import/jobs/%1/cancel").arg(*job),
-                QJsonObject(), [status](const QJsonDocument &, bool ok,
-                                        const QString &err) {
-                  status->setText(ok ? QStringLiteral("已取消") : err);
-                });
-  });
+  connect(cancel, &QPushButton::clicked, this,
+          [this, status, job, cancel, dlg]() {
+            if (job->isEmpty()) {
+              status->setText(QStringLiteral("没有进行中的任务"));
+              return;
+            }
+            runAction(cancel, QStringLiteral("取消中…"),
+                      QStringLiteral("已取消"), dlg,
+                      [this, status, job](ActionDone done) {
+                        api()->post(
+                            QStringLiteral("firmware/import/jobs/%1/cancel")
+                                .arg(*job),
+                            QJsonObject(),
+                            [status, done](const QJsonDocument &, bool ok,
+                                           const QString &err) {
+                              if (!ok) {
+                                done(false, err);
+                                return;
+                              }
+                              status->setText(QStringLiteral("已取消"));
+                              done(true, QString());
+                            });
+                      },
+                      QStringLiteral("取消失败"));
+          });
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
   connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
   lay->addWidget(buttons);

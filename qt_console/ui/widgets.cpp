@@ -12,6 +12,7 @@
 #include <QVBoxLayout>
 
 #include <memory>
+#include <atomic>
 
 PageHeader::PageHeader(const QString &title, QWidget *parent)
     : QWidget(parent) {
@@ -211,7 +212,7 @@ QLabel *mutedLabel(const QString &text, QWidget *parent) {
 void runAction(QPushButton *button, const QString &busyText,
                const QString &successText, QWidget *anchor,
                const std::function<void(ActionDone)> &request,
-               const QString &failureLabel) {
+               const QString &failureLabel, int timeoutMs) {
   if (!request || (button && button->property("pt_action_busy").toBool()))
     return;
   QPointer<QPushButton> btn(button);
@@ -223,23 +224,25 @@ void runAction(QPushButton *button, const QString &busyText,
     button->setText(busyText);
     button->setEnabled(false);
   }
-  auto finished = std::make_shared<bool>(false);
-  auto done = [btn, host, busyText, oldText, oldEnabled, successText,
-               failureLabel, finished](bool ok, const QString &error) {
-    if (*finished) return;
-    *finished = true;
-    if (btn) {
-      btn->setProperty("pt_action_busy", false);
-      // 调用方若在请求期间主动改了文案，不要覆盖。
-      if (btn->text() == busyText) btn->setText(oldText);
-      btn->setEnabled(oldEnabled);
-    }
+  auto finished = std::make_shared<std::atomic_bool>(false);
+  auto restore = [btn, busyText, oldText, oldEnabled]() {
+    if (!btn) return;
+    btn->setProperty("pt_action_busy", false);
+    // 调用方若在请求期间主动改了文案，不要覆盖。
+    if (btn->text() == busyText) btn->setText(oldText);
+    btn->setEnabled(oldEnabled);
+  };
+  auto done = [host, successText, failureLabel, finished,
+               restore](bool ok, const QString &error) {
+    if (finished->exchange(true)) return;
+    restore();
     QWidget *anchorWidget = host ? host.data() : nullptr;
     if (ok) {
-      if (!successText.isEmpty())
+      if (anchorWidget && !successText.isEmpty())
         Toast::show(anchorWidget, successText, false, 2500);
       return;
     }
+    if (!anchorWidget) return;
     QString text = error.trimmed();
     if (text.isEmpty()) text = QStringLiteral("未知错误");
     QString kind;
@@ -258,5 +261,14 @@ void runAction(QPushButton *button, const QString &busyText,
                 QStringLiteral("%1：%2").arg(prefix, text.left(300)), true,
                 4000);
   };
+  // 30 秒看门狗：request 任何分支漏调 done() 都不能让按钮永久卡在“处理中”。
+  QTimer::singleShot(qMax(1, timeoutMs), [finished, restore, host, timeoutMs]() {
+    if (finished->exchange(true)) return;
+    restore();
+    if (!host) return;
+    Toast::show(host.data(),
+                QStringLiteral("请求超时：%1 ms 无响应").arg(timeoutMs), true,
+                4000);
+  });
   request(done);
 }

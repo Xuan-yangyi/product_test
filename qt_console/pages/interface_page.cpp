@@ -546,7 +546,7 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   connect(m_loopTable, &QTableWidget::cellDoubleClicked, this,
           [this](int, int) { showLoopTest(); });
   connect(m_loopRefresh, &QPushButton::clicked, this,
-          [this]() { loadLoopTasks(); });
+          [this]() { loadLoopTasks(m_loopRefresh); });
 
   m_loopTimer = new QTimer(this);
   m_loopTimer->setInterval(3000);
@@ -583,15 +583,20 @@ void InterfacePage::setParams(const QJsonObject &params) {
   if (!taskId.isEmpty()) m_pendingLoopSelect = taskId;
 }
 
-void InterfacePage::loadLoopTasks() {
+void InterfacePage::loadLoopTasks(QPushButton *button) {
   if (!m_active || !m_loopTable) return;
-  api()->get(
+  auto request = [this](ActionDone done) {
+    api()->get(
       QStringLiteral("interface/loop/tasks"),
-      [this](const QJsonDocument &doc, bool ok, const QString &error) {
-        if (!m_active || !m_loopTable) return;
+      [this, done](const QJsonDocument &doc, bool ok, const QString &error) {
+        if (!m_active || !m_loopTable) {
+          if (done) done(false, QStringLiteral("页面已关闭"));
+          return;
+        }
         if (!ok) {
           m_loopHint->setText(
               QStringLiteral("循环任务读取失败：%1").arg(error.left(160)));
+          if (done) done(false, error);
           return;
         }
         const QJsonArray items =
@@ -800,7 +805,14 @@ void InterfacePage::loadLoopTasks() {
         // 刷机进度：写 OEM 后平台清 ATFT，板子重启由 U-Boot 自动 TFTP；
         // 这里显示每个工位的文件进度，并提示「请重启板子」。
         loadTftpProgress();
+        if (done) done(true, QString());
       });
+  };
+  if (button)
+    runAction(button, QStringLiteral("刷新中…"), QStringLiteral("循环任务已刷新"),
+              this, request, QStringLiteral("刷新失败"));
+  else
+    request(ActionDone());
 }
 
 void InterfacePage::loadTftpProgress() {

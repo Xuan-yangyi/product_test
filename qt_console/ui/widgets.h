@@ -107,7 +107,8 @@ using ActionDone = std::function<void(bool ok, const QString &error)>;
 void runAction(QPushButton *button, const QString &busyText,
                const QString &successText, QWidget *anchor,
                const std::function<void(ActionDone)> &request,
-               const QString &failureLabel = QString());
+               const QString &failureLabel = QString(),
+               int timeoutMs = 30000);
 
 // Convenience constructor for a muted label.
 QLabel *mutedLabel(const QString &text, QWidget *parent = nullptr);

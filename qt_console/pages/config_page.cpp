@@ -1052,18 +1052,23 @@ void ConfigPage::saveStations() {
          m_stationTable->item(row, 3) &&
              m_stationTable->item(row, 3)->checkState() == Qt::Checked}});
   }
-  api()->put(QStringLiteral("production/stations"),
-             QJsonObject{{QStringLiteral("stations"), stations}},
-             [this](const QJsonDocument &doc, bool ok, const QString &error) {
-               if (!ok) {
-                 showStatus(QStringLiteral("保存工位配置失败：%1")
-                                .arg(error),
-                            true);
-                 return;
-               }
-               showStatus(QStringLiteral("工位 IP 配置已保存"), false);
-               loadStations();
-             });
+  runAction(qobject_cast<QPushButton *>(sender()), QStringLiteral("保存中…"),
+            QStringLiteral("工位 IP 配置已保存"), this,
+            [this, stations](ActionDone done) {
+              api()->put(QStringLiteral("production/stations"),
+                         QJsonObject{{QStringLiteral("stations"), stations}},
+                         [this, done](const QJsonDocument &, bool ok,
+                                      const QString &error) {
+                           if (!ok) {
+                             done(false, error);
+                             return;
+                           }
+                           showStatus(QStringLiteral("工位 IP 配置已保存"), false);
+                           loadStations();
+                           done(true, QString());
+                         });
+            },
+            QStringLiteral("保存失败"));
 }
 
 void ConfigPage::loadIdhPlatform() {
@@ -1091,16 +1096,22 @@ void ConfigPage::saveIdhPlatform() {
     body.insert(QStringLiteral("enabled"), m_idhEnabled->isChecked());
   if (m_idhAutoFill)
     body.insert(QStringLiteral("auto_fill"), m_idhAutoFill->isChecked());
-  api()->post(QStringLiteral("idh/config"), body,
-              [this](const QJsonDocument &doc, bool ok, const QString &error) {
-                if (!ok) {
-                  showStatus(QStringLiteral("保存平台配置失败：%1")
-                                 .arg(error),
-                             true);
-                  return;
-                }
-                showStatus(QStringLiteral("工单平台配置已保存"), false);
-              });
+  runAction(qobject_cast<QPushButton *>(sender()), QStringLiteral("保存中…"),
+            QStringLiteral("工单平台配置已保存"), this,
+            [this, body](ActionDone done) {
+              api()->post(QStringLiteral("idh/config"), body,
+                          [this, done](const QJsonDocument &, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error);
+                              return;
+                            }
+                            showStatus(
+                                QStringLiteral("工单平台配置已保存"), false);
+                            done(true, QString());
+                          });
+            },
+            QStringLiteral("保存失败"));
 }
 
 QWidget *ConfigPage::buildOtaTab() {
@@ -1320,23 +1331,29 @@ void ConfigPage::saveOtaConfig() {
     body.insert(QStringLiteral("auto_check"), m_otaAutoCheck->isChecked());
   if (m_otaInterval)
     body.insert(QStringLiteral("interval_hours"), m_otaInterval->value());
-  api()->post(QStringLiteral("system/update/config"), body,
-              [this](const QJsonDocument &doc, bool ok, const QString &error) {
-                if (!ok) {
-                  showStatus(QStringLiteral("保存升级配置失败：%1").arg(error),
-                             true);
-                  return;
-                }
-                showStatus(QStringLiteral("升级配置已保存"), false);
-                const QString version =
-                    doc.object()
-                        .value(QStringLiteral("current_version"))
-                        .toString();
-                if (m_otaCurrent && !version.isEmpty())
-                  m_otaCurrent->setText(
-                      QStringLiteral("当前版本 %1").arg(version));
-                refreshOtaStatus();
-              });
+  runAction(m_otaSave, QStringLiteral("保存中…"),
+            QStringLiteral("升级配置已保存"), this,
+            [this, body](ActionDone done) {
+              api()->post(QStringLiteral("system/update/config"), body,
+                          [this, done](const QJsonDocument &doc, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error);
+                              return;
+                            }
+                            showStatus(QStringLiteral("升级配置已保存"), false);
+                            const QString version =
+                                doc.object()
+                                    .value(QStringLiteral("current_version"))
+                                    .toString();
+                            if (m_otaCurrent && !version.isEmpty())
+                              m_otaCurrent->setText(
+                                  QStringLiteral("当前版本 %1").arg(version));
+                            refreshOtaStatus();
+                            done(true, QString());
+                          });
+            },
+            QStringLiteral("保存失败"));
 }
 
 void ConfigPage::checkOta() {
@@ -1791,23 +1808,30 @@ void ConfigPage::saveTestOptions() {
 
   const QString name = m_selectedName;
   const QPointer<ConfigPage> self(this);
-  api()->put(QStringLiteral("config/profiles/%1/test-options")
-                 .arg(encodePathSegment(name)),
-             QJsonObject{{QStringLiteral("test_options"), options}},
-             [self, options](const QJsonDocument &doc, bool ok,
-                             const QString &error) {
-               if (!self) return;
-               if (!ok) {
-                 self->showStatus(
-                     QStringLiteral("保存测试选项失败：%1")
-                         .arg(detailOf(doc, error)),
-                     true);
-                 return;
-               }
-               self->m_selectedProfile.insert(QStringLiteral("test_options"),
-                                              options);
-               self->showStatus(QStringLiteral("测试选项已保存"), false);
-             });
+  runAction(m_saveOptsBtn, QStringLiteral("保存中…"),
+            QStringLiteral("测试选项已保存"), this,
+            [this, self, options, name](ActionDone done) {
+              api()->put(QStringLiteral("config/profiles/%1/test-options")
+                             .arg(encodePathSegment(name)),
+                         QJsonObject{{QStringLiteral("test_options"), options}},
+                         [self, options, done](const QJsonDocument &, bool ok,
+                                               const QString &error) {
+                           if (!self) {
+                             done(false, error);
+                             return;
+                           }
+                           if (!ok) {
+                             done(false, error);
+                             return;
+                           }
+                           self->m_selectedProfile.insert(
+                               QStringLiteral("test_options"), options);
+                           self->showStatus(
+                               QStringLiteral("测试选项已保存"), false);
+                           done(true, QString());
+                         });
+            },
+            QStringLiteral("保存失败"));
 }
 
 void ConfigPage::createProfile() {
@@ -2055,18 +2079,25 @@ void ConfigPage::testAiConfig() {
 
 void ConfigPage::reloadAiConfig() {
   const QPointer<ConfigPage> self(this);
-  api()->post(QStringLiteral("ai/config/reload"), QJsonObject(),
-              [self](const QJsonDocument &, bool ok, const QString &error) {
-                if (!self) return;
-                if (!ok) {
-                  self->showStatus(
-                      QStringLiteral("重新加载 AI 配置失败：%1").arg(error),
-                      true);
-                  return;
-                }
-                self->showStatus(QStringLiteral("AI 配置已重新加载"), false);
-                self->loadAiConfig();
-              });
+  runAction(qobject_cast<QPushButton *>(sender()), QStringLiteral("加载中…"),
+            QStringLiteral("AI 配置已重新加载"), this,
+            [this, self](ActionDone done) {
+              api()->post(QStringLiteral("ai/config/reload"), QJsonObject(),
+                          [self, done](const QJsonDocument &, bool ok,
+                                       const QString &error) {
+                            if (!ok) {
+                              done(false, error);
+                              return;
+                            }
+                            if (self) {
+                              self->showStatus(
+                                  QStringLiteral("AI 配置已重新加载"), false);
+                              self->loadAiConfig();
+                            }
+                            done(true, QString());
+                          });
+            },
+            QStringLiteral("重新加载失败"));
 }
 
 void ConfigPage::loadNetwork() {

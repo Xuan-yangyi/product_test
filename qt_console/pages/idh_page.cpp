@@ -758,7 +758,7 @@ void IdhPage::loadHistory() {
                  connect(detail, &QPushButton::clicked, this,
                          [this, code]() { openHistoryDetail(code); });
                  connect(load, &QPushButton::clicked, this,
-                         [this, code]() { loadSavedOrder(code); });
+                         [this, code, load]() { loadSavedOrder(code, load); });
                  opsLayout->addWidget(detail);
                  opsLayout->addWidget(load);
                  opsLayout->addStretch(1);
@@ -2051,33 +2051,39 @@ void IdhPage::openHistoryDetail(const QString &testCode) {
   dialog->exec();
 }
 
-void IdhPage::loadSavedOrder(const QString &testCode) {
+void IdhPage::loadSavedOrder(const QString &testCode, QPushButton *button) {
   const QString code = testCode.trimmed().toUpper();
   if (code.isEmpty()) return;
-  api()->get(
-      QStringLiteral("idh/work-orders/") + code,
-      [this, code](const QJsonDocument &doc, bool ok, const QString &error) {
-        if (!ok) {
-          showError(QStringLiteral("载入工单失败：%1")
-                        .arg(apiError(doc, error)));
-          return;
-        }
-        const QJsonObject data =
-            doc.object().value(QStringLiteral("data")).toObject();
-        const QJsonObject order =
-            data.value(QStringLiteral("order")).toObject();
-        if (order.isEmpty()) {
-          showError(QStringLiteral("工单快照为空"));
-          return;
-        }
-        m_order = order;
-        m_order.insert(QStringLiteral("test_code"),
-                       jstr(data, "test_code", code));
-        m_importInfo = QJsonObject();
-        m_codeInput->setText(code);
-        showOrder();
-        emit statusMessage(QStringLiteral("已载入工单 %1").arg(code), false);
-      });
+  runAction(button, QStringLiteral("载入中…"), QStringLiteral("已载入工单"),
+            this, [this, code](ActionDone done) {
+              api()->get(
+                  QStringLiteral("idh/work-orders/") + code,
+                  [this, code, done](const QJsonDocument &doc, bool ok,
+                                     const QString &error) {
+                    if (!ok) {
+                      done(false, error);
+                      return;
+                    }
+                    const QJsonObject data =
+                        doc.object().value(QStringLiteral("data")).toObject();
+                    const QJsonObject order =
+                        data.value(QStringLiteral("order")).toObject();
+                    if (order.isEmpty()) {
+                      done(false, QStringLiteral("工单快照为空"));
+                      return;
+                    }
+                    m_order = order;
+                    m_order.insert(QStringLiteral("test_code"),
+                                   jstr(data, "test_code", code));
+                    m_importInfo = QJsonObject();
+                    m_codeInput->setText(code);
+                    showOrder();
+                    emit statusMessage(
+                        QStringLiteral("已载入工单 %1").arg(code), false);
+                    done(true, QString());
+                  });
+            },
+            QStringLiteral("载入失败"));
 }
 
 void IdhPage::fillResults() {
@@ -2088,22 +2094,28 @@ void IdhPage::fillResults() {
         QStringLiteral("返工单测试完成自动回填，补传用 outbox"), false);
     return;
   }
-  api()->post(
-      QStringLiteral("idh/fill"),
-      QJsonObject{{QStringLiteral("wo_no"), jstr(m_order, "wo_no")},
-                  {QStringLiteral("test_code"), orderCode()}},
-      [this](const QJsonDocument &doc, bool ok, const QString &error) {
-        if (!ok) {
-          showError(QStringLiteral("回填失败：%1").arg(apiError(doc, error)));
-          return;
-        }
-        const QJsonObject data =
-            doc.object().value(QStringLiteral("data")).toObject();
-        emit statusMessage(
-            QStringLiteral("已回填 %1 个 SN 测试结果")
-                .arg(jint(data, "updated")),
-            false);
-      });
+  runAction(m_fillButton, QStringLiteral("回填中…"), QStringLiteral("回填完成"),
+            this, [this](ActionDone done) {
+              api()->post(
+                  QStringLiteral("idh/fill"),
+                  QJsonObject{{QStringLiteral("wo_no"), jstr(m_order, "wo_no")},
+                              {QStringLiteral("test_code"), orderCode()}},
+                  [this, done](const QJsonDocument &doc, bool ok,
+                               const QString &error) {
+                    if (!ok) {
+                      done(false, error);
+                      return;
+                    }
+                    const QJsonObject data =
+                        doc.object().value(QStringLiteral("data")).toObject();
+                    emit statusMessage(
+                        QStringLiteral("已回填 %1 个 SN 测试结果")
+                            .arg(jint(data, "updated")),
+                        false);
+                    done(true, QString());
+                  });
+            },
+            QStringLiteral("回填失败"));
 }
 
 void IdhPage::copySns() {

@@ -100,6 +100,22 @@ class TestActionFeedback : public QObject {
     shot(host, QStringLiteral("04_network_error"));
     host->deleteLater();
   }
+
+  void timeoutRestoresButtonAndShowsToast() {
+    QPushButton *button = nullptr;
+    QWidget *host = makeHost(&button, QStringLiteral("超时示例"));
+    runAction(button, QStringLiteral("处理中…"), QString(), host,
+              [](ActionDone) { /* 故意不调用 done */ },
+              QStringLiteral("超时失败"), 120);
+    QCOMPARE(button->isEnabled(), false);
+    QCOMPARE(button->text(), QStringLiteral("处理中…"));
+    QTest::qWait(260);
+    QCOMPARE(button->isEnabled(), true);
+    QCOMPARE(button->text(), QStringLiteral("超时示例"));
+    QVERIFY(findToast(host, QStringLiteral("请求超时")));
+    shot(host, QStringLiteral("05_timeout"));
+    host->deleteLater();
+  }
 };
 
 QTEST_MAIN(TestActionFeedback)

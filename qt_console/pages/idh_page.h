@@ -59,7 +59,7 @@ class IdhPage : public PageWidget {
   void createAgingFromIps(const QStringList &ips);
   void createTasks();
   void openHistoryDetail(const QString &testCode);
-  void loadSavedOrder(const QString &testCode);
+  void loadSavedOrder(const QString &testCode, QPushButton *button = nullptr);
   void fillResults();
   void copySns();
 
