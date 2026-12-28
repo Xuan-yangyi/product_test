@@ -52,7 +52,7 @@
 |---|---|---|---|
 | **扩展现有命令控制台（推荐）** | 单命令 + stdout/stderr + 退出码 + 快捷命令 + 历史输入；入口扩到工位/设备页 | **2–3** | 后端已有白名单/限流/超时/截断/审计，主要补入口、operator、粘贴、历史 |
 | 完整 PTY 终端（QTermWidget 0.17） | VT100/ANSI，vim/top 可交互 | **3–5 + 法务** | apt 有 `libqtermwidget5-0 0.17.0`（Qt5），库 425KB + data 189KB + fonts-hack 2.5MB；**GPL-2.0+**；PTY 无法逐命令审计 |
-| libssh2 + 自研终端 | 同上 | **5–8** | 还要终端模拟器，不建议 |
+| libssh2（仅 SSH 通道） | 可做 PTY 通道，但终端模拟另计 | **1–2** | 不作为完整终端方案；终端部分见 libvterm 行 |
 | libvterm（MIT，77KB）+ 自绘 | VT100 解析现成，但选中/滚回/resize/鼠标/CJK 宽字符全要自己做 | **11–16** | 仅当 GPL 不可接受且确需完整终端时考虑 |
 | 现有“伪终端” | 基本 shell、简单交互；ANSI 被剥掉，vim 不可用，top 输出可读但会错位 | **0（已有）** | 只适合临时看状态，不适合作为正式能力 |
 
@@ -110,27 +110,14 @@
 **推荐：A + F（3 人日左右）。** 交互式 shell 先保留给老化调试，但要么加后端会话审计
 + 白名单，要么明确标注“研发调试、非产测操作”；不建议再投入 PTY 终端和中文输入。
 
-## 8. 与另一份并发评估的差异（2026-12-28 19:59）
+## 8. 与并发评估的合并说明（2026-12-28）
 
-同目录还有一份并发产出的 `docs/qt-shell-debug-feasibility-20261228.md`。结论方向一致
-（v1 命令控制台、中文输入不做），差异在：
+同任务另有一份并发评估稿，已合并进本文，不再单独保留。并集后的口径：
 
-- 该文按“从零实现”估算命令控制台 **4–6 人日**；本评估发现
-  `SshExecDialog` + `POST /devices/{ip}/exec` **已经存在**，因此扩展现有实现
-  **2–3 人日** 即可；
-- 该文补充的 **libvterm（MIT，77KB）** 已纳入上表，作为 GPL 不可接受时的完整终端备选；
-- 该文强调的 **resize/SIGWINCH** 必须项成立：QTermWidget/KPty 已处理，自绘方案必须自己做；
-- 两份都认可：完整 PTY 无法逐命令审计，这是 v1 选命令控制台的主要理由。
-
-建议以本文件为口径（计入现有实现），另一份保留作细节参考。
-
-## 9. 上机待验证（各 10 分钟，不改代码）
-
-1. EGLFS 下应用内 `QClipboard::setText/text` 是否与 offscreen/minimal 一致（复制一段输出再粘贴回命令框）。
-2. 现有“SSH 控制台”对 `10.80.40.64:22`（SM13 工位）能否连通；`10.80.40.36:22` 当前从 SE9 访问是 **closed**，需要确认 DUT 是否开 sshd。
-3. 若考虑 QTermWidget/VK，先在独立 rootfs 或测试板验证包依赖与 LLVMpipe 性能，不直接装到产测机。
-
----
+- 命令控制台按“**已有** `SshExecDialog` + `POST /devices/{ip}/exec`”估算，扩展为 **2–3 人日**；
+- 完整终端两条路：QTermWidget（GPL-2+）**3–5 人日**；libvterm（MIT）+ 自绘 **11–16 人日**；
+- **resize/SIGWINCH** 是完整终端的必须项：QTermWidget/KPty 已处理，自绘方案必须自己做；
+- 完整 PTY 无法逐命令审计，这是 v1 选命令控制台的主要理由。
 
 ## 9. 补充（product_test，2026-12-28 20:05）：键鼠确认 + 三处设计约束
 
@@ -178,19 +165,19 @@ EGLFS 下 **QClipboard 可用性**：无系统剪贴板；Qt 在无平台剪贴�
 | 许可 | **GPL-2+**（Debian copyright 个别文件 LGPL-2+/BSD/public-domain，但含 GPL-2+ 文件，整体按 GPL-2+ 处理） | **MIT**（已核对 Debian copyright：License: MIT） |
 | 体积 | 425 KB + data 189 KB + utf8proc 363 KB ≈ **1.0 MB**（fonts-hack 是 Recommends，可省 2.5 MB） | **77 KB** + 自绘代码 |
 | 交互终端 | 开箱即用（VT100/ANSI、vim/top、选中、滚回、SIGWINCH） | 解析有，**渲染/选中/滚回/resize 全自己做** |
-| 工作量（估） | **3–5 人日**（含打包/快捷键/审计入口） | **6–10 人日**（约为 A 的 2 倍） |
+| 工作量（估） | **3–5 人日**（含打包/快捷键/审计入口） | **11–16 人日**（约为 A 的 3 倍） |
 | 对外交付 | **不可直接链接**（会把 console 整体拖成 GPL-2+；除非 GPL 发布或换商业授权） | 可用（MIT 无传染） |
 | 维护 | 上游 Konsole 血统，成熟；但 Qt5 0.17 版本较老 | 自研终端模拟，长期维护成本高 |
 
 **B 的 VT100 覆盖风险（写清楚）**：libvterm 的解析层覆盖 VT220/xterm 大部分序列，
 但**宽字符/CJK 对齐、组合字符、bracketed paste、鼠标上报、alternate screen、scrollback、
 选中模型、窗口 resize** 都在自绘层；这些正是“看起来能用、边界场景崩”的高发区，
-回归面约为 A 的 2 倍。**只有“对外交付且不能 GPL”时才选 B。**
+回归面约为 A 的 3 倍。**只有“对外交付且不能 GPL”时才选 B。**
 
 ### 9.6 对本文 §3/§7 工作量表的修正
 
-- §3 的 “libssh2 + 自研终端 5–8 人日” 是“传输 + 终端”合在一起的粗估；
-  按终端组件拆开：**QTermWidget 3–5 人日**，**libvterm 自绘 6–10 人日**（不含 SSH 传输）。
+- §3 把“SSH 传输”和“终端模拟”拆开：libssh2 通道本身 1–2 人日；
+  终端组件：**QTermWidget 3–5 人日**，**libvterm 自绘 11–16 人日**（均不含 SSH 传输）。
 - 现有 `SshShellDialog` 是“伪终端”（ANSI 被剥离、无 resize、密码在 argv、无白名单/审计），
   **不能算完整终端资产**；要么整改，要么只保留给研发临时用。
 
@@ -198,5 +185,11 @@ EGLFS 下 **QClipboard 可用性**：无系统剪贴板；Qt 在无平台剪贴�
 
 - **首选**：扩展现有命令控制台（`SshExecDialog` + `/devices/{ip}/exec`）到工位/设备页，
   白名单收紧为 `station_config` 的 enabled 工位，补 operator 审计与文件粘贴兜底：**2–3 人日**。
-- 完整终端：**内部工具**可选 A（QTermWidget，3–5 人日）；**对外交付**只能选 B（libvterm，6–10 人日）。
+- 完整终端：**内部工具**可选 A（QTermWidget，3–5 人日）；**对外交付**只能选 B（libvterm，11–16 人日）。
 - 中文输入：**不做**。
+
+## 10. 上机待验证（各 10 分钟，不改代码）
+
+1. EGLFS 下应用内 `QClipboard::setText/text` 是否与 offscreen/minimal 一致（复制一段输出再粘贴回命令框）。
+2. 现有“SSH 控制台”对 `10.80.40.64:22`（SM13 工位）能否连通；`10.80.40.36:22` 当前从 SE9 访问是 **closed**，需要确认 DUT 是否开 sshd。
+3. 若考虑 QTermWidget/VK，先在独立 rootfs 或测试板验证包依赖与 LLVMpipe 性能，不直接装到产测机。
