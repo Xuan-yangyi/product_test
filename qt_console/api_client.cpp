@@ -25,12 +25,16 @@ bool parseReply(QNetworkReply *reply, QByteArray *raw, QJsonDocument *doc,
   const bool jsonOk = empty || perr.error == QJsonParseError::NoError;
   const bool ok = transportOk && (*http == 0 || *http < 400) && jsonOk;
 
-  if (!transportOk) {
-    *error = reply->errorString();
-  } else if (*http >= 400) {
+  if (*http >= 400) {
+    // Qt turns HTTP 4xx/5xx into a transport error and its errorString() only
+    // says "Error transferring ... server replied: Conflict", hiding the
+    // FastAPI {"detail": "..."} message.  Surface the status and body so
+    // callers can show the backend reason (e.g. loop budget exhausted 409).
     *error = QStringLiteral("HTTP %1: %2")
                  .arg(*http)
                  .arg(QString::fromUtf8(raw->left(300)));
+  } else if (!transportOk) {
+    *error = reply->errorString();
   } else if (!jsonOk) {
     *error = QStringLiteral("JSON: %1").arg(perr.errorString());
   }

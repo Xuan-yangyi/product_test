@@ -206,6 +206,27 @@ QString lineTextForProfile(const QJsonObject &profile, ProductLine line) {
   return text;
 }
 
+// 配置列表里的型号决定固件升级 tab 的产品线，避免工人手选错线。
+ProductLine profileProductLine(const QJsonObject &profile, ProductLine fallback) {
+  const QString model =
+      profile.value(QStringLiteral("product_model")).toString().trimmed().toUpper();
+  const QString testType =
+      profile.value(QStringLiteral("test_type")).toString().trimmed().toLower();
+  if (model == QStringLiteral("SM13") || testType.startsWith(QStringLiteral("sm13")))
+    return ProductLine::SM13;
+  if (model == QStringLiteral("SE13") || model == QStringLiteral("X2") ||
+      testType.startsWith(QStringLiteral("se13")))
+    return ProductLine::X2;
+  if (model == QStringLiteral("SE9") || model == QStringLiteral("ATHENA2") ||
+      model == QStringLiteral("EVB") || model == QStringLiteral("BM1688") ||
+      testType.startsWith(QStringLiteral("se9")) ||
+      testType.startsWith(QStringLiteral("evb")))
+    return ProductLine::Athena2;
+  // 未知型号也不能默认落到当前产线，交给固件页显示“不走固件升级”。
+  if (!model.isEmpty() || !testType.isEmpty()) return ProductLine::Athena2;
+  return fallback;
+}
+
 QWidget *makeProfileItemWidget(const QJsonObject &profile) {
   auto *widget = new QWidget;
   widget->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -361,12 +382,28 @@ ConfigPage::ConfigPage(ApiClient *api, QWidget *parent)
   buildUi();
 }
 
-void ConfigPage::showOtaTab() {
-  if (!m_tabs) return;
-  if (m_otaIndex >= 0) {
-    m_tabs->setTabVisible(m_otaIndex, true);
-    m_tabs->setCurrentIndex(m_otaIndex);
-  }
+void ConfigPage::showOtaDialog() {
+  if (!m_otaWidget) return;
+  auto *dlg = new QDialog(this);
+  dlg->setAttribute(Qt::WA_DeleteOnClose, true);
+  dlg->setWindowTitle(QStringLiteral("软件升级"));
+  dlg->resize(900, 680);
+  auto *lay = new QVBoxLayout(dlg);
+  lay->setContentsMargins(12, 12, 12, 12);
+  m_otaWidget->setParent(dlg);
+  m_otaWidget->show();
+  lay->addWidget(m_otaWidget, 1);
+  auto *box = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
+  connect(box, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+  lay->addWidget(box);
+  connect(dlg, &QDialog::finished, this, [this](int) {
+    if (!m_otaWidget) return;
+    m_otaWidget->setParent(this);
+    m_otaWidget->hide();
+  });
+  loadOta();
+  refreshOtaStatus();
+  dlg->open();
 }
 
 void ConfigPage::buildUi() {
@@ -438,15 +475,13 @@ void ConfigPage::buildUi() {
   m_tabs->addTab(buildStationTab(), QStringLiteral("工位/平台"));
   m_firmwareTab = new FirmwarePage(api(), m_rightCard);
   m_tabs->addTab(m_firmwareTab, QStringLiteral("固件升级"));
-  // 软件升级从 tab 行移除，改由左下导航「软件升级」进入（只保留隐藏页）。
-  m_otaIndex = m_tabs->addTab(buildOtaTab(), QStringLiteral("软件升级"));
-  m_tabs->setTabVisible(m_otaIndex, false);
-  connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
+  // 软件升级不再放进 tab 行：做成左下导航触发的独立弹窗。
+  m_otaWidget = buildOtaTab();
+  m_otaWidget->setParent(this);
+  m_otaWidget->hide();
+  connect(m_tabs, &QTabWidget::currentChanged, this, [this](int) {
     if (m_firmwareTab && m_tabs->currentWidget() == m_firmwareTab)
       m_firmwareTab->activate();
-    if (m_otaIndex >= 0 && index != m_otaIndex &&
-        m_tabs->isTabVisible(m_otaIndex))
-      m_tabs->setTabVisible(m_otaIndex, false);
   });
   rightLayout->addWidget(m_tabs, 1);
   body->addWidget(m_rightCard, 1);
@@ -826,6 +861,7 @@ void ConfigPage::deactivate() {
 
 void ConfigPage::onProductLineChanged(ProductLine line) {
   m_line = line;
+  if (m_firmwareTab) m_firmwareTab->onProductLineChanged(line);
   loadProfiles(defaultProfileForLine());
 }
 
@@ -1500,6 +1536,8 @@ void ConfigPage::selectProfile(const QString &name) {
 
 void ConfigPage::fillProfileDetail() {
   const QJsonObject profile = m_selectedProfile;
+  if (m_firmwareTab)
+    m_firmwareTab->onProductLineChanged(profileProductLine(profile, m_line));
   const QString name = profile.value(QStringLiteral("name")).toString();
   const QString moduleType =
       profile.value(QStringLiteral("module_type")).toString();

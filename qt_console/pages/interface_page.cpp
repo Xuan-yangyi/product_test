@@ -129,6 +129,45 @@ QString interactionKey(const QJsonObject &request) {
          request.value(QStringLiteral("message")).toString();
 }
 
+// FastAPI error bodies carry {"detail": ...}; surface the backend reason
+// instead of "HTTP 409: {...}" / "Error transferring ...".
+QString detailOf(const QJsonDocument &doc, const QString &fallback) {
+  if (doc.isObject()) {
+    const QJsonValue detail = doc.object().value(QStringLiteral("detail"));
+    if (detail.isString() && !detail.toString().isEmpty())
+      return detail.toString();
+    if (detail.isArray()) {
+      QStringList parts;
+      for (const QJsonValue &value : detail.toArray()) {
+        QString message =
+            value.toObject().value(QStringLiteral("msg")).toString();
+        if (message.isEmpty()) message = value.toString();
+        if (!message.isEmpty()) parts << message;
+      }
+      if (!parts.isEmpty()) return parts.join(QStringLiteral("; "));
+    }
+  }
+  if (fallback.startsWith(QStringLiteral("HTTP "))) {
+    const int colon = fallback.indexOf(QStringLiteral(": "));
+    if (colon > 0) {
+      const QJsonDocument inner =
+          QJsonDocument::fromJson(fallback.mid(colon + 2).toUtf8());
+      const QJsonValue detail =
+          inner.object().value(QStringLiteral("detail"));
+      if (detail.isString() && !detail.toString().isEmpty())
+        return detail.toString();
+    }
+  }
+  return fallback;
+}
+
+QString actionLabel(const QString &action) {
+  if (action == QStringLiteral("pause")) return QStringLiteral("暂停");
+  if (action == QStringLiteral("resume")) return QStringLiteral("恢复");
+  if (action == QStringLiteral("stop")) return QStringLiteral("停止");
+  return action;
+}
+
 }  // namespace
 
 InterfacePage::InterfacePage(ApiClient *api, QWidget *parent)
@@ -485,6 +524,8 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
                            QStringLiteral("轮次"),
                            QStringLiteral("当前步骤/说明"),
                            QStringLiteral("最近结果"),
+                           QStringLiteral("返工"),
+                           QStringLiteral("重贴标签"),
                            QStringLiteral("任务"),
                            QStringLiteral("操作")});
   m_loopTable->setMinimumHeight(150);
@@ -495,9 +536,11 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   m_loopTable->horizontalHeader()->setSectionResizeMode(
       5, QHeaderView::Stretch);
   m_loopTable->horizontalHeader()->setSectionResizeMode(
-      8, QHeaderView::ResizeToContents);
-  // 第 7 列只存任务 id，用于选中/操作，不显示
-  m_loopTable->setColumnHidden(7, true);
+      10, QHeaderView::ResizeToContents);
+  // 第 9 列只存任务 id，用于选中/操作，不显示
+  m_loopTable->setColumnHidden(9, true);
+  m_loopTable->setColumnWidth(7, 120);
+  m_loopTable->setColumnWidth(8, 120);
   m_loopCard->addWidget(m_loopTable);
 
   connect(m_loopTable, &QTableWidget::cellDoubleClicked, this,
@@ -516,7 +559,7 @@ QString InterfacePage::selectedLoopId() const {
   if (!m_loopTable) return QString();
   const int row = m_loopTable->currentRow();
   if (row < 0) return QString();
-  QTableWidgetItem *cell = m_loopTable->item(row, 7);
+  QTableWidgetItem *cell = m_loopTable->item(row, 9);
   return cell ? cell->text() : QString();
 }
 
@@ -533,6 +576,11 @@ bool InterfacePage::selectLoopTask(const QString &id) {
   if (row < 0 || !m_loopTable) return false;
   m_loopTable->selectRow(row);
   return true;
+}
+
+void InterfacePage::setParams(const QJsonObject &params) {
+  const QString taskId = params.value(QStringLiteral("task_id")).toString();
+  if (!taskId.isEmpty()) m_pendingLoopSelect = taskId;
 }
 
 void InterfacePage::loadLoopTasks() {
@@ -619,11 +667,41 @@ void InterfacePage::loadLoopTasks() {
             if (!stepText.isEmpty()) stepText += QStringLiteral(" · ");
             stepText += message;
           }
-          m_loopTable->setItem(row, 5, mk(stepText.left(220)));
+          const QString versionWarning =
+              task.value(QStringLiteral("version_warning")).toString().trimmed();
+          auto *stepCell = mk(stepText.left(220));
+          if (!versionWarning.isEmpty()) {
+            if (!stepCell->text().isEmpty()) stepCell->setText(stepCell->text() + QStringLiteral(" · "));
+            stepCell->setText(stepCell->text() +
+                              QStringLiteral("⚠ 固件版本告警（见详情）"));
+            stepCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
+            stepCell->setToolTip(versionWarning);
+          }
+          m_loopTable->setItem(row, 5, stepCell);
           m_loopTable->setItem(row, 6, mk(result.left(200)));
+          // G5：返工任务在列表加“返工”标识与 relabel 状态列
+          const QString orderType =
+              task.value(QStringLiteral("order_type")).toString().trimmed().toLower();
+          const bool reworkTask = orderType == QStringLiteral("rework");
+          auto *reworkCell = mk(reworkTask ? QStringLiteral("返工") : QStringLiteral("-"));
+          if (reworkTask) {
+            reworkCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
+            reworkCell->setText(
+                QStringLiteral("返工·%1")
+                    .arg(task.value(QStringLiteral("identity_policy")).toString()));
+          }
+          m_loopTable->setItem(row, 7, reworkCell);
+          const bool relabel = ReworkRelabel::required(task);
+          auto *relabelCell = mk(
+              reworkTask ? (relabel ? QStringLiteral("需要（重贴）")
+                                    : QStringLiteral("不需要"))
+                         : QStringLiteral("-"));
+          if (relabel)
+            relabelCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
+          m_loopTable->setItem(row, 8, relabelCell);
           const QString taskId =
               task.value(QStringLiteral("id")).toString();
-          m_loopTable->setItem(row, 7, mk(taskId));
+          m_loopTable->setItem(row, 9, mk(taskId));
 
           // 操作列：与 Web 接口测试页一致，操作按钮放在表格最后一列，
           // 不再放在卡片标题栏（标题栏只保留刷新）。
@@ -703,11 +781,15 @@ void InterfacePage::loadLoopTasks() {
                   });
           }
           opsLayout->addStretch(1);
-          m_loopTable->setCellWidget(row, 8, ops);
+          m_loopTable->setCellWidget(row, 10, ops);
         }
         m_loopTable->setUpdatesEnabled(true);
-        if (selected >= 0 && selected < items.size())
+        if (!m_pendingLoopSelect.isEmpty() && selectLoopTask(m_pendingLoopSelect)) {
+          m_pendingLoopSelect.clear();
+        } else if (selected >= 0 && selected < items.size()) {
           m_loopTable->selectRow(selected);
+        }
+        maybePromptRelabel(items);
         m_loopHint->setText(
             items.isEmpty()
                 ? QStringLiteral("还没有接口循环任务。在「工单任务」里选择"
@@ -757,30 +839,81 @@ void InterfacePage::loadTftpProgress() {
       });
 }
 
+void InterfacePage::maybePromptRelabel(const QJsonArray &items) {
+  for (const QJsonValue &value : items) {
+    const QJsonObject task = value.toObject();
+    if (!ReworkRelabel::required(task)) continue;
+    const QString status =
+        task.value(QStringLiteral("status")).toString().trimmed().toLower();
+    const QString lastResult =
+        task.value(QStringLiteral("last_result")).toString().trimmed().toLower();
+    const bool finished =
+        status == QStringLiteral("stopped") &&
+        (lastResult == QStringLiteral("pass") ||
+         lastResult == QStringLiteral("fail"));
+    if (!finished) continue;
+    const QString taskId = task.value(QStringLiteral("id")).toString();
+    if (taskId.isEmpty() || m_relabelPrompted.contains(taskId)) continue;
+    m_relabelPrompted.insert(taskId);
+    const QString newSn = ReworkRelabel::newDeviceSn(task);
+    // 任务完成且 relabel_required=1：显著提示，不必打开详情（非模态，
+    // 不阻塞 3 秒轮询与其它操作）
+    auto *box = new QMessageBox(
+        QMessageBox::Warning, QStringLiteral("请重贴标签"),
+        QStringLiteral("返工任务 %1 已完成，请重贴标签（新 DEVICE_SN=%2）")
+            .arg(taskId, newSn.isEmpty() ? QStringLiteral("-") : newSn),
+        QMessageBox::Ok, this);
+    box->setObjectName(QStringLiteral("relabelPromptDialog"));
+    box->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setModal(false);
+    box->show();
+  }
+}
+
 void InterfacePage::loopAction(const QString &action) {
   const QString id = selectedLoopId();
   if (id.isEmpty()) {
     Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
     return;
   }
+  QJsonObject body;
+  if (action == QStringLiteral("resume")) {
+    const int row = loopRowById(id);
+    if (row >= 0 && row < m_loopTasks.size()) {
+      const QJsonObject task = m_loopTasks.at(row);
+      const int maxCycles = task.value(QStringLiteral("max_cycles")).toInt();
+      const int cycle = task.value(QStringLiteral("current_cycle")).toInt();
+      if (maxCycles > 0 && cycle >= maxCycles) {
+        bool ok = false;
+        const int newMax = QInputDialog::getInt(
+            this, QStringLiteral("提高计划轮次"),
+            QStringLiteral("任务已完成计划轮次（%1/%2），恢复前需要提高计划轮次。\n"
+                           "请输入新的计划轮次（必须大于 %3）：")
+                .arg(cycle)
+                .arg(maxCycles)
+                .arg(cycle),
+            cycle + 1, cycle + 1, 1000000, 1, &ok);
+        if (!ok) return;
+        body.insert(QStringLiteral("max_cycles"), newMax);
+      }
+    }
+  }
   api()->post(
       QStringLiteral("interface/loop/tasks/") + id + QLatin1Char('/') + action,
-      QJsonObject(),
+      body,
       [this, action](const QJsonDocument &doc, bool ok,
                      const QString &error) {
         if (!ok) {
           Toast::show(this,
                       QStringLiteral("%1失败：%2")
-                          .arg(action, error.left(160)),
+                          .arg(actionLabel(action),
+                               detailOf(doc, error).left(160)),
                       true);
           return;
         }
         Toast::show(this, QStringLiteral("循环任务已%1")
-                              .arg(action == QStringLiteral("pause")
-                                       ? QStringLiteral("暂停")
-                                       : action == QStringLiteral("resume")
-                                             ? QStringLiteral("恢复")
-                                             : QStringLiteral("停止")),
+                              .arg(actionLabel(action)),
                     false);
         loadLoopTasks();
       });
@@ -927,6 +1060,14 @@ void InterfacePage::showLoopTest() {
   reworkLabel->setTextFormat(Qt::RichText);
   reworkLabel->hide();
   layout->addWidget(reworkLabel);
+  auto *versionWarnLabel = new QLabel(dialog);
+  versionWarnLabel->setObjectName(QStringLiteral("versionWarningLabel"));
+  versionWarnLabel->setWordWrap(true);
+  versionWarnLabel->setTextFormat(Qt::RichText);
+  versionWarnLabel->setStyleSheet(
+      QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Warning)));
+  versionWarnLabel->hide();
+  layout->addWidget(versionWarnLabel);
   auto *text = new QPlainTextEdit(dialog);
   text->setReadOnly(true);
   layout->addWidget(text, 1);
@@ -940,10 +1081,11 @@ void InterfacePage::showLoopTest() {
   QPointer<QDialog> dialogGuard(dialog);
   QPointer<QLabel> summaryGuard(summary);
   QPointer<QLabel> reworkGuard(reworkLabel);
+  QPointer<QLabel> versionWarnGuard(versionWarnLabel);
   QPointer<QPlainTextEdit> textGuard(text);
   api()->get(
       QStringLiteral("interface/loop/tasks/") + id,
-      [this, dialogGuard, summaryGuard, reworkGuard, textGuard](const QJsonDocument &doc, bool ok,
+      [this, dialogGuard, summaryGuard, reworkGuard, versionWarnGuard, textGuard](const QJsonDocument &doc, bool ok,
                                              const QString &error) {
         if (!dialogGuard || !summaryGuard || !textGuard) return;
         if (!ok) {
@@ -1003,6 +1145,15 @@ void InterfacePage::showLoopTest() {
                                         .arg(QString::fromLatin1(Theme::Warning))
                                   : QStringLiteral("不需要"));
             // relabel 新号：规范字段 items[].new_device_sn（relabel_device_sn 仅作旧数据兼容回退）
+            const QString claimKey =
+                data.value(QStringLiteral("claim_key")).toString().trimmed();
+            const QString refSn =
+                data.value(QStringLiteral("current_ref_sn")).toString().trimmed();
+            if (!claimKey.isEmpty())
+              parts << QStringLiteral("claim_key=<b>%1</b>").arg(claimKey.toHtmlEscaped());
+            if (!refSn.isEmpty())
+              parts << QStringLiteral("current_ref_sn=<b>%1</b>").arg(refSn.toHtmlEscaped());
+            // relabel 新号：规范字段 items[].new_device_sn（relabel_device_sn 仅作旧数据兼容回退）
             const QString newSn = ReworkRelabel::newDeviceSn(data);
             QString htmlText = parts.join(QStringLiteral(" ｜ "));
             if (relabel) {
@@ -1016,6 +1167,19 @@ void InterfacePage::showLoopTest() {
           } else {
             reworkGuard->clear();
             reworkGuard->hide();
+          }
+        }
+        const QString versionWarning =
+            data.value(QStringLiteral("version_warning")).toString().trimmed();
+        if (versionWarnGuard) {
+          if (versionWarning.isEmpty()) {
+            versionWarnGuard->clear();
+            versionWarnGuard->hide();
+          } else {
+            versionWarnGuard->setText(
+                QStringLiteral("⚠ <b>固件版本告警（version_warning）</b>：%1")
+                    .arg(versionWarning.toHtmlEscaped()));
+            versionWarnGuard->show();
           }
         }
         QStringList lines;
