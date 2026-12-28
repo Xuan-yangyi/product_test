@@ -55,6 +55,7 @@ class ProductionPage : public PageWidget {
   // ---- 初始化数据 ----
   void refresh();
   void loadConfig();
+  void loadFirmwareLineConfig();
   void loadProfiles();
   void loadFirmware();
   void loadPools();
@@ -191,6 +192,7 @@ class ProductionPage : public PageWidget {
   // ---- 数据 ----
   ProductLine m_line = ProductLine::SM13;
   QJsonObject m_cfg;
+  QJsonObject m_fwLineConfig;
   QJsonObject m_rules;
   QJsonArray m_firmwareItems;
   QJsonArray m_poolSn;
