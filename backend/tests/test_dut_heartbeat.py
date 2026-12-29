@@ -490,3 +490,21 @@ def test_agent_start_failure_returns_error_for_tcp_fallback(tmp_path, mocker):
     res = hb.start_agent_on_dut(ssh_fail, "SM13", "t1", device_sn="D1")
     assert res["ok"] is False
     assert res["error"]
+
+
+def test_wait_offline_then_online_with_unknown_identity_advances(mocker):
+    """按最新口径：unknown 身份缺失不暂停；离线后重新在线（SSH 可达）即可继续下一轮。"""
+    task = _hb_task(mocker)
+    listener, store = _install_listener(mocker)
+    old = {"device_sn": "OLD-SN", "boot_id": "B1", "board_uid": "U1", "mac": "AA"}
+    # 旧心跳过期（判离线）
+    store.ingest({"magic": hb.MAGIC, "test_id": "tid-hb", "device_sn": "OLD-SN",
+                  "boot_id": "B1", "board_uid": "U1", "mac": "AA", "seq": 1},
+                 addr="10.0.0.5", token="", now=time.monotonic() - 5.0)
+    task._fast_tcp_probe = mocker.Mock(return_value=True)
+    task._read_board_identity = mocker.Mock(return_value={})  # 身份读不到
+    mocker.patch("backend.services.production.station_loop.time.sleep")
+    outcome, ident = task._wait_for_board_power_off(
+        "10.0.0.5", 5, old_identity=old)
+    assert outcome == "new_board"
+    assert ident == {}
