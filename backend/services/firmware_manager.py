@@ -562,7 +562,7 @@ def pool_index_items(line: str) -> list[dict]:
         except Exception:
             manifest = {}
         try:
-            shared = json.loads(r[14] or "[]")
+            shared = json.loads(r[15] or "[]")
         except Exception:
             shared = []
         out.append({
@@ -998,10 +998,30 @@ class PoolDeleteConflict(ValueError):
     """版本被绑定/已 apply，不能删除（API 映射 409）。"""
 
 
-def _clean_shared_meta_after_delete(line: str, version: str,
-                                    shared_with: list[str]) -> list[str]:
-    """F5：删除本线后，best-effort 从其他共享线 meta 的 shared_lines 移除本线。"""
-    warnings: list[str] = []
+def _reason_msg(msg: str, reason: str) -> str:
+    """R3：failed 审计的 error 带上请求 reason（无则保持原错误）。"""
+    r = str(reason or "").strip()
+    return f"{r}；{msg}" if r else msg
+
+
+def _cleanup_orphan_meta(line: str, version: str) -> None:
+    """R1：删除不存在版本时，best-effort 清理同名孤立 .meta.json。"""
+    try:
+        root = pool_root() / line
+        if not root.is_dir():
+            return
+        for p in root.rglob(f"{version}.meta.json"):
+            try:
+                p.unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _shared_meta_targets(line: str, version: str,
+                         shared_with: list[str]) -> list[Path]:
+    """其它共享线同版本 archive 路径（用于 F5 meta 清理）。"""
     targets: list[Path] = []
     for sp in shared_with:
         try:
@@ -1017,6 +1037,25 @@ def _clean_shared_meta_after_delete(line: str, version: str,
                     targets.append(p)
     except Exception:
         pass
+    return targets
+
+
+def _clean_shared_meta_after_delete(line: str, version: str,
+                                    shared_with: list[str],
+                                    targets: list[Path] | None = None,
+                                    ident_snapshots: dict | None = None
+                                    ) -> list[str]:
+    """F5/R2：删除本线后清理其它共享线 meta 的 shared_lines 中本线条目。
+
+    清理不得导致其它线 identity 降级：使用删除前快照的 identity，清理后
+    若等级下降则还原 shared_lines 并记录 warning；不降级时把 identity 缓存
+    （attested 及原因）持久化到 meta，避免后续 shared_lines/inode 变化降级。
+    """
+    warnings: list[str] = []
+    if targets is None:
+        targets = _shared_meta_targets(line, version, shared_with)
+    ident_snapshots = ident_snapshots or {}
+    rank = {"ok": 3, "attested": 2, "unknown": 1, "suspect": 0}
     for tp in targets:
         try:
             if not tp.exists():
@@ -1025,12 +1064,41 @@ def _clean_shared_meta_after_delete(line: str, version: str,
             if not meta_path.exists():
                 continue
             meta = read_meta(tp)
-            shared = [str(x) for x in (meta.get("shared_lines") or [])
-                      if str(x) and str(x) != line]
-            if shared == [str(x) for x in (meta.get("shared_lines") or []) if x]:
+            old_shared = [str(x) for x in (meta.get("shared_lines") or [])
+                          if str(x)]
+            new_shared = [x for x in old_shared
+                          if x.upper() != line.upper()]
+            if new_shared == old_shared:
                 continue
-            meta["shared_lines"] = shared
-            write_meta(tp, meta)
+            tline = _norm_line(str(tp)) or tp.parent.name
+            before_ident = ident_snapshots.get(str(tp))
+            if not before_ident:
+                before_ident = _identity_from_static(tline, tp)
+            before_level = str(before_ident.get("level") or "unknown")
+            trial = dict(meta)
+            trial["shared_lines"] = new_shared
+            if before_level in ("ok", "attested"):
+                ident = dict(before_ident)
+                ident["level"] = before_level
+                ident["reasons"] = list(ident.get("reasons") or [])
+                try:
+                    st = tp.stat()
+                    ident["archive_size"] = int(st.st_size)
+                    ident["archive_mtime"] = int(st.st_mtime)
+                except Exception:
+                    pass
+                trial["identity"] = ident
+                trial["identity_line"] = tline
+            write_meta(tp, trial)
+            after_ident = _identity_from_static(tline, tp)
+            after_level = str(after_ident.get("level") or "unknown")
+            if rank.get(after_level, 0) < rank.get(before_level, 0):
+                # 清理会降级 identity → 还原 shared_lines，只记录 warning
+                write_meta(tp, meta)
+                warnings.append(
+                    f"保留 {tline} shared_lines（清理会降级 identity "
+                    f"{before_level}->{after_level}）")
+                continue
         except Exception as e:
             warnings.append(f"更新共享 meta 失败 {tp}: {e}")
     return warnings
@@ -1045,12 +1113,14 @@ def delete_pool_item(line: str, version: str, operator: str = "",
     - 版本等于已 apply 版本（read_applied(line)['version']）→ PoolDeleteConflict；
     - 文件不存在 → PoolItemNotFound。
     原子顺序（F1）：先用 `_APPLY_LOCK` 串行查状态并删 `firmware_pool_index`
-    行，提交成功后再删除 archive + meta；索引删除失败时文件保留、可重试；
-    unlink 失败时索引已删但文件保留，重试（index_removed=0）仍能删除文件，
-    不会出现「索引残留但文件已删」。
+    行，提交成功后再删除 archive；archive 删除失败保留文件、可重试；index
+    已删但文件在时重试（index_removed=0）仍继续删文件；不会出现
+    「索引残留但文件已删」。
+    R1：archive 删除成功后 meta 删除为 best-effort，失败只记 warning，不影响
+    成功结果，removed_bytes 只计实际删除的文件；不存在分支顺带清理孤立 meta。
+    R2/F5：best-effort 清理其它共享线 meta 的 shared_lines（不降级 identity）。
     共享包只删除本线路径（unlink 本路径，不影响其它线的硬链接），返回
-    `shared_lines`/`shared_with` 并在审计日志注明仍被哪些线/路径共享，
-    并 best-effort 清理其它线 meta 中指向本线的 shared_lines（F5）。
+    `shared_lines`/`shared_with` 并在审计日志注明仍被哪些线/路径共享。
     不动 TFTP 根、其他版本与 oem_*。
     """
     if not valid_line(line):
@@ -1061,9 +1131,10 @@ def delete_pool_item(line: str, version: str, operator: str = "",
         archive = next((p for p in _iter_archives(line) if p.name == version),
                        None)
         if archive is None:
+            _cleanup_orphan_meta(line, version)
+            msg = _reason_msg("固件池里没有该版本", reason)
             add_log(line, version, "delete", "failed", operator=operator,
-                    source="manual", error="固件池里没有该版本",
-                    finished_at=_now())
+                    source="manual", error=msg, finished_at=_now())
             raise PoolItemNotFound(f"固件池里没有该版本: {version}")
 
         cfg = line_config(line)
@@ -1071,14 +1142,16 @@ def delete_pool_item(line: str, version: str, operator: str = "",
         if bound and bound == version:
             msg = f"版本 {version} 正被 {line} 绑定，不能删除（请先解绑/修改配置）"
             add_log(line, version, "delete", "failed", operator=operator,
-                    source="manual", error=msg, finished_at=_now())
+                    source="manual", error=_reason_msg(msg, reason),
+                    finished_at=_now())
             raise PoolDeleteConflict(msg)
         applied = read_applied(line)
         applied_ver = str(applied.get("version") or "")
         if applied_ver and applied_ver == version:
             msg = f"版本 {version} 已 apply 到 {line}，不能删除（请先 clean/解除 apply）"
             add_log(line, version, "delete", "failed", operator=operator,
-                    source="manual", error=msg, finished_at=_now())
+                    source="manual", error=_reason_msg(msg, reason),
+                    finished_at=_now())
             raise PoolDeleteConflict(msg)
 
         meta = read_meta(archive)
@@ -1111,41 +1184,62 @@ def delete_pool_item(line: str, version: str, operator: str = "",
         except Exception as e:
             msg = f"删除固件池索引失败（文件未删，可重试）: {e}"
             add_log(line, version, "delete", "failed", operator=operator,
-                    source="manual", error=msg, finished_at=_now())
+                    source="manual", error=_reason_msg(msg, reason),
+                    finished_at=_now())
             raise ValueError(msg) from e
 
-        # 2) 索引已删 → 删文件（unlink 失败保留文件，重试 index_removed=0 继续删）
+        # 删除前快照其它共享线 identity（archive unlink 前，shared 仍含本线）
+        other_targets = _shared_meta_targets(line, version, shared_with)
+        ident_snapshots: dict[str, dict] = {}
+        for tp in other_targets:
+            try:
+                if tp.exists():
+                    tl = _norm_line(str(tp)) or tp.parent.name
+                    ident_snapshots[str(tp)] = _identity_from_static(tl, tp)
+            except Exception:
+                pass
+
+        # 2) 索引已删 → 删 archive（失败保留文件，重试 index_removed=0 继续删）
         removed_bytes = 0
-        meta_path = _meta_path(archive)
         try:
             removed_bytes += archive.stat().st_size
         except Exception:
             pass
         try:
             archive.unlink()
-            if meta_path.exists():
-                try:
-                    removed_bytes += meta_path.stat().st_size
-                except Exception:
-                    pass
-                meta_path.unlink()
         except Exception as e:
             msg = f"删除固件包文件失败（索引已删，可重试）: {e}"
-            add_log(line, version, "delete", "failed", bytes_=removed_bytes,
-                    operator=operator, source="manual", error=msg,
-                    finished_at=_now())
+            add_log(line, version, "delete", "failed",
+                    bytes_=0, operator=operator, source="manual",
+                    error=_reason_msg(msg, reason), finished_at=_now())
             raise ValueError(msg) from e
 
-        # F5：best-effort 清理其它共享线 meta
+        # R1：archive 已删，meta 删除 best-effort，失败只记 warning
+        warnings: list[str] = []
+        meta_path = _meta_path(archive)
+        if meta_path.exists():
+            try:
+                msize = meta_path.stat().st_size
+            except Exception:
+                msize = 0
+            try:
+                meta_path.unlink()
+                removed_bytes += msize
+            except Exception as e:
+                warnings.append(f"删除 meta 失败（已忽略）: {meta_path}: {e}")
+
+        # F5/R2：best-effort 清理其它共享线 meta（不降级 identity）
         meta_warnings = _clean_shared_meta_after_delete(
-            line, version, shared_with)
+            line, version, shared_with, targets=other_targets,
+            ident_snapshots=ident_snapshots)
+        warnings.extend(meta_warnings)
 
         note = ""
         if shared_lines or shared_with:
             note = ("仍被其它线/路径共享: "
                     + "；".join(shared_lines + shared_with))
         full_error = "；".join(
-            [x for x in (str(reason or "").strip(), note, *meta_warnings) if x])
+            [x for x in (str(reason or "").strip(), note, *warnings) if x])
         add_log(line, version, "delete", "success", bytes_=removed_bytes,
                 operator=operator, source="manual", error=full_error,
                 finished_at=_now())
@@ -1158,6 +1252,7 @@ def delete_pool_item(line: str, version: str, operator: str = "",
             "shared_with": shared_with,
             "nlink": nlink,
             "note": note,
+            "warnings": warnings,
             "meta_warnings": meta_warnings,
             "index_removed": index_removed,
         }

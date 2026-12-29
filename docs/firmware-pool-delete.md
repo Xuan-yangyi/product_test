@@ -16,15 +16,25 @@
 - 原子性（先索引后文件）：
   1. 先删除 `firmware_pool_index` 中 `line + filename` 对应行并 commit；
      索引删除失败 → archive/meta 保持不变，抛 `ValueError`（可重试）。
-  2. 索引删除成功后再 unlink archive + `_meta_path(archive)` sidecar；
-     unlink 失败 → 索引已删但文件保留，抛 `ValueError`（重试时 `index_removed=0` 仍可删文件）。
+  2. 索引删除成功后再 unlink archive；
+     archive unlink 失败 → 索引已删但文件保留，抛 `ValueError`（重试时 `index_removed=0` 仍可删文件）。
   不会出现「索引残留但文件已删」。
+  3. archive 删除成功后，`_meta_path(archive)` sidecar 删除为 best-effort：
+     meta 删除失败只写 `warnings` / 审计，不改变删除成功结果；`removed_bytes`
+     只计实际删除的文件（meta 未删不计入 `bytes`）。
+  4. 版本不存在（`PoolItemNotFound` / 404）时，best-effort 清理同名孤立
+     `.meta.json`，避免重试 404 后永久残留。
 - 删除范围：仅该版本池内 archive 文件 + sidecar + `firmware_pool/index.db` 对应行。
   不删除 TFTP 根、其他版本、`oem_*`。
-- 共享包：若 `meta.shared_lines` / 硬链接 `nlink > 1` / `_shared_file_paths` 显示被其它线共享，只删除本线路径（unlink 本路径，不影响其它线的硬链接）；返回值包含 `shared_lines`（已过滤本线自身）、`shared_with`、`note`、`meta_warnings`。
+- 共享包：若 `meta.shared_lines` / 硬链接 `nlink > 1` / `_shared_file_paths` 显示被其它线共享，只删除本线路径（unlink 本路径，不影响其它线的硬链接）；返回值包含 `shared_lines`（已过滤本线自身）、`shared_with`、`note`、`warnings`、`meta_warnings`。
   删除成功后 best-effort 清理其它共享线 meta 的 `shared_lines` 中指向本线的条目（失败只记 `meta_warnings`，不影响删除结果）。
+  R2：清理不得导致其它线 identity 降级——使用删除前快照的 identity；若清理后等级下降则还原 `shared_lines` 并记录 warning；不降级时把 identity 缓存（attested 及原因）持久化到 meta。
 - 写审计：`add_log(line, version, "delete", "success"|"failed", bytes_=..., operator=..., source="manual", error=...)`；
-  `error` 字段写入 `reason`（有共享 note/提示时按 `reason；note；meta_warnings` 拼接）。
+  成功时 `error` 写入 `reason`（有共享 note/提示时按 `reason；note；warnings` 拼接）；
+  所有 failed 路径（不存在/绑定/已 apply/索引失败/文件失败）的 `error` 都以
+  `reason；<原错误>` 形式携带请求 reason（无 reason 则保持原错误）（R3）。
+- 已知风险（R4，本轮不改）：`dry_run_apply` 不取 `_APPLY_LOCK`，`apply_version`
+  的部分预检查在锁外；与并发 delete 的极端交错仍可能发生，后续统一收口。
 - 返回：
   ```json
   {

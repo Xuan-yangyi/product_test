@@ -277,3 +277,91 @@ def test_delete_cleans_other_line_shared_meta_and_filters_self():
     other_meta = json.loads((pool_sm / (b.name + ".meta.json")).read_text())
     assert other_meta["shared_lines"] == ["SM13"]
     assert "cleanup" in fm.logs(5)[0]["error"]
+
+
+def test_r1_meta_unlink_failure_still_success_and_cleans_orphan(monkeypatch):
+    """R1：archive unlink 成功、meta unlink 失败 → 仍返回成功+warning，bytes 只计 archive；
+    再次删除（404 分支）清理孤立 meta。"""
+    archive = _make_pkg("SE13", "v12.0.0.tgz", b"x" * 10)
+    fm._write_raw_config({"lines": {"SE13": {"flash_enabled": False, "version": ""}}})
+    fm.index_package("SE13", archive)
+    meta = archive.with_name(archive.name + ".meta.json")
+    orig_unlink = Path.unlink
+
+    def fail_meta(self, *a, **kw):
+        if self == meta:
+            raise PermissionError("meta busy")
+        return orig_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", fail_meta)
+    res = fm.delete_pool_item("SE13", archive.name)
+    assert res["removed_bytes"] == 10
+    assert not archive.exists()
+    assert meta.exists()
+    assert res["warnings"] and "meta" in res["warnings"][0]
+    ag = fm.logs(5)[0]
+    assert ag["status"] == "success"
+    assert ag["bytes"] == 10
+    assert "meta" in (ag["error"] or "")
+
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    # 重试（文件已不存在 → 404 分支）会 best-effort 清理孤立 meta
+    with pytest.raises(fm.PoolItemNotFound):
+        fm.delete_pool_item("SE13", archive.name)
+    assert not meta.exists()
+
+
+def test_r2_shared_delete_keeps_other_line_identity_attested():
+    """R2：share SE13+SM13 → 删 SE13 → SM13 identity 仍为 attested。"""
+    a = _make_pkg("SE13", "v13.0.0.tgz")
+    pool_sm = fm.pool_root() / "SM13"
+    pool_sm.mkdir(parents=True, exist_ok=True)
+    b = pool_sm / "v13.0.0.tgz"
+    os.link(a, b)
+    shared = ["SE13", "SM13"]
+    for p in (a, b):
+        (p.with_name(p.name + ".meta.json")).write_text(
+            json.dumps({"shared_lines": shared, "shared_by": "tester",
+                        "shared_reason": "共用"}), encoding="utf-8")
+    fm._write_raw_config({"lines": {
+        "SE13": {"flash_enabled": False, "version": ""},
+        "SM13": {"flash_enabled": False, "version": ""}}})
+    items_before = {i["version"]: i for i in fm.pool_items("SM13")}
+    assert items_before["v13.0.0.tgz"]["identity"] == "attested"
+    fm.delete_pool_item("SE13", a.name)
+    items_after = {i["version"]: i for i in fm.pool_items("SM13")}
+    assert items_after["v13.0.0.tgz"]["identity"] == "attested"
+    assert items_after["v13.0.0.tgz"]["identity_detail"]["reasons"]
+
+
+def test_r3_failed_audit_includes_reason():
+    """R3：所有 failed 路径的 error 携带请求 reason。"""
+    fm._write_raw_config({"lines": {"SE13": {"flash_enabled": False, "version": ""}}})
+    with pytest.raises(fm.PoolItemNotFound):
+        fm.delete_pool_item("SE13", "v404.tgz", reason="UI 手动删除")
+    assert "UI 手动删除" in fm.logs(5)[0]["error"]
+    archive = _make_pkg("SE13", "v14.0.0.tgz")
+    fm._write_raw_config({"lines": {"SE13": {
+        "flash_enabled": False, "version": "v14.0.0.tgz"}}})
+    with pytest.raises(fm.PoolDeleteConflict):
+        fm.delete_pool_item("SE13", archive.name, reason="UI 手动删除")
+    assert "UI 手动删除" in fm.logs(5)[0]["error"]
+
+
+def test_r5_pool_index_items_reads_shared_lines():
+    """R5：pool_index_items 从正确列（r[15]）读取 shared_lines。"""
+    archive = _make_pkg("SE13", "v15.0.0.tgz")
+    fm.index_package("SE13", archive)
+    con = fm._pool_index_conn()
+    try:
+        con.execute(
+            "UPDATE firmware_pool_index SET shared_lines=? "
+            "WHERE line='SE13' AND filename=?",
+            (json.dumps(["SE13", "SM13"]), archive.name))
+        con.commit()
+    finally:
+        con.close()
+    rows = fm.pool_index_items("SE13")
+    row = next(r for r in rows if r["filename"] == archive.name)
+    assert row["shared_lines"] == ["SE13", "SM13"]
+    assert row["imported_at"] in ("", None) or isinstance(row["imported_at"], str)
