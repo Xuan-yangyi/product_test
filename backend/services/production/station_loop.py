@@ -268,6 +268,9 @@ class StationTask:
         self._current_flow_id = ""
         # 本轮「清 ATFT 后等待重启刷机」的起始时间（auto_tftp 模式提示用）
         self._flash_started = 0.0
+        # PASS 后预取并已生成 OEM 的下一组 SN/MAC；下一轮直接沿用，避免
+        # _pick_retry 因批次/状态差异跳过已预取号再 _pick_next 造成跳号
+        self._prefetched_pair = None
         self._consecutive = int(cfg.get("consecutive_failures") or 0)
         self._cycle = int(cfg.get("current_cycle") or 0)
         # 工位租约：暂停不释放；停止/结束/异常释放
@@ -495,6 +498,7 @@ class StationTask:
         th = getattr(self, "_thread", None)
         if th and th.is_alive():
             th.join(timeout=10)
+        self._prefetched_pair = None
         self._lease_stop_heartbeat()
         self._lease_release()
         if self._oem_burned_for_current():
@@ -649,6 +653,39 @@ class StationTask:
             time.sleep(3)
         self._log(f"等待设备断电/换板超时（{int(timeout)}s）")
         return False
+
+    def _prefetch_next_pair(self, line: str):
+        """PASS 后预取下一组 SN/MAC（标记 used），无号时暂停等号池。
+
+        只操作号池与当前任务显示（不接触旧板）；返回 (sn, mac)，任务被停止
+        时返回 (None, None)。SE13 不占 MAC。
+        """
+        is_se13 = str(line or "").upper() == "SE13"
+        batch = self._batch()
+        while not self._stop.is_set():
+            if is_se13:
+                sn = StationTask._claim_first_sn(line, batch)
+                mac = None
+            else:
+                sn, mac = StationTask._claim_first_pair(line, batch)
+            if sn and (mac or is_se13):
+                return sn, mac
+            # 没有下一号：保持当前 SN 显示不变，不生成空 SN，暂停等号池
+            self._pause.set()
+            self._resume.clear()
+            need = "SN" if is_se13 else "SN和MAC"
+            self._update(status="paused", pause_requested=1,
+                         current_step="waiting_pool",
+                         message=f"号池无可用 {need}，任务暂停等待补号"
+                                 f"（当前显示上一轮 SN={self.cfg.get('current_sn') or ''}）")
+            self._log(f"预取下一号失败：号池无可用 {need}，任务暂停等待补号")
+            self._resume.wait()
+            if self._stop.is_set():
+                return None, None
+            self._pause.clear()
+            self._update(status="running", message="已恢复，重新预取下一号")
+            self._log("任务已恢复，重新预取下一号")
+        return None, None
 
     def _flow_params(self, sn: dict, mac: dict) -> dict:
         opts = self.cfg.get("test_options") or {}
@@ -1131,13 +1168,21 @@ class StationTask:
                 if not self._wait_if_paused():
                     break
 
-                # 2) 自动取号（优先沿用本工位上一轮失败的号）
+                # 2) 自动取号：优先沿用 PASS 后预取好的下一组（已生成 OEM），
+                #    其次上一轮失败保留的号，最后才新取 unused
                 is_se13 = str(line or "").upper() == "SE13"
-                sn, mac = self._pick_retry()
-                if not sn or (not mac and not is_se13):
-                    sn, mac = self._pick_next(line, self._batch())
-                if not sn or (not mac and not is_se13):
-                    sn, mac = self._wait_for_next_ids(line)
+                if self._prefetched_pair:
+                    sn, mac = self._prefetched_pair
+                    self._prefetched_pair = None
+                    self._log(
+                        f"沿用 PASS 后预取的下一号 SN id={sn['id']} {sn['sn0']}"
+                        + (f" / MAC id={mac['id']} {mac['mac0']}" if mac else ""))
+                else:
+                    sn, mac = self._pick_retry()
+                    if not sn or (not mac and not is_se13):
+                        sn, mac = self._pick_next(line, self._batch())
+                    if not sn or (not mac and not is_se13):
+                        sn, mac = self._wait_for_next_ids(line)
                 if not sn or (not mac and not is_se13):
                     break
                 self._cycle += 1
@@ -1338,9 +1383,40 @@ class StationTask:
                     self._update(status="stopped", message=f"达到计划数量 {max_cycles}",
                                  finished_at=_now(), current_step="done")
                     break
-                # 通过后必须等旧板断电/换板；否则下一轮 SSH 立即连到旧板，
-                # 会用新 SN 去测旧产品，或 OEM 校验失败。
+                # 通过后先预取下一组 SN/MAC、更新当前显示并生成下一轮 OEM，
+                # 再等旧板断电/换板；期间不接触旧板（不测试/不重启）。
+                # 只有旧板 SSH 断开后才回到循环顶部启动下一轮 flow（uboot/testing）。
                 if result == "pass":
+                    next_sn, next_mac = self._prefetch_next_pair(line)
+                    if not next_sn or (not next_mac and str(line or "").upper() != "SE13"):
+                        if self._stop.is_set():
+                            break
+                        # 预取被中断（停止/异常）时保持原状态，交给循环退出处理
+                        break
+                    self._update(
+                        current_sn=next_sn["sn0"],
+                        current_mac=(next_mac["mac0"] if next_mac else ""),
+                        current_sn_id=next_sn["id"],
+                        current_mac_id=(next_mac["id"] if next_mac else None),
+                        current_flow_id="", current_test_id="",
+                        last_result="", test_step="", test_passed=0,
+                        test_failed=0, tftp_done=0, tftp_total=0,
+                        last_error="", current_step="waiting_power_off",
+                        message=(f"本轮通过，已预取下一号 {next_sn['sn0']}，"
+                                 "等待旧板断电/换板"))
+                    self._prefetched_pair = (next_sn, next_mac)
+                    self._log(
+                        f"已预取下一号 SN id={next_sn['id']} {next_sn['sn0']}"
+                        + (f" / MAC id={next_mac['id']} {next_mac['mac0']}"
+                           if next_mac else ""))
+                    try:
+                        self.pregenerate_oem()
+                    except Exception as e:
+                        self._log(f"预取下一号后生成 OEM 失败（忽略，prepare 会重生成）: {e}")
+                    self._update(
+                        current_step="waiting_power_off",
+                        message=(f"本轮通过，下一号 {next_sn['sn0']} OEM 已就绪，"
+                                 "等待旧板断电/换板"))
                     wait_timeout = float(self.cfg.get("wait_down_timeout") or 600)
                     if not self._wait_for_board_power_off(ip, wait_timeout):
                         if self._stop.is_set():
@@ -1350,7 +1426,8 @@ class StationTask:
                         self._update(
                             status="paused", pause_requested=1,
                             current_step="waiting_power_off",
-                            message=f"等待断电/换板超时（{int(wait_timeout)}s），请断电后恢复任务")
+                            message=f"等待断电/换板超时（{int(wait_timeout)}s），下一号 "
+                                    f"{next_sn['sn0']} OEM 已就绪，请断电后恢复任务")
                         self._log("等待断电/换板超时，任务暂停；请断电/换板后点恢复")
                         if not self._wait_if_paused():
                             break
@@ -1358,6 +1435,7 @@ class StationTask:
                     raise RuntimeError(f"连续失败 {self._consecutive} 轮，任务停机")
             if self._stop.is_set():
                 status = "stopped"
+                self._prefetched_pair = None
                 self._release_claims()
                 self._update(status="stopped", message="已取消", finished_at=_now(),
                              current_step="stopped", current_flow_id="")
