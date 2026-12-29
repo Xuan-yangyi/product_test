@@ -1,7 +1,7 @@
 # Device SN 使用与回收方案（SM13 / SE13）
 
 - 日期：2026-12-29
-- 状态：**待 review，未实现**
+- 状态：**用户已确认核心口径（2026-12-29），进入实现；仅剩 2 个技术细节待定（见 §9.7/§9.8）**
 - 关联：IDH `backend/app/routers/public_test.py`、平台 `backend/services/idh_service.py`、`backend/services/interface_loop.py`
 - 目标：一个工单内的 Device SN 有明确、可审计的生命周期；已 used 的 SN 绝不被再次领用；领用即占用；pass 固化、fail 回收；耗尽即停不回绕。
 
@@ -69,7 +69,7 @@
 | `reserved_by` | 领取方：`{platform_id}/{task_id}/{station_no}` |
 | `reserved_at` | 领取时间 |
 | `reserve_token` | 随机 token，回填/释放必须带，防串号 |
-| `lease_until` | 到期时间（默认 30 min，可配） |
+| `lease_until` | 到期时间（默认 **60 min** = 2× 最长单板测试时间，可配） |
 | `attempt_count` | 已领次数（跨任务累计） |
 
 - 领取方必须**心跳续租**（平台每 60s 续一次，续租接口幂等）；
@@ -105,7 +105,7 @@ GET  /public/test/{test_code}/sn/summary
 ```sql
 UPDATE wo_sn
    SET status='reserved', reserved_by=:who, reserved_at=now(),
-       reserve_token=:tok, lease_until=now()+interval '30 min',
+       reserve_token=:tok, lease_until=now()+interval '60 min',
        attempt_count=attempt_count+1
  WHERE id = (
    SELECT id FROM wo_sn
@@ -223,9 +223,9 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 
 1. ~~"SM9"是否指 SM13？~~ **已确认（2026-12-29）**：本文覆盖的产品线是 **SM13 + SE13**；SE9 只是承载产测的平台，不是被产测产品线，不单独建 SN 池。老化任务使用同一条产品线的池子（见 §4.6）。
 2. ~~fail 回收的重试上限~~ **已确认（2026-12-29）：不限次数**；`attempt_count` 只用于排序与告警，不自动转 defective。
-3. **lease 时长**：待用户给"单板从领号到出结果的最长时间"；默认按 2× 该时间（暂定 60 min，心跳 60s）。
+3. ~~lease 时长~~ **已确认（2026-12-29）**：60 min（= 2× 最长单板测试时间），心跳 60s。
 4. ~~fail 回收的 SN 排序~~ **已确认（2026-12-29）**：按本文策略 `attempt_count` 升序 + `seq_no` 升序（先补没测过的）。
-5. **返工换号后旧号**：默认 `defective` + `replaced_by=新号`；待确认"旧号会不会重新烧到另一块新板"，若会则改为回 `pending`。
+5. ~~返工换号后旧号~~ **已确认（2026-12-29）**：旧号 A 退役，置 `defective` 并记 `replaced_by=B`；新号 B 正常进入池子。
 7. **fail 后立即回池还是保持占用**：默认保持 reserved 直到本工位任务恢复/停止（避免同板换号）；用户原话是 fail 即回 unused，两者需要拍板。
 8. **老化是否消耗号池**：默认不消耗（借号后按原状态释放）。
 6. ~~强制释放~~ **已确认（2026-12-29）**：二次确认后即可释放，不要求工位离线或租约超时；写审计。
