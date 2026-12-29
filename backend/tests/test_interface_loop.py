@@ -1188,3 +1188,290 @@ def test_pass_prefetches_next_device_before_waiting_power_off(mocker):
     assert order == ["claim:DEV1", "write:DEV1", "claim:DEV2", "write:DEV2", "wait_down"]
     assert updates["current_device_sn"] == "DEV2"
     assert updates["current_step"] == "waiting_unplug"
+
+
+def test_pass_prefetch_reused_next_round_without_reclaim(mocker):
+    """PASS 预取后下一轮直接用预取 item（不重复 claim），且第二轮测的是下一号。"""
+    task = _bare_task()
+    task.cfg["max_cycles"] = 2
+    updates = {}
+    def _upd(**kw):
+        updates.update(kw)
+        task.cfg.update(kw)
+    task._update = _upd
+    task._prefetched_item = None
+    order = []
+    claims = [
+        {"device_sn": "DEV1", "sn": "SN1", "mac0": "", "mac1": ""},
+        {"device_sn": "DEV2", "sn": "SN2", "mac0": "", "mac1": ""},
+    ]
+
+    def claim():
+        assert claims, "不应第三次 claim"
+        item = claims.pop(0)
+        order.append("claim:" + item["device_sn"])
+        return item
+
+    task._claim_item = claim
+    task._write_oem_item = lambda item: order.append("write:" + item["device_sn"])
+    started = []
+    task._start_test = lambda ds: started.append(ds) or ("T-" + ds)
+    task._wait_test = lambda tid: (True, [], "")
+
+    def wait_down():
+        order.append("wait_down")
+        assert updates["current_device_sn"] == "DEV2"
+        return True
+
+    def wait_up():
+        order.append("wait_up")
+        return True
+
+    task._wait_for_ssh_down = wait_down
+    task._wait_for_ssh_up = wait_up
+    mocker.patch("backend.services.interface_loop._db", return_value=mocker.MagicMock())
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
+
+    task._run()
+
+    assert started == ["DEV1", "DEV2"]
+    assert order == ["claim:DEV1", "write:DEV1", "claim:DEV2", "write:DEV2",
+                     "wait_down", "wait_up", "write:DEV2"]
+    assert task.cfg["last_passed_sn"] == "DEV2"
+    assert task.cfg["current_cycle"] == 2
+
+
+def test_prefetch_no_sn_pauses_and_keeps_display(mocker):
+    """预取失败/无号：暂停 waiting_sn，保留上一轮 SN 显示，不产生空号。"""
+    task = _bare_task()
+    updates = {}
+    def _upd(**kw):
+        updates.update(kw)
+        task.cfg.update(kw)
+    task._update = _upd
+    task._prefetched_item = None
+    claims = [
+        {"device_sn": "DEV1", "sn": "SN1", "mac0": "", "mac1": ""},
+    ]
+    task._claim_item = lambda: claims.pop(0) if claims else None
+    task._write_oem_item = lambda item: None
+    task._start_test = lambda ds: "T1"
+    task._wait_test = lambda tid: (True, [], "")
+    # 预取失败进入 paused 后模拟停止（_wait_if_paused 返回 False）
+    task._pause = __import__("threading").Event()
+    task._wait_if_paused = lambda: not task._pause.is_set()
+    task._wait_for_ssh_down = lambda: (_ for _ in ()).throw(
+        AssertionError("无号预取时不应进入等待断电"))
+
+    mocker.patch("backend.services.interface_loop._db", return_value=mocker.MagicMock())
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
+
+    task._run()
+
+    assert updates["status"] == "paused"
+    assert updates["current_step"] == "waiting_sn"
+    assert task.cfg.get("current_device_sn") == "DEV1"
+
+
+def test_stop_releases_only_unburned_prefetched_claim(mocker):
+    """停止时释放未烧录的预取 claim；预取号已是 passed/burned 则保留。"""
+    release = mocker.patch(
+        "backend.services.idh_service.release_work_order_sn_claim")
+    mocker.patch(
+        "backend.services.idh_service.get_work_order_sn_claim_status",
+        return_value="")
+
+    task = _bare_task()
+    task._update = lambda **kw: None
+    task.cfg.update(test_code="TEST1234", current_device_sn="DEV2",
+                    last_passed_sn="DEV1", current_step="waiting_unplug")
+    task._prefetched_item = {"device_sn": "DEV2", "sn": "SN2",
+                             "claim_key": "DEV2"}
+    # 上一轮 OEM 传输标记可能仍在 → 旧逻辑会保守保留；预取号必须释放
+    task._oem_transfer_seen = True
+    task._is_sn_burned = mocker.Mock(return_value=True)
+    task._release_tftp = lambda: None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+
+    task.stop()
+
+    release.assert_called_once_with("TEST1234", "DEV2", "t1")
+    assert task._prefetched_item is None
+
+    # 已 passed/burned 的预取号保留
+    release.reset_mock()
+    task2 = _bare_task()
+    task2._update = lambda **kw: None
+    task2.cfg.update(test_code="TEST1234", current_device_sn="DEV2",
+                     last_passed_sn="DEV1", current_step="waiting_unplug")
+    task2._prefetched_item = {"device_sn": "DEV2", "sn": "SN2",
+                              "claim_key": "DEV2"}
+    task2._is_sn_burned = mocker.Mock(return_value=True)
+    task2._release_tftp = lambda: None
+    task2.manager = mocker.Mock()
+    task2.manager.get.return_value = {}
+    mocker.patch(
+        "backend.services.idh_service.get_work_order_sn_claim_status",
+        return_value="burned")
+    task2.stop()
+    release.assert_not_called()
+
+
+def _hb_patch(mocker, records):
+    """给 interface_loop._heartbeat_probe 装一个假心跳 store。"""
+    from backend.services.production import dut_heartbeat as hb
+
+    class _Store:
+        def __init__(self, recs):
+            self.recs = list(recs)
+
+        def get(self, test_id, device_sn="", now=None, grace=0.6):
+            if not self.recs:
+                return None
+            return self.recs.pop(0)
+
+    store = _Store(records)
+
+    class _Listener:
+        def __init__(self):
+            self.store = store
+
+    mocker.patch.object(hb, "heartbeat_config",
+                        lambda cfg=None: {"enabled": True,
+                                          "grace_seconds": 0.6})
+    mocker.patch.object(hb, "get_heartbeat_listener",
+                        lambda start=True: _Listener())
+
+
+def test_wait_down_heartbeat_fast_offline(mocker):
+    """心跳超时 600ms 判旧板离线：不走 TCP 探测，快速返回。"""
+    task = _bare_task()
+    task._update = lambda **kw: None
+    task.cfg["current_test_id"] = "tid-1"
+    _hb_patch(mocker, [{"online": False, "age": 5.0, "device_sn": "DEV1"}])
+    task._tcp_port_open = mocker.Mock(
+        side_effect=AssertionError("心跳已判离线不应走 TCP"))
+    mocker.patch("backend.services.interface_loop.time.sleep")
+    assert task._wait_for_ssh_down() is True
+
+
+def test_wait_down_heartbeat_online_does_not_advance(mocker):
+    """心跳持续在线（同板未断电）→ 不进入下一轮；停止后返回 False。"""
+    task = _bare_task()
+    task._update = lambda **kw: None
+    task.cfg["current_test_id"] = "tid-1"
+    online = {"online": True, "age": 0.05, "device_sn": "DEV1"}
+    _hb_patch(mocker, [online] * 50)
+    task._tcp_port_open = mocker.Mock(
+        side_effect=AssertionError("心跳在线不应走 TCP"))
+
+    def fake_sleep(_s):
+        if task._stop.is_set():
+            return
+        task._stop.set()
+
+    mocker.patch("backend.services.interface_loop.time.sleep",
+                 side_effect=fake_sleep)
+    assert task._wait_for_ssh_down() is False
+    assert task._tcp_port_open.call_count == 0
+
+
+def test_wait_down_heartbeat_missing_falls_back_tcp_two_failures(mocker):
+    """无心跳记录（agent 未启动）→ 回退 TCP 22，连续 2 次不可达才判离线。"""
+    task = _bare_task()
+    task._update = lambda **kw: None
+    task.cfg["current_test_id"] = "tid-1"
+    _hb_patch(mocker, [None] * 10)
+    task._tcp_port_open = mocker.Mock(side_effect=[False, False])
+    sleeps = []
+    mocker.patch("backend.services.interface_loop.time.sleep",
+                 side_effect=lambda s: sleeps.append(s))
+    assert task._wait_for_ssh_down() is True
+    assert task._tcp_port_open.call_count == 2
+    assert len(sleeps) == 1
+
+
+def test_wait_up_heartbeat_online_returns_fast(mocker):
+    task = _bare_task()
+    task._update = lambda **kw: None
+    task.cfg["current_test_id"] = "tid-1"
+    _hb_patch(mocker, [{"online": True, "age": 0.05, "device_sn": "DEV2"}])
+    task._tcp_port_open = mocker.Mock(
+        side_effect=AssertionError("心跳在线不应走 TCP"))
+    assert task._wait_for_ssh_up() is True
+
+
+def test_same_device_sn_reboot_enters_next_number(mocker):
+    """同 device_sn 断电重启：心跳离线→重新上线（同 SN）仍按下一台开测。"""
+    task = _bare_task()
+    task._update = lambda **kw: None
+    task.cfg["current_test_id"] = "tid-1"
+    updates = {}
+    task._update = lambda **kw: updates.update(kw)
+    _hb_patch(mocker, [
+        {"online": False, "age": 5.0, "device_sn": "SAME-SN"},  # wait_down 离线
+        {"online": True, "age": 0.05, "device_sn": "SAME-SN"},  # wait_up 重新上线
+    ])
+    task._tcp_port_open = mocker.Mock(
+        side_effect=AssertionError("同 SN 重启按心跳判定，不比较身份"))
+    mocker.patch("backend.services.interface_loop.time.sleep")
+    old = {"device_sn": "SAME-SN", "boot_id": "B1"}
+    # 直接用等待函数验证（与 _run 中调用一致）
+    assert task._wait_for_ssh_down() is True
+    assert task._wait_for_ssh_up() is True
+
+
+def test_start_test_starts_dut_heartbeat_agent(mocker):
+    """_start_test 启动测试后拉起 DUT 心跳 agent；失败不阻断。"""
+    posted = []
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"test_id": "T-HB"}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, **k):
+            posted.append((url, json))
+            return _Resp()
+
+    mocker.patch("backend.services.interface_loop.httpx.Client", _Client)
+    task = _bare_task()
+    task.cfg.update(test_type="sm13_interface_test", product_model="SM13",
+                    test_code="AATEKHP8", wo_no="WO-1",
+                    station_ip="10.0.0.10", test_options={}, profile="")
+    task._update = lambda **kw: task.cfg.update(kw)
+    task._ensure_tftp = lambda: None
+    task._tcp_port_open = mocker.Mock(return_value=True)
+    started = []
+    from backend.services.production import dut_heartbeat as hb
+    mocker.patch.object(hb, "heartbeat_config",
+                        lambda cfg=None: {"enabled": True, "port": 18090,
+                                          "token": "", "interval_ms": 200})
+    mocker.patch.object(
+        hb, "start_agent_on_dut",
+        side_effect=lambda ssh, line, tid, **k: started.append(
+            (line, tid, k.get("device_sn"), k.get("task_id"))) or {"ok": True, "port": 18090})
+    fm = mocker.Mock()
+    fm._ssh_cmd = lambda ip, cmd: "ok"
+    mocker.patch("backend.services.production.flow_manager.get_flow_manager",
+                 return_value=fm)
+
+    assert task._start_test("DEV1") == "T-HB"
+    assert started == [("SM13", "T-HB", "DEV1", "t1")]
+    assert task._heartbeat_agent_started is True

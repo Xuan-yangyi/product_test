@@ -359,6 +359,7 @@ class InterfaceLoopTask:
         self._tftp_allow_ident = None
         # PASS 后预取的下一轮工单 item；下一轮循环直接复用，不重复 claim
         self._prefetched_item = None
+        self._heartbeat_agent_started = False
         # 工位互斥：owner_id 固定为本循环任务；暂停不释放，stop/结束/异常释放
         self._lease_owner = f"interface_loop:{self.task_id}"
         self._lease_held = False
@@ -888,6 +889,29 @@ class InterfaceLoopTask:
                             str(self.cfg.get("test_code") or ""), key, self.task_id)
                     except Exception:
                         pass
+        if release_claim:
+            # 预取未烧录的下一号：任务停止时直接释放；已 PASS/burned 保留
+            prefetched = getattr(self, "_prefetched_item", None)
+            if prefetched:
+                next_ds = str(prefetched.get("device_sn") or "").strip()
+                if next_ds and next_ds != str(
+                        self.cfg.get("last_passed_sn") or "").strip():
+                    next_key = str(prefetched.get("claim_key") or "").strip() or next_ds
+                    try:
+                        from . import idh_service
+                        st = idh_service.get_work_order_sn_claim_status(
+                            str(self.cfg.get("test_code") or ""), next_key,
+                            self.task_id)
+                        if st not in ("passed", "burned"):
+                            self._log(
+                                f"停止时释放未烧录的预取 SN {next_ds} 的 claim")
+                            idh_service.release_work_order_sn_claim(
+                                str(self.cfg.get("test_code") or ""), next_key,
+                                self.task_id)
+                    except Exception:
+                        pass
+                self._prefetched_item = None
+        self._stop_dut_heartbeat()
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
         # 人工停止立即释放工位，避免工位被占用到 worker 退出
@@ -1816,6 +1840,8 @@ class InterfaceLoopTask:
                 raise RuntimeError(f"启动接口测试失败 HTTP {r2.status_code}: {r2.text[:200]}")
         self._current_test_id = test_id
         self._update(current_test_id=test_id)
+        # 测试启动后在 DUT 启动心跳 agent（PASS 后继续发，随断电消失）
+        self._start_dut_heartbeat(test_id, device_sn)
         return test_id
 
     def _wait_test(self, test_id: str) -> tuple[bool, list[str], str]:
@@ -1887,6 +1913,49 @@ class InterfaceLoopTask:
         except Exception:
             return False
 
+    def _start_dut_heartbeat(self, test_id: str, device_sn: str) -> None:
+        """接口测试启动后在 DUT 拉起心跳 agent（PASS 后继续发，随断电消失）。
+
+        失败不阻断测试：回退 TCP 22 快速探测。测试中可用 _tcp_port_open 短预检
+        避免板端不可达时等待完整 SSH 超时。
+        """
+        try:
+            from .production import dut_heartbeat as hb
+            cfg = hb.heartbeat_config()
+            if not cfg.get("enabled", True):
+                return
+            ip = str(self.cfg.get("station_ip") or "").strip()
+            if not ip or not self._tcp_port_open(timeout=0.5):
+                self._log("DUT 心跳 agent 未启动（板端不可达，回退 TCP 探测）")
+                return
+            from .production.flow_manager import get_flow_manager
+            fm = get_flow_manager()
+            res = hb.start_agent_on_dut(
+                lambda cmd: fm._ssh_cmd(ip, cmd), self._line(), test_id,
+                task_id=self.task_id, device_sn=device_sn, cfg=cfg)
+            if res.get("ok"):
+                self._heartbeat_agent_started = True
+                self._log(f"DUT 心跳 agent 已启动（UDP {res.get('port')}）")
+            else:
+                self._log(
+                    f"DUT 心跳 agent 启动失败（回退 TCP 探测）: {res.get('error')}")
+        except Exception as e:
+            self._log(f"DUT 心跳 agent 启动异常（回退 TCP 探测）: {e}")
+
+    def _stop_dut_heartbeat(self) -> None:
+        if not getattr(self, "_heartbeat_agent_started", False):
+            return
+        self._heartbeat_agent_started = False
+        try:
+            from .production.dut_heartbeat import stop_agent_on_dut
+            from .production.flow_manager import get_flow_manager
+            ip = str(self.cfg.get("station_ip") or "").strip()
+            if ip and self._tcp_port_open(timeout=0.3):
+                stop_agent_on_dut(
+                    lambda cmd: get_flow_manager()._ssh_cmd(ip, cmd))
+        except Exception:
+            pass
+
     def _tcp_port_open(self, timeout: float = 1.0) -> bool:
         """快速判断板端 22 端口是否可达；比完整 SSH 登录快，适合断电检测。"""
         ip = str(self.cfg.get("station_ip") or "").strip()
@@ -1898,36 +1967,86 @@ class InterfaceLoopTask:
         except OSError:
             return False
 
+    def _heartbeat_probe(self) -> tuple[bool, bool, dict]:
+        """读取当前 test_id 的 DUT 心跳状态。
+
+        返回 (has_record, online, rec)：
+        - has_record=False：listener 未启用/无记录（未启动 agent），调用方回退 TCP；
+        - has_record=True, online=False：超过 grace（默认 600ms）无包，判旧板离线。
+        """
+        try:
+            from .production.dut_heartbeat import (
+                heartbeat_config, get_heartbeat_listener)
+            cfg = heartbeat_config()
+            if not cfg.get("enabled", True):
+                return False, False, {}
+            test_id = str(self.cfg.get("current_test_id")
+                          or getattr(self, "_current_test_id", "") or "").strip()
+            if not test_id:
+                return False, False, {}
+            listener = get_heartbeat_listener(start=False)
+            if listener is None:
+                return False, False, {}
+            grace = float(cfg.get("grace_seconds") or 0.6)
+            rec = listener.store.get(test_id, grace=grace)
+            if not rec:
+                return False, False, {}
+            age = float(rec.get("age") or 0.0)
+            return True, age <= grace, rec
+        except Exception:
+            return False, False, {}
+
     def _wait_for_ssh_down(self) -> bool:
-        """成功后等设备离线；0.5s TCP 探测，连续 2 次失败才判断电。"""
+        """PASS 后等旧板离线：心跳优先（200ms/600ms）；缺失回退 TCP 22。
+
+        - 心跳持续在线（同一块板未断电）→ 不进入下一轮；
+        - 心跳超过 grace 无包 → 判离线；
+        - 无心跳记录 → TCP 22 探测（1s 超时、1s 间隔、连续 2 次失败判离线）。
+        """
         misses = 0
         while not self._stop.is_set():
             if self._pause.is_set() and not self._wait_if_paused():
                 return False
+            has_rec, online, _rec = self._heartbeat_probe()
+            if has_rec:
+                if online:
+                    misses = 0
+                    self._update(
+                        current_step="waiting_unplug",
+                        message="测试通过，等待设备断电/换板（心跳在线时不开始下一轮）")
+                    time.sleep(0.2)
+                    continue
+                self._log("心跳超过 grace 无包，判定旧板已离线")
+                return True
             if self._tcp_port_open(timeout=1.0):
                 misses = 0
-                self._update(current_step="waiting_unplug",
-                             message="测试通过，等待设备断开/换板（端口在线时不开始下一轮）")
-                time.sleep(0.5)
+                self._update(
+                    current_step="waiting_unplug",
+                    message="测试通过，等待设备断电/换板（22 端口在线时不开始下一轮）")
+                time.sleep(1.0)
                 continue
             misses += 1
             if misses >= 2:
-                self._log("连续 2 次 22 端口不可达，判定旧板已离线")
+                self._log("TCP 22 连续 2 次不可达，判定旧板已离线")
                 return True
-            time.sleep(0.5)
+            time.sleep(1.0)
         return False
 
     def _wait_for_ssh_up(self) -> bool:
-        """换板后等新设备 22 端口就绪（0.5s 快速探测，可随时停止）。"""
+        """换板后等新设备上线：心跳在线或 TCP 22 可达（可随时停止）。"""
         while not self._stop.is_set():
             if self._pause.is_set() and not self._wait_if_paused():
                 return False
+            has_rec, online, _rec = self._heartbeat_probe()
+            if online:
+                self._log("心跳确认新设备已上线，开始下一轮")
+                return True
             if self._tcp_port_open(timeout=1.0):
                 self._log("新设备 22 端口已就绪，开始下一轮")
                 return True
             self._update(current_step="waiting_plug",
                          message="等待新设备上电/SSH 连接…")
-            time.sleep(0.5)
+            time.sleep(0.2 if has_rec else 1.0)
         return False
 
     # ---------------------------------------------------------------- 主循环
@@ -2246,6 +2365,7 @@ class InterfaceLoopTask:
                          message=f"任务异常：{e}", last_error=str(e))
         finally:
             self._current_test_id = ""
+            self._stop_dut_heartbeat()
             # 只有非暂停态才释放；无 SN/设备不可用属于暂停，保留租约
             if str(self.cfg.get("status") or "") not in ("paused", "pausing"):
                 self._lease_release()
