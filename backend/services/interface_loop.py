@@ -1224,6 +1224,20 @@ class InterfaceLoopTask:
                 self._product_fields())
             if written:
                 self._log("已生成 OEM: " + ", ".join(written))
+                try:
+                    from .oem_service import get_oem_service
+                    get_oem_service().mark_used_from_loop(
+                        line=self._line(),
+                        sn0=str(oem.get("sn0") or ""),
+                        sn1=str(oem.get("sn1") or device_sn or ""),
+                        mac0=str(oem.get("mac0") or ""),
+                        mac1=str(oem.get("mac1") or ""),
+                        product_fields=self._product_fields(),
+                        device_ip=str(self.cfg.get("station_ip") or ""),
+                        test_id=str(self.cfg.get("current_test_id") or ""),
+                        batch=str(self.cfg.get("wo_no") or ""))
+                except Exception as e:
+                    self._log(f"回写 OEM 号池失败（忽略）: {e}")
             for err in errors:
                 self._log(f"生成 OEM 失败: {err}")
         except Exception as e:
@@ -1779,6 +1793,21 @@ class InterfaceLoopTask:
                     preserve_identity=is_rework)
                 if written:
                     self._log("已生成 OEM: " + ", ".join(written))
+                    # 资源模块「OEM 数据」：烧录确认即回写 used/used_at/绑定
+                    try:
+                        from .oem_service import get_oem_service
+                        get_oem_service().mark_used_from_loop(
+                            line=self._line(),
+                            sn0=str(item.get("sn") or ""),
+                            sn1=device_sn,
+                            mac0=str(item.get("mac0") or ""),
+                            mac1=str(item.get("mac1") or ""),
+                            product_fields=self._product_fields(),
+                            device_ip=str(self.cfg.get("station_ip") or ""),
+                            test_id=str(self.cfg.get("current_test_id") or ""),
+                            batch=str(self.cfg.get("wo_no") or ""))
+                    except Exception as e:
+                        self._log(f"回写 OEM 号池失败（忽略）: {e}")
                 for err in errors:
                     self._log(f"生成 OEM 失败: {err}")
                 if self._auto_flash():
@@ -2482,6 +2511,12 @@ class InterfaceLoopTask:
                     except Exception as e:
                         self._log(f"标记工单 SN 通过失败: {e}")
                     # relabel_required 已在身份写入成功时置位；此处只把提示带进消息
+                    try:
+                        from .oem_service import get_oem_service
+                        get_oem_service().update_binding_result(
+                            test_id=test_id, device_sn=ds, result="pass")
+                    except Exception as e:
+                        self._log(f"更新 OEM 绑定结果失败（忽略）: {e}")
                     pass_msg = f"Device SN {ds} 测试通过" + self._relabel_hint()
                     self._update(last_passed_sn=ds, consecutive_failures=0,
                                  total_pass=int(self.cfg.get("total_pass") or 0) + 1,
@@ -2545,6 +2580,12 @@ class InterfaceLoopTask:
                             self._claim_key_for(ds), self.task_id, "failed")
                     except Exception as e:
                         self._log(f"标记工单 SN 失败失败: {e}")
+                    try:
+                        from .oem_service import get_oem_service
+                        get_oem_service().update_binding_result(
+                            test_id=test_id, device_sn=ds, result="fail")
+                    except Exception as e:
+                        self._log(f"更新 OEM 绑定结果失败（忽略）: {e}")
                     # 用户口径：FAIL 暂停任务，通知工人检查硬件；恢复后继续用同一 SN。
                     self._retry_item = item
                     self._pause.set()

@@ -191,7 +191,7 @@ QWidget *OemPage::buildPoolTab(const QString &kind, PoolUi *ui) {
                                   : QStringLiteral("MAC0"),
        isSn ? QStringLiteral("SN1") : QStringLiteral("MAC1"),
        QStringLiteral("状态"), QStringLiteral("批次"),
-       QStringLiteral("使用时间"), QStringLiteral("使用产品线")});
+       QStringLiteral("使用时间"), QStringLiteral("使用产品型号")});
   {
     // ResizeToContents scans every row for every column; with 100+ pool rows
     // on SE9 the first repaint after a fill took 6.3 s.  Use fixed widths for
@@ -440,9 +440,12 @@ void OemPage::loadPool(const QString &kind) {
       pool->table->setItem(
           row, 5,
           cell(item.value(QStringLiteral("used_at")).toString()));
-      pool->table->setItem(
-          row, 6,
-          cell(item.value(QStringLiteral("used_line")).toString()));
+      // 「使用产品型号」：优先绑定表的 product（归属型号），回退产品线
+      const QString usedModel =
+          item.value(QStringLiteral("used_product")).toString().isEmpty()
+              ? item.value(QStringLiteral("used_line")).toString()
+              : item.value(QStringLiteral("used_product")).toString();
+      pool->table->setItem(row, 6, cell(usedModel));
     }
     const qint64 fillMs = fillTimer.elapsed();
     QElapsedTimer repaintTimer;

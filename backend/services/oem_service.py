@@ -484,13 +484,15 @@ class OemService:
                 if keys:
                     marks = ",".join("?" for _ in keys)
                     bind_rows = con.execute(
-                        f"SELECT {col}, line, device_ip, test_id, burned_at FROM oem_bindings "
-                        f"WHERE {col} IN ({marks}) AND result='pass' ORDER BY id", keys).fetchall()
+                        f"SELECT {col}, line, product, device_ip, test_id, burned_at FROM oem_bindings "
+                        f"WHERE {col} IN ({marks}) AND result IN ('pass','fail','burned') "
+                        f"ORDER BY id", keys).fetchall()
                     used_map = {r[col]: dict(r) for r in bind_rows}   # 后出现的覆盖，取最后一次
                     for it in items:
                         b = used_map.get(it.get(col))
                         if b:
                             it["used_line"] = b["line"]
+                            it["used_product"] = b.get("product") or b["line"]
                             it["used_device_ip"] = b["device_ip"]
                             it["used_test_id"] = b["test_id"]
             # 批次汇总：不受 batch 过滤影响，否则选中一个批次后下拉只剩它自己；
@@ -1162,6 +1164,107 @@ class OemService:
                 pass
 
     # ------------------------------------------------------------------ #
+    def mark_used_from_loop(self, *, line: str, sn0: str = "", sn1: str = "",
+                            mac0: str = "", mac1: str = "",
+                            product_fields: dict | None = None,
+                            device_ip: str = "", test_id: str = "",
+                            batch: str = "", result: str = "burned") -> dict:
+        """接口循环生成 OEM 并确认写入后回写号池与绑定表。
+
+        资源模块「OEM 数据」显示 unused / 无使用时间 / 无归属型号，根因就是
+        接口循环只生成 oem_<IP>.bin，从不写 oem_sn_pool / oem_bindings。
+        """
+        line = line if line in LINES else "SE13"
+        pf = product_fields or {}
+        key = str(sn1 or sn0 or "").strip()
+        if not key:
+            return {"ok": False, "message": "缺少 SN"}
+        now = _now()
+        is_se13 = str(line).upper() == "SE13"
+        self.ensure_tables()
+        con = self._db()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT id FROM oem_sn_pool WHERE line=? AND (sn1=? OR sn0=?) LIMIT 1",
+                (line, key, key)).fetchone()
+            if row:
+                con.execute(
+                    "UPDATE oem_sn_pool SET status='used', used_at=COALESCE(used_at, ?), "
+                    "reserve_token=NULL, reserved_at=NULL WHERE id=?",
+                    (now, row["id"]))
+            else:
+                con.execute(
+                    "INSERT INTO oem_sn_pool(line,sn0,sn1,status,batch,used_at) "
+                    "VALUES(?,?,?,'used',?,?)",
+                    (line, str(sn0 or key), key, batch, now))
+            mk = str(mac0 or mac1 or "").strip()
+            if mk and not is_se13:
+                mrow = con.execute(
+                    "SELECT id FROM oem_mac_pool WHERE line=? AND (mac0=? OR mac1=?) LIMIT 1",
+                    (line, mk, mk)).fetchone()
+                if mrow:
+                    con.execute(
+                        "UPDATE oem_mac_pool SET status='used', used_at=COALESCE(used_at, ?), "
+                        "reserve_token=NULL, reserved_at=NULL WHERE id=?",
+                        (now, mrow["id"]))
+                else:
+                    con.execute(
+                        "INSERT INTO oem_mac_pool(line,mac0,mac1,status,batch,used_at) "
+                        "VALUES(?,?,?,'used',?,?)",
+                        (line, str(mac0 or mk), str(mac1 or mk), batch, now))
+            exists = None
+            if test_id:
+                exists = con.execute(
+                    "SELECT id FROM oem_bindings WHERE test_id=? AND sn1=? LIMIT 1",
+                    (test_id, key)).fetchone()
+            if exists:
+                con.execute(
+                    "UPDATE oem_bindings SET result=?, device_ip=?, burned_at=? WHERE id=?",
+                    (result, device_ip, now, exists["id"]))
+            else:
+                con.execute(
+                    "INSERT INTO oem_bindings(line,sn0,sn1,mac0,mac1,product_type,module_type,"
+                    "dts_type,hw_version,product,chip,vender,test_id,device_ip,operator,"
+                    "burned_at,result,message,batch) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (line, str(sn0 or key), key,
+                     "" if is_se13 else str(mac0 or ""),
+                     "" if is_se13 else str(mac1 or ""),
+                     str(pf.get("product_type") or ""), str(pf.get("module_type") or ""),
+                     str(pf.get("dts_type") or ""), str(pf.get("hw_version") or ""),
+                     str(pf.get("product") or line), str(pf.get("chip") or ""),
+                     str(pf.get("vender") or "SOPHGO"), test_id, device_ip, "interface_loop",
+                     now, result, "", batch))
+            con.commit()
+            return {"ok": True, "sn": key, "line": line}
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def update_binding_result(self, *, test_id: str = "", device_sn: str = "",
+                              result: str = "pass") -> int:
+        """测试结束：把绑定记录结果从 burned 更新为 pass/fail（按 test_id，退化按 SN）。"""
+        if not test_id and not device_sn:
+            return 0
+        self.ensure_tables()
+        con = self._db()
+        try:
+            if test_id:
+                cur = con.execute(
+                    "UPDATE oem_bindings SET result=? WHERE test_id=?",
+                    (result, test_id))
+            else:
+                cur = con.execute(
+                    "UPDATE oem_bindings SET result=? WHERE sn1=? AND result='burned'",
+                    (result, device_sn))
+            con.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            con.close()
+
     def list_bindings(self, q: str = "", start: str = "", end: str = "", line: str = "",
                       page: int = 1, page_size: int = 20) -> dict:
         self.ensure_tables()
