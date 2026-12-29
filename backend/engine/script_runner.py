@@ -140,22 +140,6 @@ class ScriptRunner:
             }
         return cases
 
-    def _augment_cmd(self, section_name: str, cmd: str) -> str:
-        """按平台配置给脚本补参数（目前只有 ETH 的 --eth1-ip）。
-
-        现场要求：eth1 回环 IP 以平台配置 `eth.eth1_ip` 为准（可按产品线
-        覆盖），不再依赖 SD 卡 config.txt；配置缺失/为空时不加参数，由脚本
-        回退读 SD config.txt。配置非法直接报错，必须让这一项明确失败。
-        """
-        if section_name != "ETH":
-            return cmd
-        from ..services.production.flow_manager import eth1_ip_for_test_type
-        ip = eth1_ip_for_test_type(self._test_type or "")
-        if not ip:
-            return cmd
-        import shlex
-        return f"{cmd} --eth1-ip {shlex.quote(ip)}"
-
     def run_serial(self, serial_client, case_name: str, timeout: int = None) -> dict:
         """通过串口执行测试用例
 
@@ -186,11 +170,6 @@ class ScriptRunner:
                      f"echo '{fail_flag}: 测试目录 /data/{data_dir} 不存在"
                      f"（upload_test_files 未执行或失败）'; exit 1; fi; ")
             cmd = f"{guard}cd /data/{data_dir} && {cmd}"
-        try:
-            cmd = self._augment_cmd(section_name, cmd)
-        except ValueError as e:
-            return {"result": "fail", "output": str(e), "duration": 0}
-
         logger.info(f"执行测试用例 [{case_name}]: {cmd}")
         start = time.time()
 
@@ -239,10 +218,6 @@ class ScriptRunner:
                      f"echo '{fail_flag}: 测试目录 /data/{data_dir} 不存在"
                      f"（upload_test_files 未执行或失败）'; exit 1; fi; ")
             cmd = f"{guard}cd /data/{data_dir} && {cmd}"
-        try:
-            cmd = self._augment_cmd(section_name, cmd)
-        except ValueError as e:
-            return {"result": "fail", "output": str(e), "duration": 0}
         use_sudo = case.get("sudo", False)
         sudo_password = case.get("sudo_password", "")
 

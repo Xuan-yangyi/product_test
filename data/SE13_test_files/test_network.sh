@@ -26,11 +26,9 @@ VERBOSE=0
 ETH0_STATIC_IP=""
 # ping 目标（留空时 eth0 用默认网关、eth1 用 192.168.150.224，保持原行为）
 PING_PEER=""
-# 平台配置下发的 eth1 回环 IP；仅当 SD config.txt 未配置 eth1ip 时兜底
-PLATFORM_ETH1_IP=""
-# eth0/eth1 目标地址（只用运行时 ip addr 配置）：
-#   ETH0_TARGET 来自 SD config.txt 的 ipaddr（--eth0-static-ip 仅调试覆盖）
-#   ETH1_IP 来自 SD config.txt 的 eth1ip（PLATFORM_ETH1_IP 仅兜底）
+# eth0/eth1 目标地址（只用运行时 ip addr 配置；eth0/eth1 同 /24 局域网）：
+#   ETH0_TARGET 来自 SD config.txt 的 ipaddr（--eth0-static-ip 仅调试兜底）
+#   ETH1_IP 只来自 SD config.txt 的 eth1ip（不使用平台参数）
 ETH0_TARGET=""
 ETH0_PEER=""
 ETH1_PEER=""
@@ -77,7 +75,6 @@ parse_args() {
         --help|-h) usage; exit 0 ;;
         --verbose|-v) VERBOSE=1 ;;
         --eth0-static-ip) ETH0_STATIC_IP="$2"; shift ;;
-        --eth1-ip) PLATFORM_ETH1_IP="$2"; shift ;;
         --peer) PING_PEER="$2"; shift ;;
         *) echo "未知参数: $1"; usage; exit 1 ;;
     esac; shift; done
@@ -108,8 +105,8 @@ usage() {
     echo "  --verbose, -v          详细输出"
     echo "  --eth0-static-ip IP    调试兜底 eth0 目标地址（仅 SD config.txt ipaddr 为空时使用）"
     echo "                         例: --eth0-static-ip 192.168.150.3（仅调试用）"
-    echo "  --eth1-ip IP           平台兜底 eth1 回环 IP（仅当 SD config.txt 无 eth1ip 时使用）"
     echo "  --peer IP              ping 的目标（默认 eth1 用 192.168.150.224）"
+    echo "  说明: eth1 的 IP 只从 SD config.txt 的 eth1ip 读取（不使用平台参数）"
 }
 
 # --- 基本功能 ---
@@ -146,8 +143,8 @@ ETH1_IP_APPLIED=0
 # eth1 只用运行时 ip addr 配置（避免连带重配 eth0 导致平台 SSH 断连）。
 apply_eth1_runtime() {
     if [ -z "$ETH1_IP" ]; then
-        log_fail "未配置 eth1ip（平台 eth.eth1_ip 与 SD config.txt 均为空），无法设置 eth1"
-        add_result "网口 IP 配置" "FAIL" "配置未就绪: 未配置 eth1ip（平台与 SD 均为空）"
+        log_fail "SD config.txt 未配置 eth1ip，无法配置/校验 eth1"
+        add_result "网口 IP 配置" "FAIL" "配置未就绪: SD config.txt 未配置 eth1ip"
         print_summary
     fi
     ip link show eth1 >/dev/null 2>&1 || {
@@ -481,24 +478,16 @@ main() {
         print_summary
     fi
 
-    # 2) 校验 eth1ip：SD eth1ip 优先，平台 --eth1-ip 仅兜底，均无直接 FAIL
+    # 2) 校验 eth1ip：只从 SD config.txt 的 eth1ip 读取，缺失直接 FAIL（不猜、不用默认值）
     if [ -n "$ETH1_IP" ]; then
-        log_info "eth1ip 来源: SD config.txt (${CONFIG_FILE}): $ETH1_IP（优先，忽略平台配置）"
-    elif [ -n "$PLATFORM_ETH1_IP" ]; then
-        if ! is_valid_ipv4 "$PLATFORM_ETH1_IP"; then
-            log_fail "平台配置 eth.eth1_ip 非法: $PLATFORM_ETH1_IP"
-            add_result "网口 IP 配置" "FAIL" "配置未就绪: 平台配置 eth.eth1_ip 非法: $PLATFORM_ETH1_IP"
-            print_summary
-        fi
-        ETH1_IP="$PLATFORM_ETH1_IP"
-        log_info "eth1ip 来源: platform（SD config.txt 未配置 eth1ip，兜底）: $ETH1_IP"
+        log_info "eth1ip 来源: SD config.txt (${CONFIG_FILE}): $ETH1_IP"
     else
-        log_fail "未配置 eth1ip（SD config.txt 与平台 eth.eth1_ip 均为空），无法配置/校验 eth1"
-        add_result "网口 IP 配置" "FAIL" "配置未就绪: 未配置 eth1ip（平台与 SD 均为空）"
+        log_fail "SD config.txt 未配置 eth1ip，无法配置/校验 eth1"
+        add_result "网口 IP 配置" "FAIL" "配置未就绪: SD config.txt 未配置 eth1ip"
         print_summary
     fi
     if ! is_valid_ipv4 "$ETH1_IP"; then
-        log_fail "eth1 目标地址非法: $ETH1_IP（来自 SD eth1ip/平台配置）"
+        log_fail "eth1 目标地址非法: $ETH1_IP（来自 SD eth1ip）"
         add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1 目标地址非法: $ETH1_IP"
         print_summary
     fi

@@ -70,6 +70,7 @@ def _server_ip(cfg: dict) -> str:
 
 def _eth1_ip_for_config_txt(cfg: dict, line: str = "") -> str:
     """SD config.txt 的 eth1ip：eth.lines.<LINE> → eth.eth1_ip → network.eth1_ip。
+    （为空则写 eth1ip=，由现场按工位填写；不写死默认。）
 
     - 能拿到 line（参数或 cfg.test.test_type 推断）时优先 eth.lines.<LINE>；
     - 其次 eth.eth1_ip；

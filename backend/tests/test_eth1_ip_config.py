@@ -1,7 +1,8 @@
-"""以太网回环 eth1 IP：SD config.txt 的 eth1ip 优先，平台配置仅兜底。
+"""以太网 eth1 IP：只从 SD config.txt 的 eth1ip 读取，平台不再下发 --eth1-ip。
 
-用户口径（2026-12-29）：eth1 应先读 SD 卡 config.txt 的 eth1ip，再配置网络；
-平台 `--eth1-ip`（eth.lines.<LINE> / eth.eth1_ip）只在 SD 为空时兜底。
+用户最终口径（2026-12-29）：eth0/eth1 同一局域网（ipaddr/eth1ip/routeip 同 /24）；
+eth1 IP 只来自 SD config.txt 的 eth1ip，缺则配置阶段 FAIL；平台 `eth.lines.<LINE>`
+/ `eth.eth1_ip` 仅用于 startup 生成 SD config.txt，默认留空（不写死 192.168.1.15）。
 """
 import subprocess
 from pathlib import Path
@@ -17,6 +18,8 @@ def _cfg(ip="192.168.1.15", lines=None):
 
 
 def test_default_eth1_ip():
+    assert flow_manager.DEFAULT_CONFIG["eth"]["eth1_ip"] == ""
+    assert flow_manager.DEFAULT_CONFIG["eth"]["lines"] == {}
     assert flow_manager.eth1_ip_for_test_type(
         "se13_interface_test", _cfg()) == "192.168.1.15"
     assert flow_manager.eth1_ip_for_test_type(
@@ -43,42 +46,41 @@ def test_invalid_config_raises_clear_error():
             flow_manager.eth1_ip_for_test_type("se13_interface_test", _cfg(bad))
 
 
-def test_runner_appends_eth1_ip_only_for_eth(monkeypatch):
+def test_runner_no_longer_appends_eth1_ip(monkeypatch):
+    """runner 不再向 ETH 脚本传 --eth1-ip（第 4 条）。"""
+    import backend.engine.script_runner as sr
+    assert not hasattr(ScriptRunner, "_augment_cmd")
+    assert "--eth1-ip" not in Path(sr.__file__).read_text(encoding="utf-8")
     monkeypatch.setattr(flow_manager, "load_config",
                         lambda: _cfg("192.168.1.15"))
-    runner = ScriptRunner("se13_interface_test")
-    eth_cmd = runner._augment_cmd("ETH", "./test_network.sh")
-    assert eth_cmd == "./test_network.sh --eth1-ip 192.168.1.15"
-    assert runner._augment_cmd("USB", "./test_usb.sh") == "./test_usb.sh"
 
+    seen = {}
 
-def test_runner_omits_arg_when_config_missing(monkeypatch):
-    monkeypatch.setattr(flow_manager, "load_config", lambda: {})
-    runner = ScriptRunner("se13_interface_test")
-    assert runner._augment_cmd("ETH", "./test_network.sh") == "./test_network.sh"
-
-
-def test_runner_fails_clearly_on_invalid_config(monkeypatch):
-    monkeypatch.setattr(flow_manager, "load_config",
-                        lambda: _cfg("not-an-ip"))
-
-    class SSHBoom:
-        def exec_cmd(self, *a, **kw):
-            raise AssertionError("配置非法时不能执行脚本")
+    class FakeSSH:
+        def exec_cmd(self, cmd, **kw):
+            seen["cmd"] = cmd
+            return "QA_PASS_NETWORK", "", 0
 
     runner = ScriptRunner("se13_interface_test")
-    res = runner.run_ssh(SSHBoom(), "eth_check")
-    assert res["result"] == "fail"
-    assert "eth.eth1_ip 非法" in res["output"]
+    res = runner.run_ssh(FakeSSH(), "eth_check")
+    assert res["result"] == "pass"
+    assert "--eth1-ip" not in seen["cmd"]
+    assert "test_network.sh" in seen["cmd"]
 
 
-def test_network_scripts_accept_eth1_ip_arg():
+def test_network_scripts_no_eth1_ip_arg():
+    """脚本不再接受 --eth1-ip / PLATFORM_ETH1_IP，不设默认 192.168.1.15。"""
     root = Path(__file__).resolve().parents[2]
     for line in ("SE13", "SM13"):
         p = root / "data" / f"{line}_test_files" / "test_network.sh"
         text = p.read_text(encoding="utf-8")
-        assert "--eth1-ip" in text
-        assert "PLATFORM_ETH1_IP" in text
+        assert "--eth1-ip" not in text
+        assert "PLATFORM_ETH1_IP" not in text
+        assert "192.168.1.15" not in text
+        # parse_args 无 --eth1-ip 分支，传了会走未知参数
+        pa = text[text.index("parse_args()"):text.index("check_device_reachable()")]
+        assert "--eth1-ip" not in pa
+        assert "*) echo \"未知参数: $1\"; usage; exit 1 ;;" in pa
         subprocess.run(["bash", "-n", str(p)], check=True)
 
 
@@ -89,23 +91,23 @@ def _scripts():
     return se, sm
 
 
-def test_network_scripts_sd_first_platform_fallback():
-    """SD 的 eth1ip 非空时优先；PLATFORM_ETH1_IP 仅在 SD 为空时兜底。"""
+def test_network_scripts_eth1_ip_only_from_sd():
+    """eth1 IP 只来自 SD config.txt 的 eth1ip；缺失直接 FAIL，不猜、不用默认值。"""
     se, sm = _scripts()
     assert se == sm  # 两文件必须保持内容一致
     for text in (se, sm):
-        # SD 已读到 ETH1_IP → 直接用 SD，不覆盖
-        assert 'if [ -n "$ETH1_IP" ]; then' in text
-        assert "eth1ip 来源: SD config.txt" in text
-        # 仅 SD 为空时走平台兜底
-        assert 'elif [ -n "$PLATFORM_ETH1_IP" ]; then' in text
-        assert "eth1ip 来源: platform" in text
-        assert "eth1ip 来源: 均无" in text or "未配置 eth1ip" in text
-        # 平台赋值必须发生在 SD 判断的 elif 分支内（顺序：SD 判断在前）
-        assert 'ETH1_IP="$PLATFORM_ETH1_IP"' in text
-        i_sd = text.index('if [ -n "$ETH1_IP" ]; then')
-        i_plat = text.index('ETH1_IP="$PLATFORM_ETH1_IP"')
-        assert i_sd < i_plat
+        main = text[text.index("main() {"):]
+        assert 'ETH1_IP="$(cfg_value eth1ip)"' in text
+        assert 'if [ -n "$ETH1_IP" ]; then' in main
+        assert "eth1ip 来源: SD config.txt" in main
+        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: SD config.txt 未配置 eth1ip"' in main
+        assert "PLATFORM_ETH1_IP" not in text
+        assert "--eth1-ip" not in text
+        # 没有 elif 平台兜底分支，也没有给 ETH1_IP 赋默认值
+        assert 'ETH1_IP="$(cfg_value eth1ip)"' in text
+        assert 'ETH1_IP="192.' not in text
+        # 缺 eth1ip 的 FAIL 发生在 ping 之前
+        assert main.index("SD config.txt 未配置 eth1ip") < main.index("test_eth_basic")
         # apply_eth1_runtime 设置 IP 失败立即 print_summary 退出，不再继续 ping
         rt = text[text.index("apply_eth1_runtime()"):text.index("restore_eth1_runtime()")]
         assert "ip addr add" in rt and "print_summary" in rt and "return 1" in rt
@@ -124,9 +126,9 @@ def test_network_scripts_eth0_eth1_ip_precheck_before_ping():
         # 1) 缺 ipaddr 直接 FAIL，不再猜地址/继续（失败项区分 配置未就绪）
         assert "未配置 SD ipaddr" in main
         assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: 未配置 SD ipaddr（eth0 目标地址）"' in main
-        # 2) 缺 eth1ip 直接 FAIL
-        assert "未配置 eth1ip（SD config.txt 与平台 eth.eth1_ip 均为空）" in main
-        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: 未配置 eth1ip（平台与 SD 均为空）"' in main
+        # 2) 缺 SD eth1ip 直接 FAIL
+        assert "SD config.txt 未配置 eth1ip" in main
+        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: SD config.txt 未配置 eth1ip"' in main
         # 3) 顺序：读 SD → 校验 ipaddr/eth1ip → 配 eth0 → 配 eth1 → ping
         i_load = main.index("load_sd_config")
         i_eth0 = main.index("configure_eth0_runtime")
@@ -317,21 +319,21 @@ def test_network_scripts_runtime_ip_only_no_netplan():
         assert "run_sudo ip addr add \"$a\" dev eth1" in text
 
 
-def test_network_scripts_eth1_sd_overrides_platform():
-    """eth1：SD eth1ip 非空时忽略 --eth1-ip；正常配置路径应通过校验。"""
+def test_network_scripts_eth1_sd_source_contract():
+    """eth1：SD 有 ipaddr+eth1ip 时 ETH0_TARGET/ETH1_IP 都来自 SD；无平台覆盖路径。"""
     se, sm = _scripts()
     for text in (se, sm):
         main = text[text.index("main() {"):]
-        # SD 分支在平台分支之前，且 SD 分支里不改 ETH1_IP
-        i_sd = main.index('if [ -n "$ETH1_IP" ]; then')
-        i_plat = main.index('elif [ -n "$PLATFORM_ETH1_IP" ]; then')
-        assert i_sd < i_plat
-        sd_branch = main[i_sd:i_plat]
-        assert 'ETH1_IP=' not in sd_branch
-        assert "SD config.txt" in sd_branch and "优先" in sd_branch
-        # 正常：SD 有 ipaddr+eth1ip 时 ETH0_TARGET/ETH1_IP 都来自 SD
         assert 'ETH0_TARGET="$SD_IPADDR"' in main
         assert 'ETH1_IP="$(cfg_value eth1ip)"' in text
+        assert "PLATFORM_ETH1_IP" not in main
+        # 缺 eth1ip 的 else 分支直接 FAIL，不写 ETH1_IP
+        i_if = main.index('if [ -n "$ETH1_IP" ]; then')
+        i_else = main.index('\n    else\n', i_if)
+        i_fi = main.index('\n    fi\n', i_else)
+        else_branch = main[i_else:i_fi]
+        assert 'ETH1_IP=' not in else_branch
+        assert "SD config.txt 未配置 eth1ip" in else_branch
 
 
 def test_network_scripts_ipv4_validator():
@@ -370,3 +372,11 @@ def test_config_txt_eth1ip_network_compat():
     # 都没有 -> 空值（不 crash）
     body2 = startup._config_txt({}, "192.168.150.1", "192.168.150.3")
     assert "eth1ip=\n" in body2
+
+
+def test_config_txt_default_config_writes_empty_eth1ip():
+    """DEFAULT_CONFIG 下不写死默认 eth1ip（写 eth1ip= 由现场按工位填写）。"""
+    body = startup._config_txt(flow_manager.DEFAULT_CONFIG,
+                               "192.168.150.1", "192.168.150.3")
+    assert "eth1ip=\n" in body
+    assert "eth1ip=192.168.1.15" not in body
