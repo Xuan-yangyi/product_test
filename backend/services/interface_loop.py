@@ -432,7 +432,7 @@ class InterfaceLoopTask:
             self._update(serial_session="", serial_port="", serial_error="")
             return
         try:
-            from ..serial_monitor import open_session
+            from .serial_monitor import open_session
             info = open_session(ser["port_id"], ser["baudrate"], watch_boot=True)
         except Exception as e:
             self._log(f"串口监视未开启（{ser['port_id']}）：{e}")
@@ -453,7 +453,7 @@ class InterfaceLoopTask:
                   self.cfg.get("serial_session") or "")
         if sid:
             try:
-                from ..serial_monitor import session_alive
+                from .serial_monitor import session_alive
                 if session_alive(sid):
                     return
             except Exception:
@@ -470,7 +470,7 @@ class InterfaceLoopTask:
         if not sid:
             return
         try:
-            from ..serial_monitor import reset_watch
+            from .serial_monitor import reset_watch
             reset_watch(sid)
         except Exception as e:
             self._log(f"重置串口启动进度失败（忽略）: {e}")
@@ -481,7 +481,7 @@ class InterfaceLoopTask:
         if not sid:
             return
         try:
-            from ..serial_monitor import close_session
+            from .serial_monitor import close_session
             close_session(sid)
         except Exception:
             pass
