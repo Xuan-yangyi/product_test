@@ -462,6 +462,11 @@ def delete_pool_item(line: str, version: str,
         raise HTTPException(status_code=400, detail=f"产品线非法: {line}")
     if not firmware_manager.valid_version(version):
         raise HTTPException(status_code=400, detail=f"版本名非法: {version}")
+    if not firmware_manager.enabled():
+        raise HTTPException(
+            status_code=409,
+            detail="固件版本管理未启用（firmware.version_management.enabled=false），"
+                   "请先打开开关再删除")
     busy = _active_tasks(line)
     if busy:
         raise HTTPException(

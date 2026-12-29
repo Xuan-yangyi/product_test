@@ -998,6 +998,44 @@ class PoolDeleteConflict(ValueError):
     """版本被绑定/已 apply，不能删除（API 映射 409）。"""
 
 
+def _clean_shared_meta_after_delete(line: str, version: str,
+                                    shared_with: list[str]) -> list[str]:
+    """F5：删除本线后，best-effort 从其他共享线 meta 的 shared_lines 移除本线。"""
+    warnings: list[str] = []
+    targets: list[Path] = []
+    for sp in shared_with:
+        try:
+            targets.append(Path(sp))
+        except Exception:
+            continue
+    try:
+        for d in pool_root().iterdir():
+            if not d.is_dir() or d.name == line or not valid_line(d.name):
+                continue
+            for p in _iter_archives(d.name):
+                if p.name == version and p not in targets:
+                    targets.append(p)
+    except Exception:
+        pass
+    for tp in targets:
+        try:
+            if not tp.exists():
+                continue
+            meta_path = _meta_path(tp)
+            if not meta_path.exists():
+                continue
+            meta = read_meta(tp)
+            shared = [str(x) for x in (meta.get("shared_lines") or [])
+                      if str(x) and str(x) != line]
+            if shared == [str(x) for x in (meta.get("shared_lines") or []) if x]:
+                continue
+            meta["shared_lines"] = shared
+            write_meta(tp, meta)
+        except Exception as e:
+            warnings.append(f"更新共享 meta 失败 {tp}: {e}")
+    return warnings
+
+
 def delete_pool_item(line: str, version: str, operator: str = "",
                      reason: str = "") -> dict:
     """从固件池移除一个固件包（该线路径的 archive + meta + 索引行）。
@@ -1006,99 +1044,123 @@ def delete_pool_item(line: str, version: str, operator: str = "",
     - 版本被当前配置绑定（line_config(line)['version']）→ PoolDeleteConflict；
     - 版本等于已 apply 版本（read_applied(line)['version']）→ PoolDeleteConflict；
     - 文件不存在 → PoolItemNotFound。
+    原子顺序（F1）：先用 `_APPLY_LOCK` 串行查状态并删 `firmware_pool_index`
+    行，提交成功后再删除 archive + meta；索引删除失败时文件保留、可重试；
+    unlink 失败时索引已删但文件保留，重试（index_removed=0）仍能删除文件，
+    不会出现「索引残留但文件已删」。
     共享包只删除本线路径（unlink 本路径，不影响其它线的硬链接），返回
-    `shared_lines`/`shared_with` 并在审计日志注明仍被哪些线/路径共享。
+    `shared_lines`/`shared_with` 并在审计日志注明仍被哪些线/路径共享，
+    并 best-effort 清理其它线 meta 中指向本线的 shared_lines（F5）。
     不动 TFTP 根、其他版本与 oem_*。
     """
     if not valid_line(line):
         raise ValueError(f"产品线非法: {line!r}")
     if not valid_version(version):
         raise ValueError(f"版本名非法: {version!r}（仅允许字母数字 . _ -）")
-    archive = next((p for p in _iter_archives(line) if p.name == version),
-                   None)
-    if archive is None:
-        add_log(line, version, "delete", "failed", operator=operator,
-                source="manual", error="固件池里没有该版本",
-                finished_at=_now())
-        raise PoolItemNotFound(f"固件池里没有该版本: {version}")
+    with _APPLY_LOCK:
+        archive = next((p for p in _iter_archives(line) if p.name == version),
+                       None)
+        if archive is None:
+            add_log(line, version, "delete", "failed", operator=operator,
+                    source="manual", error="固件池里没有该版本",
+                    finished_at=_now())
+            raise PoolItemNotFound(f"固件池里没有该版本: {version}")
 
-    cfg = line_config(line)
-    bound = str(cfg.get("version") or "")
-    if bound and bound == version:
-        msg = f"版本 {version} 正被 {line} 绑定，不能删除（请先解绑/修改配置）"
-        add_log(line, version, "delete", "failed", operator=operator,
-                source="manual", error=msg, finished_at=_now())
-        raise PoolDeleteConflict(msg)
-    applied = read_applied(line)
-    applied_ver = str(applied.get("version") or "")
-    if applied_ver and applied_ver == version:
-        msg = f"版本 {version} 已 apply 到 {line}，不能删除（请先 clean/解除 apply）"
-        add_log(line, version, "delete", "failed", operator=operator,
-                source="manual", error=msg, finished_at=_now())
-        raise PoolDeleteConflict(msg)
+        cfg = line_config(line)
+        bound = str(cfg.get("version") or "")
+        if bound and bound == version:
+            msg = f"版本 {version} 正被 {line} 绑定，不能删除（请先解绑/修改配置）"
+            add_log(line, version, "delete", "failed", operator=operator,
+                    source="manual", error=msg, finished_at=_now())
+            raise PoolDeleteConflict(msg)
+        applied = read_applied(line)
+        applied_ver = str(applied.get("version") or "")
+        if applied_ver and applied_ver == version:
+            msg = f"版本 {version} 已 apply 到 {line}，不能删除（请先 clean/解除 apply）"
+            add_log(line, version, "delete", "failed", operator=operator,
+                    source="manual", error=msg, finished_at=_now())
+            raise PoolDeleteConflict(msg)
 
-    meta = read_meta(archive)
-    shared_lines = [str(x) for x in (meta.get("shared_lines") or []) if x]
-    shared_with = _shared_file_paths(line, archive)
-    try:
-        nlink = int(archive.stat().st_nlink or 0)
-    except Exception:
-        nlink = 0
-    if nlink > 1 and shared_with:
-        for sp in shared_with:
-            ln = _norm_line(sp) or Path(sp).parent.name
-            if ln and ln != line and ln not in shared_lines:
-                shared_lines.append(ln)
-
-    removed_bytes = 0
-    try:
-        removed_bytes += archive.stat().st_size
-    except Exception:
-        pass
-    meta_path = _meta_path(archive)
-    index_removed = 0
-    note = ""
-    try:
-        archive.unlink()
-        if meta_path.exists():
-            try:
-                removed_bytes += meta_path.stat().st_size
-            except Exception:
-                pass
-            meta_path.unlink()
-        con = _pool_index_conn()
+        meta = read_meta(archive)
+        shared_lines = [str(x) for x in (meta.get("shared_lines") or [])
+                        if str(x) and str(x).upper() != line.upper()]
+        shared_with = _shared_file_paths(line, archive)
         try:
-            cur = con.execute(
-                "DELETE FROM firmware_pool_index WHERE line=? AND filename=?",
-                (line, version))
-            index_removed = int(cur.rowcount or 0)
-            con.commit()
-        finally:
-            con.close()
-    except Exception as e:
-        msg = f"删除固件包失败: {e}"
-        add_log(line, version, "delete", "failed", bytes_=removed_bytes,
-                operator=operator, source="manual", error=msg,
-                finished_at=_now())
-        raise ValueError(msg) from e
+            nlink = int(archive.stat().st_nlink or 0)
+        except Exception:
+            nlink = 0
+        if nlink > 1 and shared_with:
+            for sp in shared_with:
+                ln = _norm_line(sp) or Path(sp).parent.name
+                if ln and ln.upper() != line.upper() and ln not in shared_lines:
+                    shared_lines.append(ln)
+        shared_lines = [x for x in shared_lines if str(x).upper() != line.upper()]
 
-    if shared_lines or shared_with:
-        note = ("仍被其它线/路径共享: "
-                + "；".join(shared_lines + shared_with))
-    add_log(line, version, "delete", "success", bytes_=removed_bytes,
-            operator=operator, source="manual", error=note,
-            finished_at=_now())
-    return {
-        "line": line,
-        "version": version,
-        "removed_bytes": removed_bytes,
-        "archive": str(archive),
-        "shared_lines": shared_lines,
-        "shared_with": shared_with,
-        "nlink": nlink,
-        "note": note,
-        "index_removed": index_removed,
-    }
+        # 1) 先删索引行（失败则文件保持不动，可重试）
+        index_removed = 0
+        try:
+            con = _pool_index_conn()
+            try:
+                cur = con.execute(
+                    "DELETE FROM firmware_pool_index WHERE line=? AND filename=?",
+                    (line, version))
+                index_removed = int(cur.rowcount or 0)
+                con.commit()
+            finally:
+                con.close()
+        except Exception as e:
+            msg = f"删除固件池索引失败（文件未删，可重试）: {e}"
+            add_log(line, version, "delete", "failed", operator=operator,
+                    source="manual", error=msg, finished_at=_now())
+            raise ValueError(msg) from e
+
+        # 2) 索引已删 → 删文件（unlink 失败保留文件，重试 index_removed=0 继续删）
+        removed_bytes = 0
+        meta_path = _meta_path(archive)
+        try:
+            removed_bytes += archive.stat().st_size
+        except Exception:
+            pass
+        try:
+            archive.unlink()
+            if meta_path.exists():
+                try:
+                    removed_bytes += meta_path.stat().st_size
+                except Exception:
+                    pass
+                meta_path.unlink()
+        except Exception as e:
+            msg = f"删除固件包文件失败（索引已删，可重试）: {e}"
+            add_log(line, version, "delete", "failed", bytes_=removed_bytes,
+                    operator=operator, source="manual", error=msg,
+                    finished_at=_now())
+            raise ValueError(msg) from e
+
+        # F5：best-effort 清理其它共享线 meta
+        meta_warnings = _clean_shared_meta_after_delete(
+            line, version, shared_with)
+
+        note = ""
+        if shared_lines or shared_with:
+            note = ("仍被其它线/路径共享: "
+                    + "；".join(shared_lines + shared_with))
+        full_error = "；".join(
+            [x for x in (str(reason or "").strip(), note, *meta_warnings) if x])
+        add_log(line, version, "delete", "success", bytes_=removed_bytes,
+                operator=operator, source="manual", error=full_error,
+                finished_at=_now())
+        return {
+            "line": line,
+            "version": version,
+            "removed_bytes": removed_bytes,
+            "archive": str(archive),
+            "shared_lines": shared_lines,
+            "shared_with": shared_with,
+            "nlink": nlink,
+            "note": note,
+            "meta_warnings": meta_warnings,
+            "index_removed": index_removed,
+        }
 
 
 def root_state(line: str) -> dict:

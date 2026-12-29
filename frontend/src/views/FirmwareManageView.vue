@@ -377,7 +377,7 @@ async function removePoolItem(row: any) {
   try {
     const r: any = await http.delete(
       `/firmware/pool/${encodeURIComponent(line.value)}/${encodeURIComponent(row.version)}`,
-      { params: { operator: cfg.operator || '' } } as any)
+      { params: { operator: cfg.operator || '', reason: 'UI 手动删除' } } as any)
     const d = r?.data || r
     ElMessage.success(
       `已删除 ${d?.version || row.version}（${d?.removed_bytes ?? 0} 字节，索引行 ${d?.index_removed ?? 0}）` +

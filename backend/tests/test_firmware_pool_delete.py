@@ -136,6 +136,7 @@ def test_api_delete_pool_item_codes(client, monkeypatch):
     _make_pkg("SE13", "v5.0.0.tgz")
     fm._write_raw_config({"lines": {
         "SE13": {"flash_enabled": False, "version": "v5.0.0.tgz"}}})
+    fm.set_enabled(True)
     fm.index_package("SE13", archive)
     monkeypatch.setattr(firmware_api, "_active_tasks", lambda line: [])
 
@@ -165,3 +166,114 @@ def test_api_delete_pool_item_codes(client, monkeypatch):
     assert body["data"]["version"] == "v4.0.0.tgz"
     assert body["data"]["index_removed"] == 1
     assert not archive.exists()
+
+
+def test_api_delete_pool_item_disabled_409(client):
+    fm.set_enabled(False)
+    _make_pkg("SE13", "v6.0.0.tgz")
+    r = client.delete("/api/v1/firmware/pool/SE13/v6.0.0.tgz")
+    assert r.status_code == 409
+    assert "固件版本管理未启用" in r.json()["detail"]
+
+
+def test_delete_index_failure_keeps_files_and_retry_succeeds(monkeypatch):
+    """F1：索引删除失败 → archive/meta 仍在，且可重试成功。"""
+    archive = _make_pkg("SE13", "v7.0.0.tgz")
+    fm._write_raw_config({"lines": {"SE13": {"flash_enabled": False, "version": ""}}})
+    fm.index_package("SE13", archive)
+    meta = archive.with_name(archive.name + ".meta.json")
+    orig = fm._pool_index_conn
+
+    def boom():
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(fm, "_pool_index_conn", boom)
+    with pytest.raises(ValueError, match="索引失败"):
+        fm.delete_pool_item("SE13", archive.name)
+    assert archive.exists() and meta.exists()
+    assert fm.logs(5)[0]["action"] == "delete"
+    assert fm.logs(5)[0]["status"] == "failed"
+
+    monkeypatch.setattr(fm, "_pool_index_conn", orig)
+    res = fm.delete_pool_item("SE13", archive.name)
+    assert res["index_removed"] == 1
+    assert not archive.exists() and not meta.exists()
+
+
+def test_delete_unlink_failure_keeps_file_and_retry_succeeds(monkeypatch):
+    """F1：unlink 失败 → 索引已删但文件保留，重试（index_removed=0）可删。"""
+    archive = _make_pkg("SE13", "v8.0.0.tgz")
+    fm._write_raw_config({"lines": {"SE13": {"flash_enabled": False, "version": ""}}})
+    fm.index_package("SE13", archive)
+    orig_unlink = Path.unlink
+
+    def fail_unlink(self, *a, **kw):
+        if self == archive:
+            raise PermissionError("busy")
+        return orig_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(ValueError, match="文件失败"):
+        fm.delete_pool_item("SE13", archive.name)
+    assert archive.exists()
+    assert not any(r["filename"] == archive.name
+                   for r in fm.pool_index_items("SE13"))
+
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    res = fm.delete_pool_item("SE13", archive.name)
+    assert res["index_removed"] == 0
+    assert not archive.exists()
+
+
+def test_delete_audit_includes_reason():
+    """F2：reason 写入审计 error；无共享时就是 reason。"""
+    archive = _make_pkg("SE13", "v9.0.0.tgz")
+    fm._write_raw_config({"lines": {"SE13": {"flash_enabled": False, "version": ""}}})
+    fm.delete_pool_item("SE13", archive.name, operator="tester",
+                        reason="UI 手动删除")
+    assert fm.logs(5)[0]["error"] == "UI 手动删除"
+
+
+def test_delete_uses_apply_lock():
+    """F4：delete_pool_item 用 _APPLY_LOCK 包住，与 apply 串行。"""
+    import inspect
+    import threading
+    src = inspect.getsource(fm.delete_pool_item)
+    assert "with _APPLY_LOCK:" in src
+    archive = _make_pkg("SE13", "v10.0.0.tgz")
+    fm._write_raw_config({"lines": {"SE13": {"flash_enabled": False, "version": ""}}})
+    fm._APPLY_LOCK.acquire()
+    done = []
+    t = threading.Thread(target=lambda: (fm.delete_pool_item("SE13", archive.name),
+                                         done.append(True)))
+    try:
+        t.start()
+        t.join(0.2)
+        assert not done  # 被锁挡住
+        assert archive.exists()
+    finally:
+        fm._APPLY_LOCK.release()
+    t.join(2)
+    assert done and not archive.exists()
+
+
+def test_delete_cleans_other_line_shared_meta_and_filters_self():
+    """F5/F6：其它线 meta 的 shared_lines 移除本线；返回/note 不含本线。"""
+    a = _make_pkg("SE13", "v11.0.0.tgz")
+    pool_sm = fm.pool_root() / "SM13"
+    pool_sm.mkdir(parents=True, exist_ok=True)
+    b = pool_sm / "v11.0.0.tgz"
+    os.link(a, b)
+    (pool_sm / (b.name + ".meta.json")).write_text(
+        json.dumps({"shared_lines": ["SE13", "SM13"]}), encoding="utf-8")
+    fm._write_raw_config({"lines": {
+        "SE13": {"flash_enabled": False, "version": ""},
+        "SM13": {"flash_enabled": False, "version": ""}}})
+    res = fm.delete_pool_item("SE13", a.name, reason="cleanup")
+    assert "SE13" not in res["shared_lines"]
+    assert "SM13" in res["shared_lines"]
+    assert "SE13" not in res["note"]
+    assert not a.exists() and b.exists()
+    other_meta = json.loads((pool_sm / (b.name + ".meta.json")).read_text())
+    assert other_meta["shared_lines"] == ["SM13"]
+    assert "cleanup" in fm.logs(5)[0]["error"]
