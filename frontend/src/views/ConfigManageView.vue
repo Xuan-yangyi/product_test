@@ -75,34 +75,34 @@
       </div>
     </el-card>
 
-    <!-- 以太网回环 eth1 IP（与 SD 卡无关） -->
+    <!-- 以太网 eth1 IP（用于生成 SD config.txt 的 eth1ip） -->
     <el-card shadow="never" class="section-card station-card">
       <template #header>
         <div class="card-head">
-          <span>以太网回环 eth1 IP</span>
-          <el-tag size="small" type="info">eth_check 优先使用，与 SD 卡无关</el-tag>
+          <span>以太网 eth1 IP（SD config.txt 的 eth1ip）</span>
+          <el-tag size="small" type="info">eth1 IP 由 SD config.txt 的 eth1ip 决定</el-tag>
         </div>
       </template>
       <el-form :inline="true" label-width="120px">
         <el-form-item label="默认 eth1 IP">
           <el-input v-model="ethCfg.eth1_ip" style="width: 220px"
-                    placeholder="192.168.1.15（留空则回退读 SD config.txt）" />
+                    placeholder="同网段示例 10.80.40.65（留空则现场填写）" />
         </el-form-item>
         <el-form-item label="SE13 覆盖">
           <el-input v-model="ethCfg.lines.SE13" style="width: 200px"
-                    placeholder="留空用默认" />
+                    placeholder="同网段示例 10.80.40.65（留空则用默认）" />
         </el-form-item>
         <el-form-item label="SM13 覆盖">
           <el-input v-model="ethCfg.lines.SM13" style="width: 200px"
-                    placeholder="留空用默认" />
+                    placeholder="同网段示例 10.80.40.65（留空则用默认）" />
         </el-form-item>
         <el-form-item>
           <el-button type="primary" :loading="savingEth" @click="saveEthConfig">保存</el-button>
         </el-form-item>
       </el-form>
       <div class="tip">
-        用于以太网回环测试：测试前把 eth1 配成该地址并 ping 对端，与 SD 卡 <code>config.txt</code> 无关。
-        默认 <code>192.168.1.15</code>；按产品线覆盖留空则用默认；全部留空才回退读 SD 卡。
+        eth1 IP 由 SD config.txt 的 eth1ip 决定；这里只用于生成 SD config.txt 的 eth1ip。
+        须与 <code>ipaddr</code>/<code>routeip</code> 同 /24 网段；留空则写 <code>eth1ip=</code>，由现场按工位填写。
       </div>
     </el-card>
 
@@ -545,10 +545,10 @@ async function saveStations() {
   }
 }
 
-// ---- 以太网回环 eth1 IP（与 SD 卡无关） ----
-// eth_check 优先使用这里的值；留空才回退读 SD 卡 config.txt。
+// ---- 以太网 eth1 IP（用于生成 SD config.txt 的 eth1ip） ----
+// 脚本只读取 SD config.txt 的 eth1ip；此处留空则写 eth1ip=，由现场按工位填写。
 const ethCfg = reactive<any>({
-  eth1_ip: '192.168.1.15',
+  eth1_ip: '',
   lines: { SE13: '', SM13: '' },
 })
 const savingEth = ref(false)
@@ -559,7 +559,11 @@ async function loadEthConfig() {
     const eth = res?.eth || {}
     ethCfg.eth1_ip = eth.eth1_ip || ''
     ethCfg.lines = { SE13: '', SM13: '', ...(eth.lines || {}) }
-  } catch (e) { /* 忽略 */ }
+  } catch (e) {
+    // 加载失败保持空串，不补任何默认 IP
+    ethCfg.eth1_ip = ''
+    ethCfg.lines = { SE13: '', SM13: '' }
+  }
 }
 
 async function saveEthConfig() {

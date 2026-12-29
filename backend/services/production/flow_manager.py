@@ -72,9 +72,9 @@ DEFAULT_CONFIG = {
     "tftp": {"bind": "0.0.0.0", "port": 69, "blocksize": 1468,
              "windowsize": 16, "external": False, "root": ""},
     "firmware": {"dir": "data/Firmware/cv84x6", "file": "tftp"},
-    # 以太网回环测试用 eth1 固定 IP（与 SD 卡 config.txt 无关）。
-    # 默认 192.168.1.15，可按产品线覆盖；置空表示回退读 SD config.txt。
-    "eth": {"eth1_ip": "192.168.1.15", "lines": {}},
+    # SD config.txt 的 eth1ip 由平台生成（startup._config_txt）时使用；
+    # 默认留空 → 写 eth1ip=（现场按工位填写），不写死默认，避免写错网段。
+    "eth": {"eth1_ip": "", "lines": {}},
     "verify": {"md5_manifest": ["*.md5", "md5sum.txt"],
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
                "post_boot_expect": ""},
@@ -98,10 +98,11 @@ def line_for_test_type(test_type: str) -> str:
 
 
 def eth1_ip_for_test_type(test_type: str, cfg: dict = None) -> str:
-    """以太网回环测试使用的 eth1 IP（平台配置优先，缺失时返回空串回退 SD）。
+    """SD config.txt 的 eth1ip（平台配置，供 startup 生成配置使用）。
 
-    优先级：`eth.lines.<LINE>` → `eth.eth1_ip` → 空串（调用方回退读 SD
-    config.txt）。值非法时抛 ValueError，不能静默回退（现场会误判硬件）。
+    优先级：`eth.lines.<LINE>` → `eth.eth1_ip` → 空串（默认留空，现场按
+    工位填写）。脚本本身只从 SD config.txt 读取 eth1ip，平台不再向脚本
+    传 `--eth1-ip`。值非法时抛 ValueError，避免写入非法配置。
     """
     cfg = load_config() if cfg is None else (cfg or {})
     eth = cfg.get("eth") or {}
@@ -113,11 +114,27 @@ def eth1_ip_for_test_type(test_type: str, cfg: dict = None) -> str:
     value = str(value).strip()
     if not value:
         return ""
-    parts = value.split(".")
-    if len(parts) != 4 or any(not p.isdigit() or not 0 <= int(p) <= 255
-                              for p in parts):
+    if not _is_valid_ipv4(value):
         raise ValueError(f"平台配置 eth.eth1_ip 非法: {value!r}（需要 IPv4 地址）")
     return value
+
+
+def _is_valid_ipv4(value: str) -> bool:
+    """与 test_network.sh 的 is_valid_ipv4 同口径：拒绝空段/前导零/首尾点/连续点。"""
+    text = str(value or "")
+    if not text or text.startswith(".") or text.endswith(".") or ".." in text:
+        return False
+    parts = text.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit() or not part.isascii():
+            return False
+        if len(part) > 1 and part.startswith("0"):
+            return False
+        if len(part) > 3 or not 0 <= int(part) <= 255:
+            return False
+    return True
 
 
 def _now() -> str:

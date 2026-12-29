@@ -68,14 +68,43 @@ def _server_ip(cfg: dict) -> str:
     return ""
 
 
-def _config_txt(cfg: dict, server_ip: str, station_ip: str) -> str:
+def _eth1_ip_for_config_txt(cfg: dict, line: str = "") -> str:
+    """SD config.txt 的 eth1ip：eth.lines.<LINE> → eth.eth1_ip → network.eth1_ip。
+    （为空则写 eth1ip=，由现场按工位填写；不写死默认。）
+
+    - 能拿到 line（参数或 cfg.test.test_type 推断）时优先 eth.lines.<LINE>；
+    - 其次 eth.eth1_ip；
+    - 保留 network.eth1_ip 兼容旧配置。
+    """
+    eth = cfg.get("eth") or {}
+    net = cfg.get("network") or {}
+    if not line:
+        try:
+            from .flow_manager import line_for_test_type
+            line = line_for_test_type(
+                str((cfg.get("test") or {}).get("test_type") or ""))
+        except Exception:
+            line = ""
+    lines = eth.get("lines") or {}
+    value = ""
+    if line and isinstance(lines, dict):
+        value = str(lines.get(line) or "").strip()
+    if not value:
+        value = str(eth.get("eth1_ip") or "").strip()
+    if not value:
+        value = str(net.get("eth1_ip") or "").strip()
+    return value
+
+
+def _config_txt(cfg: dict, server_ip: str, station_ip: str,
+                line: str = "") -> str:
     ub = cfg.get("uboot", {}) or {}
     tf = cfg.get("tftp", {}) or {}
     net = cfg.get("network", {}) or {}
     blocksize = int(tf.get("blocksize") or 1468)
     windowsize = int(tf.get("windowsize") or 1)
     routeip = str(net.get("routeip") or server_ip or "")
-    eth1ip = str(net.get("eth1_ip") or "")
+    eth1ip = _eth1_ip_for_config_txt(cfg, line=line)
     return (
         f"{GEN_MARK}: SM13 u-boot auto TFTP；放到 SD 卡根目录（FAT）\n"
         "# ipaddr 必须与该工位在 product_test 里配置的工位 IP 一致\n"
