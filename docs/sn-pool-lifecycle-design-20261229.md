@@ -73,7 +73,7 @@
 | `attempt_count` | 已领次数（跨任务累计） |
 
 - 领取方必须**心跳续租**（平台每 60s 续一次，续租接口幂等）；
-- 心跳超时 → 可被回收为 `pending`（`attempt_count` +1）；
+- 心跳超时 → 回收为 `pending`；**`attempt_count` 只在 reserve 时 +1**，回收不重复计数（否则同一次领取 +2，重试统计翻倍）；
 - **只有 `reserved` 会被回收，`passed`/`defective` 永不回收**；
 - 回收动作写审计：时间、原因（fail/timeout/cancel）、上一次归属。
 
@@ -90,14 +90,14 @@ POST /public/test/{test_code}/sn/reserve
 
 POST /public/test/{test_code}/sn/result
      {device_sn, reserve_token, passed: bool, test_type, data?}
-  → 成功：status = passed | pending（回收）
+  → 成功：status = passed | pending（fail 回池）
 
 POST /public/test/{test_code}/sn/release
      {device_sn, reserve_token, reason: cancel|timeout|crashed}
   → status = pending
 
 GET  /public/test/{test_code}/sn/summary
-  → {total, pending, reserved, passed, defective}
+  → {total, pending, reserved, passed, defective, used=reserved+passed}
 ```
 
 ### 3.2 领号的原子性（SQL 级）
@@ -117,7 +117,7 @@ UPDATE wo_sn
 RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 ```
 
-- 无返回行 → `204 / code=SN_EXHAUSTED`，**绝不回绕**；
+- 无返回行 → **`200 {code:0, data:{status:"exhausted", total, pending:0, reserved, passed}}`**（不用 204：平台 `idh_service._request` 对 2xx 一律按 JSON 解析且要求 `code==0`，204 无 body 会解析失败）；**绝不回绕**；
 - `ORDER BY attempt_count ASC, seq_no ASC`：先补漏测/回收的，再取新号；fail 回收的 SN 不会永远插队；
 - `FOR UPDATE SKIP LOCKED` 保证多工位/多平台并发不抢同一行。
 
@@ -126,11 +126,14 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 | 测试结果 | 状态变化 | 说明 |
 |---|---|---|
 | pass | `reserved → passed` | 终态 |
-| fail | `reserved → pending` | 可复用；`attempt_count` 已 +1 |
+| fail（任务仍在本工位重测） | `reserved` 保持 | 同一块板在同一工位重测时不能放号，否则别的工位领走后板端 SN 对不上；任务停止/取消时再回 `pending` |
+| fail（任务停止/取消） | `reserved → pending` | 可复用；`attempt_count` 已 +1 |
 | 无结果但心跳过期 | `reserved → pending` | 回收 |
 | 手动不良 | 任意 → `defective` | 需管理员 |
 
-**重试次数不设上限（2026-12-29 用户口径）**：fail 一律回 `pending`，可被反复领用；`attempt_count` 只用于排序与统计。
+**任务完成判定**：`pending == 0 且 reserved == 0` 才算工单测完；只判 pending 会在工位领号后误标 completed（现有 `_report_sn_results` 就是这个逻辑，必须改）。
+
+**重试次数不设上限（2026-12-29 用户口径）**：fail 回池后可被反复领用；`attempt_count` 只用于排序与统计。
 `attempt_count >= 3` 时在 UI 标红并写告警日志（**不阻断、不自动转 defective**），提醒现场这块板可能硬件有问题、需要人工判不良。`defective` 只能由人工判定产生。
 
 ---
@@ -146,7 +149,13 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
    - 停止/取消：无结果则 `release`；已有结果则不动。
 4. **IDH 不可达**：任务暂停，提示「工单平台不可达，无法确认 SN 状态」；**禁止**回退旧快照领号。
 5. 返工单（reburn）：`new_device_sn` 作为新 SN 走同一状态机；旧号按策略置 `defective` 或 `replaced_by` 留痕，不与生产号混用。
-6. 老化（SE9 aging）：使用**同一 reserve/result API**，`test_type=aging`，避免老化与产测抢同一个 SN。
+6. 老化（SE9 aging）：使用**同一 reserve 接口借号，但不消耗**——aging reserve 后按原状态 release（pending 仍 pending、passed 仍 passed），只写 aging 结果；避免老化把产测号标记成 used。
+7. **老客户端门禁**：平台请求带 `X-Client-Version` / `X-Platform-Id`；IDH 增加 `sn_pool_lease_required` 开关。开启后：
+   - 旧 `/sn` 回填只允许作用于 `pending` 行；`reserved` 无 token → 409；`passed`/`defective` 拒绝覆写；
+   - 无 `reserve` 能力的旧客户端不能创建新测试任务（提示升级），避免两台旧盒子同抢一个 SN；
+   - `GET /public/test/{code}` 继续只返回 pending（旧客户端仍可展示，但不可领号）。
+8. **release-identity 收紧**：管理员解绑不再允许把 `passed` 打回 `pending`；要走"强制释放"（二次确认 + 审计）且仅限 reserved。
+9. 平台回填 fail 时若任务仍在本工位重测，**保持 reserved 不 release**；任务停止/取消才 release。
 
 ---
 
@@ -183,7 +192,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 ## 7. 数据迁移
 
 1. IDH `wo_sn` 增加列：`reserved_by, reserved_at, reserve_token, lease_until, attempt_count, result_at`；
-2. 存量 `passed/failed` 映射：`passed → passed`，`failed → pending`（`attempt_count=1`）；
+2. 存量状态映射：`passed → passed`；`failed → pending`（`attempt_count=1`，**仅限未发货工单**）；`stopped → pending`（`attempt_count=1`，否则永久卡死不可领）；`shipped` 保持终态不可领；`registered` 保持原状（非 pending，不参与领号）；迁移前备份，down 不可恢复 failed；
 3. 平台本地 claims：有结果且 passed 的保留为只读镜像，其余在首次领号时按 IDH 重建；
 4. 迁移脚本幂等，先备份 DB。
 
@@ -214,7 +223,26 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 
 1. ~~"SM9"是否指 SM13？~~ **已确认（2026-12-29）**：本文覆盖的产品线是 **SM13 + SE13**；SE9 只是承载产测的平台，不是被产测产品线，不单独建 SN 池。老化任务使用同一条产品线的池子（见 §4.6）。
 2. ~~fail 回收的重试上限~~ **已确认（2026-12-29）：不限次数**；`attempt_count` 只用于排序与告警，不自动转 defective。
-3. **lease 时长**默认 30 min（烧机/慢测场景是否够）？
+3. **lease 时长**：待用户给"单板从领号到出结果的最长时间"；默认按 2× 该时间（暂定 60 min，心跳 60s）。
 4. ~~fail 回收的 SN 排序~~ **已确认（2026-12-29）**：按本文策略 `attempt_count` 升序 + `seq_no` 升序（先补没测过的）。
-5. **返工换号后旧号**：置 `defective` 还是保留 `replaced_by` 关系（本文：两者都写，状态 defective）。
+5. **返工换号后旧号**：默认 `defective` + `replaced_by=新号`；待确认"旧号会不会重新烧到另一块新板"，若会则改为回 `pending`。
+7. **fail 后立即回池还是保持占用**：默认保持 reserved 直到本工位任务恢复/停止（避免同板换号）；用户原话是 fail 即回 unused，两者需要拍板。
+8. **老化是否消耗号池**：默认不消耗（借号后按原状态释放）。
 6. ~~强制释放~~ **已确认（2026-12-29）**：二次确认后即可释放，不要求工位离线或租约超时；写审计。
+
+---
+
+## 10. 开发只读核对结论（2026-12-29，代码开发）
+
+核对基线：poe-team `25b7ec7`、product_test `a5977e2`，未改代码。已并入本文的修正：
+
+1. **`attempt_count` 只在该次 reserve 时 +1**，租约回收不重复计数；
+2. **耗尽响应改为 `200 {code:0, data:{status:"exhausted",...}}`**，不用 204（平台 `_request` 解析不了空 body）；
+3. **迁移链头**：新 Alembic 版本 `down_revision` 必须接当前 head `e6a7b8c9d0e1`；`wo_sn.status` 是 `String(20)`，加 `reserved/defective` 无需改类型；
+4. **建议索引**：`(status, lease_until)`（回收扫描）、`(wo_id, status, attempt_count, seq_no)`（reserve 子查询）、`reserve_token` partial unique；
+5. **任务完成判定**：`pending=0 且 reserved=0`；只判 pending 会把"已领号在测"误判完成；
+6. **SQLAlchemy async**：用 `UPDATE ... WHERE id=(SELECT ... FOR UPDATE SKIP LOCKED) RETURNING` 单语句，避免 `db.begin()` already-begun；`SKIP LOCKED` 需真实 PG 集成测试（SQLite 不支持）；
+7. **release-identity 与旧 `/sn` 回填**必须加状态机校验，否则可把 passed 打回 pending / 覆写 reserved；
+8. **旧平台（≤2.2.35）会绕过租约**：无版本头、无 reserve，两个旧盒子可抢同一 SN。需要版本门禁（§4.7），因此**上线新池必须先升级平台**。
+
+未定项见 §9。
