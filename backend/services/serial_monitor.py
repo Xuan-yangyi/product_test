@@ -25,6 +25,46 @@ _lock = threading.Lock()
 _sessions: dict[str, "SerialSession"] = {}
 
 
+def _openers(real: str) -> list[tuple[int, str]]:
+    """扫描 /proc/*/fd，找出除本进程外还持有该 tty 的进程。
+
+    为什么需要：TIOCEXCL（pyserial exclusive=True）只拦"之后"的 open，
+    已经打开的进程（例如现场调试用的 minicom）不受影响。两个 reader 同时读一个 tty 时
+    字节会被互相抢走，表现为"minicom 有 log、平台读到 0 字节"，非常难查。
+    """
+    found: list[tuple[int, str]] = []
+    me = os.getpid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return found
+    for pid_s in pids:
+        pid = int(pid_s)
+        if pid == me:
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue  # 无权限或已退出
+        hit = False
+        for fd in fds:
+            try:
+                if os.readlink(os.path.join(fd_dir, fd)) == real:
+                    hit = True
+                    break
+            except OSError:
+                continue
+        if hit:
+            try:
+                with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as f:
+                    comm = f.read().strip()
+            except OSError:
+                comm = ""
+            found.append((pid, comm))
+    return found
+
+
 def _by_id_map() -> dict[str, str]:
     """/dev/serial/by-id/<name> -> 真实设备路径（如 /dev/ttyUSB0）。"""
     mapping: dict[str, str] = {}
@@ -53,6 +93,7 @@ def list_ports() -> list[dict]:
                 if os.path.realpath(sess.port) == real:
                     holder = f"session:{sess.session_id}"
                     break
+        ext = [f"{comm or '?'}({pid})" for pid, comm in _openers(real)]
         out.append({
             "device": p.device,
             "tty": os.path.basename(p.device),
@@ -61,6 +102,7 @@ def list_ports() -> list[dict]:
             "serial_number": getattr(p, "serial_number", "") or "",
             "busy": bool(holder),
             "holder": holder,
+            "external": ", ".join(ext),
         })
     return out
 
@@ -81,7 +123,12 @@ class SerialSession:
         self.total = 0
         self._buf = bytearray()
         self._buf_lock = threading.Lock()
-        self._ser = serial.Serial(port, baudrate=self.baudrate, timeout=0.05)
+        try:
+            # exclusive=True：占据该 tty，后续再开会被拒绝（TIOCEXCL）
+            self._ser = serial.Serial(
+                port, baudrate=self.baudrate, timeout=0.05, exclusive=True)
+        except TypeError:  # 老版本 pyserial 不认 exclusive 参数
+            self._ser = serial.Serial(port, baudrate=self.baudrate, timeout=0.05)
         self._reader = threading.Thread(
             target=self._read_loop, daemon=True, name="serial-monitor")
         self._reader.start()
@@ -129,6 +176,13 @@ def open_session(port: str, baudrate: int = 115200) -> dict:
         for sess in _sessions.values():
             if os.path.realpath(sess.port) == real and not sess.closed:
                 return _info(sess, existing=True)
+        others = _openers(real)
+        if others:
+            desc = ", ".join(f"{comm or '?'}({pid})" for pid, comm in others)
+            raise RuntimeError(
+                f"{os.path.basename(real)} 已被其它进程占用：{desc}。"
+                "同时读一个串口会互相抢数据，请先退出该程序（minicom 用 Ctrl-A X）再重试。"
+            )
         try:
             sess = SerialSession(port, baudrate)
         except Exception as exc:
