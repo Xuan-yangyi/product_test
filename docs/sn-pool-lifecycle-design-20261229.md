@@ -130,7 +130,8 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 | 无结果但心跳过期 | `reserved → pending` | 回收 |
 | 手动不良 | 任意 → `defective` | 需管理员 |
 
-**重试上限**：`attempt_count >= max_attempts`（默认 3）时，fail 不再回 `pending`，改为 `defective` 并告警，避免死循环反复测同一块坏板。max_attempts 可按产品线配置。
+**重试次数不设上限（2026-12-29 用户口径）**：fail 一律回 `pending`，可被反复领用；`attempt_count` 只用于排序与统计。
+`attempt_count >= 3` 时在 UI 标红并写告警日志（**不阻断、不自动转 defective**），提醒现场这块板可能硬件有问题、需要人工判不良。`defective` 只能由人工判定产生。
 
 ---
 
@@ -157,7 +158,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 | 测试 pass | result(passed=true) | `passed`，永不回收 |
 | 任务取消/停止（未出结果） | release | `pending` |
 | 平台崩溃/断电 | 心跳停止 → lease 到期 | 后台回收 `pending` |
-| 连续 fail 达上限 | result 判定 | `defective` + 告警 |
+| 连续 fail（不限次数） | result 判定 | 回 `pending`；≥3 次仅标红告警，不阻断 |
 | 人工判不良/报废 | API/页面 | `defective` |
 | 返工换号（reburn） | result/换号流程 | 新号走全流程；旧号 `defective`/`replaced_by` |
 
@@ -170,7 +171,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 ### 6.1 IDH 工单详情
 - SN 列表增加「状态」列：未测 / 使用中（工位N，剩余租约） / 已通过 / 不良；
 - 顶部计数：`总数 / 未测 / 使用中 / 已通过 / 不良`；
-- 支持按状态筛选；「使用中」可查看归属并可强制释放（管理员，写审计）。
+- 支持按状态筛选；「使用中」可查看归属，管理员二次确认后即可强制释放（无离线/超时限制），写审计。
 
 ### 6.2 平台任务页
 - 当前 Device SN 旁显示 `使用中`（reserved）或 `已通过`；
@@ -194,7 +195,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 |---|---|---|
 | P1 | IDH：状态机 + reserve/result/release/summary + 后台租约回收 | 并发 10 工位领 100 个 SN 无重复；第 101 次返回 SN_EXHAUSTED |
 | P2 | 平台：改为走 IDH 领号；耗尽即停；心跳续租 | 3 个 SN 全 pass 后新建任务立即暂停并显示计数；不回绕 |
-| P3 | fail 回收 + 重试上限 + defective | fail 的 SN 回到未测且被下一个任务领到；3 次后转不良 |
+| P3 | fail 回收 + defective（人工） | fail 的 SN 回到未测且被下一个任务领到；3 次后仅标红，不转不良 |
 | P4 | IDH 工单 UI + 平台任务 UI | 状态列/计数/筛选可见；使用中可强制释放（审计） |
 | P5 | 老化复用同一池 + 返工换号 | 老化与产测不抢号；reburn 新旧号状态正确 |
 
@@ -212,8 +213,8 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 ## 9. 需要确认的口径（review 时定）
 
 1. ~~"SM9"是否指 SM13？~~ **已确认（2026-12-29）**：本文覆盖的产品线是 **SM13 + SE13**；SE9 只是承载产测的平台，不是被产测产品线，不单独建 SN 池。老化任务使用同一条产品线的池子（见 §4.6）。
-2. **fail 回收的重试上限**默认 3 次，是否合适？
+2. ~~fail 回收的重试上限~~ **已确认（2026-12-29）：不限次数**；`attempt_count` 只用于排序与告警，不自动转 defective。
 3. **lease 时长**默认 30 min（烧机/慢测场景是否够）？
-4. **fail 回收的 SN 排序**：先补漏测（seq 小）还是按失败时间排队（本文：`attempt_count` 升序 + seq 升序）。
+4. ~~fail 回收的 SN 排序~~ **已确认（2026-12-29）**：按本文策略 `attempt_count` 升序 + `seq_no` 升序（先补没测过的）。
 5. **返工换号后旧号**：置 `defective` 还是保留 `replaced_by` 关系（本文：两者都写，状态 defective）。
-6. 管理员在 IDH 强制释放"使用中"的 SN，是否需要二次确认 + 只允许离线工位？
+6. ~~强制释放~~ **已确认（2026-12-29）**：二次确认后即可释放，不要求工位离线或租约超时；写审计。
