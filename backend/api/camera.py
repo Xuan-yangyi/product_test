@@ -390,3 +390,26 @@ def screen_config_put(payload: dict):
         return _hdmi.save_config(payload or {})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# 三路相机 IP（调机预览「相机设置」）
+#
+# 一个工位三台相机（正面拍 SN / 背面留证 / 屏幕拍 HDMI）。多工位并排时同网段会有
+# 多组相机，三个 IP 撞车是现场最常见的串台原因，所以保存时强制三者互不相同。
+# 账号、码流路径、屏幕 ROI 等仍在 cfg/camera_config.json 里，网页只改 IP 部分。
+# ---------------------------------------------------------------------------
+from ..services import camera_device_service as _devices  # noqa: E402
+
+
+@router.get("/devices")
+def camera_devices():
+    return _devices.snapshot()
+
+
+@router.put("/devices")
+def camera_devices_put(payload: dict):
+    try:
+        return _devices.update(payload or {})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))

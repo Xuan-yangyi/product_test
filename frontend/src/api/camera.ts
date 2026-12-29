@@ -52,6 +52,30 @@ export function latestCaptureImageUrl(t: number): string {
   return `/api/v1/camera/latest-capture/image?_t=${t}`
 }
 
+/** 三路相机（正面拍 SN / 背面留证 / 屏幕拍 HDMI）的地址配置。
+ *  多工位并排时同网段会有多组相机，三路 IP 撞车是现场最常见的串台原因。 */
+export interface CameraDevice {
+  role: 'front' | 'back' | 'screen'
+  label: string
+  ip: string
+  rtsp: string
+  snapshot: string
+}
+
+export interface CameraDevices {
+  ok: boolean
+  config_path: string
+  devices: CameraDevice[]
+}
+
+export interface CameraDevicesSaved extends CameraDevices {
+  changed: string[]
+  restart_required: boolean
+  apply?: { ok: boolean; output?: string[]; reason?: string | string[] }
+}
+
+export type CameraDevicePatch = Partial<Record<'front' | 'back' | 'screen', string>>
+
 export const cameraApi = {
   status: () => http.get('/camera/status', { silent: true } as never) as unknown as Promise<{
     ok: boolean
@@ -70,6 +94,14 @@ export const cameraApi = {
   /** 板子上的最新抓拍（只读，不入库）。板子没抓拍图时返回 has=false，不是错误。 */
   latestCapture: () =>
     http.get('/camera/latest-capture', { silent: true } as never) as unknown as Promise<LatestCapture>,
+
+  /** 三路相机当前 IP（配置缺角色时后端会用默认值补齐）。 */
+  devices: () =>
+    http.get('/camera/devices') as unknown as Promise<CameraDevices>,
+
+  /** 改 IP：只接受 front/back/screen，后端校验格式与「三路互不相同」。 */
+  saveDevices: (patch: CameraDevicePatch) =>
+    http.put('/camera/devices', patch) as unknown as Promise<CameraDevicesSaved>,
 }
 
 /** 分辨率档位的中文说明。
