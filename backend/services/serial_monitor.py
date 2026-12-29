@@ -123,19 +123,52 @@ class SerialSession:
         self.started_at = time.time()
         self.last_rx = time.time()
         self.closed = False
+        self.closed_by_user = False
         self.error = ""
         self.total = 0
+        self.reopen_count = 0
         self._buf = bytearray()
         self._buf_lock = threading.Lock()
-        try:
-            # exclusive=True：占据该 tty，后续再开会被拒绝（TIOCEXCL）
-            self._ser = serial.Serial(
-                port, baudrate=self.baudrate, timeout=0.05, exclusive=True)
-        except TypeError:  # 老版本 pyserial 不认 exclusive 参数
-            self._ser = serial.Serial(port, baudrate=self.baudrate, timeout=0.05)
+        self._ser = self._open_serial(port)
         self._reader = threading.Thread(
             target=self._read_loop, daemon=True, name="serial-monitor")
         self._reader.start()
+
+    def _open_serial(self, port: str):
+        try:
+            # exclusive=True：占据该 tty，后续再开会被拒绝（TIOCEXCL）
+            return serial.Serial(
+                port, baudrate=self.baudrate, timeout=0.05, exclusive=True)
+        except TypeError:  # 老版本 pyserial 不认 exclusive 参数
+            return serial.Serial(port, baudrate=self.baudrate, timeout=0.05)
+
+    def try_reopen(self) -> bool:
+        """转换器被 DUT 断电带走又回来时，用同一个会话重新打开（by-id 不变）。
+
+        现场常见：USB-TTL 由 DUT 的 USB 供电，板子一断电串口设备就消失，
+        上电后重新枚举。不重开的话任务会一直显示"设备已断开"。
+        """
+        if self.closed_by_user or (self.error == "" and not self.closed):
+            return False
+        if self._reader is not None and self._reader.is_alive():
+            return False
+        real = os.path.realpath(self.port)
+        if not os.path.exists(real):
+            return False
+        try:
+            self._ser = self._open_serial(self.port)
+        except Exception:
+            return False
+        self.error = ""
+        self.closed = False
+        self.reopen_count += 1
+        self.last_rx = time.time()
+        if self.tracker is not None:
+            self.tracker = BootTracker()  # 新的一次上电，进度从头来
+        self._reader = threading.Thread(
+            target=self._read_loop, daemon=True, name="serial-monitor")
+        self._reader.start()
+        return True
 
     def _read_loop(self) -> None:
         try:
@@ -167,6 +200,7 @@ class SerialSession:
         return data, nxt, self.closed
 
     def close(self) -> None:
+        self.closed_by_user = True
         self.closed = True
         try:
             self._ser.close()
@@ -237,6 +271,19 @@ def tail(session_id: str, offset: int = 0) -> dict:
     if not sess:
         raise KeyError("会话不存在或已关闭")
     data, nxt, closed = sess.tail(max(0, int(offset)))
+    if sess.try_reopen():
+        closed = False  # 设备回来了：这一轮继续用同一个会话
+    progress = sess.tracker.snapshot() if sess.tracker else None
+    if progress is not None and sess.error:
+        # 转换器被拔掉/被 DUT 断电带走电源时，板子可能一切正常。
+        # 必须和"板子没输出"分开，否则现场会去查板子。
+        progress.update({
+            "stage": "failed",
+            "stage_label": "失败",
+            "status": "device_lost",
+            "hint": ("串口设备已断开（USB 松动或转换器由 DUT 供电被一起断电）："
+                     "检查接线/供电后重新开始"),
+        })
     # 空闲自动关闭：只看没有新数据的时长，避免长期占用端口
     if not closed and time.time() - sess.last_rx > IDLE_SECONDS:
         close_session(session_id)
@@ -245,7 +292,7 @@ def tail(session_id: str, offset: int = 0) -> dict:
         "next": nxt,
         "closed": closed or time.time() - sess.last_rx > IDLE_SECONDS,
         "error": sess.error,
-        "progress": sess.tracker.snapshot() if sess.tracker else None,
+        "progress": progress,
     }
 
 
