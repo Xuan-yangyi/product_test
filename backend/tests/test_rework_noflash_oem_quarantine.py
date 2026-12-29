@@ -205,7 +205,7 @@ def test_resume_after_ip_change_quarantines_new_station_oem(env, monkeypatch):
         {"no": 2, "name": "工位2", "ip": "10.80.40.65", "enabled": True},
     ]})
 
-    t.resume()
+    t.resume_sync()
 
     assert t.cfg["station_ip"] == "10.80.40.65"
     assert not (env["prod"] / "oem_10_80_40_65.bin").exists()

@@ -106,7 +106,7 @@ def test_stop_releases_lease(monkeypatch):
     t, _ = _task(monkeypatch)
     try:
         assert t._lease_acquire_or_block() is True
-        t.stop()
+        t.stop_sync()
         assert calls["release"] == [
             (["station:192.168.1.9"], "interface", "interface_loop:t1")]
     finally:

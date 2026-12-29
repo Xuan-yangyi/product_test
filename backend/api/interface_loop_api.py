@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -279,24 +280,39 @@ def get_runs(task_id: str):
     return {"items": task.get("runs") or []}
 
 
+def _log_request_timing(action: str, task_id: str, t0: float,
+                        status: str = "") -> None:
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    logger.info("interface_loop api %s task=%s elapsed=%.1fms status=%s",
+                action, task_id, elapsed_ms, status or "-")
+
+
 @router.post("/tasks/{task_id}/start")
 def start_task(task_id: str):
+    t0 = time.perf_counter()
     try:
-        task = get_interface_loop_manager().start(task_id)
-    except ValueError as e:
-        # 已完成计划轮次等的启动被拒：409，不能让它先领号/烧板再停
-        raise HTTPException(status_code=409, detail=str(e))
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    return {"code": 0, "data": task}
+        try:
+            task = get_interface_loop_manager().start(task_id)
+        except ValueError as e:
+            # 已完成计划轮次等的启动被拒：409，不能让它先领号/烧板再停
+            raise HTTPException(status_code=409, detail=str(e))
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"code": 0, "data": task}
+    finally:
+        _log_request_timing("start", task_id, t0)
 
 
 @router.post("/tasks/{task_id}/pause")
 def pause_task(task_id: str):
-    task = get_interface_loop_manager().pause(task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    return {"code": 0, "data": task}
+    t0 = time.perf_counter()
+    try:
+        task = get_interface_loop_manager().pause(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"code": 0, "data": task}
+    finally:
+        _log_request_timing("pause", task_id, t0)
 
 
 class ResumeReq(BaseModel):
@@ -306,22 +322,30 @@ class ResumeReq(BaseModel):
 
 @router.post("/tasks/{task_id}/resume")
 def resume_task(task_id: str, req: Optional[ResumeReq] = None):
+    t0 = time.perf_counter()
     try:
-        task = get_interface_loop_manager().resume(
-            task_id, max_cycles=(req.max_cycles if req else None))
-    except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    return {"code": 0, "data": task}
+        try:
+            task = get_interface_loop_manager().resume(
+                task_id, max_cycles=(req.max_cycles if req else None))
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"code": 0, "data": task}
+    finally:
+        _log_request_timing("resume", task_id, t0)
 
 
 @router.post("/tasks/{task_id}/stop")
 def stop_task(task_id: str):
-    task = get_interface_loop_manager().stop(task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    return {"code": 0, "data": task}
+    t0 = time.perf_counter()
+    try:
+        task = get_interface_loop_manager().stop(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"code": 0, "data": task}
+    finally:
+        _log_request_timing("stop", task_id, t0)
 
 
 class FailureActionReq(BaseModel):
