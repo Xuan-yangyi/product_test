@@ -361,6 +361,16 @@ def archive_test(test_id: str, task: Optional[dict] = None, ssh=None,
             except Exception as e:
                 errors.append(f"{kind}: {e}")
 
+    # 老化多指标 JSONL（Phase 1）：随归档上传；文件缺失/写入失败不影响 aging 结果
+    metrics_src = Config.LOG_DIR / f"aging_metrics_{test_id}.jsonl"
+    if metrics_src.is_file():
+        dst = dest / "aging_metrics.jsonl.gz"
+        try:
+            _gzip_copy(metrics_src, dst)
+            files.append(("metrics", dst))
+        except Exception as e:
+            errors.append(f"metrics: {e}")
+
     # 设备端 results/logs
     dev_files, dev_err, dev_excluded = _collect_device(
         test_id, task, ssh, device_ip, full, dest)
@@ -522,7 +532,8 @@ def zip_archive(test_id: str, summary_only: bool = False) -> Optional[Path]:
             if summary_only:
                 name = p.name.lower()
                 if not (name == "meta.json" or "summary" in name
-                        or name.startswith("aging_log") or name.startswith("syslog")):
+                        or name.startswith("aging_log") or name.startswith("syslog")
+                        or name.startswith("aging_metrics")):
                     continue
             zf.write(p, p.relative_to(src))
     return out

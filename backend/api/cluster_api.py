@@ -1,5 +1,6 @@
 """集群老化 API"""
 import logging
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from ..models.schemas import ClusterTestRequest, ClusterDevice
@@ -144,6 +145,21 @@ def get_temperature_data(test_id: str):
     """
     from ..services.log_parser import parse_temperature
     return parse_temperature(test_id, Config.LOG_DIR)
+
+
+@router.get("/tests/{test_id}/metrics")
+def get_metrics_data(test_id: str,
+                     from_: str = Query("", alias="from"),
+                     to: str = Query("", description="截止时间 ISO/epoch"),
+                     step: Optional[float] = Query(
+                         None, description="降采样步长(秒)；默认最多 1000 点")):
+    """获取老化多指标采样数据（log/aging_metrics_<id>.jsonl 解析）。
+
+    返回 data + summary + count；保留旧 /temperature 兼容。
+    """
+    from ..services.aging_metrics import query_metrics
+    return query_metrics(test_id, Config.LOG_DIR,
+                         from_=from_, to=to, step=step)
 
 
 @router.get("/tests/{test_id}/loop-timing")
