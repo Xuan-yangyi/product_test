@@ -36,6 +36,8 @@ class FirmwarePage : public PageWidget {
   void showPackageDetail();
   void load();
   void loadFeature();
+  // 开关「启用固件版本管理」：PUT firmware/feature，成功后就地解锁/收敛页面。
+  void setFeatureEnabled(bool on);
   void renderState(const QJsonObject &state);
   void dryRun(const QString &version);
   void attest(const QString &version);
@@ -55,6 +57,7 @@ class FirmwarePage : public PageWidget {
   QLabel *m_unsupported = nullptr;
   QLabel *m_hint = nullptr;
   QLabel *m_flashHint = nullptr;
+  QCheckBox *m_featureToggle = nullptr;
   QTableWidget *m_table = nullptr;
   QWidget *m_advanced = nullptr;
   QPushButton *m_advancedToggle = nullptr;

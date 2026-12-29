@@ -301,6 +301,22 @@ FirmwarePage::FirmwarePage(ApiClient *api, QWidget *parent)
   advLead->setWordWrap(true);
   adv->addWidget(advLead);
 
+  // 特性开关：固件版本管理。未启用时导入/清理固件会被后端拒绝（400），
+  // 现场原先只能去 Web 页开启，这里提供同等入口。
+  auto *advFeatureRow = new QHBoxLayout();
+  advFeatureRow->setSpacing(8);
+  m_featureToggle = new QCheckBox(QStringLiteral("启用固件版本管理"), m_advanced);
+  m_featureToggle->setToolTip(QStringLiteral(
+      "开启后允许导入/清理固件；关闭后只能查看，已导入的包不会被删除。"));
+  auto *featureHint = mutedLabel(
+      QStringLiteral("关闭时只能查看，无法导入或清理固件"), m_advanced);
+  advFeatureRow->addWidget(m_featureToggle);
+  advFeatureRow->addWidget(featureHint);
+  advFeatureRow->addStretch(1);
+  adv->addLayout(advFeatureRow);
+  connect(m_featureToggle, &QCheckBox::clicked, this,
+          [this](bool on) { setFeatureEnabled(on); });
+
   auto *advRow1 = new QHBoxLayout();
   advRow1->setSpacing(8);
   m_flash = new QCheckBox(QStringLiteral("允许本线烧录固件"), m_advanced);
@@ -556,13 +572,62 @@ void FirmwarePage::loadFeature() {
                if (!ok) return;
                m_featureEnabled =
                    doc.object().value(QStringLiteral("enabled")).toBool();
+               if (m_featureToggle) {
+                 QSignalBlocker block(m_featureToggle);
+                 m_featureToggle->setChecked(m_featureEnabled);
+               }
                if (!m_featureEnabled) {
                  m_flashHint->setStyleSheet(QStringLiteral("color:#b26a00;"));
                  m_flashHint->setText(QStringLiteral(
-                     "固件升级功能未启用（由研发在平台配置），当前只能查看。"));
+                     "固件版本管理未启用：请在上方勾选“启用固件版本管理”。"));
                  m_flashHint->show();
                  m_advancedToggle->setEnabled(false);
+               } else {
+                 m_flashHint->hide();
+                 m_advancedToggle->setEnabled(true);
                }
+             });
+}
+
+void FirmwarePage::setFeatureEnabled(bool on) {
+  const auto answer = QMessageBox::question(
+      this, on ? QStringLiteral("确认开启") : QStringLiteral("确认关闭"),
+      on ? QStringLiteral("开启后允许导入/清理固件，操作将记录在平台日志。继续？")
+         : QStringLiteral("关闭后将无法导入/清理固件，已导入的包保留。继续？"),
+      QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+  if (answer != QMessageBox::Yes) {
+    if (m_featureToggle) {
+      QSignalBlocker block(m_featureToggle);
+      m_featureToggle->setChecked(!on);
+    }
+    return;
+  }
+  if (m_featureToggle) m_featureToggle->setEnabled(false);
+  if (m_status)
+    m_status->setText(on ? QStringLiteral("正在启用固件版本管理…")
+                         : QStringLiteral("正在关闭固件版本管理…"));
+  api()->put(QStringLiteral("firmware/feature"),
+             QJsonObject{{QStringLiteral("enabled"), on}},
+             [this, on](const QJsonDocument &, bool ok, const QString &err) {
+               if (m_featureToggle) m_featureToggle->setEnabled(true);
+               if (!ok) {
+                 // 失败必须回弹，否则界面显示“已开启”而后端仍是关闭。
+                 if (m_featureToggle) {
+                   QSignalBlocker block(m_featureToggle);
+                   m_featureToggle->setChecked(!on);
+                 }
+                 const QString text = QStringLiteral("设置失败：%1").arg(err);
+                 if (m_status) m_status->setText(text);
+                 Toast::show(this, text, true, 4000);
+                 return;
+               }
+               m_featureEnabled = on;
+               Toast::show(this,
+                           on ? QStringLiteral("已开启固件版本管理")
+                              : QStringLiteral("已关闭固件版本管理"));
+               // 就地刷新：解锁/收敛“高级”，并刷新池列表，无需重进页面。
+               loadFeature();
+               load();
              });
 }
 
