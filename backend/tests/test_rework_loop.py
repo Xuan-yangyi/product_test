@@ -493,7 +493,8 @@ def test_reburn_boot1_patch_success_then_test_fail_keeps_relabel(monkeypatch):
     t._run()
 
     assert t.cfg["last_result"] == "fail"
-    assert t.cfg["status"] == "stopped"
+    assert t.cfg["status"] == "paused"
+    assert t.cfg["current_step"] == "waiting_retry"
     assert t.cfg["relabel_required"] == 1
     # 写号成功那一刻就已置位，早于测试结果
     first_relabel = next(i for i, u in enumerate(t.updates)

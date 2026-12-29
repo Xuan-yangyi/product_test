@@ -203,7 +203,7 @@ def _bare_task():
     return task
 
 
-def test_loop_stops_after_failed_round(mocker):
+def test_loop_pauses_and_keeps_same_sn_after_failed_round(mocker):
     task = _bare_task()
     updates = {}
     task._update = lambda **kw: updates.update(kw)
@@ -215,10 +215,11 @@ def test_loop_stops_after_failed_round(mocker):
 
     task._run()
 
-    assert updates["status"] == "stopped"
+    assert updates["status"] == "paused"
     assert updates["last_result"] == "fail"
     assert updates["current_test_id"] == "T1"   # 详情中间栏保留失败结果
-    assert updates["current_step"] == "failed"
+    assert updates["current_step"] == "waiting_retry"
+    assert task._retry_item["device_sn"] == "DEV1"
 
 
 def test_resume_after_failure_resets_records(mocker):
@@ -1475,3 +1476,30 @@ def test_start_test_starts_dut_heartbeat_agent(mocker):
     assert task._start_test("DEV1") == "T-HB"
     assert started == [("SM13", "T-HB", "DEV1", "t1")]
     assert task._heartbeat_agent_started is True
+
+
+def test_failed_round_retry_uses_same_device_sn_after_resume(mocker):
+    task = _bare_task()
+    updates = {}
+    task._update = lambda **kw: updates.update(kw)
+    started = []
+    task._start_test = lambda ds: started.append(ds) or "T1"
+    results = iter([(False, ["USB检查: fail"], "err"), (True, [], "")])
+    task._wait_test = lambda tid: next(results)
+    claims = [{"device_sn": "DEV1", "sn": "SN1", "mac0": "", "mac1": ""},
+              {"device_sn": "DEV2", "sn": "SN2", "mac0": "", "mac1": ""}]
+    task._claim_item = lambda: claims.pop(0)
+    task._wait_for_ssh_down = lambda: False
+    con = mocker.MagicMock()
+    mocker.patch("backend.services.interface_loop._db", return_value=con)
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
+
+    task._run()                                   # 第一次 FAIL -> paused
+    assert updates["status"] == "paused"
+    assert task._retry_item["device_sn"] == "DEV1"
+
+    task._pause.clear()                           # 模拟人工恢复
+    task._resume.set()
+    task._run()                                   # 第二轮必须仍用 DEV1
+    assert started == ["DEV1", "DEV1"]
+    assert updates["last_result"] == "pass"

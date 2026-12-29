@@ -359,6 +359,8 @@ class InterfaceLoopTask:
         self._tftp_allow_ident = None
         # PASS 后预取的下一轮工单 item；下一轮循环直接复用，不重复 claim
         self._prefetched_item = None
+        # FAIL 后暂停，恢复时继续使用同一 Device SN/item
+        self._retry_item = None
         self._heartbeat_agent_started = False
         # 工位互斥：owner_id 固定为本循环任务；暂停不释放，stop/结束/异常释放
         self._lease_owner = f"interface_loop:{self.task_id}"
@@ -2087,12 +2089,17 @@ class InterfaceLoopTask:
                 cycle = cur_cycle + 1
                 self._update(current_cycle=cycle, current_step="claiming_sn",
                              message="从工单按顺序领取 Device SN")
-                item = getattr(self, "_prefetched_item", None)
+                item = getattr(self, "_retry_item", None)
                 if item:
-                    self._prefetched_item = None
-                    self._log(f"沿用上一轮 PASS 后预取的 Device SN={item.get('device_sn')}")
+                    self._retry_item = None
+                    self._log(f"失败恢复：继续使用同一 Device SN={item.get('device_sn')}")
                 else:
-                    item = self._claim_item()
+                    item = getattr(self, "_prefetched_item", None)
+                    if item:
+                        self._prefetched_item = None
+                        self._log(f"沿用上一轮 PASS 后预取的 Device SN={item.get('device_sn')}")
+                    else:
+                        item = self._claim_item()
                 if not item:
                     if self._stop.is_set() or getattr(self, "_stop_requested", False):
                         return
@@ -2337,20 +2344,20 @@ class InterfaceLoopTask:
                             self._claim_key_for(ds), self.task_id, "failed")
                     except Exception as e:
                         self._log(f"标记工单 SN 失败失败: {e}")
-                    # 接口循环只跑一轮：本轮失败立即停止，不再重试/下一轮
+                    # 用户口径：FAIL 暂停任务，通知工人检查硬件；恢复后继续用同一 SN。
+                    self._retry_item = item
+                    self._pause.set()
+                    self._resume.clear()
                     self._update(consecutive_failures=cons,
                                  total_fail=int(self.cfg.get("total_fail") or 0) + 1,
                                  last_result="fail", last_error=err,
-                                 current_test_id=test_id, current_step="failed",
-                                 status="stopped", finished_at=_now(),
-                                 message=(f"Device SN {ds} 测试失败，任务停止"
+                                 current_test_id=test_id, current_step="waiting_retry",
+                                 status="paused", pause_requested=1,
+                                 message=(f"Device SN {ds} 测试失败，已暂停；"
+                                          "请检查硬件后点恢复，继续使用当前 SN"
                                           + (f"：{fails[0]}" if fails else "")
                                           + self._relabel_hint()))
-                    self._log(f"Device SN {ds} 测试失败，任务停止")
-                    try:
-                        self._release_tftp()
-                    except Exception:
-                        pass
+                    self._log(f"Device SN {ds} 测试失败，任务暂停等待人工检查/恢复")
                     return
                 self._update(current_step="waiting_next", message="等待下一块板")
         except Exception as e:
