@@ -475,3 +475,18 @@ def test_agent_start_prefers_python_and_falls_back_shell(tmp_path, mocker):
     stop = hb.agent_stop_command()
     assert "pt_heartbeat_agent.py" in stop and "pt_heartbeat_agent.sh" in stop
     assert "pkill -f" in stop
+
+
+def test_agent_start_failure_returns_error_for_tcp_fallback(tmp_path, mocker):
+    """agent 启动失败（SSH 失败/脚本缺失）→ ok=False，不抛异常，由调用方回退 TCP。"""
+    from backend.config import Config
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+
+    def ssh_fail(cmd):
+        if "command -v python3" in cmd:
+            return "yes"
+        return "[ssh 失败] connect timeout"
+
+    res = hb.start_agent_on_dut(ssh_fail, "SM13", "t1", device_sn="D1")
+    assert res["ok"] is False
+    assert res["error"]
