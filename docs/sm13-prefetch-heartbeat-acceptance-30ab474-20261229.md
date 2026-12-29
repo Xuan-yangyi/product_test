@@ -124,3 +124,16 @@
 - 未改任何业务代码、未部署、未 push、未重启、未碰板卡/IDH；仅只读 SSH 查 SE9_2（`172.25.200.244:18082`）VERSION/ss/journal/sha256；
 - 验证使用 `git archive 30ab474` 干净副本（`/media/.../sm13_30ab_clean*`、`sm13_30ab_c*`，已删除）与临时 `Config.DATA_DIR/CFG_DIR`（已删除）；pytest 夹具隔离；
 - 注：验收期间 worktree 被推进到 `48da22d`（SE9_2 现网 2.2.33 的 station_loop/flow_manager hash 与 48da22d 一致）；本报告结论仅针对 `30ab474`，`48da22d` 修复了 R3/R4 并统一 guard 位置，但 H1（test_id 清空/flow cleanup 杀 agent）与 R1-A（step=paused 绕过）仍存在（仅静态核对）。
+
+## 五、补充复验（同日二次，针对 VO 最终验收更新）
+
+- 环境：再次 `git archive 30ab474` 导出干净副本（临时目录 `sm13_30ab_v`，已删除）；worktree HEAD 仍为 `48da22d`（未触碰）。
+- 复跑测试：`test_station_prefetch_order.py` 10 + `test_dut_heartbeat.py` 19 = **29 passed**（任务描述“23 passed”与实测不符）；全量 backend 首跑 1 failed（`test_firmware_import.py::test_remote_import_success_with_fake_dfss`，1/3 单测重跑失败），全量复跑 **933 passed, 1 skipped**，判为与本次无关的 flaky（30ab474 未改 firmware_import）。
+- 逐项复核结论与首轮一致：
+  1. R1 **FAIL**：再次实测 `guard1=False step=waiting_power_off` → 真实 `_wait_if_paused` 后 `step=paused` → `guard2=True`；真实 `_run` 模拟（旧板在线）`task.resume()` 后出现第二次 `fm_start(2,'SN1')`。重启持久化 waiting（`_prefetched_pair=None`、cycle=3、step=waiting_power_off）实测 `fm_start` 直接 1 次、`power_off=0`。`confirm-board-swap` 一次性成立（guard 直接调用），但 post-pass 消费后 loop 顶 guard 因 step=paused 绕过；`test_r1_resume_without_poweroff_does_not_start_next_round`（265–283）用 `seq` 替换 `_wait_if_paused`，未覆盖真实 step 改写。
+  2. 心跳 **FAIL（真实流程）**：`current_test_id` 在 1739 清空后 `_wait_for_board_power_off` 825 取不到 test_id；`flow_manager._cleanup` 606 在 flow `_run` finally（565，done 后仍执行）杀 agent。agent 脚本语法/一致性/loopback 发包正常。
+  3. 预取/取消删除释放 **PASS**：cancel/delete 临时库实测 SN2/M2 回 unused、SN1/M1 保持 used。
+  4. 取号 **PASS**：自然序/idh_pairs 回退/used 回滚与首轮一致。
+  5. G1（guard 1.0s）中高风险、P1（pause 释放预取号与 pre_reserved 冲突）与首轮一致。
+  6. 低风险复核：`mark_defective` 在 30ab474 实测仍把预取号 SN2/M2 标 defective；外层 `except` 仍未清 `_prefetched_pair`（`48da22d` 已修，不在 30ab474）。
+  7. 资源/清理：SE9_2 2.2.33（48da22d 同 hash）只读确认 UDP 18090 由 uvicorn 监听；`remove_test_files` 仅 `rm -rf /data/<LINE>_test_files`（config_service 2064–2075），不清 `/data/pt_heartbeat_agent.py|.sh`；`agent_stop_command` 422–425 pkill+rm；`SO_REUSEADDR` 重复 bind 不报错；`start_agent_on_dut` 把 `_ssh_cmd` 空串当成功。
