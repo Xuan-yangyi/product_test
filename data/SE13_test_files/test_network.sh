@@ -28,7 +28,7 @@ ETH0_STATIC_IP=""
 PING_PEER=""
 # 平台配置下发的 eth1 回环 IP；仅当 SD config.txt 未配置 eth1ip 时兜底
 PLATFORM_ETH1_IP=""
-# eth0/eth1 目标地址（运行时 ip 配置；不调用 netplan/networkctl）：
+# eth0/eth1 目标地址（只用运行时 ip addr 配置）：
 #   ETH0_TARGET 来自 SD config.txt 的 ipaddr（--eth0-static-ip 仅调试覆盖）
 #   ETH1_IP 来自 SD config.txt 的 eth1ip（PLATFORM_ETH1_IP 仅兜底）
 ETH0_TARGET=""
@@ -141,8 +141,7 @@ speed_check() {
 ETH1_SAVED_ADDRS=""
 ETH1_IP_APPLIED=0
 
-# eth1 用运行时 ip addr 配置：不调用 netplan/networkctl（reload 会连带重配
-# eth0 导致平台 SSH 断连）。
+# eth1 只用运行时 ip addr 配置（避免连带重配 eth0 导致平台 SSH 断连）。
 apply_eth1_runtime() {
     if [ -z "$ETH1_IP" ]; then
         log_fail "未配置 eth1ip（平台 eth.eth1_ip 与 SD config.txt 均为空），无法设置 eth1"
@@ -429,7 +428,7 @@ test_eth_exception() {
 main() {
     parse_args "$@"
     # 退出时恢复 eth1 原地址；eth0 只删除本脚本临时补的地址（ETH0_ADDR_ADDED），
-    # 绝不动 SSH 原地址（不调用 netplan/networkctl）。
+    # 绝不动 SSH 原地址。
     trap 'restore_eth1_runtime; if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${ETH0_TARGET}/24" dev eth0 2>/dev/null; fi' EXIT
     log_info "网络接口测试开始"
     load_sd_config

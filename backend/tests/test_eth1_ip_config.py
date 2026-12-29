@@ -178,7 +178,10 @@ def test_network_scripts_runtime_ip_only_no_netplan():
     se, sm = _scripts()
     assert se == sm
     for text in (se, sm):
-        # 无 netplan/networkctl 调用（注释里说明不调用是允许的；不得出现命令/函数）
+        # 无 netplan/networkctl：整份脚本文本出现次数为 0（含注释/函数/变量/命令）
+        low = text.lower()
+        assert low.count("netplan") == 0
+        assert low.count("networkctl") == 0
         for dead in ("netplan_reload_eth1()", "backup_netplan()", "restore_netplan()",
                      "apply_eth1_netplan()", "netplan set", "netplan generate",
                      "netplan apply", "networkctl reload", "networkctl reconfigure",
