@@ -1,5 +1,6 @@
 #include "ui/widgets.h"
 
+#include "ui/crash_guard.h"
 #include "ui/theme.h"
 
 #include <QAbstractItemView>
@@ -104,9 +105,14 @@ StatusTag::StatusTag(Kind kind, const QString &text, QWidget *parent)
 }
 
 void StatusTag::applyKind(Kind kind) {
+  // 3 秒轮询会反复 setTextAndKind；样式不变时不再 unpolish/polish（swrast 下
+  // 每次 polish 都会触发一次完整样式重算与重绘）。
+  if (m_kindApplied && m_kind == kind) return;
   static const char *kinds[] = {"info", "success", "warning", "danger",
                                 "primary"};
   const int index = static_cast<int>(kind);
+  m_kind = kind;
+  m_kindApplied = true;
   setProperty("tagKind", QString::fromLatin1(
                              kinds[(index >= 0 && index < 5) ? index : 0]));
   // Re-evaluate the QSS rule that depends on the dynamic property.
@@ -117,7 +123,7 @@ void StatusTag::applyKind(Kind kind) {
 void StatusTag::setKind(Kind kind) { applyKind(kind); }
 
 void StatusTag::setTextAndKind(const QString &text, Kind kind) {
-  setText(text);
+  if (this->text() != text) setText(text);
   applyKind(kind);
 }
 
@@ -164,6 +170,7 @@ ElidedLabel::ElidedLabel(const QString &text, QWidget *parent)
 }
 
 void ElidedLabel::setFullText(const QString &text) {
+  if (m_full == text) return;
   m_full = text;
   setToolTip(text);
   updateElide();
@@ -250,6 +257,9 @@ void runAction(QPushButton *button, const QString &busyText,
                const QString &failureLabel, int timeoutMs) {
   if (!request || (button && button->property("pt_action_busy").toBool()))
     return;
+  CrashGuard::recordAction(
+      QStringLiteral("按钮[%1] -> %2")
+          .arg(button ? button->text() : QString(), busyText));
   QPointer<QPushButton> btn(button);
   QPointer<QWidget> host(anchor ? anchor : (button ? button->window() : nullptr));
   const QString oldText = button ? button->text() : QString();

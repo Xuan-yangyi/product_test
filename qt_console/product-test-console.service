@@ -34,6 +34,10 @@ Environment=LD_LIBRARY_PATH=/data/product_test/qt_console/runtime-libs
 # call the bmcv JPEG encoder/decoder, only BMCV memory/video APIs.
 Environment=LD_PRELOAD=/lib/aarch64-linux-gnu/libjpeg.so.8
 Environment=QTWEBENGINE_DISABLE_SANDBOX=1
+# SIGSEGV/SIGBUS 崩溃时保证能按 core_pattern=/data/core/core.%e.%p.%t 落 core，
+# 并确保 linaro 用户能创建 core 文件和控制台崩溃日志（ExecStartPre 以 root 运行）。
+LimitCORE=infinity
+ExecStartPre=+/bin/sh -c 'mkdir -p /data/core /data/product_test/log; chmod 1777 /data/core; touch /data/product_test/log/console-crash.log; chmod 0666 /data/product_test/log/console-crash.log'
 
 ExecStart=/data/product_test/qt_console/run_console.sh
 Restart=always

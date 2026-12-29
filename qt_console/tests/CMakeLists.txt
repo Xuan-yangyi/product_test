@@ -33,6 +33,7 @@ add_executable(test_rework_ui
     ../pages/page_widget.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_rework_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -49,6 +50,7 @@ add_executable(test_rework_detail_walkthrough
     ../ui/dialogs.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_rework_detail_walkthrough PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -67,6 +69,7 @@ add_executable(test_rework_results_ui
     ../pages/page_widget.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_rework_results_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -85,6 +88,7 @@ add_executable(test_rework_walkthrough
     ../ui/dialogs.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_rework_walkthrough PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -101,6 +105,7 @@ add_executable(test_interface_resume
     ../ui/dialogs.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_interface_resume PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -113,6 +118,7 @@ add_executable(test_action_feedback
     test_action_feedback.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
 )
 target_include_directories(test_action_feedback PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(test_action_feedback PRIVATE Qt5::Widgets Qt5::Test)
@@ -142,6 +148,7 @@ add_executable(test_aging_metrics
     ../ui/dialogs.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_aging_metrics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -157,6 +164,7 @@ add_executable(test_firmware_delete
     ../pages/page_widget.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_firmware_delete PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -174,6 +182,7 @@ add_executable(test_loop_layout
     ../ui/dialogs.cpp
     ../ui/theme.cpp
     ../ui/widgets.cpp
+    ../ui/crash_guard.cpp
     ../ui/product_line.cpp
 )
 target_include_directories(test_loop_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -181,3 +190,11 @@ target_link_libraries(test_loop_layout PRIVATE Qt5::Widgets Qt5::Network Qt5::Te
 add_test(NAME test_loop_layout COMMAND test_loop_layout)
 set_tests_properties(test_loop_layout PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_crash_guard
+    test_crash_guard.cpp
+    ../ui/crash_guard.cpp
+)
+target_include_directories(test_crash_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_crash_guard PRIVATE Qt5::Core Qt5::Test)
+add_test(NAME test_crash_guard COMMAND test_crash_guard)

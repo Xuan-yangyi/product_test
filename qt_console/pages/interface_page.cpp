@@ -264,76 +264,92 @@ QString loopStepText(const QString &step) {
   return key;
 }
 
-// 状态列第二行：启动/测试进度（串口进度优先，其次任务 current_step/message）
+// 状态列第二行：只显示启动/测试进度（串口 stage / 测试进度 / 短进度提示），
+// 无串口进度时绝不回退复制 current_step/message（留给右侧「当前步骤/说明」列）。
 QString loopProgressText(const QJsonObject &task,
                          const QJsonObject &progress) {
+  const QString status = task.value(QStringLiteral("status")).toString();
+  const QString step =
+      task.value(QStringLiteral("current_step")).toString().trimmed();
+  const QString session =
+      task.value(QStringLiteral("serial_session")).toString();
+  const QString serialPort =
+      task.value(QStringLiteral("serial_port")).toString();
+  const QString serialError =
+      task.value(QStringLiteral("serial_error")).toString();
+  const QString serialBound =
+      task.value(QStringLiteral("serial_bound")).toString();
+  const bool pausedOrFailed =
+      status == QStringLiteral("paused") || status == QStringLiteral("pausing") ||
+      status == QStringLiteral("error") || status == QStringLiteral("failed");
+
+  // 暂停/失败：保留简短重试文案（仅此一处，不复制 message）。
+  if (step == QStringLiteral("waiting_retry") &&
+      (pausedOrFailed || status == QStringLiteral("stopped")))
+    return QStringLiteral("等待重试（当前 SN）");
+
   if (!progress.isEmpty()) {
     const QString stage = progress.value(QStringLiteral("stage")).toString();
-    const QString status = progress.value(QStringLiteral("status")).toString();
-    if (!status.isEmpty() && status != QStringLiteral("ok")) {
+    const QString pstatus = progress.value(QStringLiteral("status")).toString();
+    if (!pstatus.isEmpty() && pstatus != QStringLiteral("ok")) {
       const QString hint = progress.value(QStringLiteral("hint")).toString();
       return hint.isEmpty()
-                 ? QStringLiteral("启动失败：%1").arg(status)
+                 ? QStringLiteral("启动失败：%1").arg(pstatus)
                  : QStringLiteral("启动失败：%1").arg(hint.left(36));
     }
     // 任务已经开测/结束：旧串口进度是上一块板残留，不再覆盖任务真实进度
     static const QRegularExpression caseStepRe(
         QStringLiteral("（\\d+/\\d+）"));
-    const QString taskStatus = task.value(QStringLiteral("status")).toString();
-    const QString taskStep = task.value(QStringLiteral("current_step")).toString();
     const bool testing =
-        caseStepRe.match(taskStep).hasMatch() ||
-        taskStep.startsWith(QStringLiteral("接口测试"));
+        caseStepRe.match(step).hasMatch() ||
+        step.startsWith(QStringLiteral("接口测试"));
     const bool ended =
-        taskStep == QStringLiteral("waiting_retry") ||
-        taskStep == QStringLiteral("done") ||
-        taskStatus == QStringLiteral("stopped") ||
-        taskStatus == QStringLiteral("completed");
+        step == QStringLiteral("waiting_retry") ||
+        step == QStringLiteral("done") ||
+        status == QStringLiteral("stopped") ||
+        status == QStringLiteral("completed");
     if (!testing && !ended) {
-    const QJsonObject test = progress.value(QStringLiteral("test")).toObject();
-    const int total = test.value(QStringLiteral("total")).toInt();
-    const int done = test.value(QStringLiteral("done")).toInt();
-    if (total > 0)
-      return QStringLiteral("接口测试 %1/%2").arg(done).arg(total);
-    if (stage == QStringLiteral("booted") || stage == QStringLiteral("test"))
-      return QStringLiteral("启动完成");
-    if (stage == QStringLiteral("waiting"))
-      return QStringLiteral("启动中，等待上电");
-    if (stage == QStringLiteral("uboot"))
-      return QStringLiteral("启动中，U-Boot 25%");
-    if (stage == QStringLiteral("kernel"))
-      return QStringLiteral("启动中，内核 55%");
-    if (stage == QStringLiteral("userspace"))
-      return QStringLiteral("启动中，等待 sophon login");
+      const QJsonObject test =
+          progress.value(QStringLiteral("test")).toObject();
+      const int total = test.value(QStringLiteral("total")).toInt();
+      const int done = test.value(QStringLiteral("done")).toInt();
+      if (total > 0)
+        return QStringLiteral("接口测试 %1/%2").arg(done).arg(total);
+      if (stage == QStringLiteral("booted") || stage == QStringLiteral("test"))
+        return QStringLiteral("启动完成");
+      if (stage == QStringLiteral("waiting"))
+        return QStringLiteral("启动中，等待上电");
+      if (stage == QStringLiteral("uboot"))
+        return QStringLiteral("启动中，U-Boot 25%");
+      if (stage == QStringLiteral("kernel"))
+        return QStringLiteral("启动中，内核 55%");
+      if (stage == QStringLiteral("userspace"))
+        return QStringLiteral("启动中，等待 sophon login");
+      return QStringLiteral("—");
     }
   }
-  const QString status = task.value(QStringLiteral("status")).toString();
-  const QString step = task.value(QStringLiteral("current_step")).toString().trimmed();
-  const QString message = task.value(QStringLiteral("message")).toString().trimmed();
-  // 测试进行中：current_step 形如「上传测试文件（3/18）」
+
+  // 测试进行中：current_step 形如「上传测试文件（3/18）」→ 标准化成接口测试进度。
   static const QRegularExpression caseProgressRe(
       QStringLiteral("（(\\d+)/(\\d+)）"));
   const QRegularExpressionMatch m = caseProgressRe.match(step);
-  if (m.hasMatch())
+  if (m.hasMatch() && status != QStringLiteral("stopped") &&
+      status != QStringLiteral("completed"))
     return QStringLiteral("接口测试 %1/%2").arg(m.captured(1), m.captured(2));
-  if (step == QStringLiteral("waiting_flash"))
-    return QStringLiteral("等待重启刷机");
-  if (step == QStringLiteral("waiting_unplug"))
-    return QStringLiteral("等待断电/换板");
-  if (step == QStringLiteral("oem_fetched") || step == QStringLiteral("device_ready"))
-    return QStringLiteral("OEM 已就绪");
-  if (step == QStringLiteral("waiting_retry"))
-    return QStringLiteral("等待重试（当前 SN）");
-  if (step == QStringLiteral("waiting_next"))
-    return QStringLiteral("等待下一块板");
-  if (step == QStringLiteral("done")) return QStringLiteral("已完成");
-  if (status == QStringLiteral("paused") || status == QStringLiteral("pausing") ||
-      status == QStringLiteral("stopped") || status == QStringLiteral("error")) {
-    if (!message.isEmpty()) return message.left(48);
-  }
-  const QString stepLabel = loopStepText(step);
-  if (!stepLabel.isEmpty() && stepLabel != step) return stepLabel;
-  if (!message.isEmpty()) return message.left(48);
+
+  if (pausedOrFailed) return QStringLiteral("—");
+
+  // 已建串口会话但尚未拿到 progress：除上面的测试进度（x/y）外不再复制
+  // current_step/message，统一显示「—」（完整步骤留在右侧列）。
+  if (!session.isEmpty()) return QStringLiteral("—");
+
+  if (status == QStringLiteral("stopped") ||
+      status == QStringLiteral("completed"))
+    return QStringLiteral("—");
+  // 无串口会话：绑定过串口但没开起来时明确提示；未绑定用「—」。
+  if (!serialPort.isEmpty() || !serialError.isEmpty() ||
+      !serialBound.isEmpty())
+    return QStringLiteral("串口未开启");
   return QStringLiteral("—");
 }
 
@@ -705,7 +721,12 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   m_serialTimer->setInterval(1000);
   connect(m_serialTimer, &QTimer::timeout, this,
           [this]() { pollSerial(); });
-  m_serialTimer->start();
+  // 串口日志合并追加：最多 200ms 刷一次，避免每个回调/工位都触发一次重排。
+  m_serialFlushTimer = new QTimer(this);
+  m_serialFlushTimer->setSingleShot(true);
+  m_serialFlushTimer->setInterval(200);
+  connect(m_serialFlushTimer, &QTimer::timeout, this,
+          [this]() { flushSerialPending(); });
   connect(m_loopTable, &QTableWidget::itemSelectionChanged, this, [this]() {
     if (m_syncingSerialSelection) return;
     const QString id = selectedLoopId();
@@ -718,27 +739,46 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
     m_syncingSerialSelection = true;
     selectLoopTask(taskId);
     m_syncingSerialSelection = false;
+    flushSerialPending();
   });
   layout->addWidget(m_loopCard);
 }
 
 void InterfacePage::updateLoopRowProgress(int row) {
-  if (row < 0 || row >= 10 || !m_rowProgressLabels[row]) return;
-  const QJsonObject task = row < m_loopTasks.size() ? m_loopTasks.at(row)
-                                                    : QJsonObject();
-  const QString session = m_rowSerial[row];
+  if (row < 0 || row >= m_loopRows.size()) return;
+  QPointer<ElidedLabel> guard = m_loopRows.at(row).progressLabel;
+  if (!guard) return;
+  const QJsonObject task =
+      row < m_loopTasks.size() ? m_loopTasks.at(row) : QJsonObject();
+  const QString session =
+      task.value(QStringLiteral("serial_session")).toString();
   const QJsonObject progress = m_serialProgress.value(session);
   const QString text = loopProgressText(task, progress);
-  const QString status = progress.value(QStringLiteral("status")).toString();
-  const bool failed = !status.isEmpty() && status != QStringLiteral("ok");
-  ElidedLabel *label = m_rowProgressLabels[row];
-  label->setFullText(text);
-  label->setStyleSheet(
-      failed ? QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Danger))
-             : QStringLiteral("color:%1; font-size:12px;")
-                   .arg(QString::fromLatin1(Theme::TextSecondary)));
+  const QString pstatus = progress.value(QStringLiteral("status")).toString();
+  const bool failed = !pstatus.isEmpty() && pstatus != QStringLiteral("ok");
   const QString hint = progress.value(QStringLiteral("hint")).toString();
-  if (failed && !hint.isEmpty()) label->setToolTip(hint);
+  ElidedLabel *label = guard.data();
+  if (label->fullText() != text) label->setFullText(text);
+  if (!label->property("pt_progress_failed").isValid() ||
+      label->property("pt_progress_failed").toBool() != failed) {
+    label->setProperty("pt_progress_failed", failed);
+    label->setStyleSheet(
+        failed ? QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Danger))
+               : QStringLiteral("color:%1; font-size:12px;")
+                     .arg(QString::fromLatin1(Theme::TextSecondary)));
+  }
+  const QString tip = (failed && !hint.isEmpty()) ? hint : text;
+  if (label->toolTip() != tip) label->setToolTip(tip);
+}
+
+int InterfacePage::loopRowForSession(const QString &session) const {
+  if (session.isEmpty()) return -1;
+  for (int i = 0; i < m_loopTasks.size(); ++i) {
+    if (m_loopTasks.at(i).value(QStringLiteral("serial_session")).toString() ==
+        session)
+      return i;
+  }
+  return -1;
 }
 
 void InterfacePage::selectSerialTabForTask(const QString &taskId) {
@@ -754,36 +794,98 @@ void InterfacePage::selectSerialTabForTask(const QString &taskId) {
 void InterfacePage::syncSerialTabs(const QJsonArray &items) {
   if (!m_serialTabs) return;
   QStringList keep;
+  QSet<QString> keepSet;
   QHash<QString, QJsonObject> tasks;
   for (const QJsonValue &value : items) {
     const QJsonObject task = value.toObject();
     const QString taskId = task.value(QStringLiteral("id")).toString();
     if (taskId.isEmpty()) continue;
     keep << taskId;
+    keepSet.insert(taskId);
     tasks.insert(taskId, task);
   }
-  m_syncingSerialSelection = true;
-  // 任务已删除/隐藏：移除 tab 并释放页面
-  for (int i = m_serialTabs->count() - 1; i >= 0; --i) {
-    const QString key = m_serialTabs->tabBar()->tabData(i).toString();
-    if (!keep.contains(key)) {
-      QWidget *page = m_serialTabs->widget(i);
-      m_serialTabs->removeTab(i);
-      m_serialTabsMap.remove(key);
-      if (page) page->deleteLater();
-    }
-  }
-  // 保留原先选中的 tab，重排后恢复
+
   const QString prevKey =
       m_serialTabs->currentIndex() >= 0
           ? m_serialTabs->tabBar()->tabData(m_serialTabs->currentIndex())
                 .toString()
           : QString();
-  // 先摘掉全部现有 tab（QTabWidget 会保留 widget 及其内容），再按任务顺序插回
-  while (m_serialTabs->count() > 0) m_serialTabs->removeTab(0);
-  m_serialTabOrder.clear();
+  m_syncingSerialSelection = true;
+
+  // 1) 任务已删除/隐藏：移除 tab，先摘 map 再延迟释放页面（QPointer 防悬空）。
+  for (int i = m_serialTabs->count() - 1; i >= 0; --i) {
+    const QString key = m_serialTabs->tabBar()->tabData(i).toString();
+    if (keepSet.contains(key)) continue;
+    QWidget *page = m_serialTabs->widget(i);
+    m_serialTabs->removeTab(i);
+    SerialTabState state = m_serialTabsMap.take(key);
+    if (!state.session.isEmpty()) m_serialPending.remove(state.session);
+    if (page) {
+      page->hide();
+      page->deleteLater();
+    }
+  }
+
+  // 2) 补齐缺失任务的 tab 页面（只创建一次，后续刷新复用）。
+  for (const QString &taskId : keep) {
+    if (m_serialTabsMap.contains(taskId)) continue;
+    SerialTabState state;
+    state.taskId = taskId;
+    QWidget *page = new QWidget(m_serialTabs);
+    state.page = page;
+    auto *pageLayout = new QVBoxLayout(page);
+    pageLayout->setContentsMargins(0, 0, 0, 0);
+    pageLayout->setSpacing(4);
+    auto *bar = new QHBoxLayout();
+    bar->setContentsMargins(4, 2, 4, 0);
+    auto *follow = new QCheckBox(QStringLiteral("跟随最新"), page);
+    follow->setChecked(true);
+    state.follow = follow;
+    bar->addStretch(1);
+    bar->addWidget(follow);
+    pageLayout->addLayout(bar);
+    auto *log = new QPlainTextEdit(page);
+    log->setReadOnly(true);
+    log->setMaximumBlockCount(3000);
+    log->setMinimumHeight(80);
+    log->setStyleSheet(
+        QStringLiteral("QPlainTextEdit{background:#0f172a;color:#dbe7f5;"
+                       "font-family:'DejaVu Sans Mono',monospace;"
+                       "font-size:12px;}"));
+    state.log = log;
+    pageLayout->addWidget(log, 1);
+    m_serialTabsMap.insert(taskId, state);
+  }
+
+  // 3) 只在任务集合/顺序变化时重排 tab；常规 3s 刷新不 remove/add。
+  bool orderMatches = m_serialTabs->count() == keep.size();
+  if (orderMatches) {
+    for (int i = 0; i < keep.size(); ++i) {
+      if (m_serialTabs->tabBar()->tabData(i).toString() != keep.at(i)) {
+        orderMatches = false;
+        break;
+      }
+    }
+  }
+  if (!orderMatches) {
+    // 拆下已有 tab（不删除页面控件），再按 keep 顺序插回；缺失页面已在上面建好。
+    while (m_serialTabs->count() > 0) m_serialTabs->removeTab(0);
+    for (int idx = 0; idx < keep.size(); ++idx) {
+      const QString taskId = keep.at(idx);
+      QWidget *page = m_serialTabsMap.value(taskId).page;
+      if (!page) continue;
+      m_serialTabs->addTab(page, QString());
+      m_serialTabs->tabBar()->setTabData(idx, taskId);
+    }
+  }
+  m_serialTabOrder = keep;
+
+  // 4) 原地更新每个 tab 的标题/提示/颜色/会话状态（内容不变时不触发重排重绘）。
   for (int idx = 0; idx < keep.size(); ++idx) {
     const QString taskId = keep.at(idx);
+    auto mapIt = m_serialTabsMap.find(taskId);
+    if (mapIt == m_serialTabsMap.end()) continue;
+    SerialTabState &tab = mapIt.value();
     const QJsonObject task = tasks.value(taskId);
     const QString status = task.value(QStringLiteral("status")).toString();
     const QString name =
@@ -816,66 +918,46 @@ void InterfacePage::syncSerialTabs(const QJsonArray &items) {
                    ? QStringLiteral(" · 未绑定串口")
                    : QStringLiteral(" · 串口未开启");
     }
-
-    if (!m_serialTabsMap.contains(taskId)) {
-      SerialTabState state;
-      state.taskId = taskId;
-      state.page = new QWidget(m_serialTabs);
-      auto *pageLayout = new QVBoxLayout(state.page);
-      pageLayout->setContentsMargins(0, 0, 0, 0);
-      pageLayout->setSpacing(4);
-      auto *bar = new QHBoxLayout();
-      bar->setContentsMargins(4, 2, 4, 0);
-      state.follow = new QCheckBox(QStringLiteral("跟随最新"), state.page);
-      state.follow->setChecked(true);
-      bar->addStretch(1);
-      bar->addWidget(state.follow);
-      pageLayout->addLayout(bar);
-      state.log = new QPlainTextEdit(state.page);
-      state.log->setReadOnly(true);
-      state.log->setMaximumBlockCount(3000);
-      state.log->setMinimumHeight(80);
-      state.log->setStyleSheet(
-          QStringLiteral("QPlainTextEdit{background:#0f172a;color:#dbe7f5;"
-                         "font-family:'DejaVu Sans Mono',monospace;"
-                         "font-size:12px;}"));
-      pageLayout->addWidget(state.log, 1);
-      m_serialTabsMap.insert(taskId, state);
+    const QString tooltip =
+        session.isEmpty()
+            ? (serialPort.isEmpty() && serialBound.isEmpty()
+                   ? QStringLiteral("未绑定串口")
+                   : QStringLiteral("已绑定串口：%1")
+                         .arg(serialPort.isEmpty() ? serialBound : serialPort))
+            : QStringLiteral("串口实时 log（会话 %1）").arg(session);
+    const QString colorName = QString::fromLatin1(loopTabColor(status));
+    if (m_serialTabs->tabText(idx) != title)
+      m_serialTabs->setTabText(idx, title);
+    if (m_serialTabs->tabToolTip(idx) != tooltip)
+      m_serialTabs->setTabToolTip(idx, tooltip);
+    if (tab.lastColor != colorName) {
+      tab.lastColor = colorName;
+      m_serialTabs->tabBar()->setTabTextColor(idx, QColor(colorName));
     }
-    SerialTabState &tab = m_serialTabsMap[taskId];
-    m_serialTabs->addTab(tab.page, title);
-    m_serialTabs->tabBar()->setTabData(idx, taskId);
-    m_serialTabs->setTabToolTip(
-        idx, session.isEmpty()
-                 ? (serialPort.isEmpty() && serialBound.isEmpty()
-                        ? QStringLiteral("未绑定串口")
-                        : QStringLiteral("已绑定串口：%1")
-                              .arg(serialPort.isEmpty() ? serialBound
-                                                        : serialPort))
-                 : QStringLiteral("串口实时 log（会话 %1）").arg(session));
-    m_serialTabs->tabBar()->setTabTextColor(
-        idx, QColor(QString::fromLatin1(loopTabColor(status))));
-    m_serialTabOrder << taskId;
-    if (!tab.log) continue;
+    if (m_serialTabs->tabBar()->tabData(idx).toString() != taskId)
+      m_serialTabs->tabBar()->setTabData(idx, taskId);
+
+    QPointer<QPlainTextEdit> logGuard = tab.log;
+    if (!logGuard) continue;
+    QPlainTextEdit *log = logGuard.data();
     if (session.isEmpty()) {
+      if (!tab.session.isEmpty()) m_serialPending.remove(tab.session);
       tab.session.clear();
       // 任务停止/暂停时会话已释放，库里留了最后一段 log，供失败复盘
       if (!serialTail.isEmpty()) {
         if (tab.tailShown != serialTail) {
           tab.tailShown = serialTail;
-          tab.log->setPlainText(
+          tab.ended = true;
+          log->setPlainText(
               QStringLiteral("—— 任务结束前最后一段串口 log ——\n") + serialTail);
         }
         tab.ended = true;
-        tab.log->setPlaceholderText(
-            QStringLiteral("任务已结束（最后一段串口 log）"));
+        const QString ph = QStringLiteral("任务已结束（最后一段串口 log）");
+        if (log->placeholderText() != ph) log->setPlaceholderText(ph);
       } else {
         // 会话已释放且没有 tail：保留已有 log 内容，不再清空
         tab.ended = true;
         tab.tailShown.clear();
-        if (tab.log->toPlainText().isEmpty()) {
-          // 保留占位提示，避免空白
-        }
         QString hint = QStringLiteral("未绑定串口（配置 → 工位/平台绑定 ttyUSB）");
         if (!serialPort.isEmpty()) {
           hint = serialError.isEmpty()
@@ -884,18 +966,21 @@ void InterfacePage::syncSerialTabs(const QJsonArray &items) {
         } else if (!serialBound.isEmpty()) {
           hint = QStringLiteral("已绑定串口（任务未运行）");
         }
-        tab.log->setPlaceholderText(hint);
+        if (log->placeholderText() != hint) log->setPlaceholderText(hint);
       }
     } else if (tab.session != session) {
-      // 新会话：从头展开当前缓冲
+      // 新会话：清空旧 log 并从头展开当前缓冲
+      if (!tab.session.isEmpty()) m_serialPending.remove(tab.session);
       tab.session = session;
       tab.ended = false;
       tab.tailShown.clear();
-      tab.log->clear();
-      tab.log->setPlaceholderText(QStringLiteral("等待串口输出…"));
+      log->clear();
+      log->setPlaceholderText(QStringLiteral("等待串口输出…"));
       m_serialOffsets.remove(session);
+      m_serialPending.remove(session);
     }
   }
+
   // 选中行与 tab 联动：表格选中的工位优先，否则延续上次选中的 tab，
   // 再否则选第一个有串口的工位（log 立刻有内容）
   QString want = selectedLoopId();
@@ -904,7 +989,11 @@ void InterfacePage::syncSerialTabs(const QJsonArray &items) {
   if (want.isEmpty()) {
     for (const QString &taskId : m_serialTabOrder) {
       const int row = loopRowById(taskId);
-      if (row >= 0 && row < 10 && !m_rowSerial[row].isEmpty()) {
+      if (row >= 0 && row < m_loopTasks.size() &&
+          !m_loopTasks.at(row)
+               .value(QStringLiteral("serial_session"))
+               .toString()
+               .isEmpty()) {
         want = taskId;
         break;
       }
@@ -912,57 +1001,472 @@ void InterfacePage::syncSerialTabs(const QJsonArray &items) {
   }
   if (want.isEmpty()) want = m_serialTabOrder.value(0);
   const int index = m_serialTabOrder.indexOf(want);
-  if (index >= 0) m_serialTabs->setCurrentIndex(index);
+  if (index >= 0 && m_serialTabs->currentIndex() != index)
+    m_serialTabs->setCurrentIndex(index);
   m_syncingSerialSelection = false;
 }
 
 void InterfacePage::pollSerial() {
   if (!m_active || !m_loopTable) return;
-  const int rows = qMin(m_loopTable->rowCount(), 10);
-  for (int row = 0; row < rows; ++row) {
-    const QString session = m_rowSerial[row];
-    if (session.isEmpty()) continue;
+  QSet<QString> seen;
+  for (int row = 0; row < m_loopTasks.size(); ++row) {
+    const QJsonObject task = m_loopTasks.at(row);
+    const QString session =
+        task.value(QStringLiteral("serial_session")).toString();
+    if (session.isEmpty() || seen.contains(session)) continue;
+    seen.insert(session);
+    if (m_serialInFlight.contains(session)) continue;
     const qint64 offset = m_serialOffsets.value(session, 0);
     const QString path = QStringLiteral("serial/tail?session=%1&offset=%2")
                              .arg(session)
                              .arg(offset);
-    api()->get(path, [this, session](const QJsonDocument &doc, bool ok,
-                                     const QString &) {
-      if (!ok) return;
-      const QJsonObject data =
-          doc.object().value(QStringLiteral("data")).toObject();
-      m_serialOffsets[session] =
-          static_cast<qint64>(data.value(QStringLiteral("next")).toDouble());
-      int row = -1;
-      for (int i = 0; i < 10; ++i) {
-        if (m_rowSerial[i] == session) {
-          row = i;
-          break;
-        }
-      }
-      const QJsonObject progress =
-          data.value(QStringLiteral("progress")).toObject();
-      if (!progress.isEmpty()) {
-        m_serialProgress[session] = progress;
-        if (row >= 0) updateLoopRowProgress(row);
-      }
-      // 每个工位独立 tab：非当前 tab 也持续追加 log，不丢内容
-      const QString text = data.value(QStringLiteral("data")).toString();
-      if (text.isEmpty()) return;
-      for (auto it = m_serialTabsMap.begin(); it != m_serialTabsMap.end();
-           ++it) {
-        SerialTabState &tab = it.value();
-        if (tab.session != session || !tab.log || tab.ended) continue;
-        tab.log->moveCursor(QTextCursor::End);
-        tab.log->insertPlainText(text);
-        if (tab.follow && tab.follow->isChecked()) {
-          auto *bar = tab.log->verticalScrollBar();
-          bar->setValue(bar->maximum());
-        }
+    m_serialInFlight.insert(session);
+    api()->get(
+        path,
+        [this, session](const QJsonDocument &doc, bool ok, const QString &) {
+          m_serialInFlight.remove(session);
+          if (!ok || !m_active) return;
+          const QJsonObject data =
+              doc.object().value(QStringLiteral("data")).toObject();
+          m_serialOffsets[session] =
+              static_cast<qint64>(data.value(QStringLiteral("next")).toDouble());
+          const QJsonObject progress =
+              data.value(QStringLiteral("progress")).toObject();
+          if (!progress.isEmpty() &&
+              m_serialProgress.value(session) != progress) {
+            m_serialProgress[session] = progress;
+            const int row = loopRowForSession(session);
+            if (row >= 0) updateLoopRowProgress(row);
+          }
+          const QString text = data.value(QStringLiteral("data")).toString();
+          if (text.isEmpty()) return;
+          bool tabActive = false;
+          for (auto it = m_serialTabsMap.constBegin();
+               it != m_serialTabsMap.constEnd(); ++it) {
+            if (it.value().session == session && !it.value().ended) {
+              tabActive = true;
+              break;
+            }
+          }
+          if (!tabActive) return;
+          QString &pending = m_serialPending[session];
+          if (pending.size() + text.size() > 512 * 1024)
+            pending = pending.right(256 * 1024);
+          pending += text;
+          if (m_serialFlushTimer && !m_serialFlushTimer->isActive())
+            m_serialFlushTimer->start();
+        },
+        this);
+  }
+}
+
+void InterfacePage::flushSerialPending() {
+  if (!m_serialTabs || m_serialPending.isEmpty()) return;
+  QWidget *currentPage = m_serialTabs->currentWidget();
+  for (auto it = m_serialTabsMap.begin(); it != m_serialTabsMap.end(); ++it) {
+    SerialTabState &tab = it.value();
+    if (tab.session.isEmpty() || tab.ended) continue;
+    auto pit = m_serialPending.find(tab.session);
+    if (pit == m_serialPending.end() || pit.value().isEmpty()) continue;
+    QPointer<QPlainTextEdit> logGuard = tab.log;
+    if (!logGuard) continue;
+    QPlainTextEdit *log = logGuard.data();
+    const QString text = m_serialPending.take(tab.session);
+    const bool visible = tab.page && currentPage == tab.page.data();
+    // 非当前 tab：合并追加但不移动可见光标/不强制滚动（一次 bulk 追加，
+    // 避免每个串口包都触发一次布局/重绘）。
+    if (!visible) log->setUpdatesEnabled(false);
+    QTextCursor cursor(log->document());
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(text);
+    if (!visible) log->setUpdatesEnabled(true);
+    if (visible && tab.follow && tab.follow->isChecked()) {
+      QScrollBar *bar = log->verticalScrollBar();
+      if (bar->value() != bar->maximum()) bar->setValue(bar->maximum());
+    }
+  }
+}
+
+// 原地刷新任务列表：按任务 id/顺序比对，顺序不变时只更新变化的单元格/widgets；
+// 任务集合或顺序变化时才重建行。
+void InterfacePage::applyLoopTasks(const QJsonArray &items) {
+  if (!m_loopTable) return;
+  QJsonArray usable;
+  QVector<QJsonObject> tasks;
+  QStringList ids;
+  for (const QJsonValue &value : items) {
+    const QJsonObject task = value.toObject();
+    const QString id = task.value(QStringLiteral("id")).toString();
+    if (id.isEmpty()) continue;
+    usable.append(task);
+    tasks.append(task);
+    ids.append(id);
+  }
+  const QString selectedId = selectedLoopId();
+  const bool sameOrder =
+      m_loopTable->rowCount() == ids.size() &&
+      m_loopRows.size() == ids.size() && m_loopRowIds == ids;
+  m_loopTasks = tasks;
+  if (!sameOrder) {
+    rebuildLoopTable(usable);
+  } else {
+    m_loopTable->setUpdatesEnabled(false);
+    for (int row = 0; row < tasks.size(); ++row)
+      updateLoopRow(row, tasks.at(row));
+    m_loopTable->setUpdatesEnabled(true);
+  }
+  syncSerialTabs(usable);
+  if (!m_pendingLoopSelect.isEmpty() &&
+      selectLoopTask(m_pendingLoopSelect)) {
+    m_pendingLoopSelect.clear();
+  } else if (!selectedId.isEmpty() && m_loopRowIds.contains(selectedId)) {
+    const int selectedRow = loopRowById(selectedId);
+    if (selectedRow >= 0 && m_loopTable->currentRow() != selectedRow)
+      selectLoopTask(selectedId);
+  } else if (selectedLoopId().isEmpty()) {
+    // 没有选中时自动选第一个有串口的工位，log 面板立刻有内容
+    for (int i = 0; i < m_loopTasks.size(); ++i) {
+      if (!m_loopTasks.at(i)
+               .value(QStringLiteral("serial_session"))
+               .toString()
+               .isEmpty()) {
+        m_loopTable->selectRow(i);
         break;
       }
-    });
+    }
   }
+  const QString selectedIdNow = selectedLoopId();
+  if (!selectedIdNow.isEmpty()) selectSerialTabForTask(selectedIdNow);
+}
+
+void InterfacePage::rebuildLoopTable(const QJsonArray &items) {
+  if (!m_loopTable) return;
+  m_loopTable->setUpdatesEnabled(false);
+  m_loopTable->setRowCount(0);
+  m_loopRows.clear();
+  m_loopRowIds.clear();
+  const int count = items.size();
+  m_loopTable->setRowCount(count);
+  m_loopRows.resize(count);
+  for (int row = 0; row < count; ++row) {
+    const QJsonObject task = items.at(row).toObject();
+    m_loopRows[row].taskId =
+        task.value(QStringLiteral("id")).toString();
+    m_loopRowIds << m_loopRows[row].taskId;
+    ensureLoopRowWidgets(row);
+    updateLoopRow(row, task);
+  }
+  m_loopTable->setUpdatesEnabled(true);
+}
+
+void InterfacePage::ensureLoopRowWidgets(int row) {
+  if (!m_loopTable || row < 0 || row >= m_loopRows.size()) return;
+  LoopRowUi &ui = m_loopRows[row];
+  auto ensureItem = [&](int col) {
+    QTableWidgetItem *it = m_loopTable->item(row, col);
+    if (!it) {
+      it = new QTableWidgetItem();
+      it->setFlags(it->flags() & ~Qt::ItemIsEditable);
+      m_loopTable->setItem(row, col, it);
+    }
+  };
+  for (int col : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) ensureItem(col);
+  if (!ui.statusHost) {
+    auto *host = new QWidget(m_loopTable);
+    auto *layout = new QVBoxLayout(host);
+    layout->setContentsMargins(4, 2, 4, 2);
+    layout->setSpacing(1);
+    auto *tagRow = new QHBoxLayout();
+    tagRow->setContentsMargins(0, 0, 0, 0);
+    auto *tag = new StatusTag(StatusTag::Info, QString(), host);
+    tagRow->addWidget(tag);
+    tagRow->addStretch(1);
+    layout->addLayout(tagRow);
+    auto *progress = new ElidedLabel(host);
+    progress->setObjectName(QStringLiteral("loopProgressLabel"));
+    layout->addWidget(progress);
+    m_loopTable->setCellWidget(row, 1, host);
+    ui.statusHost = host;
+    ui.statusTag = tag;
+    ui.progressLabel = progress;
+  }
+  if (!ui.opsHost) {
+    auto *ops = new QWidget(m_loopTable);
+    auto *opsLayout = new QGridLayout(ops);
+    opsLayout->setContentsMargins(2, 1, 2, 1);
+    opsLayout->setHorizontalSpacing(3);
+    opsLayout->setVerticalSpacing(1);
+    m_loopTable->setCellWidget(row, 10, ops);
+    ui.opsHost = ops;
+  }
+}
+
+void InterfacePage::rebuildLoopRowOps(int row, const QJsonObject &task) {
+  if (!m_loopTable || row < 0 || row >= m_loopRows.size()) return;
+  LoopRowUi &ui = m_loopRows[row];
+  const QString taskId = task.value(QStringLiteral("id")).toString();
+  const QString status = task.value(QStringLiteral("status")).toString();
+  const QString lastResult =
+      task.value(QStringLiteral("last_result")).toString();
+  const QString step =
+      task.value(QStringLiteral("current_step")).toString();
+  const QString currentSn =
+      task.value(QStringLiteral("current_device_sn")).toString();
+  const bool showPause = status == QStringLiteral("running") ||
+                         status == QStringLiteral("pausing");
+  const bool showResume = status == QStringLiteral("paused") ||
+                          status == QStringLiteral("stopped");
+  const bool showStop = status != QStringLiteral("stopped");
+  const bool showDefective =
+      status == QStringLiteral("stopped") &&
+      lastResult == QStringLiteral("fail") &&
+      step != QStringLiteral("oem_failed");
+  const bool showRelease =
+      (status == QStringLiteral("stopped") ||
+       status == QStringLiteral("paused")) &&
+      !currentSn.isEmpty();
+  const bool showDelete = status == QStringLiteral("stopped") ||
+                          status == QStringLiteral("paused");
+  const QString opsKey =
+      QStringLiteral("%1%2%3%4%5%6")
+          .arg(showPause ? 1 : 0)
+          .arg(showResume ? 1 : 0)
+          .arg(showStop ? 1 : 0)
+          .arg(showDefective ? 1 : 0)
+          .arg(showRelease ? 1 : 0)
+          .arg(showDelete ? 1 : 0);
+
+  auto *ops = new QWidget(m_loopTable);
+  auto *opsLayout = new QGridLayout(ops);
+  opsLayout->setContentsMargins(2, 1, 2, 1);
+  opsLayout->setHorizontalSpacing(3);
+  opsLayout->setVerticalSpacing(1);
+  int opIndex = 0;
+  auto addOp = [&](const QString &text, const QString &color,
+                   const std::function<void(QPushButton *)> &fn) {
+    auto *button = new QPushButton(text, ops);
+    button->setObjectName(QStringLiteral("linkButton"));
+    button->setMinimumWidth(0);
+    button->setMaximumHeight(24);
+    if (!color.isEmpty())
+      button->setStyleSheet(QStringLiteral("color:%1;").arg(color));
+    connect(button, &QPushButton::clicked, this,
+            [fn, button]() { fn(button); });
+    opsLayout->addWidget(button, opIndex / 3, opIndex % 3);
+    ++opIndex;
+  };
+  auto selectOrToast = [this, taskId]() -> bool {
+    if (selectLoopTask(taskId)) return true;
+    Toast::show(this, QStringLiteral("任务已不存在"), true);
+    loadLoopTasks();
+    return false;
+  };
+  addOp(QStringLiteral("详情"), QString(),
+        [this, selectOrToast](QPushButton *) {
+          if (selectOrToast()) showLoopTest();
+        });
+  if (showPause) {
+    addOp(QStringLiteral("暂停"), QString::fromLatin1(Theme::Warning),
+          [this, selectOrToast, taskId](QPushButton *btn) {
+            if (selectOrToast())
+              loopAction(QStringLiteral("pause"), btn, taskId);
+          });
+  }
+  if (showResume) {
+    addOp(QStringLiteral("恢复"), QString(),
+          [this, selectOrToast, taskId](QPushButton *btn) {
+            if (selectOrToast())
+              loopAction(QStringLiteral("resume"), btn, taskId);
+          });
+  }
+  if (showStop) {
+    addOp(QStringLiteral("停止"), QString::fromLatin1(Theme::Danger),
+          [this, selectOrToast, taskId](QPushButton *btn) {
+            if (selectOrToast())
+              loopAction(QStringLiteral("stop"), btn, taskId);
+          });
+  }
+  if (showDefective) {
+    addOp(QStringLiteral("不良品"), QString::fromLatin1(Theme::Danger),
+          [this, selectOrToast](QPushButton *) {
+            if (selectOrToast()) loopDefective();
+          });
+  }
+  if (showRelease) {
+    addOp(QStringLiteral("释放SN"), QString::fromLatin1(Theme::Warning),
+          [this, selectOrToast](QPushButton *) {
+            if (selectOrToast()) loopForceRelease();
+          });
+  }
+  if (showDelete) {
+    addOp(QStringLiteral("删除"), QString::fromLatin1(Theme::Danger),
+          [this, selectOrToast](QPushButton *) {
+            if (selectOrToast()) loopDelete();
+          });
+  }
+  m_loopTable->setCellWidget(row, 10, ops);
+  ui.opsHost = ops;
+  ui.opsKey = opsKey;
+}
+
+void InterfacePage::updateLoopRow(int row, const QJsonObject &task) {
+  if (!m_loopTable || row < 0 || row >= m_loopRows.size()) return;
+  ensureLoopRowWidgets(row);
+  LoopRowUi &ui = m_loopRows[row];
+  auto setItem = [&](int col, const QString &text, const QString &tip,
+                     const QColor &fg) {
+    QTableWidgetItem *it = m_loopTable->item(row, col);
+    if (!it) return;
+    if (it->text() != text) it->setText(text);
+    if (it->toolTip() != tip) it->setToolTip(tip);
+    const bool hasFg = it->data(Qt::ForegroundRole).isValid();
+    if (fg.isValid()) {
+      if (!hasFg || it->foreground().color() != fg) it->setForeground(fg);
+    } else if (hasFg) {
+      it->setData(Qt::ForegroundRole, QVariant());
+    }
+  };
+  const QString status = task.value(QStringLiteral("status")).toString();
+  const QString message = task.value(QStringLiteral("message")).toString();
+  const QString lastError =
+      task.value(QStringLiteral("last_error")).toString();
+  const QString lastResult =
+      task.value(QStringLiteral("last_result")).toString();
+  const QString statusText = loopStatusLabel(status, lastResult);
+  // 暂停/错误时优先显示中文原因（如 Device SN 未更换），而不是上一轮 pass/fail
+  const QString result =
+      (status == QStringLiteral("paused") || status == QStringLiteral("error"))
+          ? (message.isEmpty() ? lastError : message)
+          : (!lastResult.isEmpty()
+                 ? lastResult
+                 : (!lastError.isEmpty() ? lastError : message));
+  const QString name =
+      task.value(QStringLiteral("name")).toString().isEmpty()
+          ? QStringLiteral("工位%1")
+                .arg(task.value(QStringLiteral("station_no"))
+                         .toVariant()
+                         .toString())
+          : task.value(QStringLiteral("name")).toString();
+  setItem(0, name, QString(), QColor());
+
+  if (ui.statusTag)
+    ui.statusTag->setTextAndKind(statusText, loopStatusKind(status, lastResult));
+  if (QTableWidgetItem *si = m_loopTable->item(row, 1)) {
+    if (si->data(Qt::UserRole).toString() != statusText)
+      si->setData(Qt::UserRole, statusText);
+  }
+  updateLoopRowProgress(row);
+
+  // 当前 SN：领到即在 IDH 标记为「使用中」（reserved），停止/取消才释放
+  const QString curSn =
+      task.value(QStringLiteral("current_device_sn")).toString();
+  const QString snToken =
+      task.value(QStringLiteral("reserve_token")).toString();
+  const bool snInUse =
+      !curSn.isEmpty() && !snToken.isEmpty() &&
+      (status == QStringLiteral("running") ||
+       status == QStringLiteral("pausing") ||
+       status == QStringLiteral("paused"));
+  setItem(2, snInUse ? QStringLiteral("%1 · 使用中").arg(curSn) : curSn,
+          snInUse ? QStringLiteral(
+                        "该 SN 已被 IDH 标记为使用中（reserved），其它工位领不到；\n"
+                        "任务停止/取消后释放回未测池")
+                  : QString(),
+          snInUse ? QColor(QString::fromLatin1(Theme::Warning)) : QColor());
+
+  setItem(3, task.value(QStringLiteral("last_passed_sn")).toString(),
+          QString(), QColor());
+  setItem(4,
+          QString::number(task.value(QStringLiteral("current_cycle")).toInt()),
+          QString(), QColor());
+
+  const QString stepRaw =
+      task.value(QStringLiteral("current_step")).toString();
+  QString stepText = loopStepText(stepRaw);
+  if (stepRaw == QStringLiteral("waiting_flash"))
+    stepText = QStringLiteral("等待重启刷机（请重启板子）");
+  if (!message.isEmpty()) {
+    if (!stepText.isEmpty()) stepText += QStringLiteral(" · ");
+    stepText += message;
+  }
+  const QString versionWarning =
+      task.value(QStringLiteral("version_warning")).toString().trimmed();
+  QString stepDisplay = stepText.left(220);
+  QColor stepFg;
+  if (!versionWarning.isEmpty()) {
+    if (!stepDisplay.isEmpty())
+      stepDisplay += QStringLiteral(" · ");
+    stepDisplay += QStringLiteral("⚠ 固件版本告警（见详情）");
+    stepFg = QColor(QString::fromLatin1(Theme::Warning));
+  }
+  setItem(5, stepDisplay,
+          versionWarning.isEmpty() ? stepText : versionWarning, stepFg);
+
+  setItem(6, result.left(200), result, QColor());
+
+  // G5：返工任务在列表加“返工”标识与 relabel 状态列
+  const QString orderType =
+      task.value(QStringLiteral("order_type")).toString().trimmed().toLower();
+  const bool reworkTask = orderType == QStringLiteral("rework");
+  setItem(7,
+          reworkTask
+              ? QStringLiteral("返工·%1")
+                    .arg(task.value(QStringLiteral("identity_policy"))
+                             .toString())
+              : QStringLiteral("-"),
+          QString(),
+          reworkTask ? QColor(QString::fromLatin1(Theme::Warning))
+                     : QColor());
+  const bool relabel = ReworkRelabel::required(task);
+  setItem(8,
+          reworkTask ? (relabel ? QStringLiteral("需要（重贴）")
+                                : QStringLiteral("不需要"))
+                     : QStringLiteral("-"),
+          QString(),
+          relabel ? QColor(QString::fromLatin1(Theme::Warning)) : QColor());
+  const QString taskId = task.value(QStringLiteral("id")).toString();
+  setItem(9, taskId, QString(), QColor());
+
+  const bool showPause = status == QStringLiteral("running") ||
+                         status == QStringLiteral("pausing");
+  const bool showResume = status == QStringLiteral("paused") ||
+                          status == QStringLiteral("stopped");
+  const bool showStop = status != QStringLiteral("stopped");
+  const bool showDefective =
+      status == QStringLiteral("stopped") &&
+      lastResult == QStringLiteral("fail") &&
+      stepRaw != QStringLiteral("oem_failed");
+  const bool showRelease =
+      (status == QStringLiteral("stopped") ||
+       status == QStringLiteral("paused")) &&
+      !curSn.isEmpty();
+  const bool showDelete = status == QStringLiteral("stopped") ||
+                          status == QStringLiteral("paused");
+  const QString opsKey =
+      QStringLiteral("%1%2%3%4%5%6")
+          .arg(showPause ? 1 : 0)
+          .arg(showResume ? 1 : 0)
+          .arg(showStop ? 1 : 0)
+          .arg(showDefective ? 1 : 0)
+          .arg(showRelease ? 1 : 0)
+          .arg(showDelete ? 1 : 0);
+  if (!ui.opsHost || ui.opsKey != opsKey)
+    rebuildLoopRowOps(row, task);
+}
+
+void InterfacePage::applyLoopTaskUpdate(const QJsonObject &task) {
+  const QString id = task.value(QStringLiteral("id")).toString();
+  if (id.isEmpty()) return;
+  const int row = loopRowById(id);
+  if (row < 0) {
+    loadLoopTasks();
+    return;
+  }
+  m_loopTasks[row] = task;
+  updateLoopRow(row, task);
+  QJsonArray arr;
+  for (const QJsonObject &t : m_loopTasks) arr.append(t);
+  syncSerialTabs(arr);
 }
 
 QString InterfacePage::selectedLoopId() const {
@@ -997,283 +1501,36 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
   if (!m_active || !m_loopTable) return;
   auto request = [this](ActionDone done) {
     api()->get(
-      QStringLiteral("interface/loop/tasks"),
-      [this, done](const QJsonDocument &doc, bool ok, const QString &error) {
-        if (!m_active || !m_loopTable) {
-          if (done) done(false, QStringLiteral("页面已关闭"));
-          return;
-        }
-        if (!ok) {
-          m_loopHint->setText(
-              QStringLiteral("循环任务读取失败：%1").arg(error.left(160)));
-          if (done) done(false, error);
-          return;
-        }
-        const QJsonArray items =
-            doc.object().value(QStringLiteral("items")).toArray();
-        m_loopTasks.clear();
-        for (const QJsonValue &value : items)
-          m_loopTasks.append(value.toObject());
-        const int selected = m_loopTable->currentRow();
-        auto mk = [](const QString &text) {
-          auto *it = new QTableWidgetItem(text);
-          it->setFlags(it->flags() & ~Qt::ItemIsEditable);
-          return it;
-        };
-        m_loopTable->setUpdatesEnabled(false);
-        m_loopTable->setRowCountSafe(items.size());
-        for (int row = 0; row < 10; ++row) {
-          m_rowProgressLabels[row] = nullptr;
-          m_rowSerial[row].clear();
-        }
-        for (int row = 0; row < items.size(); ++row) {
-          const QJsonObject task = items.at(row).toObject();
-          const QString status =
-              task.value(QStringLiteral("status")).toString();
-          const QString message =
-              task.value(QStringLiteral("message")).toString();
-          const QString lastError =
-              task.value(QStringLiteral("last_error")).toString();
-          const QString lastResult =
-              task.value(QStringLiteral("last_result")).toString();
-          const QString statusText = loopStatusLabel(status, lastResult);
-          // 暂停/错误时优先显示中文原因（如 Device SN 未更换），而不是上一轮 pass/fail
-          const QString result =
-              (status == QStringLiteral("paused") ||
-               status == QStringLiteral("error"))
-                  ? (message.isEmpty() ? lastError : message)
-                  : (!lastResult.isEmpty()
-                         ? lastResult
-                         : (!lastError.isEmpty() ? lastError : message));
-          m_loopTable->setItem(
-              row, 0,
-              mk(task.value(QStringLiteral("name")).toString().isEmpty()
-                     ? QStringLiteral("工位%1")
-                           .arg(task.value(QStringLiteral("station_no"))
-                                    .toVariant()
-                                    .toString())
-                     : task.value(QStringLiteral("name")).toString()));
-          {
-            const QString serialSession =
-                task.value(QStringLiteral("serial_session")).toString();
-            if (row < 10) m_rowSerial[row] = serialSession;
-            auto *statusHost = new QWidget(m_loopTable);
-            auto *statusLayout = new QVBoxLayout(statusHost);
-            statusLayout->setContentsMargins(4, 2, 4, 2);
-            statusLayout->setSpacing(1);
-            auto *tagRow = new QHBoxLayout();
-            tagRow->setContentsMargins(0, 0, 0, 0);
-            tagRow->addWidget(new StatusTag(
-                loopStatusKind(status, lastResult), statusText, statusHost));
-            tagRow->addStretch(1);
-            statusLayout->addLayout(tagRow);
-            auto *progress = new ElidedLabel(statusHost);
-            progress->setObjectName(QStringLiteral("loopProgressLabel"));
-            progress->setStyleSheet(QStringLiteral("color:%1; font-size:12px;")
-                                        .arg(QString::fromLatin1(
-                                            Theme::TextSecondary)));
-            statusLayout->addWidget(progress);
-            m_loopTable->setCellWidget(row, 1, statusHost);
-            auto *statusItem = new QTableWidgetItem();
-            statusItem->setData(Qt::UserRole, statusText);
-            statusItem->setFlags(statusItem->flags() & ~Qt::ItemIsEditable);
-            m_loopTable->setItem(row, 1, statusItem);
-            if (row < 10) m_rowProgressLabels[row] = progress;
-            updateLoopRowProgress(row);
+        QStringLiteral("interface/loop/tasks"),
+        [this, done](const QJsonDocument &doc, bool ok,
+                     const QString &error) {
+          if (!m_active || !m_loopTable) {
+            if (done) done(false, QStringLiteral("页面已关闭"));
+            return;
           }
-          // 当前 SN：领到即在 IDH 标记为「使用中」（reserved），停止/取消才释放
-          {
-            const QString curSn =
-                task.value(QStringLiteral("current_device_sn")).toString();
-            const QString snToken =
-                task.value(QStringLiteral("reserve_token")).toString();
-            const bool snInUse =
-                !curSn.isEmpty() && !snToken.isEmpty() &&
-                (status == QStringLiteral("running") ||
-                 status == QStringLiteral("pausing") ||
-                 status == QStringLiteral("paused"));
-            auto *snCell = mk(snInUse ? QStringLiteral("%1 · 使用中").arg(curSn)
-                                      : curSn);
-            if (snInUse) {
-              snCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
-              snCell->setToolTip(QStringLiteral(
-                  "该 SN 已被 IDH 标记为使用中（reserved），其它工位领不到；\n"
-                  "任务停止/取消后释放回未测池"));
-            }
-            m_loopTable->setItem(row, 2, snCell);
+          if (!ok) {
+            m_loopHint->setText(
+                QStringLiteral("循环任务读取失败：%1").arg(error.left(160)));
+            if (done) done(false, error);
+            return;
           }
-          m_loopTable->setItem(
-              row, 3,
-              mk(task.value(QStringLiteral("last_passed_sn")).toString()));
-          m_loopTable->setItem(
-              row, 4,
-              mk(QString::number(
-                  task.value(QStringLiteral("current_cycle")).toInt())));
-          QString stepText = loopStepText(
-              task.value(QStringLiteral("current_step")).toString());
-          if (task.value(QStringLiteral("current_step")).toString()
-              == QStringLiteral("waiting_flash")) {
-            stepText = QStringLiteral("等待重启刷机（请重启板子）");
-          }
-          if (!message.isEmpty()) {
-            if (!stepText.isEmpty()) stepText += QStringLiteral(" · ");
-            stepText += message;
-          }
-          const QString versionWarning =
-              task.value(QStringLiteral("version_warning")).toString().trimmed();
-          auto *stepCell = mk(stepText.left(220));
-          if (!versionWarning.isEmpty()) {
-            if (!stepCell->text().isEmpty()) stepCell->setText(stepCell->text() + QStringLiteral(" · "));
-            stepCell->setText(stepCell->text() +
-                              QStringLiteral("⚠ 固件版本告警（见详情）"));
-            stepCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
-            stepCell->setToolTip(versionWarning);
-          }
-          stepCell->setToolTip(versionWarning.isEmpty() ? stepText : versionWarning);
-          m_loopTable->setItem(row, 5, stepCell);
-          auto *resultCell = mk(result.left(200));
-          resultCell->setToolTip(result);
-          m_loopTable->setItem(row, 6, resultCell);
-          // G5：返工任务在列表加“返工”标识与 relabel 状态列
-          const QString orderType =
-              task.value(QStringLiteral("order_type")).toString().trimmed().toLower();
-          const bool reworkTask = orderType == QStringLiteral("rework");
-          auto *reworkCell = mk(reworkTask ? QStringLiteral("返工") : QStringLiteral("-"));
-          if (reworkTask) {
-            reworkCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
-            reworkCell->setText(
-                QStringLiteral("返工·%1")
-                    .arg(task.value(QStringLiteral("identity_policy")).toString()));
-          }
-          m_loopTable->setItem(row, 7, reworkCell);
-          const bool relabel = ReworkRelabel::required(task);
-          auto *relabelCell = mk(
-              reworkTask ? (relabel ? QStringLiteral("需要（重贴）")
-                                    : QStringLiteral("不需要"))
-                         : QStringLiteral("-"));
-          if (relabel)
-            relabelCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
-          m_loopTable->setItem(row, 8, relabelCell);
-          const QString taskId =
-              task.value(QStringLiteral("id")).toString();
-          m_loopTable->setItem(row, 9, mk(taskId));
-
-          // 操作列：与 Web 接口测试页一致，操作按钮放在表格最后一列，
-          // 不再放在卡片标题栏（标题栏只保留刷新）。
-          // 按钮最多 6 个，单行会在 1920 下互相压字，改成 3×2 网格。
-          auto *ops = new QWidget(m_loopTable);
-          auto *opsLayout = new QGridLayout(ops);
-          opsLayout->setContentsMargins(2, 1, 2, 1);
-          opsLayout->setHorizontalSpacing(3);
-          opsLayout->setVerticalSpacing(1);
-          int opIndex = 0;
-          auto addOp = [&](const QString &text, const QString &color,
-                           const std::function<void(QPushButton *)> &fn) {
-            auto *button = new QPushButton(text, ops);
-            button->setObjectName(QStringLiteral("linkButton"));
-            button->setMinimumWidth(0);
-            button->setMaximumHeight(24);
-            if (!color.isEmpty())
-              button->setStyleSheet(
-                  QStringLiteral("color:%1;").arg(color));
-            connect(button, &QPushButton::clicked, this,
-                    [fn, button]() { fn(button); });
-            opsLayout->addWidget(button, opIndex / 3, opIndex % 3);
-            ++opIndex;
-          };
-          auto selectOrToast = [this, taskId]() -> bool {
-            if (selectLoopTask(taskId)) return true;
-            Toast::show(this, QStringLiteral("任务已不存在"), true);
-            loadLoopTasks();
-            return false;
-          };
-          addOp(QStringLiteral("详情"), QString(),
-                [this, selectOrToast](QPushButton *) {
-                  if (selectOrToast()) showLoopTest();
-                });
-          if (status == QStringLiteral("running") ||
-              status == QStringLiteral("pausing")) {
-            addOp(QStringLiteral("暂停"),
-                  QString::fromLatin1(Theme::Warning),
-                  [this, selectOrToast](QPushButton *btn) {
-                    if (selectOrToast()) loopAction(QStringLiteral("pause"), btn);
-                  });
-          }
-          if (status == QStringLiteral("paused") ||
-              status == QStringLiteral("stopped")) {
-            addOp(QStringLiteral("恢复"), QString(),
-                  [this, selectOrToast](QPushButton *btn) {
-                    if (selectOrToast()) loopAction(QStringLiteral("resume"), btn);
-                  });
-          }
-          if (status != QStringLiteral("stopped")) {
-            addOp(QStringLiteral("停止"),
-                  QString::fromLatin1(Theme::Danger),
-                  [this, selectOrToast](QPushButton *btn) {
-                    if (selectOrToast()) loopAction(QStringLiteral("stop"), btn);
-                  });
-          }
-          if (status == QStringLiteral("stopped") &&
-              lastResult == QStringLiteral("fail") &&
-              task.value(QStringLiteral("current_step")).toString() !=
-                  QStringLiteral("oem_failed")) {
-            addOp(QStringLiteral("不良品"),
-                  QString::fromLatin1(Theme::Danger),
-                  [this, selectOrToast](QPushButton *) {
-                    if (selectOrToast()) loopDefective();
-                  });
-          }
-          const QString currentSn =
-              task.value(QStringLiteral("current_device_sn")).toString();
-          if ((status == QStringLiteral("stopped") ||
-               status == QStringLiteral("paused")) &&
-              !currentSn.isEmpty()) {
-            addOp(QStringLiteral("释放SN"),
-                  QString::fromLatin1(Theme::Warning),
-                  [this, selectOrToast](QPushButton *) {
-                    if (selectOrToast()) loopForceRelease();
-                  });
-          }
-          if (status == QStringLiteral("stopped") ||
-              status == QStringLiteral("paused")) {
-            addOp(QStringLiteral("删除"),
-                  QString::fromLatin1(Theme::Danger),
-                  [this, selectOrToast](QPushButton *) {
-                    if (selectOrToast()) loopDelete();
-                  });
-          }
-          m_loopTable->setCellWidget(row, 10, ops);
-        }
-        m_loopTable->setUpdatesEnabled(true);
-        syncSerialTabs(items);
-        if (!m_pendingLoopSelect.isEmpty() && selectLoopTask(m_pendingLoopSelect)) {
-          m_pendingLoopSelect.clear();
-        } else if (selected >= 0 && selected < items.size()) {
-          m_loopTable->selectRow(selected);
-        } else {
-          // 没有选中时自动选第一个有串口的工位，log 面板立刻有内容，
-          // 现场不用先猜"要点哪一行"
-          for (int i = 0; i < 10 && i < items.size(); ++i) {
-            if (!m_rowSerial[i].isEmpty()) {
-              m_loopTable->selectRow(i);
-              break;
-            }
-          }
-        }
-        const QString selectedIdNow = selectedLoopId();
-        if (!selectedIdNow.isEmpty()) selectSerialTabForTask(selectedIdNow);
-        maybePromptRelabel(items);
-        m_loopHint->setText(
-            items.isEmpty()
-                ? QStringLiteral("还没有接口循环任务。在「工单任务」里选择"
-                                 "「接口测试（循环）」创建。")
-                : QStringLiteral("%1 个循环任务 · 每 3 秒刷新")
-                      .arg(items.size()));
-        // 刷机进度：写 OEM 后平台清 ATFT，板子重启由 U-Boot 自动 TFTP；
-        // 这里显示每个工位的文件进度，并提示「请重启板子」。
-        loadTftpProgress();
-        if (done) done(true, QString());
-      });
+          const QJsonArray items =
+              doc.object().value(QStringLiteral("items")).toArray();
+          applyLoopTasks(items);
+          maybePromptRelabel(items);
+          const QString hint =
+              items.isEmpty()
+                  ? QStringLiteral("还没有接口循环任务。在「工单任务」里选择"
+                                   "「接口测试（循环）」创建。")
+                  : QStringLiteral("%1 个循环任务 · 每 3 秒刷新")
+                        .arg(items.size());
+          if (m_loopHint->text() != hint) m_loopHint->setText(hint);
+          // 刷机进度：写 OEM 后平台清 ATFT，板子重启由 U-Boot 自动 TFTP；
+          // 这里显示每个工位的文件进度，并提示「请重启板子」。
+          loadTftpProgress();
+          if (done) done(true, QString());
+        },
+        this);
   };
   if (button)
     runAction(button, QStringLiteral("刷新中…"), QStringLiteral("循环任务已刷新"),
@@ -1316,7 +1573,8 @@ void InterfacePage::loadTftpProgress() {
           parts.prepend(QStringLiteral("等待重启刷机：请重启板子开始刷机"));
         if (!parts.isEmpty())
           m_loopHint->setText(parts.join(QStringLiteral(" · ")));
-      });
+      },
+      this);
 }
 
 void InterfacePage::maybePromptRelabel(const QJsonArray &items) {
@@ -1351,8 +1609,9 @@ void InterfacePage::maybePromptRelabel(const QJsonArray &items) {
   }
 }
 
-void InterfacePage::loopAction(const QString &action, QPushButton *button) {
-  const QString id = selectedLoopId();
+void InterfacePage::loopAction(const QString &action, QPushButton *button,
+                               const QString &taskId) {
+  const QString id = taskId.isEmpty() ? selectedLoopId() : taskId;
   if (id.isEmpty()) {
     Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
     return;
@@ -1395,15 +1654,24 @@ void InterfacePage::loopAction(const QString &action, QPushButton *button) {
                   QStringLiteral("interface/loop/tasks/") + id +
                       QLatin1Char('/') + action,
                   body,
-                  [this, done](const QJsonDocument &, bool ok,
-                               const QString &error) {
+                  [this, done, id](const QJsonDocument &doc, bool ok,
+                                   const QString &error) {
                     if (!ok) {
                       done(false, error);
                       return;
                     }
-                    loadLoopTasks();
+                    // 后端返回 data=更新后的任务：立即原地刷新该行，不等 3s 轮询。
+                    const QJsonObject data =
+                        doc.object().value(QStringLiteral("data")).toObject();
+                    if (!data.isEmpty() &&
+                        !data.value(QStringLiteral("id")).toString().isEmpty()) {
+                      applyLoopTaskUpdate(data);
+                    } else {
+                      loadLoopTasks();
+                    }
                     done(true, QString());
-                  });
+                  },
+                  this);
             }, QStringLiteral("%1失败").arg(label));
 }
 
@@ -1447,7 +1715,8 @@ void InterfacePage::loopDefective() {
                 Toast::show(this, QStringLiteral("已标记不良品，已创建下一个 SN 的任务"),
                             false);
                 loadLoopTasks();
-              });
+              },
+              this);
 }
 
 void InterfacePage::loopForceRelease() {
@@ -1497,7 +1766,8 @@ void InterfacePage::loopForceRelease() {
                 Toast::show(this, QStringLiteral("已强制释放 SN，并记录审计日志"),
                             false);
                 loadLoopTasks();
-              });
+              },
+              this);
 }
 
 void InterfacePage::loopDelete() {
@@ -1523,7 +1793,8 @@ void InterfacePage::loopDelete() {
                }
                Toast::show(this, QStringLiteral("任务已删除，数据已清空"), false);
                loadLoopTasks();
-             });
+             },
+             this);
 }
 
 void InterfacePage::showLoopTest() {
@@ -1791,6 +2062,9 @@ void InterfacePage::activate() {
   if (!m_currentTestId.isEmpty()) m_pollTimer->start(2000);
   if (m_interactTimer) m_interactTimer->start();
   if (m_loopTimer) m_loopTimer->start();
+  if (m_serialTimer) m_serialTimer->start();
+  if (m_serialFlushTimer && !m_serialPending.isEmpty())
+    m_serialFlushTimer->start();
   loadLoopTasks();
   updateButtons();
 }
@@ -1804,6 +2078,8 @@ void InterfacePage::deactivate() {
   m_autoTimer->stop();
   if (m_interactTimer) m_interactTimer->stop();
   if (m_loopTimer) m_loopTimer->stop();
+  if (m_serialTimer) m_serialTimer->stop();
+  if (m_serialFlushTimer) m_serialFlushTimer->stop();
   if (m_autoMode) {
     m_autoMode = false;
     m_autoState->setText(QStringLiteral("页面已离开，自动测试已停止"));

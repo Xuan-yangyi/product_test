@@ -76,56 +76,39 @@ QString stepText(const QString &step) {
   return step.isEmpty() ? QStringLiteral("-") : step;
 }
 
-// 状态列第二行：启动/测试进度（工位循环任务字段 + 当前步骤推导）
+// 状态列第二行：生产工位无串口，只显示 TFTP/刷机/测试进度；无进度数据用「—」，
+// 不再回退复制 current_step/message（避免和右侧「当前步骤」列重复）。
 QString stationProgressText(const QJsonObject &task) {
   const QString status = jstr(task, "status");
   const QString step = jstr(task, "current_step");
-  const QString message = jstr(task, "message");
   const int tftpTotal = jint(task, "tftp_total");
-  if (tftpTotal > 0 && status == QStringLiteral("running")) {
+  if (status == QStringLiteral("running") && tftpTotal > 0) {
     return QStringLiteral("TFTP 升级 %1/%2 个文件")
         .arg(jint(task, "tftp_done"))
         .arg(tftpTotal);
   }
-  if (status == QStringLiteral("paused") || status == QStringLiteral("pausing")) {
-    return message.isEmpty() ? QStringLiteral("已暂停") : message.left(46);
+  if (status == QStringLiteral("paused") ||
+      status == QStringLiteral("pausing"))
+    return QStringLiteral("—");
+  if (status != QStringLiteral("stopped") &&
+      status != QStringLiteral("completed")) {
+    if (step == QStringLiteral("testing")) {
+      const QString testStep = jstr(task, "test_step");
+      return testStep.isEmpty()
+                 ? QStringLiteral("接口测试中")
+                 : QStringLiteral("接口测试：%1").arg(testStep.left(24));
+    }
+    if (step == QStringLiteral("booting"))
+      return QStringLiteral("启动中，等待 sophon login");
+    if (step == QStringLiteral("waiting_flash"))
+      return QStringLiteral("等待重启刷机");
+    if (step == QStringLiteral("waiting_power_off")) {
+      if (jint(task, "prefetched_pending") > 0)
+        return QStringLiteral("等待断电/换板");
+      return QStringLiteral("等待上电");
+    }
   }
-  if (step == QStringLiteral("waiting_flash"))
-    return QStringLiteral("等待重启刷机");
-  if (step == QStringLiteral("waiting_power_off")) {
-    if (jint(task, "prefetched_pending") > 0)
-      return QStringLiteral("等待断电/换板");
-    return message.isEmpty() ? QStringLiteral("等待上电") : message.left(46);
-  }
-  if (step == QStringLiteral("booting"))
-    return QStringLiteral("启动中，等待 sophon login");
-  if (step == QStringLiteral("testing")) {
-    const QString testStep = jstr(task, "test_step");
-    return testStep.isEmpty()
-               ? QStringLiteral("接口测试中")
-               : QStringLiteral("接口测试：%1").arg(testStep.left(24));
-  }
-  if (step == QStringLiteral("upgrading"))
-    return message.isEmpty() ? QStringLiteral("TFTP 升级固件")
-                             : message.left(46);
-  if (step == QStringLiteral("preparing") || step == QStringLiteral("prepare"))
-    return QStringLiteral("准备固件与 OEM");
-  if (step == QStringLiteral("uboot"))
-    return QStringLiteral("u-boot 烧录 OEM");
-  if (step == QStringLiteral("restore_dts"))
-    return QStringLiteral("恢复正式 DTS");
-  if (step == QStringLiteral("done")) return QStringLiteral("已完成");
-  if (status == QStringLiteral("failed")) {
-    const QString err = jstr(task, "last_error");
-    return err.isEmpty() ? message.left(46) : err.left(46);
-  }
-  if (status == QStringLiteral("stopped")) {
-    return message.isEmpty() ? QStringLiteral("已停止") : message.left(46);
-  }
-  const QString testStep = jstr(task, "test_step");
-  if (!testStep.isEmpty())
-    return QStringLiteral("接口测试：%1").arg(testStep.left(24));
-  return message.isEmpty() ? QStringLiteral("—") : message.left(46);
+  return QStringLiteral("—");
 }
 
 QString html(const QString &text) { return text.toHtmlEscaped(); }
@@ -1744,7 +1727,8 @@ void ProductionPage::loadTasks() {
                const QJsonArray items =
                    doc.object().value(QStringLiteral("items")).toArray();
                renderTasks(items);
-             });
+             },
+             this);
 }
 
 void ProductionPage::setTasksState(const QString &text, bool error) {
@@ -1769,193 +1753,369 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
   m_tasksCard->setTitle(
       QStringLiteral("工位循环任务（%1/10）").arg(items.size()));
 
-  m_taskTable->setRowCount(0);
-  m_taskTable->setRowCount(items.size());
-  m_taskTable->setVisible(!items.isEmpty());
   if (items.isEmpty()) {
+    m_taskTable->setVisible(false);
+    m_taskTable->setRowCount(0);
+    m_taskRows.clear();
+    m_taskRowIds.clear();
     setTasksState(QStringLiteral("暂无循环任务"), false);
     return;
   }
+  m_taskTable->setVisible(true);
   m_tasksState->hide();
 
-  for (int row = 0; row < items.size(); ++row) {
+  QStringList ids;
+  for (const QJsonValue &value : items) {
+    const QString id = jstr(value.toObject(), "id");
+    if (!id.isEmpty()) ids << id;
+  }
+  const bool sameOrder =
+      m_taskTable->rowCount() == ids.size() &&
+      m_taskRows.size() == ids.size() && m_taskRowIds == ids;
+  if (!sameOrder) {
+    rebuildTaskTable(items);
+  } else {
+    m_taskTable->setUpdatesEnabled(false);
+    for (int row = 0; row < items.size(); ++row)
+      updateTaskRow(row, items.at(row).toObject());
+    m_taskTable->setUpdatesEnabled(true);
+  }
+}
+
+void ProductionPage::rebuildTaskTable(const QJsonArray &items) {
+  if (!m_taskTable) return;
+  m_taskTable->setUpdatesEnabled(false);
+  m_taskTable->setRowCount(0);
+  m_taskRows.clear();
+  m_taskRowIds.clear();
+  const int count = items.size();
+  m_taskTable->setRowCount(count);
+  m_taskRows.resize(count);
+  for (int row = 0; row < count; ++row) {
     const QJsonObject task = items.at(row).toObject();
-    const QString id = jstr(task, "id");
-    const QString status = jstr(task, "status");
-    const QString name = jstr(task, "name", jstr(task, "station_ip"));
-    const QString ip = jstr(task, "station_ip");
+    m_taskRows[row].taskId = jstr(task, "id");
+    m_taskRowIds << m_taskRows[row].taskId;
+    ensureTaskRowWidgets(row);
+    updateTaskRow(row, task);
     m_taskTable->setRowHeight(row, 58);
+  }
+  m_taskTable->setUpdatesEnabled(true);
+}
 
-    auto *station = new QWidget(m_taskTable);
-    auto *stationLayout = new QVBoxLayout(station);
-    stationLayout->setContentsMargins(4, 2, 4, 2);
-    stationLayout->setSpacing(0);
-    auto *stationName = new QLabel(name, station);
-    auto *stationIp = mutedLabel(ip, station);
-    stationLayout->addWidget(stationName);
-    stationLayout->addWidget(stationIp);
-    m_taskTable->setCellWidget(row, 0, station);
-    auto *nameItem = new QTableWidgetItem();
-    nameItem->setData(Qt::UserRole, id);
-    m_taskTable->setItem(row, 0, nameItem);
+void ProductionPage::ensureTaskRowWidgets(int row) {
+  if (!m_taskTable || row < 0 || row >= m_taskRows.size()) return;
+  TaskRowUi &ui = m_taskRows[row];
+  auto ensureItem = [&](int col) {
+    QTableWidgetItem *it = m_taskTable->item(row, col);
+    if (!it) {
+      it = new QTableWidgetItem();
+      it->setFlags(it->flags() & ~Qt::ItemIsEditable);
+      m_taskTable->setItem(row, col, it);
+    }
+    return it;
+  };
+  for (int col : {0, 1, 3, 4, 5, 6, 7}) ensureItem(col);
 
-    // 工单/IDH 任务号
-    const QString woNo = jstr(task, "wo_no");
-    const QString idhTaskNo = jstr(task, "idh_task_no");
-    auto *orderHost = new QWidget(m_taskTable);
-    auto *orderLayout = new QVBoxLayout(orderHost);
-    orderLayout->setContentsMargins(4, 2, 4, 2);
-    orderLayout->setSpacing(0);
-    auto *woLabel = new QLabel(
-        woNo.isEmpty() ? QStringLiteral("-") : woNo, orderHost);
-    woLabel->setTextFormat(Qt::PlainText);
-    orderLayout->addWidget(woLabel);
-    if (!idhTaskNo.isEmpty())
-      orderLayout->addWidget(mutedLabel(idhTaskNo, orderHost));
-    m_taskTable->setCellWidget(row, 1, orderHost);
-    auto *orderItem = new QTableWidgetItem();
-    orderItem->setData(Qt::UserRole, id);
-    m_taskTable->setItem(row, 1, orderItem);
-
-    const bool failed =
-        status == QStringLiteral("failed") ||
-        jstr(task, "last_result") == QStringLiteral("fail");
-    const QString statusText =
-        failed ? QStringLiteral("FAIL") : taskStatusText(status);
-    // 状态列两行：第一行状态标签（保留颜色），第二行启动/测试进度
-    auto *tagHost = new QWidget(m_taskTable);
-    auto *tagLayout = new QVBoxLayout(tagHost);
-    tagLayout->setContentsMargins(4, 2, 4, 2);
-    tagLayout->setSpacing(1);
+  if (!ui.stationHost) {
+    auto *host = new QWidget(m_taskTable);
+    auto *layout = new QVBoxLayout(host);
+    layout->setContentsMargins(4, 2, 4, 2);
+    layout->setSpacing(0);
+    auto *name = new QLabel(host);
+    auto *ip = mutedLabel(QString(), host);
+    layout->addWidget(name);
+    layout->addWidget(ip);
+    m_taskTable->setCellWidget(row, 0, host);
+    ui.stationHost = host;
+    ui.stationName = name;
+    ui.stationIp = ip;
+  }
+  if (!ui.orderHost) {
+    auto *host = new QWidget(m_taskTable);
+    auto *layout = new QVBoxLayout(host);
+    layout->setContentsMargins(4, 2, 4, 2);
+    layout->setSpacing(0);
+    auto *wo = new QLabel(host);
+    wo->setTextFormat(Qt::PlainText);
+    auto *idh = mutedLabel(QString(), host);
+    layout->addWidget(wo);
+    layout->addWidget(idh);
+    m_taskTable->setCellWidget(row, 1, host);
+    ui.orderHost = host;
+    ui.woLabel = wo;
+    ui.idhLabel = idh;
+  }
+  if (!ui.statusHost) {
+    auto *host = new QWidget(m_taskTable);
+    auto *layout = new QVBoxLayout(host);
+    layout->setContentsMargins(4, 2, 4, 2);
+    layout->setSpacing(1);
     auto *tagRow = new QHBoxLayout();
     tagRow->setContentsMargins(0, 0, 0, 0);
-    auto *tag = new StatusTag(failed ? StatusTag::Danger
-                                     : taskStatusKind(status),
-                              statusText, tagHost);
+    auto *tag = new StatusTag(StatusTag::Info, QString(), host);
     tagRow->addWidget(tag);
     tagRow->addStretch(1);
-    tagLayout->addLayout(tagRow);
-    auto *progress = new ElidedLabel(tagHost);
+    layout->addLayout(tagRow);
+    auto *progress = new ElidedLabel(host);
     progress->setObjectName(QStringLiteral("taskProgressLabel"));
-    progress->setFullText(stationProgressText(task));
     progress->setStyleSheet(QStringLiteral("color:%1; font-size:12px;")
                                 .arg(QString::fromLatin1(Theme::TextSecondary)));
-    tagLayout->addWidget(progress);
-    m_taskTable->setCellWidget(row, 2, tagHost);
-
-    m_taskTable->setItem(
-        row, 3, textItem(QString::number(jint(task, "current_cycle"))));
-    m_taskTable->setItem(row, 4,
-                         textItem(jstr(task, "current_sn", QStringLiteral("-"))));
-    m_taskTable->setItem(
-        row, 5, textItem(jstr(task, "current_mac", QStringLiteral("-"))));
-
-    // 当前步骤 + TFTP 文件进度（Stretch 列）
-    auto *stepHost = new QWidget(m_taskTable);
-    auto *stepLayout = new QVBoxLayout(stepHost);
-    stepLayout->setContentsMargins(4, 2, 4, 2);
-    stepLayout->setSpacing(2);
-    auto *stepLabel = new QLabel(stepText(jstr(task, "current_step")), stepHost);
+    layout->addWidget(progress);
+    m_taskTable->setCellWidget(row, 2, host);
+    ui.statusHost = host;
+    ui.statusTag = tag;
+    ui.progressLabel = progress;
+  }
+  if (!ui.stepHost) {
+    auto *host = new QWidget(m_taskTable);
+    auto *layout = new QVBoxLayout(host);
+    layout->setContentsMargins(4, 2, 4, 2);
+    layout->setSpacing(2);
+    auto *stepLabel = new QLabel(host);
     stepLabel->setTextFormat(Qt::PlainText);
-    stepLayout->addWidget(stepLabel);
-    const int tftpTotal = jint(task, "tftp_total");
-    if (tftpTotal > 0) {
-      const int done = jint(task, "tftp_done");
-      auto *bar = new QProgressBar(stepHost);
-      bar->setRange(0, 100);
-      bar->setValue(qBound(0, qRound(done * 100.0 / tftpTotal), 100));
-      bar->setTextVisible(false);
-      bar->setFixedHeight(7);
-      bar->setStyleSheet(
-          QStringLiteral("QProgressBar{background:#1a1a2e;border:1px solid "
-                         "#2a2a4a;border-radius:3px;}"
-                         "QProgressBar::chunk{background:#409eff;"
-                         "border-radius:2px;}"));
-      stepLayout->addWidget(bar);
-      auto *num = mutedLabel(
-          QStringLiteral("%1 / %2 个文件").arg(done).arg(tftpTotal), stepHost);
-      num->setStyleSheet(QStringLiteral("font-size:11px;"));
-      stepLayout->addWidget(num);
-    }
-    m_taskTable->setCellWidget(row, 6, stepHost);
-    auto *stepItem = new QTableWidgetItem();
-    stepItem->setData(Qt::UserRole, id);
-    m_taskTable->setItem(row, 6, stepItem);
-
-    m_taskTable->setItem(
-        row, 7,
-        textItem(QStringLiteral("%1 / %2")
-                     .arg(jint(task, "total_pass"))
-                     .arg(jint(task, "total_fail"))));
-
-    // 最多 6 个按钮，单行在 1920 下会互相压字；用 3×2 网格
+    auto *bar = new QProgressBar(host);
+    bar->setRange(0, 100);
+    bar->setTextVisible(false);
+    bar->setFixedHeight(7);
+    bar->setStyleSheet(
+        QStringLiteral("QProgressBar{background:#1a1a2e;border:1px solid "
+                       "#2a2a4a;border-radius:3px;}"
+                       "QProgressBar::chunk{background:#409eff;"
+                       "border-radius:2px;}"));
+    bar->hide();
+    auto *num = mutedLabel(QString(), host);
+    num->setStyleSheet(QStringLiteral("font-size:11px;"));
+    num->hide();
+    layout->addWidget(stepLabel);
+    layout->addWidget(bar);
+    layout->addWidget(num);
+    m_taskTable->setCellWidget(row, 6, host);
+    ui.stepHost = host;
+    ui.stepLabel = stepLabel;
+    ui.tftpBar = bar;
+    ui.tftpNum = num;
+  }
+  if (!ui.opsHost) {
     auto *ops = new QWidget(m_taskTable);
     auto *opsLayout = new QGridLayout(ops);
     opsLayout->setContentsMargins(2, 1, 2, 1);
     opsLayout->setHorizontalSpacing(3);
     opsLayout->setVerticalSpacing(1);
-    int opIndex = 0;
-    auto placeOp = [&opsLayout, &opIndex](QWidget *button) {
-      opsLayout->addWidget(button, opIndex / 3, opIndex % 3);
-      ++opIndex;
-    };
-    auto *detail = new QPushButton(QStringLiteral("详情"), ops);
-    detail->setObjectName(QStringLiteral("linkButton"));
-    detail->setMinimumWidth(0);
-    detail->setMaximumHeight(24);
-    connect(detail, &QPushButton::clicked, this,
-            [this, id]() { openTaskDetail(id); });
-    placeOp(detail);
-    if (status == QStringLiteral("running")) {
-      auto *pause = new QPushButton(QStringLiteral("暂停"), ops);
-      pause->setObjectName(QStringLiteral("linkButton"));
-      connect(pause, &QPushButton::clicked, this,
-              [this, id, pause]() { pauseTask(id, pause); });
-      placeOp(pause);
-    }
-    if (status == QStringLiteral("paused") ||
-        status == QStringLiteral("pausing") ||
-        status == QStringLiteral("failed")) {
-      auto *resume = new QPushButton(QStringLiteral("恢复"), ops);
-      resume->setObjectName(QStringLiteral("linkButton"));
-      connect(resume, &QPushButton::clicked, this,
-              [this, id, resume]() { resumeTask(id, resume); });
-      placeOp(resume);
-    }
-    if (status != QStringLiteral("stopped")) {
-      auto *cancel = new QPushButton(QStringLiteral("取消"), ops);
-      cancel->setObjectName(QStringLiteral("linkButton"));
-      cancel->setStyleSheet(
-          QStringLiteral("color:%1;")
-              .arg(QString::fromLatin1(Theme::Danger)));
-      connect(cancel, &QPushButton::clicked, this,
-              [this, id, cancel]() { cancelTask(id, cancel); });
-      placeOp(cancel);
-    }
-    if (status == QStringLiteral("failed") &&
-        task.value(QStringLiteral("oem_burned")).toBool()) {
-      auto *bad = new QPushButton(QStringLiteral("不良品"), ops);
-      bad->setObjectName(QStringLiteral("linkButton"));
-      bad->setStyleSheet(
-          QStringLiteral("color:%1;")
-              .arg(QString::fromLatin1(Theme::Danger)));
-      connect(bad, &QPushButton::clicked, this,
-              [this, id]() { markDefective(id); });
-      placeOp(bad);
-    }
-    if (status == QStringLiteral("stopped") ||
-        status == QStringLiteral("failed")) {
-      auto *del = new QPushButton(QStringLiteral("删除"), ops);
-      del->setObjectName(QStringLiteral("linkButton"));
-      del->setStyleSheet(
-          QStringLiteral("color:%1;")
-              .arg(QString::fromLatin1(Theme::Danger)));
-      connect(del, &QPushButton::clicked, this,
-              [this, id]() { deleteTask(id); });
-      placeOp(del);
-    }
     m_taskTable->setCellWidget(row, 8, ops);
+    ui.opsHost = ops;
   }
+}
+
+void ProductionPage::rebuildTaskRowOps(int row, const QJsonObject &task) {
+  if (!m_taskTable || row < 0 || row >= m_taskRows.size()) return;
+  TaskRowUi &ui = m_taskRows[row];
+  const QString id = jstr(task, "id");
+  const QString status = jstr(task, "status");
+  const bool oemBurned = task.value(QStringLiteral("oem_burned")).toBool();
+  const bool showPause = status == QStringLiteral("running");
+  const bool showResume =
+      status == QStringLiteral("paused") ||
+      status == QStringLiteral("pausing") ||
+      status == QStringLiteral("failed");
+  const bool showCancel = status != QStringLiteral("stopped");
+  const bool showBad = status == QStringLiteral("failed") && oemBurned;
+  const bool showDelete =
+      status == QStringLiteral("stopped") ||
+      status == QStringLiteral("failed");
+  const QString opsKey =
+      QStringLiteral("%1%2%3%4%5")
+          .arg(showPause ? 1 : 0)
+          .arg(showResume ? 1 : 0)
+          .arg(showCancel ? 1 : 0)
+          .arg(showBad ? 1 : 0)
+          .arg(showDelete ? 1 : 0);
+
+  auto *ops = new QWidget(m_taskTable);
+  auto *opsLayout = new QGridLayout(ops);
+  opsLayout->setContentsMargins(2, 1, 2, 1);
+  opsLayout->setHorizontalSpacing(3);
+  opsLayout->setVerticalSpacing(1);
+  int opIndex = 0;
+  auto placeOp = [&opsLayout, &opIndex](QWidget *button) {
+    opsLayout->addWidget(button, opIndex / 3, opIndex % 3);
+    ++opIndex;
+  };
+  auto *detail = new QPushButton(QStringLiteral("详情"), ops);
+  detail->setObjectName(QStringLiteral("linkButton"));
+  detail->setMinimumWidth(0);
+  detail->setMaximumHeight(24);
+  connect(detail, &QPushButton::clicked, this,
+          [this, id]() { openTaskDetail(id); });
+  placeOp(detail);
+  if (showPause) {
+    auto *pause = new QPushButton(QStringLiteral("暂停"), ops);
+    pause->setObjectName(QStringLiteral("linkButton"));
+    connect(pause, &QPushButton::clicked, this,
+            [this, id, pause]() { pauseTask(id, pause); });
+    placeOp(pause);
+  }
+  if (showResume) {
+    auto *resume = new QPushButton(QStringLiteral("恢复"), ops);
+    resume->setObjectName(QStringLiteral("linkButton"));
+    connect(resume, &QPushButton::clicked, this,
+            [this, id, resume]() { resumeTask(id, resume); });
+    placeOp(resume);
+  }
+  if (showCancel) {
+    auto *cancel = new QPushButton(QStringLiteral("取消"), ops);
+    cancel->setObjectName(QStringLiteral("linkButton"));
+    cancel->setStyleSheet(
+        QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Danger)));
+    connect(cancel, &QPushButton::clicked, this,
+            [this, id, cancel]() { cancelTask(id, cancel); });
+    placeOp(cancel);
+  }
+  if (showBad) {
+    auto *bad = new QPushButton(QStringLiteral("不良品"), ops);
+    bad->setObjectName(QStringLiteral("linkButton"));
+    bad->setStyleSheet(
+        QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Danger)));
+    connect(bad, &QPushButton::clicked, this,
+            [this, id]() { markDefective(id); });
+    placeOp(bad);
+  }
+  if (showDelete) {
+    auto *del = new QPushButton(QStringLiteral("删除"), ops);
+    del->setObjectName(QStringLiteral("linkButton"));
+    del->setStyleSheet(
+        QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Danger)));
+    connect(del, &QPushButton::clicked, this,
+            [this, id]() { deleteTask(id); });
+    placeOp(del);
+  }
+  m_taskTable->setCellWidget(row, 8, ops);
+  ui.opsHost = ops;
+  ui.opsKey = opsKey;
+}
+
+void ProductionPage::updateTaskRow(int row, const QJsonObject &task) {
+  if (!m_taskTable || row < 0 || row >= m_taskRows.size()) return;
+  ensureTaskRowWidgets(row);
+  TaskRowUi &ui = m_taskRows[row];
+  const QString id = jstr(task, "id");
+  const QString status = jstr(task, "status");
+  const QString name = jstr(task, "name", jstr(task, "station_ip"));
+  const QString ip = jstr(task, "station_ip");
+  if (ui.stationName && ui.stationName->text() != name)
+    ui.stationName->setText(name);
+  if (ui.stationIp && ui.stationIp->text() != ip) ui.stationIp->setText(ip);
+
+  const QString woNo = jstr(task, "wo_no");
+  const QString idhTaskNo = jstr(task, "idh_task_no");
+  if (ui.woLabel) {
+    const QString text = woNo.isEmpty() ? QStringLiteral("-") : woNo;
+    if (ui.woLabel->text() != text) ui.woLabel->setText(text);
+  }
+  if (ui.idhLabel) {
+    if (ui.idhLabel->text() != idhTaskNo)
+      ui.idhLabel->setText(idhTaskNo);
+    ui.idhLabel->setVisible(!idhTaskNo.isEmpty());
+  }
+
+  const bool failed =
+      status == QStringLiteral("failed") ||
+      jstr(task, "last_result") == QStringLiteral("fail");
+  const QString statusText =
+      failed ? QStringLiteral("FAIL") : taskStatusText(status);
+  if (ui.statusTag)
+    ui.statusTag->setTextAndKind(
+        statusText, failed ? StatusTag::Danger : taskStatusKind(status));
+  const QString progress = stationProgressText(task);
+  if (ui.progressLabel && ui.progressLabel->fullText() != progress)
+    ui.progressLabel->setFullText(progress);
+
+  auto setItemText = [&](int col, const QString &text, bool userData) {
+    QTableWidgetItem *it = m_taskTable->item(row, col);
+    if (!it) return;
+    if (userData) {
+      if (it->data(Qt::UserRole).toString() != id)
+        it->setData(Qt::UserRole, id);
+    } else if (it->text() != text) {
+      it->setText(text);
+    }
+  };
+  setItemText(0, QString(), true);
+  setItemText(1, QString(), true);
+  setItemText(3, QString::number(jint(task, "current_cycle")), false);
+  setItemText(4, jstr(task, "current_sn", QStringLiteral("-")), false);
+  setItemText(5, jstr(task, "current_mac", QStringLiteral("-")), false);
+  setItemText(6, QString(), true);
+  setItemText(7,
+              QStringLiteral("%1 / %2")
+                  .arg(jint(task, "total_pass"))
+                  .arg(jint(task, "total_fail")),
+              false);
+
+  if (ui.stepLabel) {
+    const QString text = stepText(jstr(task, "current_step"));
+    if (ui.stepLabel->text() != text) ui.stepLabel->setText(text);
+  }
+  const int tftpTotal = jint(task, "tftp_total");
+  if (ui.tftpBar && ui.tftpNum) {
+    const bool show = tftpTotal > 0;
+    if (ui.tftpBar->isVisible() != show) ui.tftpBar->setVisible(show);
+    if (ui.tftpNum->isVisible() != show) ui.tftpNum->setVisible(show);
+    if (show) {
+      const int done = jint(task, "tftp_done");
+      const int pct = qBound(0, qRound(done * 100.0 / tftpTotal), 100);
+      if (ui.tftpBar->value() != pct) ui.tftpBar->setValue(pct);
+      const QString num = QStringLiteral("%1 / %2 个文件").arg(done).arg(tftpTotal);
+      if (ui.tftpNum->text() != num) ui.tftpNum->setText(num);
+    }
+  }
+
+  const bool oemBurned = task.value(QStringLiteral("oem_burned")).toBool();
+  const bool showPause = status == QStringLiteral("running");
+  const bool showResume =
+      status == QStringLiteral("paused") ||
+      status == QStringLiteral("pausing") ||
+      status == QStringLiteral("failed");
+  const bool showCancel = status != QStringLiteral("stopped");
+  const bool showBad = status == QStringLiteral("failed") && oemBurned;
+  const bool showDelete =
+      status == QStringLiteral("stopped") ||
+      status == QStringLiteral("failed");
+  const QString opsKey =
+      QStringLiteral("%1%2%3%4%5")
+          .arg(showPause ? 1 : 0)
+          .arg(showResume ? 1 : 0)
+          .arg(showCancel ? 1 : 0)
+          .arg(showBad ? 1 : 0)
+          .arg(showDelete ? 1 : 0);
+  if (!ui.opsHost || ui.opsKey != opsKey) rebuildTaskRowOps(row, task);
+}
+
+void ProductionPage::applyTaskResponse(const QJsonObject &task) {
+  const QString id = jstr(task, "id");
+  if (id.isEmpty()) {
+    loadTasks();
+    return;
+  }
+  // 取消/删除后后端 hidden=1，列表不再返回该任务；立即从表格移除。
+  const bool removed =
+      task.value(QStringLiteral("hidden")).toInt() != 0 ||
+      task.value(QStringLiteral("hidden")).toBool();
+  QJsonArray next;
+  bool found = false;
+  for (const QJsonValue &value : m_tasks) {
+    const QJsonObject t = value.toObject();
+    if (jstr(t, "id") == id) {
+      found = true;
+      if (!removed) next.append(task);
+    } else {
+      next.append(t);
+    }
+  }
+  if (!found && !removed) next.append(task);
+  if (removed && m_detailTaskId == id) closeTaskDetail();
+  // 强制走一次 renderTasks（即使 JSON 相同也更新行）。
+  m_lastTasksJson.clear();
+  renderTasks(next);
 }
 
 void ProductionPage::openTaskDetail(const QString &taskId) {
@@ -2036,8 +2196,10 @@ void ProductionPage::pollTaskDetail() {
                               fetchFlowTest(testId, true);
                             }
                             renderTaskDetail();
-                          });
-             });
+                          },
+                          this);
+             },
+             this);
 }
 
 void ProductionPage::renderTaskDetail() {
@@ -2061,49 +2223,62 @@ void ProductionPage::renderTaskDetail() {
 void ProductionPage::pauseTask(const QString &taskId, QPushButton *button) {
   runAction(button, QStringLiteral("暂停中…"), QStringLiteral("已请求暂停"), this,
             [this, taskId](ActionDone done) {
-              api()->post(QStringLiteral("production/loop/tasks/") + taskId +
-                              QStringLiteral("/pause"),
-                          QJsonObject(),
-                          [this, done](const QJsonDocument &, bool ok,
-                                       const QString &error) {
-                            if (!ok) {
-                              done(false, error.isEmpty()
-                                             ? QStringLiteral("暂停失败")
-                                             : error);
-                              return;
-                            }
-                            emit statusMessage(
-                                QStringLiteral("已请求暂停（当前设备完成后暂停）"),
-                                false);
-                            loadTasks();
-                            if (!m_detailTaskId.isEmpty()) pollTaskDetail();
-                            done(true, QString());
-                          });
-            }, QStringLiteral("暂停失败"));
+              api()->post(
+                  QStringLiteral("production/loop/tasks/") + taskId +
+                      QStringLiteral("/pause"),
+                  QJsonObject(),
+                  [this, done](const QJsonDocument &doc, bool ok,
+                               const QString &error) {
+                    if (!ok) {
+                      done(false, error.isEmpty() ? QStringLiteral("暂停失败")
+                                                  : error);
+                      return;
+                    }
+                    const QJsonObject data =
+                        doc.object().value(QStringLiteral("data")).toObject();
+                    if (!data.isEmpty() && !jstr(data, "id").isEmpty())
+                      applyTaskResponse(data);
+                    else
+                      loadTasks();
+                    emit statusMessage(
+                        QStringLiteral("已请求暂停（当前设备完成后暂停）"), false);
+                    if (!m_detailTaskId.isEmpty()) pollTaskDetail();
+                    done(true, QString());
+                  },
+                  this);
+            },
+            QStringLiteral("暂停失败"));
 }
 
 void ProductionPage::resumeTask(const QString &taskId, QPushButton *button) {
   runAction(button, QStringLiteral("恢复中…"), QStringLiteral("任务已恢复"), this,
             [this, taskId](ActionDone done) {
-              api()->post(QStringLiteral("production/loop/tasks/") + taskId +
-                              QStringLiteral("/resume"),
-                          QJsonObject(),
-                          [this, done](const QJsonDocument &, bool ok,
-                                       const QString &error) {
-                            if (!ok) {
-                              done(false, error.isEmpty()
-                                             ? QStringLiteral("恢复失败")
-                                             : error);
-                              return;
-                            }
-                            m_detailTest = QJsonObject();
-                            emit statusMessage(
-                                QStringLiteral("任务已恢复，测试用例已重置"), false);
-                            loadTasks();
-                            if (!m_detailTaskId.isEmpty()) pollTaskDetail();
-                            done(true, QString());
-                          });
-            }, QStringLiteral("恢复失败"));
+              api()->post(
+                  QStringLiteral("production/loop/tasks/") + taskId +
+                      QStringLiteral("/resume"),
+                  QJsonObject(),
+                  [this, done](const QJsonDocument &doc, bool ok,
+                               const QString &error) {
+                    if (!ok) {
+                      done(false, error.isEmpty() ? QStringLiteral("恢复失败")
+                                                  : error);
+                      return;
+                    }
+                    m_detailTest = QJsonObject();
+                    const QJsonObject data =
+                        doc.object().value(QStringLiteral("data")).toObject();
+                    if (!data.isEmpty() && !jstr(data, "id").isEmpty())
+                      applyTaskResponse(data);
+                    else
+                      loadTasks();
+                    emit statusMessage(
+                        QStringLiteral("任务已恢复，测试用例已重置"), false);
+                    if (!m_detailTaskId.isEmpty()) pollTaskDetail();
+                    done(true, QString());
+                  },
+                  this);
+            },
+            QStringLiteral("恢复失败"));
 }
 
 void ProductionPage::cancelTask(const QString &taskId, QPushButton *button) {
@@ -2116,24 +2291,32 @@ void ProductionPage::cancelTask(const QString &taskId, QPushButton *button) {
     return;
   runAction(button, QStringLiteral("取消中…"), QStringLiteral("任务已取消"), this,
             [this, taskId](ActionDone done) {
-              api()->post(QStringLiteral("production/loop/tasks/") + taskId +
-                              QStringLiteral("/cancel"),
-                          QJsonObject(),
-                          [this, taskId, done](const QJsonDocument &, bool ok,
-                                               const QString &error) {
-                            if (!ok) {
-                              done(false, error.isEmpty()
-                                             ? QStringLiteral("取消失败")
-                                             : error);
-                              return;
-                            }
-                            if (m_detailTaskId == taskId) closeTaskDetail();
-                            emit statusMessage(
-                                QStringLiteral("任务已取消并从列表移除"), false);
-                            loadTasks();
-                            done(true, QString());
-                          });
-            }, QStringLiteral("取消失败"));
+              api()->post(
+                  QStringLiteral("production/loop/tasks/") + taskId +
+                      QStringLiteral("/cancel"),
+                  QJsonObject(),
+                  [this, taskId, done](const QJsonDocument &doc, bool ok,
+                                       const QString &error) {
+                    if (!ok) {
+                      done(false, error.isEmpty() ? QStringLiteral("取消失败")
+                                                  : error);
+                      return;
+                    }
+                    const QJsonObject data =
+                        doc.object().value(QStringLiteral("data")).toObject();
+                    if (!data.isEmpty() && !jstr(data, "id").isEmpty()) {
+                      applyTaskResponse(data);
+                    } else {
+                      if (m_detailTaskId == taskId) closeTaskDetail();
+                      loadTasks();
+                    }
+                    emit statusMessage(
+                        QStringLiteral("任务已取消并从列表移除"), false);
+                    done(true, QString());
+                  },
+                  this);
+            },
+            QStringLiteral("取消失败"));
 }
 
 void ProductionPage::markDefective(const QString &taskId) {
@@ -2160,7 +2343,8 @@ void ProductionPage::markDefective(const QString &taskId) {
                 emit statusMessage(QStringLiteral("已标记不良品，已创建下一组号的任务"),
                                    false);
                 loadTasks();
-              });
+              },
+              this);
 }
 
 void ProductionPage::deleteTask(const QString &taskId) {
@@ -2184,7 +2368,8 @@ void ProductionPage::deleteTask(const QString &taskId) {
                emit statusMessage(QStringLiteral("任务已删除，SN/MAC 已按规则处理"),
                                   false);
                loadTasks();
-             });
+             },
+             this);
 }
 
 void ProductionPage::openTaskCreate() {

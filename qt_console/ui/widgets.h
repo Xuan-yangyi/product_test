@@ -60,6 +60,8 @@ class StatusTag : public QLabel {
 
  private:
   void applyKind(Kind kind);
+  Kind m_kind = Info;
+  bool m_kindApplied = false;
 };
 
 // Centered empty-state placeholder.

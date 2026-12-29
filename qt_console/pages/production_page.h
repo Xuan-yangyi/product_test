@@ -4,8 +4,10 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPointer>
 #include <QSet>
 #include <QStringList>
+#include <QVector>
 
 class ApiClient;
 class Card;
@@ -21,6 +23,7 @@ class QProgressBar;
 class QPushButton;
 class QPushButton;
 class QDialog;
+class ElidedLabel;
 class QScrollArea;
 class QTimer;
 class QVBoxLayout;
@@ -70,6 +73,11 @@ class ProductionPage : public PageWidget {
   // ---- 循环任务 ----
   void loadTasks();
   void renderTasks(const QJsonArray &items);
+  void rebuildTaskTable(const QJsonArray &items);
+  void ensureTaskRowWidgets(int row);
+  void updateTaskRow(int row, const QJsonObject &task);
+  void rebuildTaskRowOps(int row, const QJsonObject &task);
+  void applyTaskResponse(const QJsonObject &task);
   void setTasksState(const QString &text, bool error);
   void openTaskDetail(const QString &taskId);
   void closeTaskDetail();
@@ -200,6 +208,26 @@ class ProductionPage : public PageWidget {
   QStringList m_profiles;
   QStringList m_restoreDts;
 
+  struct TaskRowUi {
+    QString taskId;
+    QPointer<QWidget> stationHost;
+    QPointer<QLabel> stationName;
+    QPointer<QLabel> stationIp;
+    QPointer<QWidget> orderHost;
+    QPointer<QLabel> woLabel;
+    QPointer<QLabel> idhLabel;
+    QPointer<QWidget> statusHost;
+    QPointer<StatusTag> statusTag;
+    QPointer<ElidedLabel> progressLabel;
+    QPointer<QWidget> stepHost;
+    QPointer<QLabel> stepLabel;
+    QPointer<QProgressBar> tftpBar;
+    QPointer<QLabel> tftpNum;
+    QPointer<QWidget> opsHost;
+    QString opsKey;
+  };
+  QVector<TaskRowUi> m_taskRows;
+  QStringList m_taskRowIds;
   QJsonArray m_tasks;
   QJsonObject m_taskDetail;
   QJsonObject m_taskFlow;

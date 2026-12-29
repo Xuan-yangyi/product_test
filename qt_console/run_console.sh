@@ -12,6 +12,7 @@
 # LLVMpipe 整屏合成的像素量也大 78%，实测会间歇黑屏。用 PT_SCREEN_MODE=WxH
 # 可强制覆盖。
 set -euo pipefail
+ulimit -c unlimited 2>/dev/null || true
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BIN="${PT_CONSOLE_BIN:-$HERE/build/product-test-console}"
