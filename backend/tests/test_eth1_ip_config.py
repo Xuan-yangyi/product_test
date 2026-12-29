@@ -82,11 +82,16 @@ def test_network_scripts_accept_eth1_ip_arg():
         subprocess.run(["bash", "-n", str(p)], check=True)
 
 
-def test_network_scripts_sd_first_platform_fallback():
-    """SD 的 eth1ip 非空时优先；PLATFORM_ETH1_IP 仅在 SD 为空时兜底。"""
+def _scripts():
     root = Path(__file__).resolve().parents[2]
     se = (root / "data/SE13_test_files/test_network.sh").read_text(encoding="utf-8")
     sm = (root / "data/SM13_test_files/test_network.sh").read_text(encoding="utf-8")
+    return se, sm
+
+
+def test_network_scripts_sd_first_platform_fallback():
+    """SD 的 eth1ip 非空时优先；PLATFORM_ETH1_IP 仅在 SD 为空时兜底。"""
+    se, sm = _scripts()
     assert se == sm  # 两文件必须保持内容一致
     for text in (se, sm):
         # SD 已读到 ETH1_IP → 直接用 SD，不覆盖
@@ -95,21 +100,86 @@ def test_network_scripts_sd_first_platform_fallback():
         # 仅 SD 为空时走平台兜底
         assert 'elif [ -n "$PLATFORM_ETH1_IP" ]; then' in text
         assert "eth1ip 来源: platform" in text
-        assert "eth1ip 来源: 均无" in text
-        # 不允许未判断 SD 就直接覆盖（旧写法）
-        assert 'ETH1_IP="$PLATFORM_ETH1_IP"' in text
+        assert "eth1ip 来源: 均无" in text or "未配置 eth1ip" in text
         # 平台赋值必须发生在 SD 判断的 elif 分支内（顺序：SD 判断在前）
+        assert 'ETH1_IP="$PLATFORM_ETH1_IP"' in text
         i_sd = text.index('if [ -n "$ETH1_IP" ]; then')
         i_plat = text.index('ETH1_IP="$PLATFORM_ETH1_IP"')
         assert i_sd < i_plat
         # apply_eth1_runtime 设置 IP 失败立即 print_summary 退出，不再继续 ping
         rt = text[text.index("apply_eth1_runtime()"):text.index("restore_eth1_runtime()")]
         assert "ip addr add" in rt and "print_summary" in rt and "return 1" in rt
-        assert "if ! apply_eth1_runtime; then" in text
     # 文案中立：脚本头/usage/日志不再写 SE13
     for text in (se, sm):
         assert "SE13 网络接口测试" not in text
         assert "网络接口测试" in text
+
+
+def test_network_scripts_eth0_eth1_ip_precheck_before_ping():
+    """SD ipaddr/eth1ip 缺任一项直接 FAIL；先配/校验 eth0/eth1 再 ping。"""
+    se, sm = _scripts()
+    assert se == sm
+    for text in (se, sm):
+        main = text[text.index("main() {"):]
+        # 1) 缺 ipaddr 直接 FAIL，不再猜地址/继续
+        assert "未配置 SD ipaddr" in main
+        assert 'add_result "以太网连通性" "FAIL" "未配置 SD ipaddr（eth0 目标地址）"' in main
+        # 2) 缺 eth1ip 直接 FAIL
+        assert "未配置 eth1ip（SD config.txt 与平台 eth.eth1_ip 均为空）" in main
+        assert 'add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"' in main
+        # 3) 顺序：读 SD → 校验 ipaddr/eth1ip → 配 eth0 → 配 eth1 → ping
+        i_load = main.index("load_sd_config")
+        i_eth0 = main.index("configure_eth0_runtime")
+        i_eth1 = main.index("apply_eth1_runtime")
+        i_basic = main.index("test_eth_basic")
+        assert i_load < i_eth0 < i_eth1 < i_basic
+        # 4) eth0 当前主地址与 ipaddr 不一致：不 flush，明确 FAIL 并输出实际/期望
+        assert "eth0 当前主地址 ${primary} 与 SD config.txt ipaddr ${ETH0_TARGET} 不一致" in text
+        assert "实际=${primary} 期望=${ETH0_TARGET}" in text
+        assert 'add_result "以太网连通性" "FAIL" "eth0 当前主地址 ${primary} != SD ipaddr ${ETH0_TARGET}（未 flush，需人工处理）"' in text
+        # 5) eth0 只补缺的地址（记录 ETH0_ADDR_ADDED），退出只删它
+        eth0_fn = text[text.index("configure_eth0_runtime()"):text.index("ping_with_retry()")]
+        assert "ip_has_addr eth0" in eth0_fn
+        assert "ETH0_ADDR_ADDED=1" in eth0_fn
+        assert 'if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${ETH0_TARGET}/24" dev eth0' in text
+        assert 'if [ "$ETH0_IP_APPLIED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP}/24"' not in text
+        # 6) test_eth_basic 不再临时补 eth0 地址（只剩校验后的 ping）
+        basic = text[text.index("test_eth_basic()"):text.index("test_eth_dhcp_static()")]
+        assert "ETH0_ADDR_ADDED=1" not in basic
+        assert "临时补地址再测" not in basic
+        assert "apply_eth1_runtime" not in basic
+        # 7) IPv4 格式校验函数存在并用于两块目标地址
+        assert "is_valid_ipv4()" in text
+        assert 'if ! is_valid_ipv4 "$ETH0_TARGET"; then' in main
+        assert 'if ! is_valid_ipv4 "$ETH1_IP"; then' in main
+
+
+def test_network_scripts_eth1_sd_overrides_platform():
+    """eth1：SD eth1ip 非空时忽略 --eth1-ip；正常配置路径应通过校验。"""
+    se, sm = _scripts()
+    for text in (se, sm):
+        main = text[text.index("main() {"):]
+        # SD 分支在平台分支之前，且 SD 分支里不改 ETH1_IP
+        i_sd = main.index('if [ -n "$ETH1_IP" ]; then')
+        i_plat = main.index('elif [ -n "$PLATFORM_ETH1_IP" ]; then')
+        assert i_sd < i_plat
+        sd_branch = main[i_sd:i_plat]
+        assert 'ETH1_IP=' not in sd_branch
+        assert "SD config.txt" in sd_branch and "优先" in sd_branch
+        # 正常：SD 有 ipaddr+eth1ip 时 ETH0_TARGET/ETH1_IP 都来自 SD
+        assert 'ETH0_TARGET="$SD_IPADDR"' in main
+        assert 'ETH1_IP="$(cfg_value eth1ip)"' in text
+
+
+def test_network_scripts_ipv4_validator():
+    import subprocess
+    se, _ = _scripts()
+    fn = se[se.index("is_valid_ipv4()"):se.index("configure_eth0_runtime()")]
+    for ip, ok in (("192.168.150.3", 0), ("10.0.0.1", 0), ("192.168.1.999", 1),
+                   ("192.168.1", 1), ("abc", 1), ("", 1)):
+        r = subprocess.run(["bash", "-c", fn + f'\nis_valid_ipv4 "{ip}"'],
+                           capture_output=True)
+        assert r.returncode == ok, (ip, r.returncode)
 
 
 def test_config_txt_eth1ip_from_eth_eth1_ip():

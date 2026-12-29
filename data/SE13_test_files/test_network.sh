@@ -28,6 +28,10 @@ ETH0_STATIC_IP=""
 PING_PEER=""
 # 平台配置下发的 eth1 回环 IP；仅当 SD config.txt 未配置 eth1ip 时兜底
 PLATFORM_ETH1_IP=""
+# eth0/eth1 目标地址（运行时 ip 配置，不改 netplan）：
+#   ETH0_TARGET 来自 SD config.txt 的 ipaddr（--eth0-static-ip 仅调试覆盖）
+#   ETH1_IP 来自 SD config.txt 的 eth1ip（PLATFORM_ETH1_IP 仅兜底）
+ETH0_TARGET=""
 TEST_START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 log_info()  { echo -e "${CYAN}[INFO]${NC}  $(date '+%H:%M:%S') $*"; }
@@ -100,7 +104,7 @@ usage() {
     echo "选项:"
     echo "  --help, -h             显示帮助"
     echo "  --verbose, -v          详细输出"
-    echo "  --eth0-static-ip IP    手工覆盖 eth0 源地址（产线默认用 SD config.txt 的 ipaddr）"
+    echo "  --eth0-static-ip IP    调试覆盖 eth0 目标地址（默认用 SD config.txt 的 ipaddr）"
     echo "                         例: --eth0-static-ip 192.168.150.3（仅调试用）"
     echo "  --eth1-ip IP           平台兜底 eth1 回环 IP（仅当 SD config.txt 无 eth1ip 时使用）"
     echo "  --peer IP              ping 的目标（默认 eth1 用 192.168.150.224）"
@@ -188,6 +192,63 @@ restore_eth1_runtime() {
     log_info "已恢复 eth1 原始地址"
 }
 
+# 校验 IPv4 地址格式（a.b.c.d，每段 0-255）
+is_valid_ipv4() {
+    local ip="$1" o
+    oldIFS="$IFS"; IFS='.'; set -- $ip; IFS="$oldIFS"
+    [ $# -eq 4 ] || return 1
+    for o in "$@"; do
+        case "$o" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "${#o}" -le 3 ] || return 1
+        [ "$o" -le 255 ] || return 1
+    done
+    return 0
+}
+
+# eth0 按 SD config.txt 的 ipaddr 运行时配置/校验（不改 netplan）。
+# - 已有 ipaddr/24：直接通过；
+# - 缺失且 eth0 当前主地址与 ipaddr 不同：不能 flush（会断开平台 SSH），
+#   明确 FAIL 并输出实际/期望 IP，交人工处理；
+# - eth0 无主地址：补上 ipaddr/24（记录 ETH0_ADDR_ADDED=1，退出时只删它）。
+configure_eth0_runtime() {
+    if ! ip link show eth0 >/dev/null 2>&1; then
+        log_fail "eth0 不存在"
+        add_result "以太网连通性" "FAIL" "eth0 不存在"
+        print_summary
+    fi
+    ip link set eth0 up 2>/dev/null
+    # 先看当前主地址：与 ipaddr 不同时绝不 flush（会断开平台 SSH），交人工处理
+    local primary
+    primary=$(ip -4 -o addr show dev eth0 scope global 2>/dev/null | \
+              awk '{print $4}' | cut -d/ -f1 | head -1)
+    if [ -n "$primary" ] && [ "$primary" != "$ETH0_TARGET" ]; then
+        log_fail "eth0 当前主地址 ${primary} 与 SD config.txt ipaddr ${ETH0_TARGET} 不一致（实际=${primary} 期望=${ETH0_TARGET}）；不能 flush 掉 SSH 地址，请人工处理"
+        add_result "以太网连通性" "FAIL" "eth0 当前主地址 ${primary} != SD ipaddr ${ETH0_TARGET}（未 flush，需人工处理）"
+        print_summary
+        return 1
+    fi
+    if ip_has_addr eth0 "$ETH0_TARGET"; then
+        log_pass "eth0: 已有 ipaddr ${ETH0_TARGET}（SD config.txt，运行时地址已就绪）"
+        return 0
+    fi
+    if ! run_sudo ip addr add "${ETH0_TARGET}/24" dev eth0 2>/dev/null; then
+        log_fail "eth0: 补 ipaddr ${ETH0_TARGET}/24 失败"
+        add_result "以太网连通性" "FAIL" "eth0 补 ipaddr ${ETH0_TARGET}/24 失败"
+        print_summary
+        return 1
+    fi
+    ETH0_ADDR_ADDED=1
+    if ! wait_addr eth0 "$ETH0_TARGET" 10; then
+        log_fail "eth0 等待 10s 仍未设置到 ${ETH0_TARGET}"
+        add_result "以太网连通性" "FAIL" "eth0 IP ${ETH0_TARGET} 设置超时(10s)"
+        print_summary
+        return 1
+    fi
+    log_pass "eth0: 已补 ipaddr ${ETH0_TARGET}/24（运行时，不改 netplan）"
+}
+
 ping_with_retry() {   # eth target [tries] [src]
     local eth="$1" target="$2" tries="${3:-8}" src="${4:-}" i
     [ -z "$target" ] && return 1
@@ -247,7 +308,7 @@ load_sd_config() {
     ROUTE_IP="$(cfg_value routeip)"
     ETH1_IP="$(cfg_value eth1ip)"
     SD_IPADDR="$(cfg_value ipaddr)"
-    log_info "SD config: $CONFIG_FILE  routeip=${ROUTE_IP:-未设置}  eth1ip=${ETH1_IP:-未设置}"
+    log_info "SD config: $CONFIG_FILE  ipaddr=${SD_IPADDR:-未设置}  routeip=${ROUTE_IP:-未设置}  eth1ip=${ETH1_IP:-未设置}"
 }
 
 netplan_reload_eth1() {
@@ -351,26 +412,10 @@ test_eth_basic() {
             add_result "以太网连通性" "FAIL" "eth0 NO-CARRIER"
             eth_fail=$((eth_fail+1))
         else
-            # 每个工位的 IP 来自 SD 卡 config.txt 的 ipaddr（平台按工位生成）；
-            # --eth0-static-ip 只作为手工调试覆盖，脚本里不写死任何工位 IP。
-            local expect0="${SD_IPADDR:-$ETH0_STATIC_IP}"
-            # 等地址就绪（与 eth1 对齐）；缺失时临时补一个，不改 netplan
-            if [ -n "$expect0" ]; then
-                if ! ip_has_addr eth0 "$expect0"; then
-                    log_warn "eth0 上没有 ${expect0}，临时补地址再测（不改 netplan）"
-                    run_sudo ip addr add "${expect0}/24" dev eth0 2>/dev/null \
-                        && ETH0_ADDR_ADDED=1
-                fi
-                wait_addr eth0 "$expect0" 30 \
-                    || log_warn "eth0 等待 ${expect0} 就绪超时(30s)"
-            fi
+            # eth0 的 ipaddr 已在 main() 中按 SD config.txt 配置/校验完成；
+            # 这里只做 carrier + ping/速率（任一 IP 未就绪 main 已直接 FAIL 退出）。
             local target0="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-$gateway}}}"
-            local src0="$expect0"
-            if [ -z "$src0" ] && [ -n "$target0" ]; then
-                # 没有 SD/覆盖地址时，按路由反查该目标应使用的源地址
-                src0=$(ip route get "$target0" dev eth0 2>/dev/null \
-                       | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
-            fi
+            local src0="$ETH0_TARGET"
             log_info "eth0: src=${src0:-自动} target=${target0:-无} addr=[$(ip -4 -o addr show dev eth0 | awk '{print $4}' | tr '\n' ' ')]"
             if ping_with_retry eth0 "$target0" 8 "$src0"; then
                 eth0_pass=1
@@ -403,26 +448,18 @@ test_eth_basic() {
             log_fail "eth1: NO-CARRIER"
             add_result "以太网连通性" "FAIL" "eth1 NO-CARRIER"
             eth_fail=$((eth_fail+1))
-        elif [ -z "$ETH1_IP" ]; then
-            log_fail "未配置 eth1ip（平台 eth.eth1_ip 与 SD config.txt 均为空）"
-            add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"
-            eth_fail=$((eth_fail+1))
         else
-            # 设置 IP 失败时 apply_eth1_runtime 已 print_summary 退出，不再继续 ping
-            if ! apply_eth1_runtime; then
-                eth_fail=$((eth_fail+1))
+            # eth1 的 IP 已在 main() 中按 SD eth1ip（平台兜底）配置/校验成功
+            local target1="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
+            log_info "eth1: src=$ETH1_IP target=$target1"
+            if ping_with_retry eth1 "$target1" 8 "$ETH1_IP"; then
+                eth1_pass=1
+                log_pass "eth1: ping $target1 OK"
+                speed_check eth1
             else
-                local target1="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
-                log_info "eth1: src=$ETH1_IP target=$target1"
-                if ping_with_retry eth1 "$target1" 8 "$ETH1_IP"; then
-                    eth1_pass=1
-                    log_pass "eth1: ping $target1 OK"
-                    speed_check eth1
-                else
-                    log_fail "eth1: ping $target1 失败"
-                    add_result "以太网连通性" "FAIL" "eth1 ping $target1 失败"
-                    eth_fail=$((eth_fail+1))
-                fi
+                log_fail "eth1: ping $target1 失败"
+                add_result "以太网连通性" "FAIL" "eth1 ping $target1 失败"
+                eth_fail=$((eth_fail+1))
             fi
         fi
     fi
@@ -478,26 +515,57 @@ test_eth_exception() {
 
 main() {
     parse_args "$@"
-    # 不管测试成功失败，退出时恢复原始 netplan；只有真正改过 eth0 IP 才回滚 eth0
-    trap 'restore_eth1_runtime; restore_netplan; if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${SD_IPADDR:-$ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi; if [ "$ETH0_IP_APPLIED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi' EXIT
+    # 不管测试成功失败，退出时恢复原始 netplan/eth1 原始地址；
+    # eth0 只删除本脚本临时补的地址（ETH0_ADDR_ADDED），绝不动 SSH 原地址。
+    trap 'restore_eth1_runtime; restore_netplan; if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${ETH0_TARGET}/24" dev eth0 2>/dev/null; fi' EXIT
     log_info "网络接口测试开始"
     load_sd_config
-    # eth1ip 来源优先级：SD config.txt 的 eth1ip > 平台 --eth1-ip（仅兜底）
+
+    # 1) 校验 SD ipaddr（eth0 目标地址）非空且合法；缺失直接 FAIL，不猜地址
+    if [ -n "$SD_IPADDR" ]; then
+        ETH0_TARGET="$SD_IPADDR"
+        log_info "eth0ip 来源: SD config.txt (${CONFIG_FILE}): $ETH0_TARGET"
+    elif [ -n "$ETH0_STATIC_IP" ]; then
+        ETH0_TARGET="$ETH0_STATIC_IP"
+        log_info "eth0ip 来源: --eth0-static-ip（调试覆盖，SD ipaddr 未配置）: $ETH0_TARGET"
+    else
+        log_fail "未配置 SD ipaddr（SD config.txt 未找到或 ipaddr 为空），无法配置/校验 eth0"
+        add_result "以太网连通性" "FAIL" "未配置 SD ipaddr（eth0 目标地址）"
+        print_summary
+    fi
+    if ! is_valid_ipv4 "$ETH0_TARGET"; then
+        log_fail "eth0 目标地址非法: $ETH0_TARGET（来自 SD ipaddr/--eth0-static-ip）"
+        add_result "以太网连通性" "FAIL" "eth0 目标地址非法: $ETH0_TARGET"
+        print_summary
+    fi
+
+    # 2) 校验 eth1ip：SD eth1ip 优先，平台 --eth1-ip 仅兜底，均无直接 FAIL
     if [ -n "$ETH1_IP" ]; then
         log_info "eth1ip 来源: SD config.txt (${CONFIG_FILE}): $ETH1_IP（优先，忽略平台配置）"
     elif [ -n "$PLATFORM_ETH1_IP" ]; then
-        case "$PLATFORM_ETH1_IP" in
-            *[!0-9.]*|.*|*.|*..*)
-                log_fail "平台配置 eth.eth1_ip 非法: $PLATFORM_ETH1_IP"
-                add_result "以太网连通性" "FAIL" "平台配置 eth.eth1_ip 非法"
-                print_summary ;;
-        esac
+        if ! is_valid_ipv4 "$PLATFORM_ETH1_IP"; then
+            log_fail "平台配置 eth.eth1_ip 非法: $PLATFORM_ETH1_IP"
+            add_result "以太网连通性" "FAIL" "平台配置 eth.eth1_ip 非法"
+            print_summary
+        fi
         ETH1_IP="$PLATFORM_ETH1_IP"
         log_info "eth1ip 来源: platform（SD config.txt 未配置 eth1ip，兜底）: $ETH1_IP"
     else
-        log_warn "eth1ip 来源: 均无（SD config.txt 与平台配置均为空）→ eth1 测试将 FAIL"
+        log_fail "未配置 eth1ip（SD config.txt 与平台 eth.eth1_ip 均为空），无法配置/校验 eth1"
+        add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"
+        print_summary
+    fi
+    if ! is_valid_ipv4 "$ETH1_IP"; then
+        log_fail "eth1 目标地址非法: $ETH1_IP（来自 SD eth1ip/平台配置）"
+        add_result "以太网连通性" "FAIL" "eth1 目标地址非法: $ETH1_IP"
+        print_summary
     fi
 
+    # 3) 先配置/校验 eth0，再配置/校验 eth1；任一 IP 未就绪直接 FAIL，不进入 ping
+    configure_eth0_runtime
+    apply_eth1_runtime
+
+    # 4) IP 都就绪后再做 eth0/eth1 ping 与速率
     test_eth_basic
     test_eth_dhcp_static
     test_eth_exception
