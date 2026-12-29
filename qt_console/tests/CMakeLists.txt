@@ -132,3 +132,20 @@ target_link_libraries(test_platform_shell PRIVATE
 add_test(NAME test_platform_shell COMMAND test_platform_shell)
 set_tests_properties(test_platform_shell PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_aging_metrics
+    test_aging_metrics.cpp
+    ../api_client.cpp
+    ../pages/aging_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/charts.cpp
+    ../ui/dialogs.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_aging_metrics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_aging_metrics PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_aging_metrics COMMAND test_aging_metrics)
+set_tests_properties(test_aging_metrics PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

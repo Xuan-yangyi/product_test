@@ -17,6 +17,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
@@ -37,6 +38,8 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -272,8 +275,8 @@ void AgingPage::buildUi() {
   m_tempStack = new QStackedWidget(m_chartCard);
   m_tempStack->setMinimumHeight(240);
   m_tempEmpty = new EmptyState(
-      QStringLiteral("请选择设备节点查看温度曲线"), m_tempStack);
-  m_tempChart = new TemperatureChart(m_tempStack);
+      QStringLiteral("请选择设备节点查看多指标曲线"), m_tempStack);
+  m_tempChart = new AgingMetricsChart(m_tempStack);
   m_tempStack->addWidget(m_tempEmpty);
   m_tempStack->addWidget(m_tempChart);
   m_tempStack->setCurrentWidget(m_tempEmpty);
@@ -1047,13 +1050,38 @@ void AgingPage::applyClusterDetail(ClusterUi *cluster,
 
     const QJsonValue temperature =
         node.value(QStringLiteral("current_temp"));
-    if (temperature.isDouble()) {
-      widgets.temperature->setText(
-          QStringLiteral("温度：%1 °C")
-              .arg(temperature.toDouble(), 0, 'f', 1));
-    } else {
-      widgets.temperature->setText(QStringLiteral("温度：-"));
-    }
+    const QJsonValue fan = node.value(QStringLiteral("current_fan_rpm"));
+    const QJsonValue tpuUtil = node.value(QStringLiteral("current_tpu_util"));
+    const QJsonObject latest = m_latestMetricSample.value(widgets.testId);
+    const double tempValue =
+        temperature.isDouble()
+            ? temperature.toDouble()
+            : (latest.contains(QStringLiteral("thermal_c")) &&
+                       latest.value(QStringLiteral("thermal_c")).toArray().size() > 0
+                   ? latest.value(QStringLiteral("thermal_c"))
+                         .toArray()
+                         .at(0)
+                         .toDouble(std::numeric_limits<double>::quiet_NaN())
+                   : std::numeric_limits<double>::quiet_NaN());
+    const double fanValue =
+        fan.isDouble()
+            ? fan.toDouble()
+            : latest.value(QStringLiteral("fan_rpm"))
+                  .toDouble(std::numeric_limits<double>::quiet_NaN());
+    double tpuUtilValue =
+        tpuUtil.isDouble()
+            ? tpuUtil.toDouble()
+            : latest.value(QStringLiteral("tpu_util"))
+                  .toDouble(std::numeric_limits<double>::quiet_NaN());
+    auto dashDouble = [](double v, int decimals, const QString &unit) {
+      if (!std::isfinite(v)) return QStringLiteral("-");
+      return QString::number(v, 'f', decimals) + unit;
+    };
+    widgets.temperature->setText(
+        QStringLiteral("温度：%1 · 风扇：%2 · TPU 利用率：%3")
+            .arg(dashDouble(tempValue, 1, QStringLiteral(" °C")),
+                 dashDouble(fanValue, 0, QStringLiteral(" RPM")),
+                 dashDouble(tpuUtilValue, 1, QStringLiteral("%"))));
 
     const int currentStep =
         node.value(QStringLiteral("current_step")).toInt();
@@ -1672,19 +1700,29 @@ void AgingPage::selectChartNode(const QString &testId, const QString &ip) {
 void AgingPage::refreshCharts() {
   if (m_chartTestId.isEmpty()) return;
   const QString testId = m_chartTestId;
-  api()->get(QStringLiteral("tests/%1/temperature").arg(testId),
-             [this, testId](const QJsonDocument &doc, bool ok,
-                            const QString &error) {
-               if (testId != m_chartTestId) return;
-               if (!ok) {
-                 m_tempEmpty->setText(
-                     QStringLiteral("温度数据加载失败：%1").arg(error));
-                 m_tempStack->setCurrentWidget(m_tempEmpty);
-                 m_tempSummary->clear();
-                 return;
-               }
-               applyTemperature(doc);
-             });
+  // 优先拉多指标 metrics；404/空/失败时回退旧 /temperature（兼容旧后端）。
+  api()->getWithStatus(
+      QStringLiteral("tests/%1/metrics").arg(testId),
+      [this, testId](const QJsonDocument &doc, bool ok, const QString &,
+                     int httpStatus) {
+        if (testId != m_chartTestId) return;
+        const QJsonArray data =
+            doc.object().value(QStringLiteral("data")).toArray();
+        if (ok && !data.isEmpty()) {
+          applyMetrics(doc);
+          return;
+        }
+        if (httpStatus == 404 || (ok && data.isEmpty())) {
+          fallbackToTemperature(testId);
+          return;
+        }
+        if (!ok && (httpStatus == 404 || httpStatus == 405)) {
+          fallbackToTemperature(testId);
+          return;
+        }
+        // 其它错误（网络/5xx）：尝试旧接口，仍不行再显示错误。
+        fallbackToTemperature(testId);
+      });
   api()->get(QStringLiteral("tests/%1/loop-timing").arg(testId),
              [this, testId](const QJsonDocument &doc, bool ok,
                             const QString &error) {
@@ -1700,41 +1738,206 @@ void AgingPage::refreshCharts() {
              });
 }
 
-void AgingPage::applyTemperature(const QJsonDocument &doc) {
-  QVector<QPointF> points;
+void AgingPage::fallbackToTemperature(const QString &testId) {
+  api()->get(QStringLiteral("tests/%1/temperature").arg(testId),
+             [this, testId](const QJsonDocument &doc, bool ok,
+                            const QString &error) {
+               if (testId != m_chartTestId) return;
+               if (!ok) {
+                 m_tempEmpty->setText(
+                     QStringLiteral("多指标数据加载失败：%1").arg(error));
+                 m_tempStack->setCurrentWidget(m_tempEmpty);
+                 m_tempSummary->clear();
+                 return;
+               }
+               applyTemperature(doc, true);
+             });
+}
+
+void AgingPage::applyMetrics(const QJsonDocument &doc) {
+  const QJsonObject object = doc.object();
+  const QJsonArray data = object.value(QStringLiteral("data")).toArray();
+  QVector<AgingMetricPoint> points;
+  points.reserve(data.size());
+  double previousTick = 0.0;
+  double firstEpoch = std::numeric_limits<double>::quiet_NaN();
+  for (int i = 0; i < data.size(); ++i) {
+    const QJsonObject item = data.at(i).toObject();
+    AgingMetricPoint p;
+    // 时间轴：优先 elapsed_s，其次 time 相对首点的秒数，再次按 index。
+    double tick = item.value(QStringLiteral("elapsed_s"))
+                      .toDouble(std::numeric_limits<double>::quiet_NaN());
+    if (!std::isfinite(tick)) {
+      const QString timeText = item.value(QStringLiteral("time")).toString();
+      if (!timeText.isEmpty()) {
+        const double epoch =
+            QDateTime::fromString(timeText, Qt::ISODate).toSecsSinceEpoch();
+        if (std::isfinite(epoch) && epoch > 0) {
+          if (!std::isfinite(firstEpoch)) firstEpoch = epoch;
+          tick = epoch - firstEpoch;
+        }
+      }
+    }
+    if (!std::isfinite(tick)) tick = i;
+    if (tick < previousTick) tick = previousTick;
+    previousTick = tick;
+    p.timeSec = tick;
+
+    const QJsonArray thermal = item.value(QStringLiteral("thermal_c")).toArray();
+    if (!thermal.isEmpty() && thermal.at(0).isDouble())
+      p.set(AgingMetric::Temp, thermal.at(0).toDouble());
+    auto setIf = [&](AgingMetric metric, const char *key) {
+      const QJsonValue v = item.value(QLatin1String(key));
+      if (v.isDouble()) p.set(metric, v.toDouble());
+    };
+    setIf(AgingMetric::Fan, "fan_rpm");
+    setIf(AgingMetric::CpuMhz, "cpu_mhz");
+    setIf(AgingMetric::TpuMhz, "tpu_mhz");
+    setIf(AgingMetric::CpuUtil, "cpu_util");
+    setIf(AgingMetric::TpuUtil, "tpu_util");
+    setIf(AgingMetric::VencFps, "venc_fps");
+    setIf(AgingMetric::VdecFps, "vdec_fps");
+    setIf(AgingMetric::JpuFps, "jpu_fps");
+    points.append(p);
+  }
+
+  const QString chartTestId = m_chartTestId;
+  if (!points.isEmpty()) {
+    m_latestMetricSample.insert(chartTestId, data.last().toObject());
+    refreshNodeMetricLabels(chartTestId);
+  }
+
+  if (points.isEmpty()) {
+    m_tempEmpty->setText(QStringLiteral("暂无多指标数据"));
+    m_tempStack->setCurrentWidget(m_tempEmpty);
+    m_tempSummary->setText(QStringLiteral("最高 - · 平均 - · 最后 -"));
+    return;
+  }
+  m_tempChart->setPoints(points);  // 内部会降采样到 <=1000 点
+  m_tempStack->setCurrentWidget(m_tempChart);
+
+  const QJsonObject summary = object.value(QStringLiteral("summary")).toObject();
+  auto pick = [&](const char *key, const char *field) {
+    return summary.value(QLatin1String(key))
+        .toObject()
+        .value(QLatin1String(field))
+        .toDouble(std::numeric_limits<double>::quiet_NaN());
+  };
+  auto avgOrCompute = [&](AgingMetric metric, const char *summaryKey) {
+    double avg = pick(summaryKey, "avg");
+    if (!std::isfinite(avg)) {
+      double sum = 0.0;
+      int n = 0;
+      for (const AgingMetricPoint &p : points) {
+        const double v = p.value(metric);
+        if (std::isfinite(v)) {
+          sum += v;
+          ++n;
+        }
+      }
+      if (n > 0) avg = sum / n;
+    }
+    return avg;
+  };
+  const double tempMax =
+      std::isfinite(pick("temp", "max")) ? pick("temp", "max")
+      : std::isfinite(pick("temp", "last")) ? pick("temp", "last")
+      : std::numeric_limits<double>::quiet_NaN();
+  const double tempAvg = avgOrCompute(AgingMetric::Temp, "temp");
+  // 最后值：优先 summary.temp.last，否则取最后一个有效温度。
+  double tempLast = pick("temp", "last");
+  if (!std::isfinite(tempLast)) {
+    for (int i = points.size() - 1; i >= 0; --i) {
+      if (std::isfinite(points.at(i).value(AgingMetric::Temp))) {
+        tempLast = points.at(i).value(AgingMetric::Temp);
+        break;
+      }
+    }
+  }
+  auto dash = [](double v, int decimals, const QString &unit) {
+    if (!std::isfinite(v)) return QStringLiteral("-");
+    return QString::number(v, 'f', decimals) + unit;
+  };
+  QStringList parts;
+  parts << QStringLiteral("最高 %1").arg(dash(tempMax, 1, QStringLiteral(" °C")));
+  parts << QStringLiteral("平均 %1").arg(dash(tempAvg, 1, QStringLiteral(" °C")));
+  parts << QStringLiteral("最后 %1").arg(dash(tempLast, 1, QStringLiteral(" °C")));
+  parts << QStringLiteral("风扇 %1").arg(dash(pick("fan", "last"), 0, QStringLiteral(" RPM")));
+  parts << QStringLiteral("CPU %1").arg(dash(pick("cpu_util", "last"), 1, QStringLiteral("%")));
+  parts << QStringLiteral("TPU %1").arg(dash(pick("tpu_util", "last"), 1, QStringLiteral("%")));
+  parts << QStringLiteral("%1 个采样点").arg(points.size());
+  m_tempSummary->setText(parts.join(QStringLiteral(" · ")));
+}
+
+void AgingPage::applyTemperature(const QJsonDocument &doc, bool fallback) {
+  Q_UNUSED(fallback);
+  QVector<AgingMetricPoint> points;
   const QJsonArray data = doc.object().value(QStringLiteral("data")).toArray();
   for (int i = 0; i < data.size(); ++i) {
     const QJsonObject item = data.at(i).toObject();
     const double temp = item.value(QStringLiteral("temp_c"))
                             .toDouble(item.value(QStringLiteral("temp"))
-                                          .toDouble());
+                                          .toDouble(std::numeric_limits<double>::quiet_NaN()));
     const double seconds = item.value(QStringLiteral("aging_sec"))
                                .toDouble(i);
-    points.append(QPointF(seconds, temp));
+    if (!std::isfinite(temp)) continue;
+    AgingMetricPoint p;
+    p.timeSec = seconds;
+    p.set(AgingMetric::Temp, temp);
+    points.append(p);
   }
   double maxTemp = doc.object().value(QStringLiteral("max_temp")).toDouble();
   double avgTemp = doc.object().value(QStringLiteral("avg_temp")).toDouble();
   if (points.isEmpty()) {
     m_tempEmpty->setText(QStringLiteral("暂无温度数据"));
     m_tempStack->setCurrentWidget(m_tempEmpty);
-    m_tempSummary->setText(QStringLiteral("最高 - °C · 平均 - °C"));
+    m_tempSummary->setText(QStringLiteral("最高 - °C · 平均 - °C · 最后 - °C"));
     return;
   }
   if (maxTemp == 0.0 && avgTemp == 0.0) {
     double sum = 0.0;
-    maxTemp = points.first().y();
-    for (const QPointF &point : points) {
-      maxTemp = std::max(maxTemp, point.y());
-      sum += point.y();
+    maxTemp = points.first().value(AgingMetric::Temp);
+    for (const AgingMetricPoint &point : points) {
+      maxTemp = std::max(maxTemp, point.value(AgingMetric::Temp));
+      sum += point.value(AgingMetric::Temp);
     }
     avgTemp = sum / points.size();
   }
   m_tempChart->setPoints(points);
   m_tempStack->setCurrentWidget(m_tempChart);
-  m_tempSummary->setText(QStringLiteral("最高 %1 °C · 平均 %2 °C · %3 个采样点")
-                             .arg(maxTemp, 0, 'f', 1)
-                             .arg(avgTemp, 0, 'f', 1)
-                             .arg(points.size()));
+  m_tempSummary->setText(
+      QStringLiteral("最高 %1 °C · 平均 %2 °C · 最后 %3 °C · %4 个采样点（旧温度接口）")
+          .arg(maxTemp, 0, 'f', 1)
+          .arg(avgTemp, 0, 'f', 1)
+          .arg(points.last().value(AgingMetric::Temp), 0, 'f', 1)
+          .arg(points.size()));
+}
+
+void AgingPage::refreshNodeMetricLabels(const QString &testId) {
+  for (ClusterUi *cluster : m_clusters) {
+    for (NodeUi &node : cluster->nodes) {
+      if (node.testId != testId) continue;
+      const QJsonObject latest = m_latestMetricSample.value(testId);
+      if (latest.isEmpty()) continue;
+      const QJsonArray thermal = latest.value(QStringLiteral("thermal_c")).toArray();
+      const double temp = !thermal.isEmpty() && thermal.at(0).isDouble()
+                              ? thermal.at(0).toDouble()
+                              : std::numeric_limits<double>::quiet_NaN();
+      const double fan = latest.value(QStringLiteral("fan_rpm"))
+                             .toDouble(std::numeric_limits<double>::quiet_NaN());
+      const double tpuUtil = latest.value(QStringLiteral("tpu_util"))
+                                 .toDouble(std::numeric_limits<double>::quiet_NaN());
+      auto dash = [](double v, int decimals, const QString &unit) {
+        if (!std::isfinite(v)) return QStringLiteral("-");
+        return QString::number(v, 'f', decimals) + unit;
+      };
+      node.temperature->setText(
+          QStringLiteral("温度：%1 · 风扇：%2 · TPU 利用率：%3")
+              .arg(dash(temp, 1, QStringLiteral(" °C")),
+                   dash(fan, 0, QStringLiteral(" RPM")),
+                   dash(tpuUtil, 1, QStringLiteral("%"))));
+    }
+  }
 }
 
 void AgingPage::applyLoopTiming(const QJsonDocument &doc) {
