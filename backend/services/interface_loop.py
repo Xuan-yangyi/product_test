@@ -233,6 +233,10 @@ def ensure_tables() -> None:
         if "version_warning" not in cols:
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN version_warning TEXT DEFAULT ''")
+        if "serial_session" not in cols:
+            # 任务启动时按工位绑定的串口开会话（watch_boot），Qt 用 tail 增量取 log/进度
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN serial_session TEXT DEFAULT ''")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -387,6 +391,75 @@ class InterfaceLoopTask:
 
     def _log(self, msg: str) -> None:
         logger.info("[%s] %s", self.task_id, msg)
+
+    # ------------------------------------------------------------ 工位串口
+    def _station_serial(self) -> dict:
+        """取工位绑定的串口（配置管理 → 工位）。未绑定返回 {}，不报错。"""
+        try:
+            from .production import station_config
+        except Exception:
+            return {}
+        st = None
+        no = str(self.cfg.get("station_no") or "").strip()
+        if no:
+            st = station_config.get_station(no)
+        if not st:
+            ip = str(self.cfg.get("station_ip") or "").strip()
+            for item in station_config.load().get("stations") or []:
+                if ip and str(item.get("ip")) == ip:
+                    st = item
+                    break
+        ser = (st or {}).get("serial") or {}
+        if not ser.get("enabled", True) or not ser.get("port_id"):
+            return {}
+        try:
+            baud = int(ser.get("baudrate") or 115200)
+        except (TypeError, ValueError):
+            baud = 115200
+        return {"port_id": str(ser["port_id"]), "baudrate": baud}
+
+    def _open_station_serial(self) -> None:
+        """任务启动时挂上串口：后面每块板上电都能在 Qt 里直接看启动过程。"""
+        ser = self._station_serial()
+        if not ser:
+            return
+        try:
+            from ..serial_monitor import open_session
+            info = open_session(ser["port_id"], ser["baudrate"], watch_boot=True)
+        except Exception as e:
+            self._log(f"串口监视未开启（{ser['port_id']}）：{e}")
+            self._update(serial_session="")
+            return
+        self._serial_session = info["session"]
+        self._update(serial_session=self._serial_session)
+        self._log(f"串口监视已开启：{info.get('tty')} @ {info.get('baudrate')}")
+
+    def _reset_serial_watch(self) -> None:
+        """新板子上电前重置启动进度，避免沿用上一块的阶段/失败态。"""
+        sid = str(getattr(self, "_serial_session", "") or "")
+        if not sid:
+            return
+        try:
+            from ..serial_monitor import reset_watch
+            reset_watch(sid)
+        except Exception as e:
+            self._log(f"重置串口启动进度失败（忽略）: {e}")
+
+    def _close_station_serial(self) -> None:
+        sid = str(getattr(self, "_serial_session", "") or
+                  self.cfg.get("serial_session") or "")
+        if not sid:
+            return
+        try:
+            from ..serial_monitor import close_session
+            close_session(sid)
+        except Exception:
+            pass
+        self._serial_session = ""
+        try:
+            self._update(serial_session="")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 工位互斥
     def _auto_flash(self) -> bool:
@@ -589,6 +662,7 @@ class InterfaceLoopTask:
             logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
         self._update(status="running", message=message,
                      finished_at=None, last_error="", consecutive_failures=0)
+        self._open_station_serial()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"if-loop-{self.task_id}")
         self._thread.start()
@@ -1460,6 +1534,8 @@ class InterfaceLoopTask:
         deadline = time.time() + SSH_PROBE_TOTAL
         attempt = 0
         last_error = ""
+        # 这块板子从断电上电开始算：串口启动进度清零
+        self._reset_serial_watch()
         while not self._stop.is_set():
             if self._pause.is_set() and not self._wait_if_paused():
                 raise RuntimeError("任务已停止")
@@ -2376,6 +2452,7 @@ class InterfaceLoopTask:
             # 只有非暂停态才释放；无 SN/设备不可用属于暂停，保留租约
             if str(self.cfg.get("status") or "") not in ("paused", "pausing"):
                 self._lease_release()
+                self._close_station_serial()
 
 
 class InterfaceLoopManager:

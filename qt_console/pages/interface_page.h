@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QSet>
 #include <QStringList>
@@ -134,6 +135,18 @@ class InterfacePage : public PageWidget {
   QPushButton *m_loopRefresh = nullptr;
   QTimer *m_loopTimer = nullptr;
   QVector<QJsonObject> m_loopTasks;
+
+  // 工位串口：每行两条进度条 + 下方跟随选中工位的 log 面板（P3）
+  QProgressBar *m_bootBars[10] = {};
+  QProgressBar *m_caseBars[10] = {};
+  QString m_rowSerial[10];
+  QTimer *m_serialTimer = nullptr;
+  QLabel *m_serialTitle = nullptr;
+  QPlainTextEdit *m_serialLog = nullptr;
+  QCheckBox *m_serialFollow = nullptr;
+  QHash<QString, qint64> m_serialOffsets;
+  QString m_serialTaskId;
+  void pollSerial();
   QString m_pendingLoopSelect;
   QSet<QString> m_relabelPrompted;
 

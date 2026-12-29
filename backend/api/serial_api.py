@@ -51,6 +51,14 @@ def close_port(req: CloseRequest):
     return {"code": 0, "data": monitor.close_session(req.session)}
 
 
+@router.post("/watch/reset")
+def watch_reset(req: CloseRequest):
+    try:
+        return {"code": 0, "data": monitor.reset_watch(req.session)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="串口会话不存在或已关闭") from exc
+
+
 @router.post("/write")
 def write_port(req: WriteRequest):
     try:

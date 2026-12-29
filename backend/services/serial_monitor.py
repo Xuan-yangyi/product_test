@@ -249,6 +249,17 @@ def tail(session_id: str, offset: int = 0) -> dict:
     }
 
 
+def reset_watch(session_id: str) -> dict:
+    """每块新板子上电前重置进度（tracker 的计时/阶段从零开始）。"""
+    with _lock:
+        sess = _sessions.get(session_id)
+    if not sess:
+        raise KeyError("会话不存在或已关闭")
+    sess.watch_boot = True
+    sess.tracker = BootTracker()
+    return {"reset": True, "session": session_id}
+
+
 def write(session_id: str, text: str) -> dict:
     with _lock:
         sess = _sessions.get(session_id)
