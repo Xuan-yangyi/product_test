@@ -15,6 +15,7 @@ from .api.idh_api import router as idh_router
 from .api.production_api import router as production_router
 from .api.interface_loop_api import router as interface_loop_router
 from .api.firmware_api import router as firmware_router
+from .api.serial_api import router as serial_router
 from .api.system_api import router as system_router
 from .services import update_service
 import os as _os
@@ -68,6 +69,7 @@ app.include_router(idh_router)
 app.include_router(production_router)
 app.include_router(interface_loop_router)
 app.include_router(firmware_router)
+app.include_router(serial_router)
 app.include_router(system_router)
 
 _outbox_task = None

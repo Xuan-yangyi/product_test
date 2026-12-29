@@ -13,6 +13,7 @@ class PageWidget;
 class QStackedWidget;
 class StatusBar;
 class PlatformShellDialog;
+class SerialMonitorDialog;
 
 // Application shell: 200px navigation + 36px status bar + page stack.
 class MainWindow : public QMainWindow {
@@ -31,6 +32,7 @@ class MainWindow : public QMainWindow {
   void restoreSession();
   void saveSession();
   void openPlatformShell();
+  void openSerialMonitor();
 
   ApiClient *m_api = nullptr;
   NavMenu *m_nav = nullptr;
@@ -38,6 +40,7 @@ class MainWindow : public QMainWindow {
   QStackedWidget *m_stack = nullptr;
   QHash<int, PageWidget *> m_pages;
   PlatformShellDialog *m_shell = nullptr;
+  SerialMonitorDialog *m_serialMonitor = nullptr;
   Route m_current = Route::Production;
   ProductLine m_productLine = ProductLine::SM13;
 };

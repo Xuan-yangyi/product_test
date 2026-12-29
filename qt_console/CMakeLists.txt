@@ -24,6 +24,7 @@ add_executable(product-test-console
     drm_video.cpp
     ui/theme.cpp
     ui/widgets.cpp
+    ui/serial_monitor_dialog.cpp
     ui/nav_menu.cpp
     ui/status_bar.cpp
     ui/product_line.cpp

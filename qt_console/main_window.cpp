@@ -17,6 +17,7 @@
 #include "pages/sn_capture_page.h"
 #include "ui/nav_menu.h"
 #include "ui/platform_shell_dialog.h"
+#include "ui/serial_monitor_dialog.h"
 #include "ui/status_bar.h"
 #include "ui/widgets.h"
 
@@ -105,6 +106,24 @@ void MainWindow::buildUi() {
   shellAction->setObjectName(QStringLiteral("platformShellAction"));
   connect(shellAction, &QAction::triggered, this,
           &MainWindow::openPlatformShell);
+  auto *serialAction = toolsMenu->addAction(QStringLiteral("串口监视"));
+  serialAction->setObjectName(QStringLiteral("serialMonitorAction"));
+  connect(serialAction, &QAction::triggered, this,
+          &MainWindow::openSerialMonitor);
+}
+
+void MainWindow::openSerialMonitor() {
+  if (m_serialMonitor) {
+    m_serialMonitor->show();
+    m_serialMonitor->raise();
+    m_serialMonitor->activateWindow();
+    return;
+  }
+  m_serialMonitor = new SerialMonitorDialog(m_api, this);
+  m_serialMonitor->setAttribute(Qt::WA_DeleteOnClose);
+  connect(m_serialMonitor, &QObject::destroyed, this,
+          [this]() { m_serialMonitor = nullptr; });
+  m_serialMonitor->show();
 }
 
 void MainWindow::openPlatformShell() {
