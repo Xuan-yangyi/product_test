@@ -3718,6 +3718,18 @@ def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
         zip_error = str(e)
         logger.warning(f"打包老化归档失败 [{test_id}]: {e}")
 
+    module_summary = dict(detail.get("module_summary") or {})
+    # Phase 1：metrics 摘要并入现有 module_summary（不改 IDH 表结构）；
+    # 无 metrics 文件/解析失败时跳过，不影响既有上传。
+    try:
+        from .aging_metrics import metrics_summary_for_idh
+        m_sum = metrics_summary_for_idh(
+            test_id, archive_dir=str(detail.get("archive_dir") or ""))
+        if m_sum:
+            module_summary["metrics"] = m_sum
+    except Exception as e:
+        logger.warning(f"汇总老化指标摘要失败（忽略）[{test_id}]: {e}")
+
     body = {
         "test_id": test_id,
         "sn": detail.get("serial_number") or "",
@@ -3731,7 +3743,7 @@ def upload_aging_history(test_id: str, full: bool = False) -> Optional[dict]:
         "reboot": detail.get("reboot") or 0,
         "max_temp": detail.get("max_temp"),
         "avg_temp": detail.get("avg_temp"),
-        "module_summary": detail.get("module_summary") or {},
+        "module_summary": module_summary,
         "fail_items": detail.get("fail_items") or [],
         "ai_level": detail.get("ai_level") or "",
         "archive_state": archive_state,

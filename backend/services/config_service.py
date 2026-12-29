@@ -1220,6 +1220,30 @@ class ConfigService:
 
                         logger.info(f"开始监控日志: aging={aging_log_file}")
 
+                        # 多指标采集：与 monitor_aging 同生命周期，daemon 线程；
+                        # 终态/_archive 前先 stop+flush，再归档，避免漏最后一段样本。
+                        metrics_sampler = None
+                        try:
+                            from .aging_metrics import MetricsSampler
+                            metrics_sampler = MetricsSampler(
+                                test_id, ssh_getter=lambda: ssh,
+                                on_log=on_log)
+                            metrics_sampler.start()
+                        except Exception as _me:
+                            logger.warning(f"启动老化指标采集失败（忽略）: {_me}")
+                            metrics_sampler = None
+
+                        def _stop_metrics():
+                            nonlocal metrics_sampler
+                            s_obj = metrics_sampler
+                            metrics_sampler = None
+                            if s_obj is None:
+                                return
+                            try:
+                                s_obj.stop(timeout=2.0)
+                            except Exception as _se:
+                                logger.warning(f"停止老化指标采集异常（忽略）: {_se}")
+
                         aging_pos = 0
                         prev_aging_pos = -1
                         idle_count = 0
@@ -1381,6 +1405,9 @@ class ConfigService:
 
                         def _archive(full, reason):
                             """老化结束/失败/超时：先归档结果，再进入清理步骤。"""
+                            # 设计顺序：终态先停 sampler + flush JSONL，再归档，
+                            # 否则归档会漏最后一段样本。
+                            _stop_metrics()
                             try:
                                 from .aging_archive import archive_test
                                 task = {
@@ -1424,6 +1451,7 @@ class ConfigService:
                                             _k.close()
                                     except Exception:
                                         pass
+                                _stop_metrics()
                                 if on_log:
                                     on_log(test_id, "INFO", "aging", "测试已停止，退出老化监控")
                                 return False
@@ -1530,6 +1558,7 @@ class ConfigService:
                                 idle_count += 1
                                 time.sleep(10)
 
+                        _stop_metrics()
                         return False
                     return execute
 
