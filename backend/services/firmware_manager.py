@@ -1005,12 +1005,27 @@ def _reason_msg(msg: str, reason: str) -> str:
 
 
 def _cleanup_orphan_meta(line: str, version: str) -> None:
-    """R1：删除不存在版本时，best-effort 清理同名孤立 .meta.json。"""
+    """R1/R2-T：删除不存在版本时，best-effort 清理同名孤立 .meta.json。
+
+    只清理目标线池目录下与 version 同名的 meta（扁平与一级版本目录两种
+    布局），不做递归，避免误删嵌套同名 meta。
+    """
+    meta_name = f"{version}.meta.json"
     try:
         root = pool_root() / line
         if not root.is_dir():
             return
-        for p in root.rglob(f"{version}.meta.json"):
+        candidates: list[Path] = []
+        flat = root / meta_name
+        if flat.is_file():
+            candidates.append(flat)
+        for d in root.iterdir():
+            if not d.is_dir() or d.name.startswith(".") or _is_temp_name(d.name):
+                continue
+            sub = d / meta_name
+            if sub.is_file():
+                candidates.append(sub)
+        for p in candidates:
             try:
                 p.unlink()
             except Exception:
@@ -1045,11 +1060,14 @@ def _clean_shared_meta_after_delete(line: str, version: str,
                                     targets: list[Path] | None = None,
                                     ident_snapshots: dict | None = None
                                     ) -> list[str]:
-    """F5/R2：删除本线后清理其它共享线 meta 的 shared_lines 中本线条目。
+    """F5/R2-S/R2-T：删除本线后清理其它共享线 meta 的 shared_lines 中本线条目。
 
-    清理不得导致其它线 identity 降级：使用删除前快照的 identity，清理后
-    若等级下降则还原 shared_lines 并记录 warning；不降级时把 identity 缓存
-    （attested 及原因）持久化到 meta，避免后续 shared_lines/inode 变化降级。
+    - R2-S：无论 identity 是否降级，shared_lines 都必须去掉已删线（不再回滚
+      shared_lines，避免后续 share_version 把已删线硬链接复活）。
+    - 不降级 identity：把删除前快照的 before_ident（ok/attested）连同
+      archive_size/mtime、identity_line、reasons 写入新 meta 作为 identity
+      缓存；若重算后仍降级，保留新 shared_lines + 写回 identity 缓存并追加
+      warning（不回滚、不丢弃刚写入的 identity 缓存，R2-T）。
     """
     warnings: list[str] = []
     if targets is None:
@@ -1077,6 +1095,7 @@ def _clean_shared_meta_after_delete(line: str, version: str,
             before_level = str(before_ident.get("level") or "unknown")
             trial = dict(meta)
             trial["shared_lines"] = new_shared
+            wrote_cache = False
             if before_level in ("ok", "attested"):
                 ident = dict(before_ident)
                 ident["level"] = before_level
@@ -1089,16 +1108,19 @@ def _clean_shared_meta_after_delete(line: str, version: str,
                     pass
                 trial["identity"] = ident
                 trial["identity_line"] = tline
+                wrote_cache = True
             write_meta(tp, trial)
             after_ident = _identity_from_static(tline, tp)
             after_level = str(after_ident.get("level") or "unknown")
             if rank.get(after_level, 0) < rank.get(before_level, 0):
-                # 清理会降级 identity → 还原 shared_lines，只记录 warning
-                write_meta(tp, meta)
+                # 不回滚 shared_lines；保留刚写入的 identity 缓存并告警
+                if wrote_cache:
+                    trial["identity"] = dict(trial["identity"])
+                    trial["identity_line"] = tline
+                    write_meta(tp, trial)
                 warnings.append(
-                    f"保留 {tline} shared_lines（清理会降级 identity "
-                    f"{before_level}->{after_level}）")
-                continue
+                    f"{tline} shared_lines 已移除 {line}，但 identity "
+                    f"{before_level}->{after_level}（保留 shared_lines 变更）")
         except Exception as e:
             warnings.append(f"更新共享 meta 失败 {tp}: {e}")
     return warnings

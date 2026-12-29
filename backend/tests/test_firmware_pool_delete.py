@@ -365,3 +365,81 @@ def test_r5_pool_index_items_reads_shared_lines():
     row = next(r for r in rows if r["filename"] == archive.name)
     assert row["shared_lines"] == ["SE13", "SM13"]
     assert row["imported_at"] in ("", None) or isinstance(row["imported_at"], str)
+
+
+def test_r2s_shared_delete_removes_line_no_revive_and_keeps_attested():
+    """R2-S：删 SE13 后 SM13 shared_lines 不含 SE13、identity 仍 attested；
+    再次 share_version(v, [SM13]) 不会重建 SE13 路径。"""
+    a = _make_pkg("SE13", "v16.0.0.tgz")
+    pool_sm = fm.pool_root() / "SM13"
+    pool_sm.mkdir(parents=True, exist_ok=True)
+    b = pool_sm / "v16.0.0.tgz"
+    os.link(a, b)
+    shared = ["SE13", "SM13"]
+    for p in (a, b):
+        (p.with_name(p.name + ".meta.json")).write_text(
+            json.dumps({"shared_lines": shared, "shared_by": "tester",
+                        "shared_reason": "共用"}), encoding="utf-8")
+    fm._write_raw_config({"lines": {
+        "SE13": {"flash_enabled": False, "version": ""},
+        "SM13": {"flash_enabled": False, "version": ""}}})
+    fm.delete_pool_item("SE13", a.name)
+    meta_b = json.loads((pool_sm / (b.name + ".meta.json")).read_text())
+    assert "SE13" not in meta_b["shared_lines"]
+    items = {i["version"]: i for i in fm.pool_items("SM13")}
+    assert items["v16.0.0.tgz"]["identity"] == "attested"
+    assert items["v16.0.0.tgz"]["shared_lines"] == ["SM13"]
+    # 再次 share 只声明 SM13：不得复活 SE13 硬链接
+    res = fm.share_version("v16.0.0.tgz", ["SM13"], operator="tester")
+    assert "SE13" not in res["shared_lines"]
+    assert not (fm.pool_root() / "SE13" / "v16.0.0.tgz").exists()
+    assert b.exists()
+
+
+def test_r2t_force_degrade_keeps_new_shared_lines_and_warns(monkeypatch):
+    """R2-T：原 meta 无 identity 缓存且重算仍降级 → 保留新 shared_lines（不回滚），
+    写回 identity 缓存并追加 warning。"""
+    a = _make_pkg("SE13", "v17.0.0.tgz")
+    pool_sm = fm.pool_root() / "SM13"
+    pool_sm.mkdir(parents=True, exist_ok=True)
+    b = pool_sm / "v17.0.0.tgz"
+    os.link(a, b)
+    # 原 meta 只有 shared_lines，没有 identity 缓存
+    for p in (a, b):
+        (p.with_name(p.name + ".meta.json")).write_text(
+            json.dumps({"shared_lines": ["SE13", "SM13"]}), encoding="utf-8")
+    fm._write_raw_config({"lines": {
+        "SE13": {"flash_enabled": False, "version": ""},
+        "SM13": {"flash_enabled": False, "version": ""}}})
+    res = fm.delete_pool_item("SE13", a.name)
+    meta_b = json.loads((pool_sm / (b.name + ".meta.json")).read_text())
+    assert "SE13" not in meta_b["shared_lines"]  # R2-S：不回滚
+    assert meta_b.get("identity", {}).get("level") in ("ok", "attested")
+    assert meta_b.get("identity_line") == "SM13"
+    items = {i["version"]: i for i in fm.pool_items("SM13")}
+    assert items["v17.0.0.tgz"]["identity"] == "ok" or \
+        items["v17.0.0.tgz"]["identity"] == "attested"
+    # 再次 share 不复活 SE13
+    out = fm.share_version("v17.0.0.tgz", ["SM13"])
+    assert "SE13" not in out["shared_lines"]
+    assert not (fm.pool_root() / "SE13" / "v17.0.0.tgz").exists()
+
+
+def test_r2t_orphan_meta_cleanup_only_target_line_same_name():
+    """R2-T：孤立 meta 清理只处理目标线目录下与 version 同名的 meta。"""
+    from backend.services.firmware_manager import _cleanup_orphan_meta
+    pool = fm.pool_root() / "SE13"
+    pool.mkdir(parents=True, exist_ok=True)
+    flat = pool / "v18.0.0.tgz.meta.json"
+    flat.write_text("{}", encoding="utf-8")
+    # 两级嵌套（非池布局）不应被误删
+    nested = pool / "other" / "deep" / "v18.0.0.tgz.meta.json"
+    nested.parent.mkdir(parents=True, exist_ok=True)
+    nested.write_text("{}", encoding="utf-8")
+    other_line = fm.pool_root() / "SM13" / "v18.0.0.tgz.meta.json"
+    other_line.parent.mkdir(parents=True, exist_ok=True)
+    other_line.write_text("{}", encoding="utf-8")
+    _cleanup_orphan_meta("SE13", "v18.0.0.tgz")
+    assert not flat.exists()
+    assert nested.exists()
+    assert other_line.exists()

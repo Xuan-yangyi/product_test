@@ -379,9 +379,11 @@ async function removePoolItem(row: any) {
       `/firmware/pool/${encodeURIComponent(line.value)}/${encodeURIComponent(row.version)}`,
       { params: { operator: cfg.operator || '', reason: 'UI 手动删除' } } as any)
     const d = r?.data || r
+    const warns = Array.isArray(d?.warnings) ? d.warnings : []
     ElMessage.success(
       `已删除 ${d?.version || row.version}（${d?.removed_bytes ?? 0} 字节，索引行 ${d?.index_removed ?? 0}）` +
-      (d?.note ? `；${d.note}` : ''))
+      (d?.note ? `；${d.note}` : '') +
+      (warns.length ? `；注意：${warns.join('；')}` : ''))
     if (cfg.version === row.version) cfg.version = ''
     await load()
   } catch (e: any) {

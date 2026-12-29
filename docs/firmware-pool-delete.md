@@ -22,13 +22,18 @@
   3. archive 删除成功后，`_meta_path(archive)` sidecar 删除为 best-effort：
      meta 删除失败只写 `warnings` / 审计，不改变删除成功结果；`removed_bytes`
      只计实际删除的文件（meta 未删不计入 `bytes`）。
-  4. 版本不存在（`PoolItemNotFound` / 404）时，best-effort 清理同名孤立
-     `.meta.json`，避免重试 404 后永久残留。
+  4. 版本不存在（`PoolItemNotFound` / 404）时，best-effort 清理目标线池目录下
+     与 version 同名的孤立 `.meta.json`（扁平与一级版本目录两种布局，不递归），
+     避免重试 404 后永久残留，也不误删嵌套同名 meta。
 - 删除范围：仅该版本池内 archive 文件 + sidecar + `firmware_pool/index.db` 对应行。
   不删除 TFTP 根、其他版本、`oem_*`。
 - 共享包：若 `meta.shared_lines` / 硬链接 `nlink > 1` / `_shared_file_paths` 显示被其它线共享，只删除本线路径（unlink 本路径，不影响其它线的硬链接）；返回值包含 `shared_lines`（已过滤本线自身）、`shared_with`、`note`、`warnings`、`meta_warnings`。
   删除成功后 best-effort 清理其它共享线 meta 的 `shared_lines` 中指向本线的条目（失败只记 `meta_warnings`，不影响删除结果）。
-  R2：清理不得导致其它线 identity 降级——使用删除前快照的 identity；若清理后等级下降则还原 `shared_lines` 并记录 warning；不降级时把 identity 缓存（attested 及原因）持久化到 meta。
+  R2-S/R2-T：清理后无论 identity 是否降级，其它线 `shared_lines` 都必须去掉本线
+  （不回滚，避免后续 `share_version` 把已删线硬链接复活）；删除前快照的
+  `before_ident`（ok/attested）连同 `archive_size`/`archive_mtime`/`identity_line`/
+  `reasons` 写入新 meta 的 `identity` 缓存以保持 identity 不降级；若重算仍降级，
+  保留新 `shared_lines` + 写回 identity 缓存并追加 warning（不回滚、不丢弃缓存）。
 - 写审计：`add_log(line, version, "delete", "success"|"failed", bytes_=..., operator=..., source="manual", error=...)`；
   成功时 `error` 写入 `reason`（有共享 note/提示时按 `reason；note；warnings` 拼接）；
   所有 failed 路径（不存在/绑定/已 apply/索引失败/文件失败）的 `error` 都以
