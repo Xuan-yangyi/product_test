@@ -149,3 +149,18 @@ target_link_libraries(test_aging_metrics PRIVATE Qt5::Widgets Qt5::Network Qt5::
 add_test(NAME test_aging_metrics COMMAND test_aging_metrics)
 set_tests_properties(test_aging_metrics PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_firmware_delete
+    test_firmware_delete.cpp
+    ../api_client.cpp
+    ../pages/firmware_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_firmware_delete PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_firmware_delete PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_firmware_delete COMMAND test_firmware_delete)
+set_tests_properties(test_firmware_delete PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

@@ -28,6 +28,8 @@ class FirmwarePage : public PageWidget {
  private:
   QString lineId() const;
   QString applyBlockedReason(const QString &version) const;
+  QString deleteBlockedReason(const QJsonObject &item,
+                              const QString &version) const;
   void applyLine(ProductLine line, bool reload);
   void setSupported(bool supported);
   void refreshDetailButton();
@@ -38,6 +40,7 @@ class FirmwarePage : public PageWidget {
   void dryRun(const QString &version);
   void attest(const QString &version);
   void applyVersion(const QString &version);
+  void deleteVersion(const QString &version);
   void saveConfig();
   void cleanRoot();
   void openUsbImport();

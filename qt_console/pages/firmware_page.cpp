@@ -474,6 +474,21 @@ QString FirmwarePage::applyBlockedReason(const QString &version) const {
   return QString();
 }
 
+QString FirmwarePage::deleteBlockedReason(const QJsonObject &item,
+                                          const QString &version) const {
+  if (!m_supported) return QStringLiteral("该产线不走固件升级");
+  if (item.value(QStringLiteral("applied")).toBool()) {
+    return QStringLiteral("该版本已 apply，需先 clean/解除 apply 后才能删除");
+  }
+  const QJsonObject cfg = m_state.value(QStringLiteral("config")).toObject();
+  const QString bound = cfg.value(QStringLiteral("version")).toString();
+  if (!version.isEmpty() && version == bound) {
+    return QStringLiteral("该版本已被 %1 绑定，需先解绑/修改配置后才能删除")
+        .arg(lineId());
+  }
+  return QString();
+}
+
 void FirmwarePage::setSupported(bool supported) {
   m_supported = supported;
   m_line->setEnabled(supported);
@@ -657,6 +672,16 @@ void FirmwarePage::renderState(const QJsonObject &state) {
     lay->addWidget(app);
     connect(app, &QPushButton::clicked, this,
             [this, version]() { applyVersion(version); });
+    auto *del = new QPushButton(QStringLiteral("删除"), ops);
+    del->setObjectName(QStringLiteral("danger"));
+    del->setMinimumSize(96, 36);
+    const QString deleteBlocked = deleteBlockedReason(item, version);
+    del->setEnabled(deleteBlocked.isEmpty());
+    if (!deleteBlocked.isEmpty()) del->setToolTip(deleteBlocked);
+    else del->setToolTip(QStringLiteral("从固件池删除该版本（压缩包、meta 与索引行）"));
+    lay->addWidget(del);
+    connect(del, &QPushButton::clicked, this,
+            [this, version]() { deleteVersion(version); });
     lay->addStretch(1);
     m_table->setCellWidget(row, 4, ops);
     connect(dry, &QPushButton::clicked, this, [this, version]() { dryRun(version); });
@@ -967,6 +992,111 @@ void FirmwarePage::applyVersion(const QString &version) {
                 }
                 load();
               });
+}
+
+void FirmwarePage::deleteVersion(const QString &version) {
+  if (!m_supported) return;
+  const QJsonObject pkg = m_state.value(QStringLiteral("pool"))
+                              .toObject()
+                              .value(version)
+                              .toObject();
+  const QString blocked = deleteBlockedReason(pkg, version);
+  if (!blocked.isEmpty()) {
+    QMessageBox::information(this, QStringLiteral("删除前置检查未通过"),
+                             blocked);
+    return;
+  }
+  QStringList shared;
+  for (const QJsonValue &v :
+       pkg.value(QStringLiteral("shared_lines")).toArray()) {
+    const QString line = v.toString();
+    if (!line.isEmpty() && line != lineId() && !shared.contains(line))
+      shared << line;
+  }
+  for (const QJsonValue &v :
+       pkg.value(QStringLiteral("shared_with")).toArray()) {
+    const QString path = v.toString();
+    if (!path.isEmpty() && !shared.contains(path)) shared << path;
+  }
+  const QString sharedText =
+      shared.isEmpty()
+          ? QString()
+          : QStringLiteral("\n共享信息：仍被 %1 共享（只删除本线路径）")
+                .arg(shared.join(QStringLiteral("；")));
+  const double sizeMb = pkg.value(QStringLiteral("size_mb")).toDouble();
+  const QString message =
+      QStringLiteral("将从 %1 固件池移除 %2（%3 MB）%4。\n"
+                     "会删除该版本压缩包、meta 与索引行；"
+                     "不影响 TFTP 根、其他版本与 oem_*。继续？")
+          .arg(lineId(), version)
+          .arg(sizeMb, 0, 'f', 1)
+          .arg(sharedText);
+  QMessageBox confirm(QMessageBox::Warning, QStringLiteral("确认删除固件包"),
+                      message, QMessageBox::Yes | QMessageBox::No, this);
+  confirm.setDefaultButton(QMessageBox::No);
+  confirm.setButtonText(QMessageBox::Yes, QStringLiteral("删除"));
+  confirm.setButtonText(QMessageBox::No, QStringLiteral("取消"));
+  if (confirm.exec() != QMessageBox::Yes) return;
+  setBusy(true);
+  const QString path = QStringLiteral("firmware/pool/%1/%2?operator=%3&reason=%4")
+                           .arg(QString::fromLatin1(QUrl::toPercentEncoding(lineId())),
+                                QString::fromLatin1(QUrl::toPercentEncoding(version)),
+                                QString::fromLatin1(QUrl::toPercentEncoding(m_operator->text())),
+                                QString::fromLatin1(QUrl::toPercentEncoding(QStringLiteral("Qt 手动删除"))));
+  api()->del(path, [this, version](const QJsonDocument &doc, bool ok,
+                                   const QString &err) {
+    setBusy(false);
+    if (!ok) {
+      const QString detail = detailText(doc, err);
+      QString friendly;
+      if (detail.contains(QStringLiteral("绑定")))
+        friendly = QStringLiteral("该版本正被产线绑定，不能删除；请先解绑/修改配置后再试。");
+      else if (detail.contains(QStringLiteral("apply")) ||
+               detail.contains(QStringLiteral("已应用到")))
+        friendly = QStringLiteral("该版本已 apply，不能删除；请先 clean/解除 apply 后再试。");
+      else if (detail.contains(QStringLiteral("没有该版本")) ||
+               detail.contains(QStringLiteral("不存在")))
+        friendly = QStringLiteral("固件池里没有该版本（可能已被删除），请刷新列表。");
+      else if (detail.contains(QStringLiteral("运行中任务")) ||
+               detail.contains(QStringLiteral("有运行中")))
+        friendly = QStringLiteral("当前产线有运行中任务，暂不能删除；请等任务结束再试。");
+      else if (detail.contains(QStringLiteral("版本管理未启用")))
+        friendly = QStringLiteral("固件版本管理未启用：请先在“产线设置”里打开功能开关。");
+      else if (detail.contains(QStringLiteral("非法")))
+        friendly = QStringLiteral("参数非法：产品线或版本名不正确。");
+      else
+        friendly = QStringLiteral("删除失败，请刷新后重试；如仍失败请上报产线负责人。");
+      QMessageBox box(QMessageBox::Warning, QStringLiteral("删除失败"),
+                      friendly, QMessageBox::Ok, this);
+      box.setDetailedText(detail);
+      box.exec();
+      return;
+    }
+    const QJsonObject data = doc.object().value(QStringLiteral("data")).toObject();
+    const QString deletedVersion =
+        data.value(QStringLiteral("version")).toString(version);
+    const qint64 removedBytes =
+        static_cast<qint64>(data.value(QStringLiteral("removed_bytes")).toDouble());
+    const int indexRemoved = data.value(QStringLiteral("index_removed")).toInt();
+    QStringList warns;
+    for (const QJsonValue &v : data.value(QStringLiteral("warnings")).toArray())
+      warns << v.toString();
+    const QString note = data.value(QStringLiteral("note")).toString();
+    QString message2 = QStringLiteral("已删除 %1（%2 字节，索引行 %3）")
+                           .arg(deletedVersion)
+                           .arg(removedBytes)
+                           .arg(indexRemoved);
+    if (!note.isEmpty()) message2 += QStringLiteral("；%1").arg(note);
+    if (!warns.isEmpty())
+      message2 += QStringLiteral("；注意：%1").arg(warns.join(QStringLiteral("；")));
+    m_status->setText(message2);
+    emit statusMessage(message2, false);
+    if (m_version) {
+      const int idx = m_version->findData(version);
+      if (idx >= 0) m_version->setCurrentIndex(0);
+    }
+    load();
+  });
 }
 
 void FirmwarePage::saveConfig() {
