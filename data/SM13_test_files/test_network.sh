@@ -13,7 +13,10 @@ SSH_PEER="${SSH_PEER_HINT:-${SSH_CONNECTION%% *}}"
 #
 # 测试内容: 以太网连通性、速率
 # 测试方法简述:
-#   - 动态获取网关、ping 连通性测试、ethtool 速率验证
+#   - 读取 SD config.txt（ipaddr/eth1ip/routeip）
+#   - 运行时配置并校验 eth0/eth1 的 IP
+#   - 同网段校验（源与 ping 目标 /24）
+#   - ping 连通性测试 + ethtool 速率验证
 # 预期结果: 0% packet loss, 1000Mb/s, QA_PASS_NETWORK
 # ============================================================================
 
@@ -22,9 +25,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # === 内联公共函数库 (原 lib/test_common.sh) ===
 set -o pipefail
 VERBOSE=0
-# eth0 固定 IP：设置后 eth0 不再走 DHCP/默认网关，直接配这个地址并 ping 对端
+# eth0 调试兜底地址（仅 SD ipaddr 为空时使用；运行时 add，不改 DHCP/原地址）
 ETH0_STATIC_IP=""
-# ping 目标（留空时 eth0 用默认网关、eth1 用 192.168.150.224，保持原行为）
+# ping 目标优先：--peer → SD config.txt routeip → SSH_PEER → 192.168.150.224
+# （eth0 在以上全无时用默认网关；eth1 的 192.168.150.224 仅在 routeip/SSH_PEER 均无时兜底）
 PING_PEER=""
 # eth0/eth1 目标地址（只用运行时 ip addr 配置；eth0/eth1 同 /24 局域网）：
 #   ETH0_TARGET 来自 SD config.txt 的 ipaddr（--eth0-static-ip 仅调试兜底）
@@ -105,7 +109,7 @@ usage() {
     echo "  --verbose, -v          详细输出"
     echo "  --eth0-static-ip IP    调试兜底 eth0 目标地址（仅 SD config.txt ipaddr 为空时使用）"
     echo "                         例: --eth0-static-ip 192.168.150.3（仅调试用）"
-    echo "  --peer IP              ping 的目标（默认 eth1 用 192.168.150.224）"
+    echo "  --peer IP              ping 的目标（未配置 routeip/SSH_PEER 时兜底 192.168.150.224）"
     echo "  说明: eth1 的 IP 只从 SD config.txt 的 eth1ip 读取（不使用平台参数）"
 }
 
@@ -466,7 +470,7 @@ main() {
         log_info "eth0ip 来源: SD config.txt (${CONFIG_FILE}): $ETH0_TARGET"
     elif [ -n "$ETH0_STATIC_IP" ]; then
         ETH0_TARGET="$ETH0_STATIC_IP"
-        log_info "eth0ip 来源: --eth0-static-ip（调试覆盖，SD ipaddr 未配置）: $ETH0_TARGET"
+        log_info "eth0ip 来源: --eth0-static-ip（调试兜底（仅 SD ipaddr 为空时），SD ipaddr 未配置）: $ETH0_TARGET"
     else
         log_fail "未配置 SD ipaddr（SD config.txt 未找到或 ipaddr 为空），无法配置/校验 eth0"
         add_result "网口 IP 配置" "FAIL" "配置未就绪: 未配置 SD ipaddr（eth0 目标地址）"
