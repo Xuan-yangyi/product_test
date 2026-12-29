@@ -5,7 +5,48 @@
 #include <QVector>
 #include <QWidget>
 
+#include <array>
+#include <cmath>
+#include <limits>
+
+class QCheckBox;
+class QMouseEvent;
 class QPaintEvent;
+class AgingMetricsPlot;
+
+// Aggregated aging metrics chart (Phase 1): multiple series, dual Y axes,
+// clickable multi-select legend and hover tooltip showing every metric.
+enum class AgingMetric {
+  Temp = 0,
+  Fan,
+  CpuMhz,
+  TpuMhz,
+  CpuUtil,
+  TpuUtil,
+  VencFps,
+  VdecFps,
+  JpuFps,
+};
+
+constexpr int kAgingMetricCount = 9;
+
+struct AgingMetricPoint {
+  double timeSec = 0.0;
+  std::array<double, kAgingMetricCount> values;
+
+  AgingMetricPoint() {
+    values.fill(std::numeric_limits<double>::quiet_NaN());
+  }
+  double value(AgingMetric metric) const {
+    return values[static_cast<int>(metric)];
+  }
+  void set(AgingMetric metric, double value) {
+    values[static_cast<int>(metric)] = value;
+  }
+  bool has(AgingMetric metric) const {
+    return std::isfinite(value(metric));
+  }
+};
 
 // Shared QPainter line-chart canvas for the aging page.  The look follows the
 // main Vue console (TempChart.vue / LoopTimingChart.vue): dark panel, thin
@@ -45,6 +86,57 @@ class ChartCanvas : public QWidget {
 class TemperatureChart : public ChartCanvas {
  public:
   explicit TemperatureChart(QWidget *parent = nullptr);
+};
+
+// Multi-metric aging chart (GET tests/{id}/metrics).
+class AgingMetricsChart : public QWidget {
+  Q_OBJECT
+
+ public:
+  explicit AgingMetricsChart(QWidget *parent = nullptr);
+
+  static QString metricKey(AgingMetric metric);
+  static QString metricLabel(AgingMetric metric);
+  static QString metricUnit(AgingMetric metric);
+  static bool metricOnRightAxis(AgingMetric metric);
+  // "-" for missing/NaN values, otherwise number + optional unit.
+  static QString formatMetric(AgingMetric metric, double value,
+                              bool withUnit = true);
+  // Uniformly thin samples down to <= maxPoints, preserving first and last.
+  static QVector<AgingMetricPoint> downsample(
+      const QVector<AgingMetricPoint> &points, int maxPoints = 1000);
+
+  void setPoints(const QVector<AgingMetricPoint> &points);
+  const QVector<AgingMetricPoint> &points() const { return m_points; }
+
+  void setMetricVisible(AgingMetric metric, bool visible);
+  bool isMetricVisible(AgingMetric metric) const;
+  QCheckBox *legendCheckBox(AgingMetric metric) const;
+  QVector<AgingMetric> visibleMetrics() const;
+
+  // Tooltip text for a sample index (all metrics, "-" when missing).
+  QString hoverText(int index) const;
+  void setHoverIndex(int index);
+  int hoverIndex() const { return m_hoverIndex; }
+
+  QSize sizeHint() const override;
+  QSize minimumSizeHint() const override;
+
+  // Internal plot helpers (public for AgingMetricsPlot).
+  QRectF plotRect() const;
+  int nearestPointIndex(double mouseX) const;
+  void updateHover(int index, const QPointF &pos);
+  void clearHover();
+
+ private:
+  friend class AgingMetricsPlot;
+  AgingMetricsPlot *m_plot = nullptr;
+  QWidget *m_legend = nullptr;
+  QVector<AgingMetricPoint> m_points;
+  std::array<bool, kAgingMetricCount> m_visible;
+  std::array<QCheckBox *, kAgingMetricCount> m_checks;
+  int m_hoverIndex = -1;
+  QPointF m_hoverPos;
 };
 
 // Per-loop aging duration (GET tests/{id}/loop-timing).

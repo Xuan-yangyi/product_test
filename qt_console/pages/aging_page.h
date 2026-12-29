@@ -27,7 +27,7 @@ class QStackedWidget;
 class QTimer;
 class QVBoxLayout;
 class StatusTag;
-class TemperatureChart;
+class AgingMetricsChart;
 
 // 老化测试 page, mirroring frontend/src/views/ClusterAgingView.vue.
 class AgingPage : public PageWidget {
@@ -122,8 +122,11 @@ class AgingPage : public PageWidget {
 
   void selectChartNode(const QString &testId, const QString &ip);
   void refreshCharts();
-  void applyTemperature(const QJsonDocument &doc);
+  void applyMetrics(const QJsonDocument &doc);
+  void applyTemperature(const QJsonDocument &doc, bool fallback = true);
+  void fallbackToTemperature(const QString &testId);
   void applyLoopTiming(const QJsonDocument &doc);
+  void refreshNodeMetricLabels(const QString &testId);
 
   ProductLine m_line = ProductLine::SM13;
   bool m_active = false;
@@ -156,7 +159,7 @@ class AgingPage : public PageWidget {
   QDialog *m_chartDialog = nullptr;
   QLabel *m_chartTitle = nullptr;
   QStackedWidget *m_tempStack = nullptr;
-  TemperatureChart *m_tempChart = nullptr;
+  AgingMetricsChart *m_tempChart = nullptr;
   EmptyState *m_tempEmpty = nullptr;
   QLabel *m_tempSummary = nullptr;
   QStackedWidget *m_loopStack = nullptr;
@@ -175,6 +178,7 @@ class AgingPage : public PageWidget {
   QString m_clusterMessage = QStringLiteral("暂无集群任务");
   QString m_chartTestId;
   QString m_chartIp;
+  QHash<QString, QJsonObject> m_latestMetricSample;
 
   int m_scanSession = 0;
   int m_scanNext = 0;
