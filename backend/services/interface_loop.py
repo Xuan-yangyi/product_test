@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import uuid
@@ -356,6 +357,8 @@ class InterfaceLoopTask:
         self._stop_requested = False
         self._tftp_op_lock = threading.RLock()
         self._tftp_allow_ident = None
+        # PASS 后预取的下一轮工单 item；下一轮循环直接复用，不重复 claim
+        self._prefetched_item = None
         # 工位互斥：owner_id 固定为本循环任务；暂停不释放，stop/结束/异常释放
         self._lease_owner = f"interface_loop:{self.task_id}"
         self._lease_held = False
@@ -1884,30 +1887,47 @@ class InterfaceLoopTask:
         except Exception:
             return False
 
+    def _tcp_port_open(self, timeout: float = 1.0) -> bool:
+        """快速判断板端 22 端口是否可达；比完整 SSH 登录快，适合断电检测。"""
+        ip = str(self.cfg.get("station_ip") or "").strip()
+        if not ip:
+            return False
+        try:
+            with socket.create_connection((ip, 22), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
     def _wait_for_ssh_down(self) -> bool:
-        """成功后等设备断开 SSH（换板/断电）再允许下一轮。"""
+        """成功后等设备离线；0.5s TCP 探测，连续 2 次失败才判断电。"""
+        misses = 0
         while not self._stop.is_set():
             if self._pause.is_set() and not self._wait_if_paused():
                 return False
-            if not self._ssh_up():
-                self._log("SSH 已断开，允许进入下一轮")
+            if self._tcp_port_open(timeout=1.0):
+                misses = 0
+                self._update(current_step="waiting_unplug",
+                             message="测试通过，等待设备断开/换板（端口在线时不开始下一轮）")
+                time.sleep(0.5)
+                continue
+            misses += 1
+            if misses >= 2:
+                self._log("连续 2 次 22 端口不可达，判定旧板已离线")
                 return True
-            self._update(current_step="waiting_unplug",
-                         message="测试通过，等待设备断开/换板（SSH 保持连接时不开始下一轮）")
-            time.sleep(3)
+            time.sleep(0.5)
         return False
 
     def _wait_for_ssh_up(self) -> bool:
-        """换板后等新设备 SSH 就绪，再读取 Device SN（可随时停止）。"""
+        """换板后等新设备 22 端口就绪（0.5s 快速探测，可随时停止）。"""
         while not self._stop.is_set():
             if self._pause.is_set() and not self._wait_if_paused():
                 return False
-            if self._ssh_up():
-                self._log("新设备 SSH 已就绪，开始下一轮")
+            if self._tcp_port_open(timeout=1.0):
+                self._log("新设备 22 端口已就绪，开始下一轮")
                 return True
             self._update(current_step="waiting_plug",
                          message="等待新设备上电/SSH 连接…")
-            time.sleep(3)
+            time.sleep(0.5)
         return False
 
     # ---------------------------------------------------------------- 主循环
@@ -1948,7 +1968,12 @@ class InterfaceLoopTask:
                 cycle = cur_cycle + 1
                 self._update(current_cycle=cycle, current_step="claiming_sn",
                              message="从工单按顺序领取 Device SN")
-                item = self._claim_item()
+                item = getattr(self, "_prefetched_item", None)
+                if item:
+                    self._prefetched_item = None
+                    self._log(f"沿用上一轮 PASS 后预取的 Device SN={item.get('device_sn')}")
+                else:
+                    item = self._claim_item()
                 if not item:
                     if self._stop.is_set() or getattr(self, "_stop_requested", False):
                         return
@@ -2146,6 +2171,37 @@ class InterfaceLoopTask:
                         except Exception:
                             pass
                         return
+                    # PASS 后先预取下一号并生成 OEM，Qt 立即显示；再等旧板离线。
+                    next_item = None
+                    while True:
+                        next_item = self._claim_item()
+                        if next_item:
+                            break
+                        if self._stop.is_set() or getattr(self, "_stop_requested", False):
+                            return
+                        self._pause.set()
+                        self._resume.clear()
+                        self._update(status="paused", current_step="waiting_sn",
+                                     message=("下一号预取失败：工单没有可用 Device SN，"
+                                              "任务暂停等待补号（当前显示上一轮 SN）"))
+                        self._log("PASS 后预取下一号失败，暂停等待补号")
+                        if not self._wait_if_paused():
+                            return
+                    next_ds = str(next_item.get("device_sn") or "")
+                    self._prefetched_item = next_item
+                    self._update(current_device_sn=next_ds,
+                                 claim_key=str(next_item.get("claim_key") or ""),
+                                 current_ref_sn=str(next_item.get("ref_device_sn") or ""),
+                                 current_step="waiting_unplug",
+                                 message=(f"下一号 {next_ds} OEM 已就绪，"
+                                          "等待旧板断电/换板"))
+                    try:
+                        if not (self._is_rework()
+                                and self._flash_policy() == "no_flash"):
+                            self._write_oem_item(next_item)
+                        self._log(f"PASS 后预取下一号 Device SN={next_ds} 并生成 OEM")
+                    except Exception as e:
+                        self._log(f"预取下一号 OEM 生成失败（下一轮会重试）: {e}")
                     # 同一块板 SSH 不断开时绝不自动开下一轮
                     if not self._wait_for_ssh_down():
                         self._play_prompt(False, ["等待换板超时（设备未断电）"])

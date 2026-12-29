@@ -254,6 +254,15 @@ def resume_loop_task(task_id: str):
     return {"code": 0, "data": task}
 
 
+@router.post("/loop/tasks/{task_id}/confirm-board-swap")
+def confirm_loop_board_swap(task_id: str):
+    """人工兜底：确认已换板/继续下一台（只放行一次，不默认跳过换板校验）。"""
+    task = get_station_task_manager().confirm_board_swap(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"code": 0, "data": task}
+
+
 @router.post("/loop/tasks/{task_id}/cancel")
 def cancel_loop_task(task_id: str):
     task = get_station_task_manager().cancel(task_id)
