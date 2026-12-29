@@ -281,7 +281,9 @@ FirmwarePage::FirmwarePage(ApiClient *api, QWidget *parent)
   header->setSectionResizeMode(2, QHeaderView::ResizeToContents);
   header->setSectionResizeMode(3, QHeaderView::Stretch);
   header->setSectionResizeMode(4, QHeaderView::Fixed);
-  m_table->setColumnWidth(4, 280);
+  // 操作列需同时容纳 校验/应用/删除 三个按钮（每个 96px + 6px 间距 -> 300px），
+  // 预留单元格内边距，360px 保证 1920x1080 下删除键完整可见。
+  m_table->setColumnWidth(4, 360);
   root->addWidget(m_table, 1);
 
   m_advanced = new QWidget(this);

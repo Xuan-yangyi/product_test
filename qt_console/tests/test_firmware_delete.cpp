@@ -240,6 +240,50 @@ class TestFirmwareDelete : public QObject {
     QVERIFY(appliedDel->toolTip().contains(QStringLiteral("apply")));
   }
 
+  void actionButtonsFitColumnAt1920() {
+    FirmwareMockBackend backend;
+    backend.boundVersion = QStringLiteral("v-other");
+    backend.pool = QJsonObject{
+        {QStringLiteral("v-ok"), makePoolItem("v-ok", 12.5, false, {})},
+        {QStringLiteral("v-other"), makePoolItem("v-other", 10.0, false, {})}};
+    ApiClient api(backend.baseUrl());
+    FirmwarePage page(&api);
+    page.resize(1920, 1080);
+    page.show();
+    page.activate();
+    QTableWidget *table = page.findChild<QTableWidget *>();
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->rowCount() == 2, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(table->columnWidth(4) >= 360, 3000);
+    int okRow = -1;
+    for (int i = 0; i < table->rowCount(); ++i) {
+      if (table->item(i, 0)->data(Qt::UserRole).toString() == "v-ok") okRow = i;
+    }
+    QVERIFY(okRow >= 0);
+    QWidget *ops = opsWidget(table, okRow);
+    QVERIFY(ops);
+    QTRY_VERIFY_WITH_TIMEOUT(ops->width() >= 300, 3000);
+    const int colW = table->columnWidth(4);
+    for (const QString &text : {QStringLiteral("校验"), QStringLiteral("应用"),
+                                QStringLiteral("删除")}) {
+      QPushButton *b = opsButton(table, okRow, text);
+      QVERIFY2(b, qPrintable(QStringLiteral("missing button ") + text));
+      QVERIFY2(b->isVisible(), qPrintable(QStringLiteral("not visible: ") + text));
+      const QRect g = b->geometry();
+      QVERIFY2(g.width() >= 90, qPrintable(QStringLiteral("narrow: ") + text));
+      // 按钮完整落在操作列内（ops 是单元格 widget，宽度=列宽）
+      QVERIFY2(g.right() <= colW,
+               qPrintable(QStringLiteral("clipped: ") + text + QStringLiteral(" right=%1 colW=%2").arg(g.right()).arg(colW)));
+      QVERIFY2(g.right() <= ops->width(),
+               qPrintable(QStringLiteral("clipped in ops: ") + text));
+    }
+    // 删除按钮在最右侧，且右边界距离列边还有余量
+    QPushButton *del = opsButton(table, okRow, QStringLiteral("删除"));
+    QVERIFY(del);
+    QVERIFY(del->mapTo(&page, QPoint(del->width(), 0)).x() <=
+            table->mapTo(&page, QPoint(table->columnViewportPosition(4) + colW, 0)).x() + 2);
+  }
+
   void deleteConfirmedCallsApiAndRefreshes() {
     FirmwareMockBackend backend;
     backend.boundVersion = QStringLiteral("v-other");
