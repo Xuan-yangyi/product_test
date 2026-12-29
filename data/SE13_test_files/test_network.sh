@@ -207,9 +207,9 @@ is_valid_ipv4() {
 
 # eth0 按 SD config.txt 的 ipaddr 运行时配置/校验（不 flush 原地址，保 SSH）。
 # - 已有 ipaddr/24：直接通过；
-# - 缺失且 eth0 当前主地址与 ipaddr 不同：不能 flush（会断开平台 SSH），
-#   明确 FAIL 并输出实际/期望 IP，交人工处理；
-# - eth0 无主地址：补上 ipaddr/24（记录 ETH0_ADDR_ADDED=1，退出时只删它）。
+# - 缺失时保留 eth0 现有其它地址（不 flush、不动 SSH 地址，告警实际地址列表），
+#   仅 `ip addr add ipaddr/24` 补齐并校验；补不上/校验不到才 FAIL；
+# - 记录临时添加的地址（ETH0_ADDR_ADDED=1），退出时只删它。
 configure_eth0_runtime() {
     if ! ip link show eth0 >/dev/null 2>&1; then
         log_fail "eth0 不存在"
@@ -221,15 +221,12 @@ configure_eth0_runtime() {
         log_pass "eth0: 已有 ipaddr ${ETH0_TARGET}（SD config.txt，运行时地址已就绪）"
         return 0
     fi
-    # 现有主地址与 ipaddr 不一致：绝不 flush（会断开平台 SSH），明确 FAIL 交人工
-    local primary
-    primary=$(ip -4 -o addr show dev eth0 scope global 2>/dev/null | \
-              awk '{print $4}' | cut -d/ -f1 | head -1)
-    if [ -n "$primary" ] && [ "$primary" != "$ETH0_TARGET" ]; then
-        log_fail "eth0 当前主地址 ${primary} 与 SD config.txt ipaddr ${ETH0_TARGET} 不一致（实际=${primary} 期望=${ETH0_TARGET}）；不能 flush 掉 SSH 地址，请人工处理"
-        add_result "网口 IP 配置" "FAIL" "配置未就绪: eth0 当前主地址 ${primary} != 期望 ${ETH0_TARGET}（实际=${primary} 期望=${ETH0_TARGET}，未 flush，需人工处理）"
-        print_summary
-        return 1
+    # 保留现有其它地址（不 flush，避免断开平台 SSH），仅告警实际地址列表
+    local current_addrs
+    current_addrs=$(ip -4 -o addr show dev eth0 scope global 2>/dev/null | \
+                    awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')
+    if [ -n "${current_addrs// /}" ]; then
+        log_warn "eth0 当前已有其它地址（保留不 flush，保 SSH）: ${current_addrs}；补 SD ipaddr ${ETH0_TARGET}/24"
     fi
     if ! run_sudo ip addr add "${ETH0_TARGET}/24" dev eth0 2>/dev/null; then
         log_fail "eth0: 补 ipaddr ${ETH0_TARGET}/24 失败"

@@ -133,10 +133,25 @@ def test_network_scripts_eth0_eth1_ip_precheck_before_ping():
         i_eth1 = main.index("apply_eth1_runtime")
         i_basic = main.index("test_eth_basic")
         assert i_load < i_eth0 < i_eth1 < i_basic
-        # 4) eth0 当前主地址与 ipaddr 不一致：不 flush，明确 FAIL 并输出实际/期望
-        assert "eth0 当前主地址 ${primary} 与 SD config.txt ipaddr ${ETH0_TARGET} 不一致" in text
-        assert "实际=${primary} 期望=${ETH0_TARGET}" in text
-        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: eth0 当前主地址 ${primary} != 期望 ${ETH0_TARGET}' in text
+        # 4) eth0 有其它地址不算失败：保留（不 flush）、日志告警实际地址列表，
+        #    继续补 ipaddr/24；只有 add 失败或 wait_addr 校验不到才 FAIL
+        assert "eth0 当前已有其它地址" in text
+        assert "log_warn" in text and "current_addrs" in text
+        assert "eth0 当前主地址 ${primary}" not in text
+        assert "eth0 当前主地址 ${primary} != 期望" not in text
+        eth0_fn = text[text.index("configure_eth0_runtime()"):text.index("ping_with_retry()")]
+        i_warn = eth0_fn.index("log_warn")
+        i_add = eth0_fn.index('run_sudo ip addr add "${ETH0_TARGET}/24" dev eth0')
+        i_wait = eth0_fn.index('wait_addr eth0 "$ETH0_TARGET" 10')
+        assert i_warn < i_add < i_wait
+        assert "current_addrs=" in eth0_fn
+        assert "ip -4 -o addr show dev eth0 scope global" in eth0_fn
+        assert "ip addr flush" not in eth0_fn
+        # eth0 配置失败仅两类：补 ipaddr 失败 / wait_addr 校验超时
+        fails = [l.strip() for l in eth0_fn.splitlines() if "add_result" in l]
+        assert any("eth0 补 ipaddr ${ETH0_TARGET}/24 失败" in l for l in fails)
+        assert any("eth0 IP ${ETH0_TARGET} 设置超时(10s)" in l for l in fails)
+        assert all("当前主地址" not in l for l in fails)
         # 5) eth0 只补缺的地址（记录 ETH0_ADDR_ADDED），退出只删它
         eth0_fn = text[text.index("configure_eth0_runtime()"):text.index("ping_with_retry()")]
         assert "ip_has_addr eth0" in eth0_fn
