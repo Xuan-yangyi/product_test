@@ -13,6 +13,7 @@
 #include <QDialogButtonBox>
 #include <QFont>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -790,7 +791,7 @@ QWidget *ProductionPage::buildTasksCard() {
   m_taskTable->setColumnWidth(5, 120);
   m_taskTable->setColumnWidth(7, 140);
   m_taskTable->setColumnWidth(8, 70);
-  m_taskTable->setColumnWidth(9, 190);
+  m_taskTable->setColumnWidth(9, 236);
   m_tasksCard->addWidget(m_taskTable);
 
   m_tasksState = mutedLabel(QStringLiteral("加载中…"), m_tasksCard);
@@ -1841,21 +1842,29 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
                      .arg(jint(task, "total_pass"))
                      .arg(jint(task, "total_fail"))));
 
+    // 最多 6 个按钮，单行在 1920 下会互相压字；用 3×2 网格
     auto *ops = new QWidget(m_taskTable);
-    auto *opsLayout = new QHBoxLayout(ops);
+    auto *opsLayout = new QGridLayout(ops);
     opsLayout->setContentsMargins(2, 2, 2, 2);
-    opsLayout->setSpacing(2);
+    opsLayout->setHorizontalSpacing(6);
+    opsLayout->setVerticalSpacing(2);
+    int opIndex = 0;
+    auto placeOp = [&opsLayout, &opIndex](QWidget *button) {
+      opsLayout->addWidget(button, opIndex / 3, opIndex % 3);
+      ++opIndex;
+    };
     auto *detail = new QPushButton(QStringLiteral("详情"), ops);
     detail->setObjectName(QStringLiteral("linkButton"));
+    detail->setMinimumWidth(64);
     connect(detail, &QPushButton::clicked, this,
             [this, id]() { openTaskDetail(id); });
-    opsLayout->addWidget(detail);
+    placeOp(detail);
     if (status == QStringLiteral("running")) {
       auto *pause = new QPushButton(QStringLiteral("暂停"), ops);
       pause->setObjectName(QStringLiteral("linkButton"));
       connect(pause, &QPushButton::clicked, this,
               [this, id, pause]() { pauseTask(id, pause); });
-      opsLayout->addWidget(pause);
+      placeOp(pause);
     }
     if (status == QStringLiteral("paused") ||
         status == QStringLiteral("pausing") ||
@@ -1864,7 +1873,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
       resume->setObjectName(QStringLiteral("linkButton"));
       connect(resume, &QPushButton::clicked, this,
               [this, id, resume]() { resumeTask(id, resume); });
-      opsLayout->addWidget(resume);
+      placeOp(resume);
     }
     if (status != QStringLiteral("stopped")) {
       auto *cancel = new QPushButton(QStringLiteral("取消"), ops);
@@ -1874,7 +1883,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
               .arg(QString::fromLatin1(Theme::Danger)));
       connect(cancel, &QPushButton::clicked, this,
               [this, id, cancel]() { cancelTask(id, cancel); });
-      opsLayout->addWidget(cancel);
+      placeOp(cancel);
     }
     if (status == QStringLiteral("failed") &&
         task.value(QStringLiteral("oem_burned")).toBool()) {
@@ -1885,7 +1894,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
               .arg(QString::fromLatin1(Theme::Danger)));
       connect(bad, &QPushButton::clicked, this,
               [this, id]() { markDefective(id); });
-      opsLayout->addWidget(bad);
+      placeOp(bad);
     }
     if (status == QStringLiteral("stopped") ||
         status == QStringLiteral("failed")) {
@@ -1896,9 +1905,8 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
               .arg(QString::fromLatin1(Theme::Danger)));
       connect(del, &QPushButton::clicked, this,
               [this, id]() { deleteTask(id); });
-      opsLayout->addWidget(del);
+      placeOp(del);
     }
-    opsLayout->addStretch(1);
     m_taskTable->setCellWidget(row, 9, ops);
   }
 }
