@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -282,6 +283,11 @@ class TestFirmwareDelete : public QObject {
     QVERIFY(del);
     QVERIFY(del->mapTo(&page, QPoint(del->width(), 0)).x() <=
             table->mapTo(&page, QPoint(table->columnViewportPosition(4) + colW, 0)).x() + 2);
+    const QString shotDir = qEnvironmentVariable("PT_FW_SHOT_DIR");
+    if (!shotDir.isEmpty()) {
+      QDir().mkpath(shotDir);
+      page.grab().save(shotDir + QStringLiteral("/firmware-delete-1920.png"));
+    }
   }
 
   void deleteConfirmedCallsApiAndRefreshes() {
