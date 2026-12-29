@@ -338,6 +338,109 @@ def _throttle(cfg: Optional[dict] = None) -> None:
         time.sleep(min(max(0.05, wait), 0.5))
 
 
+_VERSION_CACHE: dict[str, str] = {}
+
+
+def client_version() -> str:
+    """当前平台版本（发给 IDH 做旧客户端门禁）。"""
+    if "v" in _VERSION_CACHE:
+        return _VERSION_CACHE["v"]
+    ver = ""
+    for rel in ("VERSION", "../VERSION"):
+        try:
+            from pathlib import Path
+            pth = Path(__file__).resolve().parent.parent.parent / rel
+            ver = pth.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+            if ver:
+                break
+        except Exception:
+            continue
+    _VERSION_CACHE["v"] = ver or "unknown"
+    return _VERSION_CACHE["v"]
+
+
+def platform_id() -> str:
+    """平台标识（默认主机名；多盒子共用同一 IDH 时用于区分归属）。"""
+    try:
+        cfg = _load()
+        pid = str(cfg.get("platform_id") or "").strip()
+        if pid:
+            return pid
+    except Exception:
+        pass
+    try:
+        import socket
+        return socket.gethostname() or "product-test"
+    except Exception:
+        return "product-test"
+
+
+class SnPoolExhausted(RuntimeError):
+    """工单已无 pending SN：任务应暂停，绝不回绕。"""
+
+    def __init__(self, pool: dict | None = None, message: str = ""):
+        self.pool = pool or {}
+        super().__init__(message or "工单 SN 已用完：无 pending（未测）SN，不允许回绕")
+
+
+def _sn_pool_call(method: str, path: str, body: dict | None = None) -> dict:
+    cfg = _load()
+    res = _request(cfg, method, path, body)
+    if res.get("code") != 0:
+        raise RuntimeError(res.get("message") or "SN 池接口失败")
+    return res.get("data") or {}
+
+
+def sn_pool_claim(test_code: str, station_no: str = "", task_id: str = "",
+                  test_type: str = "interface") -> dict:
+    """向 IDH 原子领号。exhausted 抛 SnPoolExhausted；IDH 不可达直接抛错（不回退快照）。"""
+    code = normalize_test_code(test_code)
+    if not code:
+        raise ValueError("产测码不能为空")
+    data = _sn_pool_call("POST", f"/public/test/{_quote(code)}/sn/reserve", {
+        "station_no": str(station_no or ""),
+        "platform_id": platform_id(),
+        "task_id": str(task_id or ""),
+        "test_type": test_type,
+    })
+    if str(data.get("status") or "") == "exhausted":
+        raise SnPoolExhausted(data.get("pool") or {}, str(data.get("message") or ""))
+    return data
+
+
+def sn_pool_renew(test_code: str, device_sn: str, reserve_token: str,
+                  test_type: str = "interface") -> dict:
+    code = normalize_test_code(test_code)
+    return _sn_pool_call("POST", f"/public/test/{_quote(code)}/sn/renew", {
+        "device_sn": device_sn, "reserve_token": reserve_token,
+        "test_type": test_type})
+
+
+def sn_pool_result(test_code: str, device_sn: str, reserve_token: str, *,
+                   passed: bool, test_id: str = "", status: str = "",
+                   result: dict | None = None,
+                   test_type: str = "interface") -> dict:
+    code = normalize_test_code(test_code)
+    return _sn_pool_call("POST", f"/public/test/{_quote(code)}/sn/result", {
+        "device_sn": device_sn, "reserve_token": reserve_token,
+        "passed": bool(passed), "test_id": test_id, "status": status,
+        "result": result or {}, "test_type": test_type})
+
+
+def sn_pool_release(test_code: str, device_sn: str, reserve_token: str,
+                    reason: str = "cancel",
+                    test_type: str = "interface") -> dict:
+    code = normalize_test_code(test_code)
+    return _sn_pool_call("POST", f"/public/test/{_quote(code)}/sn/release", {
+        "device_sn": device_sn, "reserve_token": reserve_token,
+        "reason": reason, "test_type": test_type})
+
+
+def sn_pool_summary(test_code: str) -> dict:
+    code = normalize_test_code(test_code)
+    return _sn_pool_call("GET", f"/public/test/{_quote(code)}/sn/summary")
+
+
 def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> dict:
     if not cfg.get("enabled"):
         raise ValueError("IDH 对接未启用，请先在「IDH 工单」页打开「启用对接」")
@@ -346,7 +449,9 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
         raise ValueError("未配置 IDH 平台地址")
     url = f"{base}{path}"
     data = None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json",
+               "X-Client-Version": client_version(),
+               "X-Platform-Id": platform_id()}
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -2944,6 +3049,19 @@ def auto_fill_on_complete(task: dict) -> Optional[dict]:
                 fill_item["sn"] = id_sn
             fill_item["device_sn"] = dev_sn or sn
             fill_item["ref_sn"] = ref_sn or sn
+        reserve_token = str(_p.get("reserve_token") or "").strip()
+        if reserve_token and not rework:
+            # 新流程：按 reserve_token 回填到 SN 池（pass→passed；fail 保持 reserved）
+            res = sn_pool_result(
+                code, dev_sn or sn, reserve_token, passed=passed,
+                test_id=str(task.get("test_id") or ""),
+                status=str(task.get("status") or ""), result=detail)
+            supersede_pending(id_sn or sn, test_id=task.get("test_id", ""),
+                              test_type=test_type, wo_no=wo, test_code=code)
+            logger.info(f"IDH SN 池回填完成: sn={sn} passed={passed} "
+                        f"status={res.get('status')} {res.get('pool')}")
+            maybe_auto_release(wo or code or "", trigger="single_fill")
+            return res
         res = fill_results([fill_item], wo, code, test_type=test_type)
         # 直连成功：只作废同一测试任务的旧结果，不能按 SN 无差别作废。
         # 同一 SN 可能先有 identity（绑定冲突/重试）或其它 test_type（interface/aging）

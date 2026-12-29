@@ -25,6 +25,7 @@ from typing import Optional
 import httpx
 
 from ..config import Config
+from . import idh_service
 from .oem_service import get_oem_service
 
 logger = logging.getLogger(__name__)
@@ -244,6 +245,10 @@ def ensure_tables() -> None:
         if "serial_error" not in cols:
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN serial_error TEXT DEFAULT ''")
+        if "reserve_token" not in cols:
+            # 当前 SN 在 IDH 的占用 token（心跳续租/回填/释放都要带）
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN reserve_token TEXT DEFAULT ''")
         if "serial_tail" not in cols:
             # 任务结束时会话被释放；留最后一段 log 供失败后复盘（尤其 boot_stuck）
             con.execute("ALTER TABLE interface_loop_tasks "
@@ -402,6 +407,56 @@ class InterfaceLoopTask:
 
     def _log(self, msg: str) -> None:
         logger.info("[%s] %s", self.task_id, msg)
+
+    # ------------------------------------------------------------ SN 占用
+    def _start_sn_heartbeat(self) -> None:
+        """每 60s 向 IDH 续租一次，避免测试期间被别的工位/租约回收抢走。"""
+        if not str(getattr(self, "_reserve_token", "") or ""):
+            return
+        th = getattr(self, "_sn_hb_thread", None)
+        if th is not None and th.is_alive():
+            return
+
+        def _loop():
+            from . import idh_service
+            while not self._stop.is_set():
+                for _ in range(60):
+                    if self._stop.is_set():
+                        return
+                    time.sleep(1)
+                tok = str(getattr(self, "_reserve_token", "") or "")
+                ds = str(self.cfg.get("current_device_sn") or "")
+                if not tok or not ds:
+                    return
+                try:
+                    idh_service.sn_pool_renew(
+                        str(self.cfg.get("test_code") or ""), ds, tok)
+                except Exception as e:
+                    self._log(f"SN 续租失败（等下次重试）: {e}")
+
+        self._sn_hb_thread = threading.Thread(
+            target=_loop, daemon=True, name=f"sn-hb-{self.task_id}")
+        self._sn_hb_thread.start()
+
+    def _release_sn_token(self, reason: str = "cancel") -> None:
+        """任务结束/取消：把未出结果的占用还给池子；已 passed 的会被 IDH 拒绝，忽略。"""
+        tok = str(getattr(self, "_reserve_token", "") or
+                  self.cfg.get("reserve_token") or "")
+        if not tok:
+            return
+        ds = str(self.cfg.get("current_device_sn") or "")
+        try:
+            from . import idh_service
+            idh_service.sn_pool_release(
+                str(self.cfg.get("test_code") or ""), ds, tok, reason=reason)
+            self._log(f"SN 占用已释放：{ds}（{reason}）")
+        except Exception as e:
+            logger.debug("[%s] 释放 SN 占用失败（忽略）: %s", self.task_id, e)
+        self._reserve_token = ""
+        try:
+            self._update(reserve_token="")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 工位串口
     def _station_serial(self) -> dict:
@@ -1030,6 +1085,8 @@ class InterfaceLoopTask:
                     except Exception:
                         pass
                 self._prefetched_item = None
+        if release_claim:
+            self._release_sn_token("cancel")
         self._stop_dut_heartbeat()
         self._update(status="stopped", message="已停止", finished_at=_now(),
                      current_step="stopped", current_test_id="")
@@ -1427,7 +1484,28 @@ class InterfaceLoopTask:
         code = str(self.cfg.get("test_code") or "")
         wo = str(self.cfg.get("wo_no") or "")
         if not self._is_rework():
-            return idh_service.claim_next_work_order_sn(code, wo, self.task_id)
+            # 生产单：IDH 原子领号（唯一权威）。无 pending 抛 SnPoolExhausted，
+            # IDH 不可达直接抛错；绝不回退本地快照领号（回绕根因）。
+            data = idh_service.sn_pool_claim(
+                code, station_no=str(self.cfg.get("station_no") or ""),
+                task_id=self.task_id)
+            item = {
+                "device_sn": str(data.get("device_sn") or ""),
+                "sn": str(data.get("sn") or data.get("device_sn") or ""),
+                "mac0": str(data.get("mac0") or ""),
+                "mac1": str(data.get("mac1") or ""),
+                "reserve_token": str(data.get("reserve_token") or ""),
+            }
+            self._reserve_token = item["reserve_token"]
+            try:
+                self._update(current_device_sn=item["device_sn"],
+                             reserve_token=item["reserve_token"])
+            except Exception:
+                pass
+            self._start_sn_heartbeat()
+            self._log(f"IDH 领号成功：{item['device_sn']}"
+                      f"（attempt={data.get('attempt_count')}）")
+            return item
         ip = str(self.cfg.get("station_ip") or "").strip()
         line = self._line()
         try:
@@ -1941,6 +2019,10 @@ class InterfaceLoopTask:
                 "test_code": self.cfg.get("test_code") or "",
                 "source": "interface_loop",
                 "serial_number": device_sn,
+                **({"reserve_token": str(getattr(self, "_reserve_token", "") or "")}
+                   if (not self._is_rework()
+                       and str(getattr(self, "_reserve_token", "") or "").strip())
+                   else {}),
                 **({"device_sn": device_sn} if self._is_rework() else {}),
                 **({"claim_key": str(self.cfg.get("claim_key") or "")}
                    if (self._is_rework()
@@ -2479,6 +2561,15 @@ class InterfaceLoopTask:
                     self._log(f"Device SN {ds} 测试失败，任务暂停等待人工检查/恢复")
                     return
                 self._update(current_step="waiting_next", message="等待下一块板")
+        except idh_service.SnPoolExhausted as e:
+            pool = e.pool or {}
+            self._update(status="paused", current_step="sn_exhausted",
+                         message=(f"工单 SN 已用完：total={pool.get('total', 0)}, "
+                                  f"pending=0, used={pool.get('used', 0)}；"
+                                  "追加 SN 并重新拉产测码后可恢复"))
+            self._log("工单 SN 已用完（无 pending），任务暂停，不回绕")
+            self._play_prompt(False, ["工单 SN 已用完"])
+            return
         except Exception as e:
             logger.exception("接口循环任务异常")
             if self._stop.is_set() or getattr(self, "_stop_requested", False):
@@ -2496,6 +2587,7 @@ class InterfaceLoopTask:
             if str(self.cfg.get("status") or "") not in ("paused", "pausing"):
                 self._lease_release()
                 self._close_station_serial()
+                self._release_sn_token("stopped")
 
 
 class InterfaceLoopManager:
