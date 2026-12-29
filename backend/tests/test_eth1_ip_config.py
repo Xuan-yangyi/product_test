@@ -121,12 +121,12 @@ def test_network_scripts_eth0_eth1_ip_precheck_before_ping():
     assert se == sm
     for text in (se, sm):
         main = text[text.index("main() {"):]
-        # 1) 缺 ipaddr 直接 FAIL，不再猜地址/继续
+        # 1) 缺 ipaddr 直接 FAIL，不再猜地址/继续（失败项区分 配置未就绪）
         assert "未配置 SD ipaddr" in main
-        assert 'add_result "以太网连通性" "FAIL" "未配置 SD ipaddr（eth0 目标地址）"' in main
+        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: 未配置 SD ipaddr（eth0 目标地址）"' in main
         # 2) 缺 eth1ip 直接 FAIL
         assert "未配置 eth1ip（SD config.txt 与平台 eth.eth1_ip 均为空）" in main
-        assert 'add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"' in main
+        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: 未配置 eth1ip（平台与 SD 均为空）"' in main
         # 3) 顺序：读 SD → 校验 ipaddr/eth1ip → 配 eth0 → 配 eth1 → ping
         i_load = main.index("load_sd_config")
         i_eth0 = main.index("configure_eth0_runtime")
@@ -136,7 +136,7 @@ def test_network_scripts_eth0_eth1_ip_precheck_before_ping():
         # 4) eth0 当前主地址与 ipaddr 不一致：不 flush，明确 FAIL 并输出实际/期望
         assert "eth0 当前主地址 ${primary} 与 SD config.txt ipaddr ${ETH0_TARGET} 不一致" in text
         assert "实际=${primary} 期望=${ETH0_TARGET}" in text
-        assert 'add_result "以太网连通性" "FAIL" "eth0 当前主地址 ${primary} != SD ipaddr ${ETH0_TARGET}（未 flush，需人工处理）"' in text
+        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: eth0 当前主地址 ${primary} != 期望 ${ETH0_TARGET}' in text
         # 5) eth0 只补缺的地址（记录 ETH0_ADDR_ADDED），退出只删它
         eth0_fn = text[text.index("configure_eth0_runtime()"):text.index("ping_with_retry()")]
         assert "ip_has_addr eth0" in eth0_fn
@@ -152,6 +152,39 @@ def test_network_scripts_eth0_eth1_ip_precheck_before_ping():
         assert "is_valid_ipv4()" in text
         assert 'if ! is_valid_ipv4 "$ETH0_TARGET"; then' in main
         assert 'if ! is_valid_ipv4 "$ETH1_IP"; then' in main
+        # 8) 失败区分 配置未就绪 vs 连通性失败
+        assert "配置未就绪:" in text
+        assert 'add_result "以太网连通性" "FAIL" "连通性失败: eth0 ping $target0 失败"' in text
+        assert 'add_result "以太网连通性" "FAIL" "连通性失败: eth1 ping $target1 失败"' in text
+
+
+def test_network_scripts_runtime_ip_only_no_netplan():
+    """最终口径：runtime ip 配置，不用 netplan/networkctl；净死代码清理。"""
+    se, sm = _scripts()
+    assert se == sm
+    for text in (se, sm):
+        # 无 netplan/networkctl 调用（注释里说明不调用是允许的；不得出现命令/函数）
+        for dead in ("netplan_reload_eth1()", "backup_netplan()", "restore_netplan()",
+                     "apply_eth1_netplan()", "netplan set", "netplan generate",
+                     "netplan apply", "networkctl reload", "networkctl reconfigure",
+                     "NETPLAN_BACKUP", "NETPLAN_CHANGED", "ETH0_IP_APPLIED"):
+            assert dead not in text, dead
+        # trap 只保留 runtime 恢复（eth1 恢复 + eth0 临时地址删除）
+        trap_line = next(l for l in text.splitlines() if l.strip().startswith("trap '"))
+        assert "restore_eth1_runtime" in trap_line
+        assert "ETH0_ADDR_ADDED" in trap_line
+        assert "restore_netplan" not in trap_line
+        # eth1 runtime 仍是 flush + add + up + wait
+        rt = text[text.index("apply_eth1_runtime()"):text.index("restore_eth1_runtime()")]
+        for op in ("ip addr flush dev eth1", "ip addr add", "ip link set eth1 up", "wait_addr eth1"):
+            assert op in rt
+        # eth0 runtime：补地址 + 校验，不 flush
+        e0 = text[text.index("configure_eth0_runtime()"):text.index("ping_with_retry()")]
+        assert "ip addr add" in e0 and "wait_addr eth0" in e0
+        assert "ip addr flush" not in e0
+        # 退出恢复 eth1 原地址
+        assert "restore_eth1_runtime()" in text
+        assert "run_sudo ip addr add \"$a\" dev eth1" in text
 
 
 def test_network_scripts_eth1_sd_overrides_platform():
