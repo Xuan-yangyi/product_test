@@ -535,18 +535,28 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   m_loopTable->setMinimumHeight(150);
   m_loopTable->setSelectionBehavior(QAbstractItemView::SelectRows);
   m_loopTable->setSelectionMode(QAbstractItemView::SingleSelection);
-  m_loopTable->horizontalHeader()->setSectionResizeMode(
-      2, QHeaderView::Stretch);
+  // 单行显示，超长省略 + tooltip，避免多行换行把行高撑乱、字挤在一起
+  m_loopTable->setWordWrap(false);
+  m_loopTable->setTextElideMode(Qt::ElideRight);
+  m_loopTable->verticalHeader()->setDefaultSectionSize(52);  // 两行按钮
+  // 只有「当前步骤/说明」吸收剩余宽度，其余给固定宽度，防止互相挤压
   m_loopTable->horizontalHeader()->setSectionResizeMode(
       5, QHeaderView::Stretch);
   m_loopTable->horizontalHeader()->setSectionResizeMode(
-      12, QHeaderView::ResizeToContents);
+      12, QHeaderView::Fixed);
   // 第 9 列只存任务 id，用于选中/操作，不显示
   m_loopTable->setColumnHidden(9, true);
-  m_loopTable->setColumnWidth(7, 110);
-  m_loopTable->setColumnWidth(8, 110);
-  m_loopTable->setColumnWidth(10, 170);
-  m_loopTable->setColumnWidth(11, 120);
+  m_loopTable->setColumnWidth(0, 110);
+  m_loopTable->setColumnWidth(1, 80);
+  m_loopTable->setColumnWidth(2, 150);
+  m_loopTable->setColumnWidth(3, 150);
+  m_loopTable->setColumnWidth(4, 55);
+  m_loopTable->setColumnWidth(6, 110);
+  m_loopTable->setColumnWidth(7, 90);
+  m_loopTable->setColumnWidth(8, 90);
+  m_loopTable->setColumnWidth(10, 160);
+  m_loopTable->setColumnWidth(11, 110);
+  m_loopTable->setColumnWidth(12, 236);
   m_loopCard->addWidget(m_loopTable);
 
   // 下方串口 log 面板：跟随选中工位（多工位时不挤占表格）
@@ -842,8 +852,11 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
             stepCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
             stepCell->setToolTip(versionWarning);
           }
+          stepCell->setToolTip(versionWarning.isEmpty() ? stepText : versionWarning);
           m_loopTable->setItem(row, 5, stepCell);
-          m_loopTable->setItem(row, 6, mk(result.left(200)));
+          auto *resultCell = mk(result.left(200));
+          resultCell->setToolTip(result);
+          m_loopTable->setItem(row, 6, resultCell);
           // G5：返工任务在列表加“返工”标识与 relabel 状态列
           const QString orderType =
               task.value(QStringLiteral("order_type")).toString().trimmed().toLower();
@@ -927,20 +940,25 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
 
           // 操作列：与 Web 接口测试页一致，操作按钮放在表格最后一列，
           // 不再放在卡片标题栏（标题栏只保留刷新）。
+          // 按钮最多 6 个，单行会在 1920 下互相压字，改成 3×2 网格。
           auto *ops = new QWidget(m_loopTable);
-          auto *opsLayout = new QHBoxLayout(ops);
+          auto *opsLayout = new QGridLayout(ops);
           opsLayout->setContentsMargins(2, 2, 2, 2);
-          opsLayout->setSpacing(2);
+          opsLayout->setHorizontalSpacing(6);
+          opsLayout->setVerticalSpacing(2);
+          int opIndex = 0;
           auto addOp = [&](const QString &text, const QString &color,
                            const std::function<void(QPushButton *)> &fn) {
             auto *button = new QPushButton(text, ops);
             button->setObjectName(QStringLiteral("linkButton"));
+            button->setMinimumWidth(64);
             if (!color.isEmpty())
               button->setStyleSheet(
                   QStringLiteral("color:%1;").arg(color));
             connect(button, &QPushButton::clicked, this,
                     [fn, button]() { fn(button); });
-            opsLayout->addWidget(button);
+            opsLayout->addWidget(button, opIndex / 3, opIndex % 3);
+            ++opIndex;
           };
           auto selectOrToast = [this, taskId]() -> bool {
             if (selectLoopTask(taskId)) return true;
@@ -1003,7 +1021,6 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
                     if (selectOrToast()) loopDelete();
                   });
           }
-          opsLayout->addStretch(1);
           m_loopTable->setCellWidget(row, 12, ops);
         }
         m_loopTable->setUpdatesEnabled(true);
