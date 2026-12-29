@@ -1145,3 +1145,46 @@ def test_resume_after_stop_regenerates_oem_with_new_station_ip(mocker):
 
     assert task.cfg["station_ip"] == "10.80.40.55"
     assert len(wrote) == 1
+
+
+def test_pass_prefetches_next_device_before_waiting_power_off(mocker):
+    """PASS 后先领下一 Device SN、更新显示、写下一轮 OEM，再去等离线。"""
+    task = _bare_task()
+    updates = {}
+    task._update = lambda **kw: updates.update(kw)
+    order = []
+    claims = [
+        {"device_sn": "DEV1", "sn": "SN1", "mac0": "", "mac1": ""},
+        {"device_sn": "DEV2", "sn": "SN2", "mac0": "", "mac1": ""},
+    ]
+
+    def claim():
+        item = claims.pop(0)
+        order.append("claim:" + item["device_sn"])
+        return item
+
+    def write_oem(item):
+        order.append("write:" + item["device_sn"])
+
+    task._claim_item = claim
+    task._write_oem_item = write_oem
+    started = []
+    task._start_test = lambda ds: started.append(ds) or "T1"
+    task._wait_test = lambda tid: (True, [], "")
+
+    def wait_down():
+        order.append("wait_down")
+        assert updates["current_device_sn"] == "DEV2"
+        return False                         # 旧板一直在，只跑一轮
+
+    task._wait_for_ssh_down = wait_down
+    con = mocker.MagicMock()
+    mocker.patch("backend.services.interface_loop._db", return_value=con)
+    mocker.patch("backend.services.idh_service.set_work_order_sn_claim")
+
+    task._run()
+
+    assert started == ["DEV1"]
+    assert order == ["claim:DEV1", "write:DEV1", "claim:DEV2", "write:DEV2", "wait_down"]
+    assert updates["current_device_sn"] == "DEV2"
+    assert updates["current_step"] == "waiting_unplug"
