@@ -256,7 +256,8 @@ def ensure_task_tables() -> None:
                          ("idh_task_id", "TEXT"),
                          ("tftp_done", "INTEGER DEFAULT 0"),
                          ("tftp_total", "INTEGER DEFAULT 0"),
-                         ("atft_clear", "TEXT")):
+                         ("atft_clear", "TEXT"),
+                         ("prefetched_pending", "INTEGER DEFAULT 0")):
             if col not in cols:
                 con.execute(f"ALTER TABLE station_tasks ADD COLUMN {col} {typ}")
         con.commit()
@@ -328,6 +329,10 @@ class StationTask:
         self._round_board_identity: dict = {}
         self._board_swap_confirmed = False
         self._tcp_fail_count = 0
+        self._prefetched_pending = int(cfg.get("prefetched_pending") or 0) if cfg else 0
+        # 上一轮实际测试的 SN/MAC id（mark_defective 只针对它，不污染预取号）
+        self._last_tested_sn_id = cfg.get("current_sn_id") if cfg else None
+        self._last_tested_mac_id = cfg.get("current_mac_id") if cfg else None
         self._consecutive = int(cfg.get("consecutive_failures") or 0)
         self._cycle = int(cfg.get("current_cycle") or 0)
         # 工位租约：暂停不释放；停止/结束/异常释放
@@ -548,9 +553,21 @@ class StationTask:
         return self.manager.get(self.task_id)
 
     def mark_defective(self) -> dict:
-        """标记当前产品不良：SN/MAC 置为 defective，不再分配；任务停止。"""
-        sna = self.cfg.get("current_sn_id")
-        maca = self.cfg.get("current_mac_id")
+        """标记当前产品不良：SN/MAC 置为 defective，不再分配；任务停止。
+
+        R3：PASS 后已预取下一号时 current_* 已指向预取号，不能把预取号标
+        defective；只针对上一轮实际测试的 SN/MAC（_last_tested_*）。
+        """
+        prefetched = getattr(self, "_prefetched_pair", None)
+        sna = getattr(self, "_last_tested_sn_id", None)
+        maca = getattr(self, "_last_tested_mac_id", None)
+        if sna is None and not prefetched:
+            sna = self.cfg.get("current_sn_id")
+            maca = self.cfg.get("current_mac_id")
+        if sna is None and prefetched:
+            self._log("当前显示为已预取下一号，拒绝标记不良（不会污染预取号）")
+            self.cancel(release_pool=False)
+            return self.manager.get(self.task_id)
         con = _db()
         try:
             for table, rid in (("oem_sn_pool", sna), ("oem_mac_pool", maca)):
@@ -579,6 +596,11 @@ class StationTask:
         if th and th.is_alive():
             th.join(timeout=10)
         self._prefetched_pair = None
+        self._prefetched_pending = 0
+        try:
+            self._update(prefetched_pending=0)
+        except Exception:
+            pass
         self._lease_stop_heartbeat()
         self._lease_release()
         if self._oem_burned_for_current():
@@ -1324,11 +1346,11 @@ class StationTask:
         - `confirm_board_swap` 置 `_board_swap_confirmed` 是唯一人工放行（放行一次）。
         """
         step = str(self.cfg.get("current_step") or "")
-        # 服务重启后内存 _prefetched_pair 丢失，但 current_cycle>=1 且
-        # current_step=waiting_* 表示上一轮已 PASS 并已预取下一号，同样要复查
+        # 服务重启后内存 _prefetched_pair 丢失，但 DB 标记 prefetched_pending=1
+        # 表示上一轮已 PASS 并已预取下一号，同样要复查（仅该情况，不误伤普通恢复）
         persisted_prefetch = (
             step in ("waiting_power_off", "waiting_board_swap")
-            and int(self.cfg.get("current_cycle") or 0) >= 1)
+            and int(getattr(self, "_prefetched_pending", 0) or 0) == 1)
         if not self._prefetched_pair and not persisted_prefetch:
             return True
         if getattr(self, "_board_swap_confirmed", False):
@@ -1495,17 +1517,19 @@ class StationTask:
                 # 2) 自动取号：优先沿用 PASS 后预取好的下一组（已生成 OEM），
                 #    其次上一轮失败保留的号，最后才新取 unused
                 is_se13 = str(line or "").upper() == "SE13"
+                # R1：任何路径启动下一轮前先过统一 guard（含服务重启后
+                # 内存 _prefetched_pair 丢失但处于 waiting_power_off 的情况）
+                if not self._ensure_board_offline_before_next_round():
+                    if self._stop.is_set():
+                        break
+                    if not self._wait_if_paused():
+                        break
+                    continue
                 if self._prefetched_pair:
-                    # R1：使用预取号启动下一轮前，必须确认旧板已离线/换板；
-                    # 未断电（心跳仍在线）/未确认 → 重新暂停，不能直接用新 SN/OEM 开测
-                    if not self._ensure_board_offline_before_next_round():
-                        if self._stop.is_set():
-                            break
-                        if not self._wait_if_paused():
-                            break
-                        continue
                     sn, mac = self._prefetched_pair
                     self._prefetched_pair = None
+                    self._prefetched_pending = 0
+                    self._update(prefetched_pending=0)
                     self._log(
                         f"沿用 PASS 后预取的下一号 SN id={sn['id']} {sn['sn0']}"
                         + (f" / MAC id={mac['id']} {mac['mac0']}" if mac else ""))
@@ -1517,6 +1541,8 @@ class StationTask:
                         sn, mac = self._wait_for_next_ids(line)
                 if not sn or (not mac and not is_se13):
                     break
+                self._last_tested_sn_id = sn["id"]
+                self._last_tested_mac_id = (mac["id"] if mac else None)
                 self._cycle += 1
                 self._update(current_cycle=self._cycle, current_sn=sn["sn0"],
                              current_mac=(mac["mac0"] if mac else ""),
@@ -1743,6 +1769,8 @@ class StationTask:
                         message=(f"本轮通过，已预取下一号 {next_sn['sn0']}，"
                                  "等待旧板断电/换板"))
                     self._prefetched_pair = (next_sn, next_mac)
+                    self._prefetched_pending = 1
+                    self._update(prefetched_pending=1)
                     self._log(
                         f"已预取下一号 SN id={next_sn['id']} {next_sn['sn0']}"
                         + (f" / MAC id={next_mac['id']} {next_mac['mac0']}"
@@ -1784,12 +1812,16 @@ class StationTask:
                         break
                     if outcome != "new_board":
                         break
+                    # 已确认旧板离线/重新上线：清 waiting step，避免循环顶 guard 再查一次
+                    self._update(current_step="idle")
                     self._log("已确认旧板离线/设备重新上线，进入下一轮测试")
                 if self._consecutive >= max_consecutive:
                     raise RuntimeError(f"连续失败 {self._consecutive} 轮，任务停机")
             if self._stop.is_set():
                 status = "stopped"
                 self._prefetched_pair = None
+                self._prefetched_pending = 0
+                self._update(prefetched_pending=0)
                 self._release_claims()
                 self._update(status="stopped", message="已取消", finished_at=_now(),
                              current_step="stopped", current_flow_id="")
@@ -1798,6 +1830,14 @@ class StationTask:
             logger.exception("工位任务异常")
             self._log(f"任务异常: {e}")
             status = "failed"
+            # R4：异常退出清掉预取号引用（由 _release_claims 按号池状态处理）
+            self._prefetched_pair = None
+            self._prefetched_pending = 0
+            self._board_swap_confirmed = False
+            try:
+                self._update(prefetched_pending=0)
+            except Exception:
+                pass
             # 测试失败时保留本工位号用于重测；只有主动取消/停止才释放
             if self._stop.is_set():
                 self._release_claims()

@@ -41,6 +41,9 @@ def _make_task(events, updates, line="SM13", current_sn_id=1, current_sn="SN0",
         task.cfg.update(kw)
     task._update = _update
     task._prefetched_pair = None
+    task._prefetched_pending = 0
+    task._last_tested_sn_id = None
+    task._last_tested_mac_id = None
     task._last_passed_identity = {}
     task._round_board_identity = {}
     task._board_swap_confirmed = False
@@ -330,6 +333,7 @@ def test_r1_guard_after_restart_persisted_waiting_step(mocker):
     task.cfg["current_step"] = "waiting_power_off"
     task.cfg["current_cycle"] = 3
     task._prefetched_pair = None
+    task._prefetched_pending = 1
     task._wait_for_board_power_off = mocker.Mock(return_value=("timeout", {}))
     assert task._ensure_board_offline_before_next_round() is False
     assert task._pause.is_set()
@@ -344,6 +348,125 @@ def test_r1_guard_not_applied_first_round(mocker):
     task.cfg["current_step"] = "waiting_power_off"
     task.cfg["current_cycle"] = 0
     task._prefetched_pair = None
+    task._prefetched_pending = 0
     task._wait_for_board_power_off = mocker.Mock(return_value=("timeout", {}))
     assert task._ensure_board_offline_before_next_round() is True
     task._wait_for_board_power_off.assert_not_called()
+
+
+def test_r1_resume_after_board_offline_allows_next_round(mocker):
+    """R1：超时暂停→断电后 resume→允许第二轮 fm.start（用预取 SN1）。"""
+    events, updates = [], []
+    task = _make_task(events, updates)
+    nxt = ({"id": 2, "sn0": "SN1", "sn1": "DEV1", "status": "used"},
+           {"id": 12, "mac0": "M1", "mac1": "M1B", "status": "used"})
+    # 第一次等待：timeout；resume 后第二次等待：new_board
+    outcomes = [("timeout", {}), ("new_board", {})]
+    _patch_common(mocker, task, events, nxt, poweroff_return=("timeout", {}))
+    task._wait_for_board_power_off = mocker.Mock(
+        side_effect=lambda *a, **k: (outcomes.pop(0) if outcomes
+                                     else ("new_board", {})))
+    fm = _FakeFM(events, [
+        {"status": "done", "step": "done", "progress": {"passed": 1}},
+        {"status": "aborted", "step": "testing", "progress": {}},
+    ], task)
+    mocker.patch.object(station_loop, "get_flow_manager", return_value=fm)
+    seq = iter([True, True, True, False])
+    task._wait_if_paused = lambda: next(seq, False)
+    task._ensure_board_offline_before_next_round = lambda: True  # 聚焦 PASS 等待路径
+
+    task._run()
+
+    starts = [e for e in events if e[0] == "fm_start"]
+    assert len(starts) == 2 and starts[1][2] == "SN1"
+
+
+def test_r3_mark_defective_does_not_touch_prefetched_pair(tmp_path, mocker):
+    """R3：已预取下一号时 mark_defective 只标上一轮实际测试号，不污染预取号。"""
+    import sqlite3
+    from backend.config import Config
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    for t in ("oem_sn_pool", "oem_mac_pool"):
+        con.execute(f"CREATE TABLE {t}(id INTEGER PRIMARY KEY, status TEXT, "
+                    "reserve_token TEXT, reserved_at TEXT)")
+        con.execute(f"INSERT INTO {t}(id,status) VALUES(1,'used')")
+        con.execute(f"INSERT INTO {t}(id,status) VALUES(2,'used')")
+    con.commit()
+    con.close()
+
+    task = object.__new__(station_loop.StationTask)
+    task.task_id = "t-r3"
+    task.cfg = {"current_sn_id": 2, "current_mac_id": 2}  # 已指向预取号 2
+    task._prefetched_pair = ({"id": 2}, {"id": 2})
+    task._last_tested_sn_id = 1
+    task._last_tested_mac_id = 1
+    task._log = lambda msg: None
+    task.cancel = lambda release_pool=True: None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+
+    task.mark_defective()
+
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        sn1 = con.execute("SELECT status FROM oem_sn_pool WHERE id=1").fetchone()[0]
+        sn2 = con.execute("SELECT status FROM oem_sn_pool WHERE id=2").fetchone()[0]
+        mac1 = con.execute("SELECT status FROM oem_mac_pool WHERE id=1").fetchone()[0]
+        mac2 = con.execute("SELECT status FROM oem_mac_pool WHERE id=2").fetchone()[0]
+    finally:
+        con.close()
+    assert sn1 == "defective" and mac1 == "defective"
+    assert sn2 == "used" and mac2 == "used"
+
+
+def test_r3_mark_defective_rejects_when_only_prefetched(tmp_path, mocker):
+    """R3：只有预取号、没有上一轮测试号时拒绝标不良，不污染预取号。"""
+    import sqlite3
+    from backend.config import Config
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    for t in ("oem_sn_pool", "oem_mac_pool"):
+        con.execute(f"CREATE TABLE {t}(id INTEGER PRIMARY KEY, status TEXT, "
+                    "reserve_token TEXT, reserved_at TEXT)")
+        con.execute(f"INSERT INTO {t}(id,status) VALUES(2,'used')")
+    con.commit()
+    con.close()
+
+    task = object.__new__(station_loop.StationTask)
+    task.task_id = "t-r3b"
+    task.cfg = {"current_sn_id": 2, "current_mac_id": 2}
+    task._prefetched_pair = ({"id": 2}, {"id": 2})
+    task._last_tested_sn_id = None
+    task._last_tested_mac_id = None
+    task._log = lambda msg: None
+    task.cancel = lambda release_pool=True: None
+    task.manager = mocker.Mock()
+    task.manager.get.return_value = {}
+
+    task.mark_defective()
+
+    con = sqlite3.connect(str(tmp_path / "results.db"))
+    try:
+        assert con.execute("SELECT status FROM oem_sn_pool WHERE id=2").fetchone()[0] == "used"
+        assert con.execute("SELECT status FROM oem_mac_pool WHERE id=2").fetchone()[0] == "used"
+    finally:
+        con.close()
+
+
+def test_r4_exception_clears_prefetched_pair(mocker):
+    """R4：异常退出时清 _prefetched_pair。"""
+    events, updates = [], []
+    task = _make_task(events, updates)
+    task._prefetched_pair = ({"id": 2, "sn0": "SN1"}, {"id": 12, "mac0": "M1"})
+    task._prefetched_pending = 1
+    task._update = lambda **kw: updates.append(kw)
+    task._release_claims = lambda force=False: None
+    task._lease_stop_heartbeat = lambda: None
+    task._lease_release = lambda: None
+    mocker.patch.object(station_loop, "get_flow_manager",
+                        return_value=mocker.Mock())
+    task._wait_if_paused = mocker.Mock(side_effect=RuntimeError("boom"))
+    task._run()
+    assert task._prefetched_pair is None
+    assert any(u.get("status") == "failed" for u in updates)
