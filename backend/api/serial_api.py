@@ -18,6 +18,7 @@ router = APIRouter(prefix="/api/v1/serial", tags=["serial"])
 class OpenRequest(BaseModel):
     port: str
     baudrate: int = 115200
+    watch_boot: bool = False  # true 时按启动关键字推导进度/卡死
 
 
 class CloseRequest(BaseModel):
@@ -37,7 +38,8 @@ def list_ports():
 @router.post("/open")
 def open_port(req: OpenRequest):
     try:
-        return {"code": 0, "data": monitor.open_session(req.port, req.baudrate)}
+        return {"code": 0, "data": monitor.open_session(
+            req.port, req.baudrate, watch_boot=req.watch_boot)}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:

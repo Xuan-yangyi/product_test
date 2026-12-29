@@ -18,6 +18,8 @@ from typing import Optional
 import serial
 from serial.tools import list_ports as _list_ports
 
+from .production.boot_progress import BootTracker
+
 BUFFER_BYTES = 512 * 1024
 IDLE_SECONDS = 600
 
@@ -112,9 +114,11 @@ def _display_label(port: str) -> str:
 
 
 class SerialSession:
-    def __init__(self, port: str, baudrate: int):
+    def __init__(self, port: str, baudrate: int, watch_boot: bool = False):
         self.port = port
         self.baudrate = int(baudrate)
+        self.watch_boot = bool(watch_boot)
+        self.tracker = BootTracker() if self.watch_boot else None
         self.session_id = f"ser-{int(time.time() * 1000)}-{id(self) % 10000}"
         self.started_at = time.time()
         self.last_rx = time.time()
@@ -139,6 +143,8 @@ class SerialSession:
                 chunk = self._ser.read(4096)
                 if not chunk:
                     continue
+                if self.tracker is not None:
+                    self.tracker.feed(chunk.decode("utf-8", "replace"))
                 with self._buf_lock:
                     self._buf += chunk
                     self.total += len(chunk)
@@ -176,13 +182,17 @@ class SerialSession:
         return int(n or 0)
 
 
-def open_session(port: str, baudrate: int = 115200) -> dict:
+def open_session(port: str, baudrate: int = 115200,
+                 watch_boot: bool = False) -> dict:
     if not port:
         raise ValueError("缺少 port")
     real = os.path.realpath(port)
     with _lock:
         for sess in _sessions.values():
             if os.path.realpath(sess.port) == real and not sess.closed:
+                if watch_boot and sess.tracker is None:
+                    sess.watch_boot = True
+                    sess.tracker = BootTracker()
                 return _info(sess, existing=True)
         others = _openers(real)
         if others:
@@ -192,7 +202,7 @@ def open_session(port: str, baudrate: int = 115200) -> dict:
                 "同时读一个串口会互相抢数据，请先退出该程序（minicom 用 Ctrl-A X）再重试。"
             )
         try:
-            sess = SerialSession(port, baudrate)
+            sess = SerialSession(port, baudrate, watch_boot=watch_boot)
         except Exception as exc:
             raise RuntimeError(f"打开串口失败：{exc}") from exc
         _sessions[sess.session_id] = sess
@@ -208,6 +218,7 @@ def _info(sess: SerialSession, existing: bool = False) -> dict:
         "existing": existing,
         "closed": sess.closed,
         "error": sess.error,
+        "watch_boot": sess.watch_boot,
     }
 
 
@@ -234,6 +245,7 @@ def tail(session_id: str, offset: int = 0) -> dict:
         "next": nxt,
         "closed": closed or time.time() - sess.last_rx > IDLE_SECONDS,
         "error": sess.error,
+        "progress": sess.tracker.snapshot() if sess.tracker else None,
     }
 
 

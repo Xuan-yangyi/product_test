@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -41,11 +42,16 @@ SerialMonitorDialog::SerialMonitorDialog(ApiClient *api, QWidget *parent)
   m_toggle->setObjectName(QStringLiteral("primary"));
   m_clear = new QPushButton(QStringLiteral("清屏"), this);
   m_save = new QPushButton(QStringLiteral("保存 log"), this);
+  m_watchBoot = new QCheckBox(QStringLiteral("监视启动"), this);
+  m_watchBoot->setToolTip(
+      QStringLiteral("勾选后：先点开始，再给 DUT 断电重上电；"
+                     "平台按 U-Boot/内核/登录关键字推启动进度，20 秒无输出判失败"));
 
   top->addWidget(new QLabel(QStringLiteral("端口"), this));
   top->addWidget(m_port, 1);
   top->addWidget(new QLabel(QStringLiteral("波特率"), this));
   top->addWidget(m_baud);
+  top->addWidget(m_watchBoot);
   top->addWidget(m_toggle);
   top->addWidget(m_clear);
   top->addWidget(m_save);
@@ -55,6 +61,34 @@ SerialMonitorDialog::SerialMonitorDialog(ApiClient *api, QWidget *parent)
   m_status->setObjectName(QStringLiteral("muted"));
   m_status->setWordWrap(true);
   root->addWidget(m_status);
+
+  auto *progressRow = new QVBoxLayout();
+  progressRow->setSpacing(4);
+  m_bootBar = new QProgressBar(this);
+  m_bootBar->setRange(0, 100);
+  m_bootBar->setValue(0);
+  m_bootBar->setTextVisible(true);
+  m_bootBar->setFormat(QStringLiteral("启动 %p%"));
+  m_bootLabel = new QLabel(QStringLiteral("等待上电"), this);
+  m_bootLabel->setObjectName(QStringLiteral("muted"));
+  m_bootLabel->setWordWrap(true);
+  auto *bootRow = new QHBoxLayout();
+  bootRow->addWidget(m_bootBar, 1);
+  bootRow->addWidget(m_bootLabel, 2);
+  progressRow->addLayout(bootRow);
+
+  m_caseBar = new QProgressBar(this);
+  m_caseBar->setRange(0, 100);
+  m_caseBar->setValue(0);
+  m_caseBar->setTextVisible(true);
+  m_caseBar->setFormat(QStringLiteral("用例 0/0"));
+  m_caseLabel = new QLabel(QString(), this);
+  m_caseLabel->setObjectName(QStringLiteral("muted"));
+  auto *caseRow = new QHBoxLayout();
+  caseRow->addWidget(m_caseBar, 1);
+  caseRow->addWidget(m_caseLabel, 2);
+  progressRow->addLayout(caseRow);
+  root->addLayout(progressRow);
 
   m_log = new QPlainTextEdit(this);
   m_log->setReadOnly(true);
@@ -146,8 +180,9 @@ void SerialMonitorDialog::startMonitor() {
   m_toggle->setEnabled(false);
   m_status->setText(QStringLiteral("正在打开 %1 …").arg(port));
   QJsonObject body{{QStringLiteral("port"), port},
-                   {QStringLiteral("baudrate"),
-                    m_baud->currentData().toInt()}};
+                   {QStringLiteral("baudrate"), m_baud->currentData().toInt()},
+                   {QStringLiteral("watch_boot"), m_watchBoot->isChecked()}};
+  resetProgress();
   m_api->post(QStringLiteral("serial/open"), body,
               [this](const QJsonDocument &doc, bool ok, const QString &err) {
                 m_toggle->setEnabled(true);
@@ -200,6 +235,8 @@ void SerialMonitorDialog::pollTail() {
     const QString text = data.value(QStringLiteral("data")).toString();
     if (!text.isEmpty()) appendText(text);
     m_offset = static_cast<qint64>(data.value(QStringLiteral("next")).toDouble());
+    const QJsonValue progress = data.value(QStringLiteral("progress"));
+    if (progress.isObject()) applyProgress(progress.toObject());
     if (data.value(QStringLiteral("closed")).toBool()) {
       const QString e = data.value(QStringLiteral("error")).toString();
       m_status->setText(e.isEmpty() ? QStringLiteral("会话已关闭（端口断开或空闲超时）")
@@ -209,6 +246,57 @@ void SerialMonitorDialog::pollTail() {
       if (m_toggle) m_toggle->setText(QStringLiteral("开始"));
     }
   });
+}
+
+void SerialMonitorDialog::resetProgress() {
+  if (!m_bootBar) return;
+  m_bootBar->setValue(0);
+  m_bootBar->setStyleSheet(QString());
+  m_bootBar->setFormat(QStringLiteral("启动 %p%"));
+  m_bootLabel->setText(QStringLiteral("等待上电"));
+  m_caseBar->setRange(0, 100);
+  m_caseBar->setValue(0);
+  m_caseBar->setFormat(QStringLiteral("用例 0/0"));
+  m_caseLabel->clear();
+}
+
+void SerialMonitorDialog::applyProgress(const QJsonObject &progress) {
+  if (!m_bootBar) return;
+  const int percent = progress.value(QStringLiteral("percent")).toInt();
+  const QString stageLabel =
+      progress.value(QStringLiteral("stage_label")).toString();
+  const QString status = progress.value(QStringLiteral("status")).toString();
+  const QString hint = progress.value(QStringLiteral("hint")).toString();
+  const bool failed = status != QStringLiteral("ok") && !status.isEmpty();
+  m_bootBar->setValue(percent);
+  m_bootBar->setFormat(QStringLiteral("启动 %1%").arg(percent));
+  m_bootBar->setStyleSheet(failed
+      ? QStringLiteral("QProgressBar::chunk{background:#dc2626;}")
+      : QString());
+  QString text = stageLabel;
+  if (failed) text += QStringLiteral(" · 失败：%1").arg(status);
+  if (!hint.isEmpty()) text += QStringLiteral(" — ") + hint;
+  m_bootLabel->setText(text);
+  // 失败要第一时间让人看到，不用等用户翻 log
+  if (failed && m_status)
+    m_status->setText(QStringLiteral("启动失败（%1）：%2").arg(status, hint));
+
+  const QJsonObject test = progress.value(QStringLiteral("test")).toObject();
+  const int done = test.value(QStringLiteral("done")).toInt();
+  const int total = test.value(QStringLiteral("total")).toInt();
+  if (total > 0) {
+    m_caseBar->setRange(0, total);
+    m_caseBar->setValue(qMin(done, total));
+    m_caseBar->setFormat(QStringLiteral("用例 %1/%2").arg(done).arg(total));
+  }
+  const QString current = test.value(QStringLiteral("current")).toString();
+  const QString failedCase = test.value(QStringLiteral("failed")).toString();
+  if (!failedCase.isEmpty()) {
+    m_caseBar->setStyleSheet(QStringLiteral("QProgressBar::chunk{background:#dc2626;}"));
+    m_caseLabel->setText(QStringLiteral("失败用例：%1").arg(failedCase));
+  } else if (!current.isEmpty()) {
+    m_caseLabel->setText(QStringLiteral("当前：%1").arg(current));
+  }
 }
 
 void SerialMonitorDialog::appendText(const QString &text) {
