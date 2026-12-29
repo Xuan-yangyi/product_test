@@ -193,17 +193,53 @@ def test_wait_heartbeat_fast_power_off_then_new_board(mocker):
     assert ident["device_sn"] == "NEW-SN"
 
 
-def test_wait_heartbeat_same_board_reboot_pauses(mocker):
+def test_wait_heartbeat_same_board_still_online_does_not_advance(mocker):
+    """同一块板仍心跳在线（未断电）→ 等待超时，不进入下一轮。"""
     task = _hb_task(mocker)
     listener, store = _install_listener(mocker)
     old = {"device_sn": "OLD-SN", "boot_id": "B1", "board_uid": "U1", "mac": "AA"}
     store.ingest({"magic": hb.MAGIC, "test_id": "tid-hb", "device_sn": "OLD-SN",
                   "boot_id": "B2", "board_uid": "U1", "mac": "AA", "seq": 2},
                  addr="10.0.0.5", token="")
+    # 心跳持续在线：每次 sleep 推进时间到超时
+    t = [time.time()]
+    mocker.patch("backend.services.production.station_loop.time.time",
+                 side_effect=lambda: t.__setitem__(0, t[0] + 5) or t[0])
     mocker.patch("backend.services.production.station_loop.time.sleep")
     outcome, _ = task._wait_for_board_power_off(
+        "10.0.0.5", 1.0, old_identity=old)
+    assert outcome == "timeout"
+
+
+def test_wait_heartbeat_offline_same_device_sn_reboot_advances(mocker):
+    """同 device_sn 断电离线后重新心跳上线 → 按下一台处理（不拦截）。"""
+    task = _hb_task(mocker)
+    listener, store = _install_listener(mocker)
+    old = {"device_sn": "OLD-SN", "boot_id": "B1", "board_uid": "U1", "mac": "AA"}
+    tick = [100.0]
+    store._clock = lambda: tick[0]
+    # 旧心跳最后出现在 100，当前 105 -> 已过期（判离线）
+    store.ingest({"magic": hb.MAGIC, "test_id": "tid-hb", "device_sn": "OLD-SN",
+                  "boot_id": "B1", "board_uid": "U1", "mac": "AA", "seq": 1},
+                 addr="10.0.0.5", token="", now=100.0)
+    tick[0] = 105.0
+    slept = []
+
+    def fake_sleep(_s):
+        slept.append(_s)
+        if len(slept) == 1:
+            # 离线后重新上线（同 device_sn，boot_id 变化）
+            tick[0] = 106.0
+            store.ingest({"magic": hb.MAGIC, "test_id": "tid-hb",
+                          "device_sn": "OLD-SN", "boot_id": "B2",
+                          "board_uid": "U1", "mac": "AA", "seq": 2},
+                         addr="10.0.0.5", token="", now=106.0)
+    mocker.patch("backend.services.production.station_loop.time.sleep",
+                 side_effect=fake_sleep)
+    outcome, ident = task._wait_for_board_power_off(
         "10.0.0.5", 5, old_identity=old)
-    assert outcome == "same_board_reboot"
+    assert outcome == "new_board"
+    assert ident["device_sn"] == "OLD-SN"
 
 
 def test_wait_heartbeat_offline_then_ssh_identity_confirms_new_board(mocker):
@@ -225,7 +261,7 @@ def test_wait_heartbeat_offline_then_ssh_identity_confirms_new_board(mocker):
     assert ident["device_sn"] == "NEW-SN"
 
 
-def test_wait_heartbeat_offline_same_board_reboot_via_ssh(mocker):
+def test_wait_heartbeat_offline_same_board_reboot_via_ssh_advances(mocker):
     task = _hb_task(mocker)
     listener, store = _install_listener(mocker)
     old = {"device_sn": "OLD-SN", "boot_id": "B1", "board_uid": "U1", "mac": "AA"}
@@ -239,7 +275,7 @@ def test_wait_heartbeat_offline_same_board_reboot_via_ssh(mocker):
     mocker.patch("backend.services.production.station_loop.time.sleep")
     outcome, _ = task._wait_for_board_power_off(
         "10.0.0.5", 5, old_identity=old)
-    assert outcome == "same_board_reboot"
+    assert outcome == "new_board"
 
 
 def test_wait_tcp_fallback_needs_two_consecutive_failures(mocker):
@@ -396,3 +432,46 @@ def test_confirm_board_swap_api_route_registered():
     from backend.api import production_api
     paths = [getattr(r, "path", "") for r in production_api.router.routes]
     assert "/api/v1/production/loop/tasks/{task_id}/confirm-board-swap" in paths
+
+
+def test_agent_start_prefers_python_and_falls_back_shell(tmp_path, mocker):
+    """DUT 有 python3 → python agent；无 python3 → shell /dev/udp 回退。"""
+    from backend.config import Config
+    mocker.patch.object(Config, "DATA_DIR", tmp_path)
+    for line in ("SM13", "SE13"):
+        d = tmp_path / f"{line}_test_files"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "dut_heartbeat_agent.py").write_text("print(1)\n", encoding="utf-8")
+        (d / "dut_heartbeat_agent.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    # cfg 用 SM13（找不到则回退 SM13_test_files）
+    cmds = []
+
+    def ssh_py(cmd):
+        cmds.append(cmd)
+        if "command -v python3" in cmd:
+            return "yes"
+        return ""
+
+    res = hb.start_agent_on_dut(ssh_py, "SM13", "t1", task_id="task1",
+                                device_sn="D1")
+    assert res["ok"] and res["kind"] == "python"
+    assert any("dut_heartbeat_agent.py" in c or "pt_heartbeat_agent.py" in c
+               for c in cmds)
+    assert any("nohup setsid python3" in c for c in cmds)
+
+    cmds.clear()
+
+    def ssh_sh(cmd):
+        cmds.append(cmd)
+        if "command -v python3" in cmd:
+            return "no"
+        return ""
+
+    res2 = hb.start_agent_on_dut(ssh_sh, "SM13", "t1", task_id="task1",
+                                 device_sn="D1")
+    assert res2["ok"] and res2["kind"] == "shell_udp"
+    assert any("nohup setsid bash" in c for c in cmds)
+    # 清理命令同时清 python 与 shell agent
+    stop = hb.agent_stop_command()
+    assert "pt_heartbeat_agent.py" in stop and "pt_heartbeat_agent.sh" in stop
+    assert "pkill -f" in stop

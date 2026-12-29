@@ -794,31 +794,30 @@ class StationTask:
     def _wait_for_board_power_off(self, ip: str, timeout: float,
                                   old_identity: dict | None = None
                                   ) -> tuple[str, dict]:
-        """PASS 后等待旧板离线/换板，避免下一轮继续测旧板。
+        """PASS 后等待旧板离线（断电/换板），再允许下一轮开测。
+
+        口径（2026-12-29）：PASS 后断电重启一律进入下一号/新 OEM；device_sn /
+        boot_id 只用于日志/展示/心跳身份记录，不再作为“同板重启请换板”的拦截条件。
 
         返回 (outcome, new_identity)：
-        - "new_board"：确认新板/换板（允许开下一轮）；
-        - "same_board_reboot"/"same_board"/"unknown"：旧板未换/身份无法确认
-          （调用方暂停提示，不换号、不盲测）；
-        - "timeout"：等待超时（调用方暂停提示）；
+        - "new_board"：已观察到旧板离线，且新板/旧板重新上线（允许开下一轮）；
+        - "timeout"：等待离线或新板上线超时（调用方暂停提示）；
         - "stopped"：任务被停止。
 
-        心跳优先（200ms 一包、默认 600ms 判离线、不同 device_sn/board_uid/mac
-        立即判换板；同 device_sn+硬件 UID/MAC+boot_id 变化判同板重启）；
-        心跳缺失时回退快速 TCP 22 探测（1s 超时、1s 间隔、连续 2 次失败判离线），
-        并读取板端身份比对（DEVICE_SN 为主，boot_id 只判重启，硬件 UID/MAC 兜底）。
+        判定：
+        - 心跳优先（200ms 一包、默认 600ms 无包判离线）；只要心跳仍持续在线，
+          同一块板未断电 → 不进入下一轮；
+        - 一旦心跳消失/超时判旧板离线，随后无论新板 device_sn 是否相同（同板
+          断电重启也按下一台处理），都允许使用已预取的下一号开测；
+        - 心跳缺失回退快速 TCP 22 探测（1s 超时、1s 间隔、连续 2 次失败判离线）。
         """
         if not ip:
             return "new_board", {}
         old = old_identity or {}
         hb_cfg: dict = {}
-        classify_board_change = None
         get_heartbeat_listener = None
         try:
-            from .dut_heartbeat import (
-                classify_board_change, heartbeat_config,
-                get_heartbeat_listener,
-            )
+            from .dut_heartbeat import heartbeat_config, get_heartbeat_listener
             hb_cfg = heartbeat_config()
         except Exception:
             pass
@@ -842,12 +841,15 @@ class StationTask:
                 "mac": rec.get("mac") or "",
             }
 
-        def _compare(ident: dict) -> str:
-            if classify_board_change is None:
-                return "unknown"
-            return classify_board_change(old, ident)
+        def _hb_now() -> dict | None:
+            if listener is None or not test_id:
+                return None
+            try:
+                return listener.store.get(test_id, grace=grace)
+            except Exception:
+                return None
 
-        # 1) 旧板离线检测：心跳在线期间观察身份变化；心跳 > grace 无包判离线
+        # 1) 等旧板离线：心跳持续在线（同一块板未断电）不能进入下一轮
         offline = False
         while time.time() < deadline:
             if self._stop.is_set():
@@ -855,40 +857,37 @@ class StationTask:
             if paused_ev is not None and paused_ev.is_set() \
                     and not self._wait_if_paused():
                 return "stopped", {}
-            hb = (listener.store.get(test_id, grace=grace)
-                  if listener is not None and test_id else None)
+            hb = _hb_now()
             if hb is not None:
                 if float(hb.get("age") or 0.0) <= grace:
                     ident = _hb_ident(hb)
-                    verdict = _compare(ident)
-                    if verdict == "new_board":
+                    old_sn = str(old.get("device_sn") or "").strip()
+                    new_sn = str(ident.get("device_sn") or "").strip()
+                    if old_sn and new_sn and old_sn.upper() != new_sn.upper():
+                        # 旧板已不再心跳、出现新板身份：按换板处理，允许下一轮
                         self._log(
-                            f"心跳确认换板: {old.get('device_sn', '')} -> "
-                            f"{ident.get('device_sn', '')}")
+                            f"心跳显示新板身份变化: {old_sn} -> {new_sn}"
+                            "（记录用，不拦截）")
                         return "new_board", ident
-                    if verdict == "same_board_reboot":
-                        self._log("心跳检测到同一块板重启，请换板")
-                        return "same_board_reboot", ident
-                    # same_board / unknown：继续等断电
+                    # 同一块板仍在心跳（未断电）→ 继续等，不能当场重烧
                     time.sleep(poll_s)
                     continue
-                # 心跳超时 -> 旧板离线（600ms 快速检测）
                 offline = True
                 self._log(f"心跳超过 {int(grace * 1000)}ms 无包，判旧板离线")
                 break
             # 心跳缺失：快速 TCP 22 探测（1s 超时、1s 间隔、连续 2 次失败）
-            tcp_fail = getattr(self, "_tcp_fail_count", 0)
+            tcp_fail = int(getattr(self, "_tcp_fail_count", 0) or 0)
             if self._fast_tcp_probe(ip):
                 self._tcp_fail_count = 0
-                # 仍在线：可读取板端身份确认是否同板重启/未换
+                # 仍在线：读取身份仅记录日志，不拦截
                 cur = self._read_board_identity(ip)
-                verdict = _compare(cur)
-                if verdict == "new_board":
-                    self._log("TCP/SSH 身份确认换板")
+                old_sn = str(old.get("device_sn") or "").strip()
+                new_sn = str(cur.get("device_sn") or "").strip()
+                if old_sn and new_sn and old_sn.upper() != new_sn.upper():
+                    self._log(
+                        f"SSH 显示新板身份变化: {old_sn} -> {new_sn}"
+                        "（记录用，不拦截）")
                     return "new_board", cur
-                if verdict == "same_board_reboot":
-                    self._log("检测到同一块板重启，请换板")
-                    return "same_board_reboot", cur
                 time.sleep(1.0)
                 continue
             tcp_fail += 1
@@ -899,46 +898,36 @@ class StationTask:
                 break
             time.sleep(1.0)
         if not offline:
-            self._log(f"等待设备断电/换板超时（{int(timeout)}s）")
+            self._log(f"等待设备断电/离线超时（{int(timeout)}s）")
             return "timeout", {}
 
-        # 2) 等新板上线并确认身份（避免旧板重启被当成换板）
+        # 2) 旧板已离线：等设备重新上线（心跳恢复或 TCP 可达）即可开下一轮；
+        #    不比较 device_sn（同板断电重启也按下一台处理），仅记录日志。
         while time.time() < deadline:
             if self._stop.is_set():
                 return "stopped", {}
             if paused_ev is not None and paused_ev.is_set() \
                     and not self._wait_if_paused():
                 return "stopped", {}
-            hb = (listener.store.get(test_id, grace=grace)
-                  if listener is not None and test_id else None)
+            hb = _hb_now()
             if hb is not None and float(hb.get("age") or 0.0) <= grace:
                 ident = _hb_ident(hb)
-                verdict = _compare(ident)
-                if verdict == "new_board":
-                    self._log(
-                        f"心跳确认新板上线: {old.get('device_sn', '')} -> "
-                        f"{ident.get('device_sn', '')}")
-                    return "new_board", ident
-                if verdict == "same_board_reboot":
-                    self._log("检测到同一块板重启，请换板")
-                    return "same_board_reboot", ident
-                time.sleep(poll_s)
-                continue
+                self._log(
+                    f"心跳确认设备重新上线: device_sn={ident.get('device_sn') or '-'} "
+                    f"boot_id={ident.get('boot_id') or '-'}"
+                    f"（旧={old.get('device_sn') or '-'}；记录用，不拦截）")
+                return "new_board", ident
             if hb is None or float(hb.get("age") or 0.0) > grace:
-                # 心跳未恢复：用 TCP 探测新板是否上线
                 if self._fast_tcp_probe(ip):
                     cur = self._read_board_identity(ip)
-                    verdict = _compare(cur)
-                    if verdict == "new_board":
-                        self._log("TCP/SSH 确认新板上线")
-                        return "new_board", cur
-                    if verdict in ("same_board_reboot", "same_board"):
-                        self._log("检测到同一块板重启，请换板")
-                        return verdict, cur
-                    # unknown：fail-safe 继续探测到超时
+                    self._log(
+                        f"TCP/SSH 确认设备重新上线: device_sn="
+                        f"{cur.get('device_sn') or '-'}（记录用，不拦截）")
+                    return "new_board", cur
                 time.sleep(1.0)
                 continue
-        self._log(f"等待新板/换板超时（{int(timeout)}s）")
+            time.sleep(poll_s)
+        self._log(f"等待设备重新上线超时（{int(timeout)}s）")
         return "timeout", {}
 
     def _prefetch_next_pair(self, line: str):
@@ -1731,33 +1720,22 @@ class StationTask:
                                 ip, wait_timeout, old_identity=old_ident)
                         if outcome in ("stopped", "new_board"):
                             break
-                        if outcome == "timeout":
-                            msg = (f"等待断电/换板超时（{int(wait_timeout)}s），下一号 "
-                                   f"{next_sn['sn0']} OEM 已就绪，请断电后恢复任务")
-                            cur_step = "waiting_power_off"
-                        elif outcome == "same_board_reboot":
-                            msg = (f"检测到同一块板重启，请换板（未换号）；下一号 "
-                                   f"{next_sn['sn0']} OEM 已就绪")
-                            cur_step = "waiting_board_swap"
-                        else:
-                            msg = (f"未能确认已换板，请断电换板或点「已换板/继续下一台」"
-                                   f"（下一号 {next_sn['sn0']} OEM 已就绪）")
-                            cur_step = "waiting_board_swap"
+                        # 仅超时暂停；恢复后继续等待断电/重新上线（或用人工兜底确认）
+                        msg = (f"等待断电/设备重新上线超时（{int(wait_timeout)}s），"
+                               f"下一号 {next_sn['sn0']} OEM 已就绪，请断电后恢复任务")
                         self._pause.set()
                         self._resume.clear()
                         self._update(status="paused", pause_requested=1,
-                                     current_step=cur_step, message=msg)
+                                     current_step="waiting_power_off",
+                                     message=msg)
                         self._log(msg)
                         if not self._wait_if_paused():
-                            break
-                        # 恢复后重新检测换板；若人工已确认则下一圈直接放行
-                        if self._stop.is_set():
                             break
                     if self._stop.is_set():
                         break
                     if outcome != "new_board":
                         break
-                    self._log("已确认换板/旧板离线，进入下一轮测试")
+                    self._log("已确认旧板离线/设备重新上线，进入下一轮测试")
                 if self._consecutive >= max_consecutive:
                     raise RuntimeError(f"连续失败 {self._consecutive} 轮，任务停机")
             if self._stop.is_set():

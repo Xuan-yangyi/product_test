@@ -31,6 +31,7 @@ DEFAULT_PORT = 18090
 DEFAULT_INTERVAL_MS = 200
 DEFAULT_GRACE_SECONDS = 0.6
 AGENT_REMOTE_PATH = "/data/pt_heartbeat_agent.py"
+AGENT_SHELL_REMOTE_PATH = "/data/pt_heartbeat_agent.sh"
 
 
 def heartbeat_config(cfg: dict | None = None) -> dict:
@@ -357,12 +358,34 @@ def start_listener_if_enabled() -> dict:
             "error": listener.error}
 
 
-def _agent_script_path(line: str) -> Path:
+def _agent_script_path(line: str, suffix: str = ".py") -> Path:
     line = str(line or "SM13").strip().upper() or "SM13"
-    p = Config.DATA_DIR / f"{line}_test_files" / "dut_heartbeat_agent.py"
+    p = Config.DATA_DIR / f"{line}_test_files" / f"dut_heartbeat_agent{suffix}"
     if p.is_file():
         return p
-    return Config.DATA_DIR / "SM13_test_files" / "dut_heartbeat_agent.py"
+    return Config.DATA_DIR / "SM13_test_files" / f"dut_heartbeat_agent{suffix}"
+
+
+def agent_shell_start_command(line: str, test_id: str, task_id: str = "",
+                              device_sn: str = "", port: int = DEFAULT_PORT,
+                              token: str = "", interval_ms: int = DEFAULT_INTERVAL_MS,
+                              remote_path: str = AGENT_SHELL_REMOTE_PATH) -> str:
+    """shell /dev/udp 回退方案的启动命令（DUT 无 python3 时使用）。"""
+    args = [
+        f"--port {int(port)}",
+        f"--test-id {_sh(test_id)}",
+        f"--task-id {_sh(task_id)}",
+        f"--line {_sh(line)}",
+        f"--device-sn {_sh(device_sn)}",
+        f"--interval-ms {int(interval_ms)}",
+    ]
+    if token:
+        args.append(f"--token {_sh(token)}")
+    return (
+        f"pkill -f {_sh(remote_path)} >/dev/null 2>&1; "
+        f"nohup setsid bash {_sh(remote_path)} " + " ".join(args)
+        + " >/dev/null 2>&1 < /dev/null &"
+    )
 
 
 def agent_start_command(line: str, test_id: str, task_id: str = "",
@@ -398,7 +421,8 @@ def agent_install_command(local_path: Path,
 
 def agent_stop_command(remote_path: str = AGENT_REMOTE_PATH) -> str:
     return (f"pkill -f {_sh(remote_path)} >/dev/null 2>&1; "
-            f"rm -f {_sh(remote_path)}")
+            f"pkill -f {_sh(AGENT_SHELL_REMOTE_PATH)} >/dev/null 2>&1; "
+            f"rm -f {_sh(remote_path)} {_sh(AGENT_SHELL_REMOTE_PATH)}")
 
 
 def _sh(value: str) -> str:
@@ -408,27 +432,56 @@ def _sh(value: str) -> str:
 
 def start_agent_on_dut(ssh_cmd, line: str, test_id: str, task_id: str = "",
                        device_sn: str = "", cfg: dict | None = None) -> dict:
-    """SSH 启动 DUT agent：推送脚本 + nohup 启动；失败返回 error 走 TCP 回退。"""
+    """SSH 启动 DUT agent：推送脚本 + nohup 启动；失败返回 error 走 TCP 回退。
+
+    优先 Python agent；DUT 没有 python3 时回退 shell `/dev/udp` 方案
+    （dut_heartbeat_agent.sh，同样 nohup/setsid 启动）。
+    """
     if not test_id:
         return {"ok": False, "error": "缺少 test_id"}
     hb = heartbeat_config(cfg)
     try:
-        src = _agent_script_path(line)
-        if not src.is_file():
-            return {"ok": False, "error": f"本地 agent 脚本不存在: {src}"}
-        install = agent_install_command(src, AGENT_REMOTE_PATH)
+        src = _agent_script_path(line, ".py")
+        has_py = _has_python3(ssh_cmd)
+        if src.is_file() and has_py:
+            install = agent_install_command(src, AGENT_REMOTE_PATH)
+            out1 = ssh_cmd(install) or ""
+            if "[ssh 失败]" in out1:
+                return {"ok": False, "error": out1[:160]}
+            cmd = agent_start_command(
+                line, test_id, task_id=task_id, device_sn=device_sn,
+                port=hb["port"], token=hb["token"], interval_ms=hb["interval_ms"])
+            out2 = ssh_cmd(cmd) or ""
+            if "[ssh 失败]" in out2:
+                return {"ok": False, "error": out2[:160]}
+            return {"ok": True, "port": hb["port"],
+                    "remote_path": AGENT_REMOTE_PATH, "kind": "python"}
+        sh_src = _agent_script_path(line, ".sh")
+        if not sh_src.is_file():
+            return {"ok": False,
+                    "error": f"本地 agent 脚本不存在: {src} / {sh_src}"}
+        install = agent_install_command(sh_src, AGENT_SHELL_REMOTE_PATH)
         out1 = ssh_cmd(install) or ""
         if "[ssh 失败]" in out1:
             return {"ok": False, "error": out1[:160]}
-        cmd = agent_start_command(
+        cmd = agent_shell_start_command(
             line, test_id, task_id=task_id, device_sn=device_sn,
             port=hb["port"], token=hb["token"], interval_ms=hb["interval_ms"])
         out2 = ssh_cmd(cmd) or ""
         if "[ssh 失败]" in out2:
             return {"ok": False, "error": out2[:160]}
-        return {"ok": True, "port": hb["port"], "remote_path": AGENT_REMOTE_PATH}
+        return {"ok": True, "port": hb["port"],
+                "remote_path": AGENT_SHELL_REMOTE_PATH, "kind": "shell_udp"}
     except Exception as e:
         return {"ok": False, "error": str(e)[:160]}
+
+
+def _has_python3(ssh_cmd) -> bool:
+    try:
+        out = ssh_cmd("command -v python3 >/dev/null 2>&1 && echo yes || echo no")
+        return "yes" in str(out or "") and "[ssh 失败]" not in str(out or "")
+    except Exception:
+        return False
 
 
 def stop_agent_on_dut(ssh_cmd) -> bool:
