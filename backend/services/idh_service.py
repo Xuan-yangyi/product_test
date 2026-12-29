@@ -408,6 +408,22 @@ def sn_pool_claim(test_code: str, station_no: str = "", task_id: str = "",
     return data
 
 
+def sn_pool_borrow(test_code: str, device_sn: str, task_id: str = "",
+                   platform_id_override: str = "") -> dict:
+    """老化借号：只借指定这块板的 SN，不改变它的 used/unused 状态。"""
+    code = normalize_test_code(test_code)
+    if not code:
+        raise ValueError("产测码不能为空")
+    data = _sn_pool_call("POST", f"/public/test/{_quote(code)}/sn/reserve", {
+        "station_no": "",
+        "platform_id": platform_id_override or platform_id(),
+        "task_id": str(task_id or ""),
+        "test_type": "aging",
+        "device_sn": str(device_sn or ""),
+    })
+    return data
+
+
 def sn_pool_renew(test_code: str, device_sn: str, reserve_token: str,
                   test_type: str = "interface") -> dict:
     code = normalize_test_code(test_code)

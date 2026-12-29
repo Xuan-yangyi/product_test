@@ -221,6 +221,21 @@ class TestManager:
         if preset_sn:
             task["serial_number"] = preset_sn
 
+        # 老化只借号：占用这块板自己的 SN，避免与产测同时测同一块板；
+        # 结果不改 used/unused，测试结束后释放（方案：SN 使用与回收 §4.6）
+        if "aging" in _tt:
+            _code = str((params or {}).get("test_code") or "").strip()
+            _sn = preset_sn or str((params or {}).get("device_sn") or "").strip()
+            if _code and _sn:
+                try:
+                    from . import idh_service
+                    info = idh_service.sn_pool_borrow(_code, _sn, task_id=test_id)
+                    task["params"]["aging_borrow_token"] = info.get("reserve_token", "")
+                    task["params"]["aging_borrow_code"] = _code
+                    logger.info(f"[{test_id}] 老化借号成功: {_sn}")
+                except Exception as e:
+                    logger.warning(f"[{test_id}] 老化借号失败（继续测试）: {e}")
+
         self._tests[test_id] = task
         # P1-10：pending 状态也立即落库，服务重启后能审计到“建过但没跑”的任务
         try:
@@ -1424,6 +1439,19 @@ class TestManager:
                 # 集群/手动路径的 SN claim 随测试结果收敛
                 self._settle_identity_claim(
                     test_id, "passed" if new_status == "completed" else "failed")
+                # 老化借号释放：只清 borrow_*，不改 SN 状态
+                _tok = str((task.get("params") or {}).get("aging_borrow_token") or "")
+                if _tok:
+                    try:
+                        from . import idh_service
+                        idh_service.sn_pool_release(
+                            str((task.get("params") or {}).get("aging_borrow_code") or ""),
+                            str(task.get("serial_number") or ""),
+                            _tok, reason="aging_done", test_type="aging")
+                        logger.info(f"[{test_id}] 老化借号已释放")
+                    except Exception as e:
+                        logger.warning(f"[{test_id}] 老化借号释放失败（忽略）: {e}")
+                    task.get("params", {}).pop("aging_borrow_token", None)
             self.result_service.save_test_result(task)
             # 额外落一份结果文件到「数据保存位置」（换机/清库后仍可带走）
             try:

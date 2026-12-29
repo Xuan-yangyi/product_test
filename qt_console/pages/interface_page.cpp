@@ -822,9 +822,27 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
                                     .toString())
                      : task.value(QStringLiteral("name")).toString()));
           m_loopTable->setItem(row, 1, mk(statusText));
-          m_loopTable->setItem(
-              row, 2,
-              mk(task.value(QStringLiteral("current_device_sn")).toString()));
+          // 当前 SN：领到即在 IDH 标记为「使用中」（reserved），停止/取消才释放
+          {
+            const QString curSn =
+                task.value(QStringLiteral("current_device_sn")).toString();
+            const QString snToken =
+                task.value(QStringLiteral("reserve_token")).toString();
+            const bool snInUse =
+                !curSn.isEmpty() && !snToken.isEmpty() &&
+                (status == QStringLiteral("running") ||
+                 status == QStringLiteral("pausing") ||
+                 status == QStringLiteral("paused"));
+            auto *snCell = mk(snInUse ? QStringLiteral("%1 · 使用中").arg(curSn)
+                                      : curSn);
+            if (snInUse) {
+              snCell->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
+              snCell->setToolTip(QStringLiteral(
+                  "该 SN 已被 IDH 标记为使用中（reserved），其它工位领不到；\n"
+                  "任务停止/取消后释放回未测池"));
+            }
+            m_loopTable->setItem(row, 2, snCell);
+          }
           m_loopTable->setItem(
               row, 3,
               mk(task.value(QStringLiteral("last_passed_sn")).toString()));
