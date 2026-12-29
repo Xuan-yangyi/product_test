@@ -1,8 +1,7 @@
-"""以太网回环 eth1 IP：平台配置优先，缺省才回退 SD config.txt。
+"""以太网回环 eth1 IP：SD config.txt 的 eth1ip 优先，平台配置仅兜底。
 
-现场背景：eth_check 原来只从 SD 卡 config.txt 读 eth1ip，导致 SE13 不敢删
-config.txt；config.txt 留在卡上，板子一旦丢 ATFT 重启就进 TFTP 流程卡死。
-现在平台配置 `eth.eth1_ip`（可按产品线覆盖，默认 192.168.1.15）优先。
+用户口径（2026-12-29）：eth1 应先读 SD 卡 config.txt 的 eth1ip，再配置网络；
+平台 `--eth1-ip`（eth.lines.<LINE> / eth.eth1_ip）只在 SD 为空时兜底。
 """
 import subprocess
 from pathlib import Path
@@ -10,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from backend.engine.script_runner import ScriptRunner
-from backend.services.production import flow_manager
+from backend.services.production import flow_manager, startup
 
 
 def _cfg(ip="192.168.1.15", lines=None):
@@ -80,6 +79,61 @@ def test_network_scripts_accept_eth1_ip_arg():
         text = p.read_text(encoding="utf-8")
         assert "--eth1-ip" in text
         assert "PLATFORM_ETH1_IP" in text
-        # 平台值必须覆盖 SD 读出来的 ETH1_IP
-        assert 'ETH1_IP="$PLATFORM_ETH1_IP"' in text
         subprocess.run(["bash", "-n", str(p)], check=True)
+
+
+def test_network_scripts_sd_first_platform_fallback():
+    """SD 的 eth1ip 非空时优先；PLATFORM_ETH1_IP 仅在 SD 为空时兜底。"""
+    root = Path(__file__).resolve().parents[2]
+    se = (root / "data/SE13_test_files/test_network.sh").read_text(encoding="utf-8")
+    sm = (root / "data/SM13_test_files/test_network.sh").read_text(encoding="utf-8")
+    assert se == sm  # 两文件必须保持内容一致
+    for text in (se, sm):
+        # SD 已读到 ETH1_IP → 直接用 SD，不覆盖
+        assert 'if [ -n "$ETH1_IP" ]; then' in text
+        assert "eth1ip 来源: SD config.txt" in text
+        # 仅 SD 为空时走平台兜底
+        assert 'elif [ -n "$PLATFORM_ETH1_IP" ]; then' in text
+        assert "eth1ip 来源: platform" in text
+        assert "eth1ip 来源: 均无" in text
+        # 不允许未判断 SD 就直接覆盖（旧写法）
+        assert 'ETH1_IP="$PLATFORM_ETH1_IP"' in text
+        # 平台赋值必须发生在 SD 判断的 elif 分支内（顺序：SD 判断在前）
+        i_sd = text.index('if [ -n "$ETH1_IP" ]; then')
+        i_plat = text.index('ETH1_IP="$PLATFORM_ETH1_IP"')
+        assert i_sd < i_plat
+        # apply_eth1_runtime 设置 IP 失败立即 print_summary 退出，不再继续 ping
+        rt = text[text.index("apply_eth1_runtime()"):text.index("restore_eth1_runtime()")]
+        assert "ip addr add" in rt and "print_summary" in rt and "return 1" in rt
+        assert "if ! apply_eth1_runtime; then" in text
+    # 文案中立：脚本头/usage/日志不再写 SE13
+    for text in (se, sm):
+        assert "SE13 网络接口测试" not in text
+        assert "网络接口测试" in text
+
+
+def test_config_txt_eth1ip_from_eth_eth1_ip():
+    cfg = {"eth": {"eth1_ip": "192.168.1.21", "lines": {}},
+           "network": {}}
+    body = startup._config_txt(cfg, "192.168.150.1", "192.168.150.3")
+    assert "eth1ip=192.168.1.21\n" in body
+
+
+def test_config_txt_eth1ip_from_eth_lines_priority():
+    cfg = {"eth": {"eth1_ip": "192.168.1.15",
+                   "lines": {"SE13": "192.168.1.16"}},
+           "test": {"test_type": "se13_interface_test"}}
+    body = startup._config_txt(cfg, "192.168.150.1", "192.168.150.3")
+    assert "eth1ip=192.168.1.16\n" in body  # line 覆盖优先于 eth1_ip
+    body2 = startup._config_txt(cfg, "192.168.150.1", "192.168.150.3",
+                                line="SM13")
+    assert "eth1ip=192.168.1.15\n" in body2  # 指定 line 无覆盖 -> eth1_ip
+
+
+def test_config_txt_eth1ip_network_compat():
+    cfg = {"network": {"eth1_ip": "192.168.1.30"}}
+    body = startup._config_txt(cfg, "192.168.150.1", "192.168.150.3")
+    assert "eth1ip=192.168.1.30\n" in body
+    # 都没有 -> 空值（不 crash）
+    body2 = startup._config_txt({}, "192.168.150.1", "192.168.150.3")
+    assert "eth1ip=\n" in body2

@@ -9,7 +9,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 SSH_PEER="${SSH_PEER_HINT:-${SSH_CONNECTION%% *}}"
 # ============================================================================
-# SE13 网络接口测试
+# 网络接口测试
 #
 # 测试内容: 以太网连通性、速率
 # 测试方法简述:
@@ -26,7 +26,7 @@ VERBOSE=0
 ETH0_STATIC_IP=""
 # ping 目标（留空时 eth0 用默认网关、eth1 用 192.168.150.223，保持原行为）
 PING_PEER=""
-# 平台配置下发的 eth1 回环 IP；非空时优先于 SD config.txt
+# 平台配置下发的 eth1 回环 IP；仅当 SD config.txt 未配置 eth1ip 时兜底
 PLATFORM_ETH1_IP=""
 TEST_START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
@@ -96,12 +96,13 @@ TEST_MODULE="NETWORK"
 
 usage() {
     echo "用法: $0 [选项]"
-    echo "  SE13 网络接口测试"
+    echo "  网络接口测试"
     echo "选项:"
     echo "  --help, -h             显示帮助"
     echo "  --verbose, -v          详细输出"
     echo "  --eth0-static-ip IP    手工覆盖 eth0 源地址（产线默认用 SD config.txt 的 ipaddr）"
     echo "                         例: --eth0-static-ip 192.168.150.3（仅调试用）"
+    echo "  --eth1-ip IP           平台兜底 eth1 回环 IP（仅当 SD config.txt 无 eth1ip 时使用）"
     echo "  --peer IP              ping 的目标（默认 eth1 用 192.168.150.224）"
 }
 
@@ -154,13 +155,24 @@ apply_eth1_runtime() {
     ETH1_SAVED_ADDRS=$(ip -4 -o addr show dev eth1 scope global 2>/dev/null | \
                        awk '{print $4}' | tr '\n' ' ')
     run_sudo ip addr flush dev eth1 scope global 2>/dev/null
-    run_sudo ip addr add "${ETH1_IP}/24" dev eth1 2>/dev/null
-    run_sudo ip link set eth1 up 2>/dev/null
+    if ! run_sudo ip addr add "${ETH1_IP}/24" dev eth1 2>/dev/null; then
+        log_fail "eth1: 设置 IP ${ETH1_IP}/24 失败"
+        add_result "以太网连通性" "FAIL" "eth1 IP ${ETH1_IP} 设置失败"
+        print_summary
+        return 1
+    fi
+    if ! run_sudo ip link set eth1 up 2>/dev/null; then
+        log_fail "eth1: 拉起网口失败"
+        add_result "以太网连通性" "FAIL" "eth1 网口拉起失败"
+        print_summary
+        return 1
+    fi
     ETH1_IP_APPLIED=1
     if ! wait_addr eth1 "$ETH1_IP" 10; then
         log_fail "eth1 等待 10s 仍未设置到 ${ETH1_IP}"
         add_result "以太网连通性" "FAIL" "eth1 IP ${ETH1_IP} 设置超时(10s)"
         print_summary
+        return 1
     fi
     log_pass "eth1: IP ${ETH1_IP}/24 设置成功（运行时，不改 netplan）"
 }
@@ -396,17 +408,21 @@ test_eth_basic() {
             add_result "以太网连通性" "FAIL" "未配置 eth1ip（平台与 SD 均为空）"
             eth_fail=$((eth_fail+1))
         else
-            apply_eth1_runtime
-            local target1="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
-            log_info "eth1: src=$ETH1_IP target=$target1"
-            if ping_with_retry eth1 "$target1" 8 "$ETH1_IP"; then
-                eth1_pass=1
-                log_pass "eth1: ping $target1 OK"
-                speed_check eth1
-            else
-                log_fail "eth1: ping $target1 失败"
-                add_result "以太网连通性" "FAIL" "eth1 ping $target1 失败"
+            # 设置 IP 失败时 apply_eth1_runtime 已 print_summary 退出，不再继续 ping
+            if ! apply_eth1_runtime; then
                 eth_fail=$((eth_fail+1))
+            else
+                local target1="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
+                log_info "eth1: src=$ETH1_IP target=$target1"
+                if ping_with_retry eth1 "$target1" 8 "$ETH1_IP"; then
+                    eth1_pass=1
+                    log_pass "eth1: ping $target1 OK"
+                    speed_check eth1
+                else
+                    log_fail "eth1: ping $target1 失败"
+                    add_result "以太网连通性" "FAIL" "eth1 ping $target1 失败"
+                    eth_fail=$((eth_fail+1))
+                fi
             fi
         fi
     fi
@@ -464,9 +480,12 @@ main() {
     parse_args "$@"
     # 不管测试成功失败，退出时恢复原始 netplan；只有真正改过 eth0 IP 才回滚 eth0
     trap 'restore_eth1_runtime; restore_netplan; if [ "$ETH0_ADDR_ADDED" -eq 1 ]; then run_sudo ip addr del "${SD_IPADDR:-$ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi; if [ "$ETH0_IP_APPLIED" -eq 1 ]; then run_sudo ip addr del "${ETH0_STATIC_IP}/24" dev eth0 2>/dev/null; fi' EXIT
-    log_info "SE13 网络接口测试开始"
+    log_info "网络接口测试开始"
     load_sd_config
-    if [ -n "$PLATFORM_ETH1_IP" ]; then
+    # eth1ip 来源优先级：SD config.txt 的 eth1ip > 平台 --eth1-ip（仅兜底）
+    if [ -n "$ETH1_IP" ]; then
+        log_info "eth1ip 来源: SD config.txt (${CONFIG_FILE}): $ETH1_IP（优先，忽略平台配置）"
+    elif [ -n "$PLATFORM_ETH1_IP" ]; then
         case "$PLATFORM_ETH1_IP" in
             *[!0-9.]*|.*|*.|*..*)
                 log_fail "平台配置 eth.eth1_ip 非法: $PLATFORM_ETH1_IP"
@@ -474,7 +493,9 @@ main() {
                 print_summary ;;
         esac
         ETH1_IP="$PLATFORM_ETH1_IP"
-        log_info "eth1ip 使用平台配置: $ETH1_IP（不依赖 SD config.txt）"
+        log_info "eth1ip 来源: platform（SD config.txt 未配置 eth1ip，兜底）: $ETH1_IP"
+    else
+        log_warn "eth1ip 来源: 均无（SD config.txt 与平台配置均为空）→ eth1 测试将 FAIL"
     fi
 
     test_eth_basic
