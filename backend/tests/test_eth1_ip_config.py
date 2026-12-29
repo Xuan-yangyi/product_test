@@ -41,9 +41,15 @@ def test_missing_config_falls_back_to_sd():
 
 
 def test_invalid_config_raises_clear_error():
-    for bad in ("192.168.1", "192.168.1.999", "abc", "192.168.1.15/24"):
+    for bad in ("192.168.1", "192.168.1.999", "abc", "192.168.1.15/24",
+                "192.168.01.5", "000.0.0.0", "1.2.3.4.", ".1.2.3.4", "1..2.3"):
         with pytest.raises(ValueError, match="eth.eth1_ip 非法"):
             flow_manager.eth1_ip_for_test_type("se13_interface_test", _cfg(bad))
+    # 合法边界：单段 0、常规地址
+    assert flow_manager.eth1_ip_for_test_type(
+        "se13_interface_test", _cfg("10.80.40.65")) == "10.80.40.65"
+    assert flow_manager.eth1_ip_for_test_type(
+        "se13_interface_test", _cfg("0.0.0.0")) == "0.0.0.0"
 
 
 def test_runner_no_longer_appends_eth1_ip(monkeypatch):

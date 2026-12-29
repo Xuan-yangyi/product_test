@@ -114,11 +114,27 @@ def eth1_ip_for_test_type(test_type: str, cfg: dict = None) -> str:
     value = str(value).strip()
     if not value:
         return ""
-    parts = value.split(".")
-    if len(parts) != 4 or any(not p.isdigit() or not 0 <= int(p) <= 255
-                              for p in parts):
+    if not _is_valid_ipv4(value):
         raise ValueError(f"平台配置 eth.eth1_ip 非法: {value!r}（需要 IPv4 地址）")
     return value
+
+
+def _is_valid_ipv4(value: str) -> bool:
+    """与 test_network.sh 的 is_valid_ipv4 同口径：拒绝空段/前导零/首尾点/连续点。"""
+    text = str(value or "")
+    if not text or text.startswith(".") or text.endswith(".") or ".." in text:
+        return False
+    parts = text.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit() or not part.isascii():
+            return False
+        if len(part) > 1 and part.startswith("0"):
+            return False
+        if len(part) > 3 or not 0 <= int(part) <= 255:
+            return False
+    return True
 
 
 def _now() -> str:
