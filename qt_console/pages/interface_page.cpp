@@ -850,11 +850,27 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
           // 工位串口：有会话才显示两条进度条，未绑定给明确文案
           const QString serialSession =
               task.value(QStringLiteral("serial_session")).toString();
+          const QString serialPort =
+              task.value(QStringLiteral("serial_port")).toString();
+          const QString serialError =
+              task.value(QStringLiteral("serial_error")).toString();
           if (row < 10) m_rowSerial[row] = serialSession;
           if (serialSession.isEmpty()) {
-            auto *none = mk(QStringLiteral("未绑定串口"));
-            none->setToolTip(QStringLiteral(
-                "到「配置 → 工位/平台」给该工位绑定串口（按 by-id）后重跑任务"));
+            // 三种情况必须分开：没绑 / 绑了但没打开 / 打开了
+            QString text = QStringLiteral("未绑定串口");
+            if (!serialPort.isEmpty()) {
+              text = serialError.isEmpty()
+                         ? QStringLiteral("串口未开启")
+                         : QStringLiteral("串口未开启：%1").arg(serialError.left(60));
+            }
+            auto *none = mk(text);
+            none->setToolTip(
+                serialPort.isEmpty()
+                    ? QStringLiteral("到「配置 → 工位/平台」给该工位绑定串口（按 by-id）后重跑任务")
+                    : QStringLiteral("绑定：%1\n%2")
+                          .arg(serialPort, serialError));
+            if (!serialPort.isEmpty())
+              none->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
             m_loopTable->setItem(row, 10, none);
             m_loopTable->setItem(row, 11, mk(QStringLiteral("—")));
             if (row < 10) {

@@ -118,6 +118,17 @@ class BootTracker:
         if self.status in (STATUS_BOOT_PANIC, STATUS_GARBLED):
             return  # 终态，不再改判
 
+        # no_output / boot_stuck / boot_incomplete 是"等超时"得出的结论：
+        # 后续真出现了更靠后的启动标记，说明板子只是慢/晚给电，必须恢复前进，
+        # 否则一次迟到的输出会把整块板判死（现场实测踩过）。
+        if self.status in (STATUS_NO_OUTPUT, STATUS_BOOT_STUCK,
+                           STATUS_BOOT_INCOMPLETE):
+            if self._marker_rank(text) > self._rank(self._last_good_stage):
+                self.stage = self._last_good_stage
+                self.status = STATUS_OK
+                self.detail = ""
+                self._uboot_seen_at = self._uboot_seen_at or now
+
         if _PANIC_RE.search(text):
             self._fail(STATUS_BOOT_PANIC)
             return
@@ -133,6 +144,19 @@ class BootTracker:
                 self._advance(STAGE_USERSPACE)
             if _TEST_RE.search(text):
                 self._advance(STAGE_TEST)
+
+    def _marker_rank(self, text: str) -> int:
+        """这段输出里最高能证明到哪个阶段（按关键字）。"""
+        rank = self._rank(STAGE_WAITING)
+        if _UBOOT_RE.search(text):
+            rank = max(rank, self._rank(STAGE_UBOOT))
+        if _KERNEL_RE.search(text):
+            rank = max(rank, self._rank(STAGE_KERNEL))
+        if _USERSPACE_RE.search(text):
+            rank = max(rank, self._rank(STAGE_USERSPACE))
+        if _TEST_RE.search(text):
+            rank = max(rank, self._rank(STAGE_TEST))
+        return rank
 
     def mark_test_start(self) -> None:
         if self.stage != STAGE_FAILED:

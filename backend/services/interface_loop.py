@@ -237,6 +237,13 @@ def ensure_tables() -> None:
             # 任务启动时按工位绑定的串口开会话（watch_boot），Qt 用 tail 增量取 log/进度
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN serial_session TEXT DEFAULT ''")
+        if "serial_port" not in cols:
+            # 绑定的 by-id（配置里已绑但打开失败时，UI 要能区分"未绑定"和"没打开"）
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN serial_port TEXT DEFAULT ''")
+        if "serial_error" not in cols:
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN serial_error TEXT DEFAULT ''")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -422,20 +429,43 @@ class InterfaceLoopTask:
         """任务启动时挂上串口：后面每块板上电都能在 Qt 里直接看启动过程。"""
         ser = self._station_serial()
         if not ser:
+            self._update(serial_session="", serial_port="", serial_error="")
             return
         try:
             from ..serial_monitor import open_session
             info = open_session(ser["port_id"], ser["baudrate"], watch_boot=True)
         except Exception as e:
             self._log(f"串口监视未开启（{ser['port_id']}）：{e}")
-            self._update(serial_session="")
+            self._update(serial_session="", serial_port=ser["port_id"],
+                         serial_error=str(e)[:300])
             return
         self._serial_session = info["session"]
-        self._update(serial_session=self._serial_session)
+        self._update(serial_session=self._serial_session,
+                     serial_port=ser["port_id"], serial_error="")
         self._log(f"串口监视已开启：{info.get('tty')} @ {info.get('baudrate')}")
+
+    def _ensure_station_serial(self) -> None:
+        """每块板子前确保串口会话在：任务跑起来后才绑串口、或转换器重插，都要能自愈。
+
+        以前只在 start() 打开一次，配置晚于任务创建时会一直显示"未绑定串口"。
+        """
+        sid = str(getattr(self, "_serial_session", "") or
+                  self.cfg.get("serial_session") or "")
+        if sid:
+            try:
+                from ..serial_monitor import session_alive
+                if session_alive(sid):
+                    return
+            except Exception:
+                pass
+            # 会话已失效：清掉再重开
+            self._serial_session = ""
+            self._update(serial_session="")
+        self._open_station_serial()
 
     def _reset_serial_watch(self) -> None:
         """新板子上电前重置启动进度，避免沿用上一块的阶段/失败态。"""
+        self._ensure_station_serial()
         sid = str(getattr(self, "_serial_session", "") or "")
         if not sid:
             return
@@ -662,7 +692,7 @@ class InterfaceLoopTask:
             logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
         self._update(status="running", message=message,
                      finished_at=None, last_error="", consecutive_failures=0)
-        self._open_station_serial()
+        self._ensure_station_serial()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"if-loop-{self.task_id}")
         self._thread.start()

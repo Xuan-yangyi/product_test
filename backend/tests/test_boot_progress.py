@@ -106,3 +106,38 @@ def test_last_lines_bounded():
         tracker.feed(f"line {i}\r\n")
     assert len(tracker.last_lines()) <= 40
     assert len(tracker._tail_lines) <= 200  # noqa: SLF001 - 缓冲上限是契约
+
+
+def test_no_output_recovers_when_log_arrives_late():
+    """现场实测：迟到的启动 log 不能一直被 no_output 判死。"""
+    tracker, clock = make(no_output_seconds=20)
+    clock.tick(21)
+    assert tracker.snapshot()["status"] == "no_output"
+    tracker.feed("U-Boot 2021.10-00200-g392dcfa4a3\r\nDRAM:  1022 MiB\r\n")
+    snap = tracker.snapshot()
+    assert snap["status"] == "ok"
+    assert snap["stage"] == "uboot"
+    assert snap["percent"] == 25
+    tracker.feed("Starting kernel ...\r\n")
+    assert tracker.snapshot()["percent"] == 55
+
+
+def test_boot_stuck_recovers_when_uboot_appears_later():
+    tracker, clock = make(uboot_deadline_seconds=30)
+    tracker.feed("early noise\r\n")
+    clock.tick(31)
+    assert tracker.snapshot()["status"] == "boot_stuck"
+    tracker.feed("U-Boot 2021.10\r\n")
+    snap = tracker.snapshot()
+    assert snap["status"] == "ok"
+    assert snap["stage"] == "uboot"
+
+
+def test_panic_never_recovers():
+    tracker, clock = make()
+    tracker.feed("Kernel panic - not syncing\r\n")
+    clock.tick(100)
+    tracker.feed("U-Boot 2021.10\r\n")
+    snap = tracker.snapshot()
+    assert snap["status"] == "boot_panic"
+    assert snap["stage"] == "failed"

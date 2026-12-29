@@ -307,6 +307,15 @@ def reset_watch(session_id: str) -> dict:
     return {"reset": True, "session": session_id}
 
 
+def session_alive(session_id: str) -> bool:
+    """会话还在且端口没断（供任务判断是否需要重新挂串口）。"""
+    with _lock:
+        sess = _sessions.get(session_id)
+    if not sess:
+        return False
+    return (not sess.closed_by_user) and (not sess.closed)
+
+
 def write(session_id: str, text: str) -> dict:
     with _lock:
         sess = _sessions.get(session_id)
