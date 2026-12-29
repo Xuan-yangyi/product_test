@@ -209,14 +209,63 @@ GET /api/v1/tests/{test_id}/metrics?from=&to=&step=
 |---|---|---|
 | 采集器 + JSONL + 降级 | 后端 | 1.5d |
 | API `/tests/{id}/metrics` + 降采样 | 后端 | 0.5d |
+| 归档加入 metrics + IDH module_summary | 后端 | 0.5d |
 | Qt 多指标图 + 节点摘要 | QT | 1.5d |
-| 联调/验收（含 bm-smi sudo、JPU/VDEC 负载） | 后端+QT+测试 | 0.5d |
+| 联调/验收（含 bm-smi sudo、JPU/VDEC 负载、IDH 归档） | 后端+QT+测试 | 0.5d |
 
-合计约 **4 人日**。
+合计约 **4.5 人日**。
 
 ---
 
-## 11. 后续（Phase 2）
+## 11. 上传 IDH 平台
+
+现有老化历史通道已经存在（见 `docs/aging-history-idh-api.md`）：
+
+- 元数据：`POST /public/test/{test_code}/aging/history`
+- 归档文件：`POST /public/test/{code}/aging/history/{history_id}/file`，`kind=summary|full`
+
+### 11.1 Phase 1：随老化归档一起上传（不改 IDH 表结构）
+
+1. `aging_archive.archive_test()` 把 `log/aging_metrics_<test_id>.jsonl` 加入归档文件列表；
+2. `zip_archive(summary_only=True/False)` 都包含该文件（体积大时可先降采样到 10s）；
+3. 元数据增加摘要（写入现有 `module_summary`，不改表）：
+
+```json
+"module_summary": {
+  "metrics": {
+    "samples": 720,
+    "temp_max": 61.2,
+    "fan_rpm_max": 3200,
+    "cpu_mhz_max": 2300,
+    "tpu_mhz_max": 1900,
+    "cpu_util_max": 88.0,
+    "tpu_util_max": 74.0,
+    "venc_fps_max": 30,
+    "vdec_fps_max": 60,
+    "jpu_fps_max": 559
+  }
+}
+```
+
+4. IDH 侧无需改表即可保存 zip；用户在老化历史里下载归档即可查看完整 JSONL。
+5. 复用现有 outbox/重试；metrics 文件写入失败时归档继续，只丢 metrics、不影响 aging 结果。
+
+**顺序要求**：任务进入终态时，先停止 sampler 并 flush JSONL，再触发 `aging_archive.zip_archive()` / `upload_aging_history()`；否则会漏最后一段样本。
+
+**体积**：5s 采样、3 天约 5 万行；JSONL 压缩后通常 < 10MB，远低于 IDH 200MB 上限。若 summary zip 仍超限，可对上传版降采样到 30s。
+
+### 11.2 Phase 2：IDH 直接画多指标曲线（需 IDH 改造）
+
+如果要在 IDH 页面直接看曲线，需要：
+
+1. `wo_sn_aging_history` 增加 `metrics_url` / `metrics_size`（或单独 `wo_sn_aging_metrics` 表）；
+2. 新增文件类型 `kind=metrics`（JSONL/gzip）或 `GET .../aging/history/{id}/metrics`；
+3. IDH 前端老化历史详情页加载 metrics，复用产品测试的曲线配置；
+4. 权限/租户校验与现有 aging history 一致。
+
+这部分是 IDH 仓库改动，需要单独排期和部署窗口；Phase 1 不依赖。
+
+## 12. 后续（Phase 2）
 
 - TPU 推理次数/耗时：等 SDK 提供 `/proc/bmtpu/bmdi_api_info` 或 libsophon API；
 - 独立 TPU 电压：需 PMIC/硬件支持；
