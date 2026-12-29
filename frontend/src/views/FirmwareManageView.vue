@@ -175,7 +175,7 @@
             <el-tag v-if="row.applied" type="success" size="small">是</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="300" fixed="right">
+        <el-table-column label="操作" width="370" fixed="right">
           <template #default="{ row }">
             <el-button size="small" :loading="busy === row.version + ':dry'"
                        @click="dryRun(row)">校验</el-button>
@@ -185,6 +185,15 @@
                        :disabled="!['ok', 'attested'].includes(row.identity)"
                        :loading="busy === row.version + ':apply'"
                        @click="apply(row)">应用</el-button>
+            <el-tooltip :disabled="!isDeleteBlocked(row)"
+                        :content="deleteBlockedReason(row)" placement="top">
+              <span>
+                <el-button size="small" type="danger" text
+                           :disabled="isDeleteBlocked(row)"
+                           :loading="busy === row.version + ':delete'"
+                           @click="removePoolItem(row)">删除</el-button>
+              </span>
+            </el-tooltip>
           </template>
         </el-table-column>
       </el-table>
@@ -335,6 +344,49 @@ async function apply(row: any) {
     await load()
   } catch (e: any) {
     ElMessage.error(e?.detail || e?.message || 'apply 失败')
+  } finally { busy.value = '' }
+}
+
+function isDeleteBlocked(row: any) {
+  return !!row?.applied || (!!row?.version && row.version === cfg.version)
+}
+
+function deleteBlockedReason(row: any) {
+  if (row?.applied) return '该版本已 apply，需先 clean/解除 apply 后才能删除'
+  if (row?.version && row.version === cfg.version) {
+    return `该版本已被 ${line.value} 绑定，需先解绑/修改配置后才能删除`
+  }
+  return ''
+}
+
+async function removePoolItem(row: any) {
+  const shared = [
+    ...(row.shared_lines || []),
+    ...(row.shared_with || []).map((p: string) => p),
+  ]
+  const sharedText = shared.length
+    ? `\n共享信息：仍被 ${shared.join('；')} 共享（只删除本线路径）`
+    : ''
+  try {
+    await ElMessageBox.confirm(
+      `将从 ${line.value} 固件池移除 ${row.version}（${row.size_mb} MB）${sharedText}。\n` +
+      '会删除该版本压缩包、meta 与索引行；不影响 TFTP 根、其他版本与 oem_*。继续？',
+      '确认删除固件包', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
+  } catch { return }
+  busy.value = row.version + ':delete'
+  try {
+    const r: any = await http.delete(
+      `/firmware/pool/${encodeURIComponent(line.value)}/${encodeURIComponent(row.version)}`,
+      { params: { operator: cfg.operator || '' } } as any)
+    const d = r?.data || r
+    ElMessage.success(
+      `已删除 ${d?.version || row.version}（${d?.removed_bytes ?? 0} 字节，索引行 ${d?.index_removed ?? 0}）` +
+      (d?.note ? `；${d.note}` : ''))
+    if (cfg.version === row.version) cfg.version = ''
+    await load()
+  } catch (e: any) {
+    const detail = e?.response?.data?.detail || e?.detail || e?.message || '删除失败'
+    ElMessage.error(typeof detail === 'string' ? detail : JSON.stringify(detail))
   } finally { busy.value = '' }
 }
 

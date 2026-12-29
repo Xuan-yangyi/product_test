@@ -450,6 +450,35 @@ def post_clean(req: CleanReq):
     return {"code": 0, "data": data}
 
 
+@router.delete("/pool/{line}/{version}")
+def delete_pool_item(line: str, version: str,
+                     operator: str = Query(""),
+                     reason: str = Query("")):
+    """从固件池删除一个版本（archive + meta + 索引行），写审计日志。
+
+    拒绝条件：非法 line/version(400)、不存在(404)、运行中任务/已绑定/已 apply(409)。
+    """
+    if not firmware_manager.valid_line(line):
+        raise HTTPException(status_code=400, detail=f"产品线非法: {line}")
+    if not firmware_manager.valid_version(version):
+        raise HTTPException(status_code=400, detail=f"版本名非法: {version}")
+    busy = _active_tasks(line)
+    if busy:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{line} 有运行中任务，暂不能删除：{', '.join(busy[:3])}")
+    try:
+        data = firmware_manager.delete_pool_item(
+            line, version, operator=operator, reason=reason)
+    except firmware_manager.PoolItemNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except firmware_manager.PoolDeleteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"code": 0, "data": data}
+
+
 @router.get("/pool/{line}/{version}")
 def get_pool_item(line: str, version: str):
     if not firmware_manager.valid_line(line):

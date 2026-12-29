@@ -990,6 +990,117 @@ def pool_items(line: str, with_identity: bool = True) -> list[dict]:
     return items
 
 
+class PoolItemNotFound(ValueError):
+    """固件池里没有该版本（API 映射 404）。"""
+
+
+class PoolDeleteConflict(ValueError):
+    """版本被绑定/已 apply，不能删除（API 映射 409）。"""
+
+
+def delete_pool_item(line: str, version: str, operator: str = "",
+                     reason: str = "") -> dict:
+    """从固件池移除一个固件包（该线路径的 archive + meta + 索引行）。
+
+    安全拒绝（抛异常，不静默）：
+    - 版本被当前配置绑定（line_config(line)['version']）→ PoolDeleteConflict；
+    - 版本等于已 apply 版本（read_applied(line)['version']）→ PoolDeleteConflict；
+    - 文件不存在 → PoolItemNotFound。
+    共享包只删除本线路径（unlink 本路径，不影响其它线的硬链接），返回
+    `shared_lines`/`shared_with` 并在审计日志注明仍被哪些线/路径共享。
+    不动 TFTP 根、其他版本与 oem_*。
+    """
+    if not valid_line(line):
+        raise ValueError(f"产品线非法: {line!r}")
+    if not valid_version(version):
+        raise ValueError(f"版本名非法: {version!r}（仅允许字母数字 . _ -）")
+    archive = next((p for p in _iter_archives(line) if p.name == version),
+                   None)
+    if archive is None:
+        add_log(line, version, "delete", "failed", operator=operator,
+                source="manual", error="固件池里没有该版本",
+                finished_at=_now())
+        raise PoolItemNotFound(f"固件池里没有该版本: {version}")
+
+    cfg = line_config(line)
+    bound = str(cfg.get("version") or "")
+    if bound and bound == version:
+        msg = f"版本 {version} 正被 {line} 绑定，不能删除（请先解绑/修改配置）"
+        add_log(line, version, "delete", "failed", operator=operator,
+                source="manual", error=msg, finished_at=_now())
+        raise PoolDeleteConflict(msg)
+    applied = read_applied(line)
+    applied_ver = str(applied.get("version") or "")
+    if applied_ver and applied_ver == version:
+        msg = f"版本 {version} 已 apply 到 {line}，不能删除（请先 clean/解除 apply）"
+        add_log(line, version, "delete", "failed", operator=operator,
+                source="manual", error=msg, finished_at=_now())
+        raise PoolDeleteConflict(msg)
+
+    meta = read_meta(archive)
+    shared_lines = [str(x) for x in (meta.get("shared_lines") or []) if x]
+    shared_with = _shared_file_paths(line, archive)
+    try:
+        nlink = int(archive.stat().st_nlink or 0)
+    except Exception:
+        nlink = 0
+    if nlink > 1 and shared_with:
+        for sp in shared_with:
+            ln = _norm_line(sp) or Path(sp).parent.name
+            if ln and ln != line and ln not in shared_lines:
+                shared_lines.append(ln)
+
+    removed_bytes = 0
+    try:
+        removed_bytes += archive.stat().st_size
+    except Exception:
+        pass
+    meta_path = _meta_path(archive)
+    index_removed = 0
+    note = ""
+    try:
+        archive.unlink()
+        if meta_path.exists():
+            try:
+                removed_bytes += meta_path.stat().st_size
+            except Exception:
+                pass
+            meta_path.unlink()
+        con = _pool_index_conn()
+        try:
+            cur = con.execute(
+                "DELETE FROM firmware_pool_index WHERE line=? AND filename=?",
+                (line, version))
+            index_removed = int(cur.rowcount or 0)
+            con.commit()
+        finally:
+            con.close()
+    except Exception as e:
+        msg = f"删除固件包失败: {e}"
+        add_log(line, version, "delete", "failed", bytes_=removed_bytes,
+                operator=operator, source="manual", error=msg,
+                finished_at=_now())
+        raise ValueError(msg) from e
+
+    if shared_lines or shared_with:
+        note = ("仍被其它线/路径共享: "
+                + "；".join(shared_lines + shared_with))
+    add_log(line, version, "delete", "success", bytes_=removed_bytes,
+            operator=operator, source="manual", error=note,
+            finished_at=_now())
+    return {
+        "line": line,
+        "version": version,
+        "removed_bytes": removed_bytes,
+        "archive": str(archive),
+        "shared_lines": shared_lines,
+        "shared_with": shared_with,
+        "nlink": nlink,
+        "note": note,
+        "index_removed": index_removed,
+    }
+
+
 def root_state(line: str) -> dict:
     """TFTP 根现状：文件数/占用/是否含烧录包（只读）。"""
     root = firmware_root(line)
