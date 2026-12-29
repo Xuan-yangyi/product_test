@@ -251,3 +251,56 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 8. **旧平台（≤2.2.35）会绕过租约**：无版本头、无 reserve，两个旧盒子可抢同一 SN。需要版本门禁（§4.7），因此**上线新池必须先升级平台**。
 
 未定项见 §9。
+
+---
+
+## 10. 接口约定（按平台 `_request` 解析习惯定稿）
+
+### 10.1 通用
+
+- 成功/业务结果一律 **HTTP 200 + `{"code":0,"message":"...","data":{...}}`**；
+- 错误体 `{"detail":{"code":<int|string>,"message":"中文","reason":"machine_code"}}`；
+- **409 只用于幂等重复**（同 test_id 同结果 → 200 + `deduped:1`，不用 409）；
+- token/状态冲突用 **422**（`reason=token_mismatch|state_conflict|lease_expired|already_passed`）；
+- 工单取消 410；旧客户端门禁 426（`reason=legacy_client_disabled`，带 `min_version`）；
+- 限流 429，**必须带 `Retry-After`**（现有 `enforce_rate_limit` 缺该 header，要补）；
+- SN 池接口使用**独立限流桶**（心跳 60s/工位，10 工位=10 次/分，且与 public 通用桶分开）。
+
+### 10.2 接口清单（5 个）
+
+| 接口 | 说明 |
+|---|---|
+| `POST /public/test/{code}/sn/reserve` | 原子领号；`test_type=interface\|aging`；无 pending → 200 `data.status="exhausted"` |
+| `POST /public/test/{code}/sn/renew` | **新增第 5 个接口**：心跳续租 `{device_sn,reserve_token}` → 延长 `lease_until`，**不 +attempt_count**、状态不变；token 不符 422 |
+| `POST /public/test/{code}/sn/result` | 回填；pass→passed；**fail→保持 reserved 只记结果**（用户口径）；aging→不改状态只写记录 |
+| `POST /public/test/{code}/sn/release` | 释放回 `reserved_from_status`（产测 fail/取消→pending；aging→借出前状态）；passed 拒绝回收 |
+| `GET /public/test/{code}/sn/summary` | `{total,pending,reserved,passed,defective,failed,stopped,shipped,used,exhausted}` |
+
+### 10.3 result 语义（与用户口径对齐）
+
+- **产测 pass**：`reserved → passed`；
+- **产测 fail**：状态**保持 `reserved`**，只写结果与 `result_at`；`attempt_count` 不在这里变（reserve 已 +1）；
+- **无 max_attempts**：不自动转 defective；`attempt_count>=3` 仅标红告警；
+- **任务停止/取消/租约到期**：走 release → `pending`；
+- **aging**：reserve 借号、result 不改状态、release 恢复 `reserved_from_status`；不增加 `attempt_count`。
+
+### 10.4 客户端版本门禁
+
+- 平台所有 IDH 请求带 `X-Client-Version`、`X-Platform-Id`；
+- IDH 配置 `sn_pool_lease_required`（默认 **false**）：
+  - false：旧 `/sn` 可用，但只允许作用于 `pending` 行；`reserved` 无 token 拒绝；`passed/defective` 拒绝覆写；
+  - true：无版本头/旧版本 → 426，必须升级平台后才能建新任务。
+
+---
+
+## 11. 上线顺序（避免把现网盒子锁死）
+
+| 步 | 动作 | 门禁 | 风险控制 |
+|---|---|---|---|
+| 1 | IDH 跑迁移（`e6a...` + 新迁移），上线 5 个接口 | `sn_pool_lease_required=false` | 备份 IDH 库；新列 nullable/server_default，在线加列 |
+| 2 | 升级 SE9_1 / SE9_2 平台到新版本（带版本头、走 reserve） | 仍 false | 需维护窗口：两台现各有 paused/failed 任务（VTEST234、5EHWKWSA），先清理/确认再重启 |
+| 3 | 观察期：IDH 记录客户端版本分布，确认不再有旧版本活跃 | 仍 false | 旧盒子的回绕 bug 在此期间仍存在，只能靠 IDH 拒绝覆写 passed 兜底 |
+| 4 | 打开 `sn_pool_lease_required=true` | true | 未升级盒子建新任务会 426（明确提示升级），不再能抢号 |
+| 5 | 平台侧删除快照领号路径，claim 表降级为镜像 | true | 回归 6 条用例后收尾 |
+
+**限流配套**：平台 `rate_limit 25/60s` 与 IDH public 桶 120/60s 共用；SN 池心跳建议按盒聚合（一台一次 `summary` + 每工位 60s `renew`），并在 IDH 给 SN 池单独桶，避免顶到上限。
