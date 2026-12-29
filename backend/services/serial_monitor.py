@@ -167,6 +167,14 @@ class SerialSession:
         except Exception:
             pass
 
+    def write(self, text: str) -> int:
+        if self.closed:
+            raise RuntimeError("会话已关闭")
+        data = text.encode("utf-8", "replace")
+        n = self._ser.write(data)
+        self._ser.flush()
+        return int(n or 0)
+
 
 def open_session(port: str, baudrate: int = 115200) -> dict:
     if not port:
@@ -227,6 +235,15 @@ def tail(session_id: str, offset: int = 0) -> dict:
         "closed": closed or time.time() - sess.last_rx > IDLE_SECONDS,
         "error": sess.error,
     }
+
+
+def write(session_id: str, text: str) -> dict:
+    with _lock:
+        sess = _sessions.get(session_id)
+    if not sess:
+        raise KeyError("会话不存在或已关闭")
+    n = sess.write(text)
+    return {"written": n}
 
 
 def close_all() -> None:

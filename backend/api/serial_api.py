@@ -24,6 +24,11 @@ class CloseRequest(BaseModel):
     session: str
 
 
+class WriteRequest(BaseModel):
+    session: str
+    data: str
+
+
 @router.get("/ports")
 def list_ports():
     return {"ports": monitor.list_ports()}
@@ -42,6 +47,16 @@ def open_port(req: OpenRequest):
 @router.post("/close")
 def close_port(req: CloseRequest):
     return {"code": 0, "data": monitor.close_session(req.session)}
+
+
+@router.post("/write")
+def write_port(req: WriteRequest):
+    try:
+        return {"code": 0, "data": monitor.write(req.session, req.data)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="串口会话不存在或已关闭") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/tail")
