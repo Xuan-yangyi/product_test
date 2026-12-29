@@ -16,7 +16,7 @@ import time
 from typing import Optional
 
 import serial
-from serial.tools import list_ports
+from serial.tools import list_ports as _list_ports
 
 BUFFER_BYTES = 512 * 1024
 IDLE_SECONDS = 600
@@ -44,7 +44,7 @@ def _by_id_map() -> dict[str, str]:
 def list_ports() -> list[dict]:
     by_id = _by_id_map()
     out: list[dict] = []
-    for p in list_ports.comports():
+    for p in _list_ports.comports():
         real = os.path.realpath(p.device)
         sid = by_id.get(real, "")
         holder = ""
