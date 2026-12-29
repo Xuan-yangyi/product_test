@@ -1313,6 +1313,47 @@ class StationTask:
         if errors:
             self._log("预生成 OEM 部分目录失败: " + "；".join(errors))
 
+    def _ensure_board_offline_before_next_round(self) -> bool:
+        """启动下一轮（使用预取号）前确认旧板已离线/换板。
+
+        - 仅在存在 `_prefetched_pair` 且 current_step 为 waiting_power_off/
+          waiting_board_swap 且未人工确认时检查；
+        - 调用 `_wait_for_board_power_off(ip, short_timeout, old_identity)`；
+          未离线/未确认 → 重新暂停并提示「旧板仍在线，请断电/换板」，返回 False；
+        - 确认离线 → 返回 True；
+        - `confirm_board_swap` 置 `_board_swap_confirmed` 是唯一人工放行（放行一次）。
+        """
+        step = str(self.cfg.get("current_step") or "")
+        # 服务重启后内存 _prefetched_pair 丢失，但 current_cycle>=1 且
+        # current_step=waiting_* 表示上一轮已 PASS 并已预取下一号，同样要复查
+        persisted_prefetch = (
+            step in ("waiting_power_off", "waiting_board_swap")
+            and int(self.cfg.get("current_cycle") or 0) >= 1)
+        if not self._prefetched_pair and not persisted_prefetch:
+            return True
+        if getattr(self, "_board_swap_confirmed", False):
+            self._board_swap_confirmed = False
+            return True
+        if step not in ("waiting_power_off", "waiting_board_swap"):
+            return True
+        ip = str(self.cfg.get("station_ip") or "")
+        if not ip:
+            return True
+        old_ident = dict(getattr(self, "_last_passed_identity", {}) or {})
+        outcome, _ident = self._wait_for_board_power_off(
+            ip, 1.0, old_identity=old_ident)
+        if outcome == "new_board":
+            return True
+        if outcome == "stopped" or self._stop.is_set():
+            return False
+        msg = "旧板仍在线，请断电/换板"
+        self._pause.set()
+        self._resume.clear()
+        self._update(status="paused", pause_requested=1,
+                     current_step="waiting_power_off", message=msg)
+        self._log(msg)
+        return False
+
     def _wait_for_next_ids(self, line: str):
         """号池耗尽时暂停任务，等待人工补号后恢复。SE13 只等 SN。"""
         is_se13 = str(line or "").upper() == "SE13"
@@ -1455,6 +1496,14 @@ class StationTask:
                 #    其次上一轮失败保留的号，最后才新取 unused
                 is_se13 = str(line or "").upper() == "SE13"
                 if self._prefetched_pair:
+                    # R1：使用预取号启动下一轮前，必须确认旧板已离线/换板；
+                    # 未断电（心跳仍在线）/未确认 → 重新暂停，不能直接用新 SN/OEM 开测
+                    if not self._ensure_board_offline_before_next_round():
+                        if self._stop.is_set():
+                            break
+                        if not self._wait_if_paused():
+                            break
+                        continue
                     sn, mac = self._prefetched_pair
                     self._prefetched_pair = None
                     self._log(

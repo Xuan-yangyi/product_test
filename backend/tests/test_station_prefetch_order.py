@@ -260,3 +260,90 @@ def test_se13_prefetches_via_claim_first_sn(mocker):
     assert names.index("prefetch") < names.index("pregenerate") < names.index("power_off")
     second = [e for e in events if e[0] == "fm_start" and e[1] == 2]
     assert second and second[0][2] == "SN1"
+
+
+def test_r1_resume_without_poweroff_does_not_start_next_round(mocker):
+    """R1：超时暂停后未断电点恢复，不得第二次 fm.start，重新暂停提示。"""
+    events, updates = [], []
+    task = _make_task(events, updates)
+    nxt = ({"id": 2, "sn0": "SN1", "sn1": "DEV1", "status": "used"},
+           {"id": 12, "mac0": "M1", "mac1": "M1B", "status": "used"})
+    calls = _patch_common(mocker, task, events, nxt, poweroff_return=False)
+    fm = _FakeFM(events, [
+        {"status": "done", "step": "done", "progress": {"passed": 1}},
+    ], task)
+    mocker.patch.object(station_loop, "get_flow_manager", return_value=fm)
+    seq = iter([True, True, False])
+    task._wait_if_paused = lambda: next(seq, False)
+
+    task._run()
+
+    assert [e for e in events if e[0] == "fm_start"] == [("fm_start", 1, "SN0")]
+    assert calls.count("power_off") >= 2
+    assert any("等待断电" in (u.get("message") or "") for u in updates)
+
+
+def test_r1_direct_guard_blocks_when_board_online_and_allows_on_confirm(mocker):
+    """R1 guard：旧板仍在线→False 重暂停；confirm 人工放行一次；无预取号→True。"""
+    events, updates = [], []
+    task = _make_task(events, updates)
+    task.cfg["current_step"] = "waiting_power_off"
+    task._prefetched_pair = (
+        {"id": 2, "sn0": "SN1", "sn1": "DEV1", "status": "used"},
+        {"id": 12, "mac0": "M1", "mac1": "M1B", "status": "used"})
+    task._wait_for_board_power_off = mocker.Mock(return_value=("timeout", {}))
+
+    assert task._ensure_board_offline_before_next_round() is False
+    assert task._pause.is_set()
+    assert any(u.get("message") == "旧板仍在线，请断电/换板" for u in updates)
+
+    # 人工确认放行一次（第二次仍需重新检查）
+    task._board_swap_confirmed = True
+    assert task._ensure_board_offline_before_next_round() is True
+    assert task._board_swap_confirmed is False
+    task._wait_for_board_power_off.return_value = ("timeout", {})
+    assert task._ensure_board_offline_before_next_round() is False
+
+    # 无预取号且首轮（cycle=0）时直接放行
+    task._prefetched_pair = None
+    task.cfg["current_cycle"] = 0
+    assert task._ensure_board_offline_before_next_round() is True
+
+
+def test_r1_guard_allows_after_board_offline(mocker):
+    events, updates = [], []
+    task = _make_task(events, updates)
+    task.cfg["current_step"] = "waiting_power_off"
+    task._prefetched_pair = (
+        {"id": 2, "sn0": "SN1", "sn1": "DEV1", "status": "used"},
+        {"id": 12, "mac0": "M1", "mac1": "M1B", "status": "used"})
+    task._wait_for_board_power_off = mocker.Mock(return_value=("new_board", {}))
+    assert task._ensure_board_offline_before_next_round() is True
+    assert not task._pause.is_set()
+
+
+def test_r1_guard_after_restart_persisted_waiting_step(mocker):
+    """R1：服务重启后 _prefetched_pair 丢失，但 current_cycle>=1 且 waiting
+    step 仍须复查旧板离线，未离线不得开测。"""
+    events, updates = [], []
+    task = _make_task(events, updates)
+    task.cfg["current_step"] = "waiting_power_off"
+    task.cfg["current_cycle"] = 3
+    task._prefetched_pair = None
+    task._wait_for_board_power_off = mocker.Mock(return_value=("timeout", {}))
+    assert task._ensure_board_offline_before_next_round() is False
+    assert task._pause.is_set()
+    task._wait_for_board_power_off.return_value = ("new_board", {})
+    assert task._ensure_board_offline_before_next_round() is True
+
+
+def test_r1_guard_not_applied_first_round(mocker):
+    """首轮 current_cycle=0 且无预取号：不因 waiting_power_off 初始值暂停。"""
+    events, updates = [], []
+    task = _make_task(events, updates)
+    task.cfg["current_step"] = "waiting_power_off"
+    task.cfg["current_cycle"] = 0
+    task._prefetched_pair = None
+    task._wait_for_board_power_off = mocker.Mock(return_value=("timeout", {}))
+    assert task._ensure_board_offline_before_next_round() is True
+    task._wait_for_board_power_off.assert_not_called()
