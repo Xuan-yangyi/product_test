@@ -150,11 +150,14 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 4. **IDH 不可达**：任务暂停，提示「工单平台不可达，无法确认 SN 状态」；**禁止**回退旧快照领号。
 5. 返工单（reburn）：`new_device_sn` 作为新 SN 走同一状态机；旧号按策略置 `defective` 或 `replaced_by` 留痕，不与生产号混用。
 6. **老化：只借号，不消号**（用户 2026-12-29 明确）：
-   - aging 走 `reserve(test_type=aging)` 借号，占用期间产测不能领同一块板（防同时测）；
-   - aging 结果只写老化记录，**不改 wo_sn 状态**；释放时恢复借出前的状态（pending→pending，passed→passed）；
-   - aging 借号**不增加 `attempt_count`**（不是产测尝试）；
-   - 租约到期回收时同样恢复到 `reserved_from_status`，不能一律回 pending。
-   实现上 wo_sn 需记录 `reserved_from_status`（见 §7）。
+   - aging 走 `reserve(test_type=aging)` 借号，但**不写 `wo_sn.status`**，改用独立的借用字段
+     `borrow_token / borrow_by / borrow_until`；
+   - 产测 reserve 的候选查询必须排除"借用未到期"的行：
+     `status='pending' AND (borrow_until IS NULL OR borrow_until < now())`；
+   - aging 结果只写老化记录；结束/超时只清借用字段，**status 从头到尾不变**；
+   - aging 借号**不增加 `attempt_count`**；
+   - `summary` 单独给 `borrowed` 计数；`used = reserved + passed`，**不含** aging 借用。
+   这样 pending 借出去做老化时，产测领不到；老化结束后 pending 仍 pending，不会被算成 used。
 7. **老客户端门禁**：平台请求带 `X-Client-Version` / `X-Platform-Id`；IDH 增加 `sn_pool_lease_required` 开关。开启后：
    - 旧 `/sn` 回填只允许作用于 `pending` 行；`reserved` 无 token → 409；`passed`/`defective` 拒绝覆写；
    - 无 `reserve` 能力的旧客户端不能创建新测试任务（提示升级），避免两台旧盒子同抢一个 SN；
@@ -196,7 +199,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 
 ## 7. 数据迁移
 
-1. IDH `wo_sn` 增加列：`reserved_by, reserved_at, reserve_token, lease_until, attempt_count, result_at, reserved_from_status`（aging 借号/租约回收用它恢复原状态）；
+1. IDH `wo_sn` 增加列：`reserved_by, reserved_at, reserve_token, lease_until, attempt_count, result_at`（产测占用）+ `borrow_token, borrow_by, borrow_until`（aging 借号，不改 status）；
 2. 存量状态映射：`passed → passed`；`failed → pending`（`attempt_count=1`，**仅限未发货工单**）；`stopped → pending`（`attempt_count=1`，否则永久卡死不可领）；`shipped` 保持终态不可领；`registered` 保持原状（非 pending，不参与领号）；迁移前备份，down 不可恢复 failed；
 3. 平台本地 claims：有结果且 passed 的保留为只读镜像，其余在首次领号时按 IDH 重建；
 4. 迁移脚本幂等，先备份 DB。
@@ -270,19 +273,24 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 
 | 接口 | 说明 |
 |---|---|
-| `POST /public/test/{code}/sn/reserve` | 原子领号；`test_type=interface\|aging`；无 pending → 200 `data.status="exhausted"` |
+| `POST /public/test/{code}/sn/reserve` | 原子领号；`test_type=interface\|aging`（aging 只写 borrow_*，不改 status）；无 pending → 200 `data.status="exhausted"` |
 | `POST /public/test/{code}/sn/renew` | **新增第 5 个接口**：心跳续租 `{device_sn,reserve_token}` → 延长 `lease_until`，**不 +attempt_count**、状态不变；token 不符 422 |
 | `POST /public/test/{code}/sn/result` | 回填；pass→passed；**fail→保持 reserved 只记结果**（用户口径）；aging→不改状态只写记录 |
-| `POST /public/test/{code}/sn/release` | 释放回 `reserved_from_status`（产测 fail/取消→pending；aging→借出前状态）；passed 拒绝回收 |
-| `GET /public/test/{code}/sn/summary` | `{total,pending,reserved,passed,defective,failed,stopped,shipped,used,exhausted}` |
+| `POST /public/test/{code}/sn/release` | 产测：`reserved → pending`（**无论 attempt_count**，不转 defective）；aging：只清 borrow_*；passed 拒绝回收 |
+| `GET /public/test/{code}/sn/summary` | `{total,pending,reserved,borrowed,passed,defective,failed,stopped,shipped,used,exhausted,complete}` |
 
 ### 10.3 result 语义（与用户口径对齐）
 
 - **产测 pass**：`reserved → passed`；
 - **产测 fail**：状态**保持 `reserved`**，只写结果与 `result_at`；`attempt_count` 不在这里变（reserve 已 +1）；
-- **无 max_attempts**：不自动转 defective；`attempt_count>=3` 仅标红告警；
-- **任务停止/取消/租约到期**：走 release → `pending`；
-- **aging**：reserve 借号、result 不改状态、release 恢复 `reserved_from_status`；不增加 `attempt_count`。
+- **无 max_attempts**：release 一律回 `pending`，**不因 attempt_count 转 defective**；`attempt_count>=3` 仅标红告警；
+- **任务停止/取消/租约到期**：release → `pending`；
+- **aging**：reserve 只写 `borrow_token/borrow_by/borrow_until`，status 不变；result 只写老化记录；release/超时只清 borrow 字段；不增加 `attempt_count`。
+
+**耗尽 vs 完成**（两个不同判定，平台文案要分开）：
+- `exhausted = pending == 0`：当前**没有可领的号**（可能还有 reserved/borrowed 在使用中）→ 任务暂停，提示「暂无可领 SN（pending=0, reserved=N）」；
+- `complete = pending == 0 且 reserved == 0 且 borrowed == 0`：工单**真正测完** → 任务完成。
+只按 pending==0 标完成会在工位领号后被误判为完成（现有 `_report_sn_results` 就是这个 bug）。
 
 ### 10.4 客户端版本门禁
 
