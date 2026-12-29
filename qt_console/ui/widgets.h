@@ -81,6 +81,25 @@ class SectionTitle : public QLabel {
   explicit SectionTitle(const QString &text, QWidget *parent = nullptr);
 };
 
+// Single-line label that elides overflowing text with "..." and keeps the
+// complete text in its tooltip (used for the second line of status cells).
+class ElidedLabel : public QLabel {
+  Q_OBJECT
+
+ public:
+  explicit ElidedLabel(QWidget *parent = nullptr);
+  explicit ElidedLabel(const QString &text, QWidget *parent = nullptr);
+  void setFullText(const QString &text);
+  QString fullText() const { return m_full; }
+
+ protected:
+  void resizeEvent(QResizeEvent *event) override;
+
+ private:
+  void updateElide();
+  QString m_full;
+};
+
 // Table pre-configured like the main console tables.
 class DataTable : public QTableWidget {
   Q_OBJECT

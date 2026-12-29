@@ -40,12 +40,53 @@ def test_clean_boot_advances_monotonically():
     assert tracker.snapshot()["percent"] == 55  # 不回退
     clock.tick(5)
     tracker.feed("sophon login: ")
-    assert tracker.snapshot()["percent"] == 80
+    snap = tracker.snapshot()
+    # 命中 sophon login 登录提示即视为启动完成（不等到 test 标记）
+    assert snap["percent"] == 100
+    assert snap["stage"] == "booted"
+    assert snap["stage_label"] == "启动完成"
+    assert snap["boot_complete"] is True
+    assert snap["status"] == "ok"
     tracker.mark_test_start()
     snap = tracker.snapshot()
     assert snap["percent"] == 100
     assert snap["stage"] == "test"
     assert snap["status"] == "ok"
+
+
+def test_sophon_login_boot_complete_no_boot_incomplete_timeout():
+    """登录提示出现后，后续检测再慢也不能判成启动未完成。"""
+    tracker, clock = make(login_deadline_seconds=90)
+    tracker.feed("U-Boot 2022.10\r\nStarting kernel ...\r\n")
+    clock.tick(5)
+    tracker.feed("sophon login: ")
+    clock.tick(1000)
+    snap = tracker.snapshot()
+    assert snap["status"] == "ok"
+    assert snap["stage"] == "booted"
+    assert snap["stage_label"] == "启动完成"
+    assert snap["percent"] == 100
+    assert snap["boot_complete"] is True
+    # 登录后再出现普通输出来不能回退或改判
+    tracker.feed("login incorrect\r\n")
+    clock.tick(500)
+    snap = tracker.snapshot()
+    assert snap["status"] == "ok"
+    assert snap["stage"] == "booted"
+
+
+def test_userspace_without_login_still_times_out():
+    tracker, clock = make(login_deadline_seconds=90)
+    tracker.feed("U-Boot 2022.10\r\n")
+    clock.tick(5)
+    tracker.feed("Welcome to Buildroot\r\n")
+    snap = tracker.snapshot()
+    assert snap["stage"] == "userspace"
+    assert snap["percent"] == 80
+    assert snap["boot_complete"] is False
+    clock.tick(100)
+    snap = tracker.snapshot()
+    assert snap["status"] == "boot_incomplete"
 
 
 def test_no_output_after_timeout():

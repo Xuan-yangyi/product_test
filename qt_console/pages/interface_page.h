@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QSet>
 #include <QStringList>
@@ -12,6 +13,7 @@
 
 class Card;
 class DataTable;
+class ElidedLabel;
 class EmptyState;
 class QCheckBox;
 class QComboBox;
@@ -22,6 +24,7 @@ class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QResizeEvent;
+class QTabWidget;
 class QTimer;
 class QVBoxLayout;
 
@@ -136,20 +139,29 @@ class InterfacePage : public PageWidget {
   QTimer *m_loopTimer = nullptr;
   QVector<QJsonObject> m_loopTasks;
 
-  // 工位串口：每行两条进度条 + 下方跟随选中工位的 log 面板（P3）
-  QProgressBar *m_bootBars[10] = {};
-  QProgressBar *m_caseBars[10] = {};
+  // 工位串口：状态列第二行显示启动/测试进度 + 下方按工位分 tab 的 log 面板（P3）
+  struct SerialTabState {
+    QString taskId;
+    QString session;
+    QString tailShown;
+    bool ended = false;
+    QWidget *page = nullptr;
+    QPlainTextEdit *log = nullptr;
+    QCheckBox *follow = nullptr;
+  };
+  ElidedLabel *m_rowProgressLabels[10] = {};
   QString m_rowSerial[10];
   QTimer *m_serialTimer = nullptr;
-  QLabel *m_serialTitle = nullptr;
-  QPlainTextEdit *m_serialLog = nullptr;
-  QCheckBox *m_serialFollow = nullptr;
+  QTabWidget *m_serialTabs = nullptr;
+  QHash<QString, SerialTabState> m_serialTabsMap;
+  QStringList m_serialTabOrder;
+  bool m_syncingSerialSelection = false;
   QHash<QString, qint64> m_serialOffsets;
   QHash<QString, QJsonObject> m_serialProgress;  // 表格重建后立刻回填，避免闪回 0%
-  QString m_serialTaskId;
   void pollSerial();
-  static void applyProgressWidgets(QProgressBar *boot, QProgressBar *cases,
-                                   const QJsonObject &progress);
+  void syncSerialTabs(const QJsonArray &items);
+  void selectSerialTabForTask(const QString &taskId);
+  void updateLoopRowProgress(int row);
   QString m_pendingLoopSelect;
   QSet<QString> m_relabelPrompted;
 

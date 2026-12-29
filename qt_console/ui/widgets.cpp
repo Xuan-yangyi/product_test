@@ -8,6 +8,7 @@
 #include <QStyle>
 #include <QHBoxLayout>
 #include <QPointer>
+#include <QResizeEvent>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -146,6 +147,40 @@ void EmptyState::setText(const QString &text) { m_text->setText(text); }
 SectionTitle::SectionTitle(const QString &text, QWidget *parent)
     : QLabel(text, parent) {
   setObjectName(QStringLiteral("sectionTitle"));
+}
+
+ElidedLabel::ElidedLabel(QWidget *parent) : QLabel(parent) {
+  setWordWrap(false);
+  setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  setMinimumWidth(0);
+}
+
+ElidedLabel::ElidedLabel(const QString &text, QWidget *parent)
+    : QLabel(parent) {
+  setWordWrap(false);
+  setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  setMinimumWidth(0);
+  setFullText(text);
+}
+
+void ElidedLabel::setFullText(const QString &text) {
+  m_full = text;
+  setToolTip(text);
+  updateElide();
+}
+
+void ElidedLabel::resizeEvent(QResizeEvent *event) {
+  QLabel::resizeEvent(event);
+  updateElide();
+}
+
+void ElidedLabel::updateElide() {
+  const int w = width();
+  if (w <= 0 || m_full.isEmpty()) {
+    QLabel::setText(m_full);
+    return;
+  }
+  QLabel::setText(fontMetrics().elidedText(m_full, Qt::ElideRight, w - 2));
 }
 
 DataTable::DataTable(QWidget *parent) : QTableWidget(parent) {

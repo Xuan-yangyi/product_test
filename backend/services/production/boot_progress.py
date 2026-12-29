@@ -1,7 +1,8 @@
 """从 UART0 输出推导启动阶段与卡死判定（P2）。
 
 分两条进度，互不干扰：
-- 启动进度：等待上电 → U-Boot(25%) → 内核(55%) → 用户态(80%) → 测试开始(100%)
+- 启动进度：等待上电 → U-Boot(25%) → 内核(55%) → 用户态(80%)
+  → 启动完成(100%，命中 `sophon login` 登录提示即算启动完成) → 测试开始(100%)
 - 只前进不回退：重复打印不会让进度抖动
 
 卡死判定（每条都要能告诉现场下一步查什么）：
@@ -21,6 +22,7 @@ STAGE_WAITING = "waiting"
 STAGE_UBOOT = "uboot"
 STAGE_KERNEL = "kernel"
 STAGE_USERSPACE = "userspace"
+STAGE_BOOTED = "booted"
 STAGE_TEST = "test"
 STAGE_FAILED = "failed"
 
@@ -29,6 +31,7 @@ STAGE_LABELS = {
     STAGE_UBOOT: "U-Boot",
     STAGE_KERNEL: "内核启动",
     STAGE_USERSPACE: "用户态",
+    STAGE_BOOTED: "启动完成",
     STAGE_TEST: "测试开始",
     STAGE_FAILED: "失败",
 }
@@ -38,6 +41,7 @@ STAGE_PERCENT = {
     STAGE_UBOOT: 25,
     STAGE_KERNEL: 55,
     STAGE_USERSPACE: 80,
+    STAGE_BOOTED: 100,
     STAGE_TEST: 100,
 }
 
@@ -58,7 +62,11 @@ STATUS_HINTS = {
 
 _UBOOT_RE = re.compile(r"U-Boot\s+\d|Board:\s|DRAM:\s+\d|Hit any key to stop", re.I)
 _KERNEL_RE = re.compile(r"Starting kernel|Linux version|Booting Linux", re.I)
-_USERSPACE_RE = re.compile(r"\blogin:\s*$|\blogin:\s|systemd\[1\]|Welcome to|Buildroot", re.I)
+# 用户态启动标志（还没到登录提示）
+_USERSPACE_RE = re.compile(r"systemd\[1\]|Welcome to|Buildroot", re.I)
+# 登录提示：sophon login: / 通用 login: 行尾。命中即视为启动完成，
+# 后续 SSH/OEM/test 检测再慢也不能判成 boot_incomplete。
+_LOGIN_RE = re.compile(r"\bsophon\s+login\s*:|\blogin:\s*$|\blogin:\s", re.I)
 _TEST_RE = re.compile(r"\[test\]\s*start|PT_TEST_START", re.I)
 _PANIC_RE = re.compile(
     r"Kernel panic|Unable to mount root|No filesystem could mount|"
@@ -134,7 +142,7 @@ class BootTracker:
             return
 
         if self.stage in (STAGE_WAITING, STAGE_UBOOT, STAGE_KERNEL,
-                          STAGE_USERSPACE):
+                          STAGE_USERSPACE, STAGE_BOOTED):
             if self.stage == STAGE_WAITING and _UBOOT_RE.search(text):
                 self._advance(STAGE_UBOOT)
                 self._uboot_seen_at = now
@@ -142,6 +150,8 @@ class BootTracker:
                 self._advance(STAGE_KERNEL)
             if _USERSPACE_RE.search(text) and self._rank(STAGE_USERSPACE) > self._rank(self.stage):
                 self._advance(STAGE_USERSPACE)
+            if _LOGIN_RE.search(text) and self._rank(STAGE_BOOTED) > self._rank(self.stage):
+                self._advance(STAGE_BOOTED)
             if _TEST_RE.search(text):
                 self._advance(STAGE_TEST)
 
@@ -154,6 +164,8 @@ class BootTracker:
             rank = max(rank, self._rank(STAGE_KERNEL))
         if _USERSPACE_RE.search(text):
             rank = max(rank, self._rank(STAGE_USERSPACE))
+        if _LOGIN_RE.search(text):
+            rank = max(rank, self._rank(STAGE_BOOTED))
         if _TEST_RE.search(text):
             rank = max(rank, self._rank(STAGE_TEST))
         return rank
@@ -178,6 +190,7 @@ class BootTracker:
             "stage": self.stage,
             "stage_label": STAGE_LABELS.get(self.stage, self.stage),
             "percent": percent,
+            "boot_complete": self._rank(self.stage) >= self._rank(STAGE_BOOTED),
             "status": self.status,
             "hint": STATUS_HINTS.get(self.status, ""),
             "detail": self.detail,
@@ -192,7 +205,7 @@ class BootTracker:
     # ---- 内部 -------------------------------------------------------------
     def _rank(self, stage: str) -> int:
         order = [STAGE_WAITING, STAGE_UBOOT, STAGE_KERNEL, STAGE_USERSPACE,
-                 STAGE_TEST]
+                 STAGE_BOOTED, STAGE_TEST]
         return order.index(stage) if stage in order else -1
 
     def _advance(self, stage: str) -> None:
@@ -215,7 +228,8 @@ class BootTracker:
         self.failed_at = self._now()
 
     def _check_timeouts(self) -> None:
-        if self.status != STATUS_OK or self.stage in (STAGE_TEST,):
+        if self.status != STATUS_OK or self.stage in (STAGE_TEST,
+                                                       STAGE_BOOTED):
             return
         now = self._now()
         if self.first_rx_at is None:

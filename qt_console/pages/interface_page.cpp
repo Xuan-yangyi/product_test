@@ -34,6 +34,8 @@
 #include <QSettings>
 #include <QSharedPointer>
 #include <QSignalBlocker>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTableWidgetItem>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -253,7 +255,127 @@ QString loopStepText(const QString &step) {
   if (key == QStringLiteral("failed")) return QStringLiteral("失败");
   if (key == QStringLiteral("paused")) return QStringLiteral("已暂停");
   if (key == QStringLiteral("stopped")) return QStringLiteral("已停止");
+  if (key == QStringLiteral("waiting_retry")) return QStringLiteral("等待重试（当前 SN）");
+  if (key == QStringLiteral("sn_exhausted")) return QStringLiteral("工单 SN 已用完");
+  if (key == QStringLiteral("station_busy")) return QStringLiteral("工位被占用");
+  if (key == QStringLiteral("waiting_pool")) return QStringLiteral("等待补号");
+  if (key == QStringLiteral("preparing")) return QStringLiteral("准备（固件/OEM）");
+  if (key == QStringLiteral("upgrading")) return QStringLiteral("TFTP 升级固件");
   return key;
+}
+
+// 状态列第二行：启动/测试进度（串口进度优先，其次任务 current_step/message）
+QString loopProgressText(const QJsonObject &task,
+                         const QJsonObject &progress) {
+  if (!progress.isEmpty()) {
+    const QString stage = progress.value(QStringLiteral("stage")).toString();
+    const QString status = progress.value(QStringLiteral("status")).toString();
+    if (!status.isEmpty() && status != QStringLiteral("ok")) {
+      const QString hint = progress.value(QStringLiteral("hint")).toString();
+      return hint.isEmpty()
+                 ? QStringLiteral("启动失败：%1").arg(status)
+                 : QStringLiteral("启动失败：%1").arg(hint.left(36));
+    }
+    // 任务已经开测/结束：旧串口进度是上一块板残留，不再覆盖任务真实进度
+    static const QRegularExpression caseStepRe(
+        QStringLiteral("（\\d+/\\d+）"));
+    const QString taskStatus = task.value(QStringLiteral("status")).toString();
+    const QString taskStep = task.value(QStringLiteral("current_step")).toString();
+    const bool testing =
+        caseStepRe.match(taskStep).hasMatch() ||
+        taskStep.startsWith(QStringLiteral("接口测试"));
+    const bool ended =
+        taskStep == QStringLiteral("waiting_retry") ||
+        taskStep == QStringLiteral("done") ||
+        taskStatus == QStringLiteral("stopped") ||
+        taskStatus == QStringLiteral("completed");
+    if (!testing && !ended) {
+    const QJsonObject test = progress.value(QStringLiteral("test")).toObject();
+    const int total = test.value(QStringLiteral("total")).toInt();
+    const int done = test.value(QStringLiteral("done")).toInt();
+    if (total > 0)
+      return QStringLiteral("接口测试 %1/%2").arg(done).arg(total);
+    if (stage == QStringLiteral("booted") || stage == QStringLiteral("test"))
+      return QStringLiteral("启动完成");
+    if (stage == QStringLiteral("waiting"))
+      return QStringLiteral("启动中，等待上电");
+    if (stage == QStringLiteral("uboot"))
+      return QStringLiteral("启动中，U-Boot 25%");
+    if (stage == QStringLiteral("kernel"))
+      return QStringLiteral("启动中，内核 55%");
+    if (stage == QStringLiteral("userspace"))
+      return QStringLiteral("启动中，等待 sophon login");
+    }
+  }
+  const QString status = task.value(QStringLiteral("status")).toString();
+  const QString step = task.value(QStringLiteral("current_step")).toString().trimmed();
+  const QString message = task.value(QStringLiteral("message")).toString().trimmed();
+  // 测试进行中：current_step 形如「上传测试文件（3/18）」
+  static const QRegularExpression caseProgressRe(
+      QStringLiteral("（(\\d+)/(\\d+)）"));
+  const QRegularExpressionMatch m = caseProgressRe.match(step);
+  if (m.hasMatch())
+    return QStringLiteral("接口测试 %1/%2").arg(m.captured(1), m.captured(2));
+  if (step == QStringLiteral("waiting_flash"))
+    return QStringLiteral("等待重启刷机");
+  if (step == QStringLiteral("waiting_unplug"))
+    return QStringLiteral("等待断电/换板");
+  if (step == QStringLiteral("oem_fetched") || step == QStringLiteral("device_ready"))
+    return QStringLiteral("OEM 已就绪");
+  if (step == QStringLiteral("waiting_retry"))
+    return QStringLiteral("等待重试（当前 SN）");
+  if (step == QStringLiteral("waiting_next"))
+    return QStringLiteral("等待下一块板");
+  if (step == QStringLiteral("done")) return QStringLiteral("已完成");
+  if (status == QStringLiteral("paused") || status == QStringLiteral("pausing") ||
+      status == QStringLiteral("stopped") || status == QStringLiteral("error")) {
+    if (!message.isEmpty()) return message.left(48);
+  }
+  const QString stepLabel = loopStepText(step);
+  if (!stepLabel.isEmpty() && stepLabel != step) return stepLabel;
+  if (!message.isEmpty()) return message.left(48);
+  return QStringLiteral("—");
+}
+
+StatusTag::Kind loopStatusKind(const QString &status,
+                               const QString &lastResult = QString()) {
+  if (status == QStringLiteral("running")) return StatusTag::Warning;
+  if (status == QStringLiteral("paused")) {
+    return lastResult == QStringLiteral("fail") ? StatusTag::Danger
+                                                : StatusTag::Info;
+  }
+  if (status == QStringLiteral("pausing")) return StatusTag::Info;
+  if (status == QStringLiteral("error") || status == QStringLiteral("failed"))
+    return StatusTag::Danger;
+  if (status == QStringLiteral("stopped")) {
+    return lastResult == QStringLiteral("fail") ? StatusTag::Danger
+                                                : StatusTag::Info;
+  }
+  if (status == QStringLiteral("completed")) return StatusTag::Success;
+  return StatusTag::Info;
+}
+
+QString loopStatusLabel(const QString &status,
+                        const QString &lastResult = QString()) {
+  if (status == QStringLiteral("running")) return QStringLiteral("运行中");
+  if (status == QStringLiteral("pausing")) return QStringLiteral("暂停中");
+  if (status == QStringLiteral("paused")) {
+    return lastResult == QStringLiteral("fail") ? QStringLiteral("失败·暂停")
+                                                : QStringLiteral("已暂停");
+  }
+  if (status == QStringLiteral("stopped")) return QStringLiteral("已停止");
+  if (status == QStringLiteral("error")) return QStringLiteral("失败");
+  if (status == QStringLiteral("completed")) return QStringLiteral("完成");
+  return status;
+}
+
+const char *loopTabColor(const QString &status) {
+  if (status == QStringLiteral("running")) return Theme::Success;
+  if (status == QStringLiteral("paused") || status == QStringLiteral("pausing"))
+    return Theme::Warning;
+  if (status == QStringLiteral("error") || status == QStringLiteral("failed"))
+    return Theme::Danger;
+  return Theme::Info;
 }
 
 }  // namespace
@@ -519,6 +641,8 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   m_loopCard->addWidget(headHost);
 
   m_loopTable = new DataTable(m_loopCard);
+  // 状态列两行（第一行状态、第二行启动/测试进度），不再单独占「启动进度/用例进度」列；
+  // 固定列宽收紧，保证 1920×1080 下操作列完整可见、不出现横向滚动。
   m_loopTable->setHeaders({QStringLiteral("工位"),
                            QStringLiteral("状态"),
                            QStringLiteral("当前 Device SN"),
@@ -529,8 +653,6 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
                            QStringLiteral("返工"),
                            QStringLiteral("重贴标签"),
                            QStringLiteral("任务"),
-                           QStringLiteral("启动进度"),
-                           QStringLiteral("用例进度"),
                            QStringLiteral("操作")});
   m_loopTable->setMinimumHeight(150);
   m_loopTable->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -538,49 +660,36 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
   // 单行显示，超长省略 + tooltip，避免多行换行把行高撑乱、字挤在一起
   m_loopTable->setWordWrap(false);
   m_loopTable->setTextElideMode(Qt::ElideRight);
-  m_loopTable->verticalHeader()->setDefaultSectionSize(52);  // 两行按钮
+  m_loopTable->verticalHeader()->setDefaultSectionSize(52);  // 两行状态 + 两行按钮
+  auto *loopHeader = m_loopTable->horizontalHeader();
+  loopHeader->setStretchLastSection(false);
+  loopHeader->setSectionResizeMode(QHeaderView::Interactive);
   // 只有「当前步骤/说明」吸收剩余宽度，其余给固定宽度，防止互相挤压
-  m_loopTable->horizontalHeader()->setSectionResizeMode(
-      5, QHeaderView::Stretch);
-  m_loopTable->horizontalHeader()->setSectionResizeMode(
-      12, QHeaderView::Fixed);
+  loopHeader->setSectionResizeMode(5, QHeaderView::Stretch);
+  loopHeader->setSectionResizeMode(10, QHeaderView::Fixed);
   // 第 9 列只存任务 id，用于选中/操作，不显示
   m_loopTable->setColumnHidden(9, true);
-  m_loopTable->setColumnWidth(0, 110);
-  m_loopTable->setColumnWidth(1, 80);
-  m_loopTable->setColumnWidth(2, 150);
-  m_loopTable->setColumnWidth(3, 150);
-  m_loopTable->setColumnWidth(4, 55);
+  m_loopTable->setColumnWidth(0, 120);
+  m_loopTable->setColumnWidth(1, 190);  // 状态两行：状态 + 启动/测试进度
+  m_loopTable->setColumnWidth(2, 125);
+  m_loopTable->setColumnWidth(3, 115);
+  m_loopTable->setColumnWidth(4, 40);
   m_loopTable->setColumnWidth(6, 110);
-  m_loopTable->setColumnWidth(7, 90);
+  m_loopTable->setColumnWidth(7, 80);
   m_loopTable->setColumnWidth(8, 90);
-  m_loopTable->setColumnWidth(10, 160);
-  m_loopTable->setColumnWidth(11, 110);
-  m_loopTable->setColumnWidth(12, 236);
+  m_loopTable->setColumnWidth(10, 170);
   m_loopCard->addWidget(m_loopTable);
 
-  // 下方串口 log 面板：跟随选中工位（多工位时不挤占表格）
-  auto *serialHeadHost = new QWidget(m_loopCard);
-  auto *serialHead = new QHBoxLayout(serialHeadHost);
-  serialHead->setContentsMargins(0, 0, 0, 0);
-  m_serialTitle = mutedLabel(QStringLiteral("串口 log：选中一个工位查看"), serialHeadHost);
-  m_serialFollow = new QCheckBox(QStringLiteral("跟随最新"), serialHeadHost);
-  m_serialFollow->setChecked(true);
-  serialHead->addWidget(m_serialTitle, 1);
-  serialHead->addWidget(m_serialFollow);
-  m_loopCard->addWidget(serialHeadHost);
-
-  m_serialLog = new QPlainTextEdit(m_loopCard);
-  m_serialLog->setReadOnly(true);
-  m_serialLog->setMaximumBlockCount(3000);
-  m_serialLog->setMinimumHeight(90);
-  m_serialLog->setMaximumHeight(200);
-  m_serialLog->setPlaceholderText(
-      QStringLiteral("工位未绑定串口时不会显示 log；到「配置 → 工位/平台」绑定 ttyUSB"));
-  m_serialLog->setStyleSheet(
-      QStringLiteral("QPlainTextEdit{background:#0f172a;color:#dbe7f5;"
-                     "font-family:'DejaVu Sans Mono',monospace;font-size:12px;}"));
-  m_loopCard->addWidget(m_serialLog);
+  // 下方串口 log：每个工位一个 tab（可横向滚动），同一时间只显示一个工位的 log
+  m_serialTabs = new QTabWidget(m_loopCard);
+  m_serialTabs->setObjectName(QStringLiteral("serialTabs"));
+  m_serialTabs->setDocumentMode(false);
+  m_serialTabs->setUsesScrollButtons(true);
+  m_serialTabs->tabBar()->setExpanding(false);
+  m_serialTabs->tabBar()->setElideMode(Qt::ElideRight);
+  m_serialTabs->setMinimumHeight(140);
+  m_serialTabs->setMaximumHeight(240);
+  m_loopCard->addWidget(m_serialTabs);
 
   connect(m_loopTable, &QTableWidget::cellDoubleClicked, this,
           [this](int, int) { showLoopTest(); });
@@ -598,72 +707,213 @@ void InterfacePage::buildLoopCard(QVBoxLayout *layout) {
           [this]() { pollSerial(); });
   m_serialTimer->start();
   connect(m_loopTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+    if (m_syncingSerialSelection) return;
     const QString id = selectedLoopId();
-    if (id == m_serialTaskId) return;
-    m_serialTaskId = id;
-    if (m_serialLog) m_serialLog->clear();
-    const int row = loopRowById(id);
-    const QString session = (row >= 0 && row < 10) ? m_rowSerial[row] : QString();
-    if (m_serialTitle)
-      m_serialTitle->setText(
-          session.isEmpty()
-              ? QStringLiteral("串口 log：该工位未绑定串口（配置 → 工位）")
-              : QStringLiteral("串口 log：工位%1 · 实时")
-                    .arg(m_loopTable->item(row, 0)
-                             ? m_loopTable->item(row, 0)->text()
-                             : QString()));
-    if (!session.isEmpty()) {
-      m_serialOffsets.remove(session);  // 从头展开当前缓冲
-    } else if (row >= 0 && row < m_loopTasks.size()) {
-      // 任务已停止/暂停时会话已释放，但库里留了最后一段 log，正好用于失败复盘
-      const QString tail =
-          m_loopTasks.at(row).value(QStringLiteral("serial_tail")).toString();
-      if (m_serialLog && !tail.isEmpty()) {
-        m_serialLog->setPlainText(
-            QStringLiteral("—— 任务结束前最后一段串口 log ——\n") + tail);
-        if (m_serialTitle)
-          m_serialTitle->setText(QStringLiteral("串口 log：工位%1 · 已结束（最后一段）")
-                                     .arg(m_loopTable->item(row, 0)
-                                              ? m_loopTable->item(row, 0)->text()
-                                              : QString()));
-      }
-    }
+    if (!id.isEmpty()) selectSerialTabForTask(id);
+  });
+  connect(m_serialTabs, &QTabWidget::currentChanged, this, [this](int index) {
+    if (m_syncingSerialSelection) return;
+    const QString taskId = m_serialTabOrder.value(index);
+    if (taskId.isEmpty()) return;
+    m_syncingSerialSelection = true;
+    selectLoopTask(taskId);
+    m_syncingSerialSelection = false;
   });
   layout->addWidget(m_loopCard);
 }
 
-void InterfacePage::applyProgressWidgets(QProgressBar *boot,
-                                         QProgressBar *cases,
-                                         const QJsonObject &progress) {
-  if (!boot || !cases || progress.isEmpty()) return;
-  const int percent = progress.value(QStringLiteral("percent")).toInt();
-  const QString stageLabel =
-      progress.value(QStringLiteral("stage_label")).toString();
+void InterfacePage::updateLoopRowProgress(int row) {
+  if (row < 0 || row >= 10 || !m_rowProgressLabels[row]) return;
+  const QJsonObject task = row < m_loopTasks.size() ? m_loopTasks.at(row)
+                                                    : QJsonObject();
+  const QString session = m_rowSerial[row];
+  const QJsonObject progress = m_serialProgress.value(session);
+  const QString text = loopProgressText(task, progress);
   const QString status = progress.value(QStringLiteral("status")).toString();
-  const QString hint = progress.value(QStringLiteral("hint")).toString();
   const bool failed = !status.isEmpty() && status != QStringLiteral("ok");
-  boot->setValue(percent);
-  boot->setFormat(failed
-      ? QStringLiteral("%1 · %2").arg(stageLabel, status)
-      : QStringLiteral("%1 %2%").arg(stageLabel).arg(percent));
-  boot->setStyleSheet(failed
-      ? QStringLiteral("QProgressBar::chunk{background:#dc2626;}")
-      : QString());
-  boot->setToolTip(failed ? hint : QString());
-  const QJsonObject test = progress.value(QStringLiteral("test")).toObject();
-  const int done = test.value(QStringLiteral("done")).toInt();
-  const int total = test.value(QStringLiteral("total")).toInt();
-  if (total > 0) {
-    cases->setRange(0, total);
-    cases->setValue(qMin(done, total));
-    cases->setFormat(QStringLiteral("用例 %1/%2").arg(done).arg(total));
+  ElidedLabel *label = m_rowProgressLabels[row];
+  label->setFullText(text);
+  label->setStyleSheet(
+      failed ? QStringLiteral("color:%1;").arg(QString::fromLatin1(Theme::Danger))
+             : QStringLiteral("color:%1; font-size:12px;")
+                   .arg(QString::fromLatin1(Theme::TextSecondary)));
+  const QString hint = progress.value(QStringLiteral("hint")).toString();
+  if (failed && !hint.isEmpty()) label->setToolTip(hint);
+}
+
+void InterfacePage::selectSerialTabForTask(const QString &taskId) {
+  if (!m_serialTabs || taskId.isEmpty()) return;
+  const int index = m_serialTabOrder.indexOf(taskId);
+  if (index < 0) return;
+  if (m_serialTabs->currentIndex() == index) return;
+  m_syncingSerialSelection = true;
+  m_serialTabs->setCurrentIndex(index);
+  m_syncingSerialSelection = false;
+}
+
+void InterfacePage::syncSerialTabs(const QJsonArray &items) {
+  if (!m_serialTabs) return;
+  QStringList keep;
+  QHash<QString, QJsonObject> tasks;
+  for (const QJsonValue &value : items) {
+    const QJsonObject task = value.toObject();
+    const QString taskId = task.value(QStringLiteral("id")).toString();
+    if (taskId.isEmpty()) continue;
+    keep << taskId;
+    tasks.insert(taskId, task);
   }
-  const QString failedCase = test.value(QStringLiteral("failed")).toString();
-  if (!failedCase.isEmpty()) {
-    cases->setStyleSheet(
-        QStringLiteral("QProgressBar::chunk{background:#dc2626;}"));
-    cases->setToolTip(QStringLiteral("失败用例：%1").arg(failedCase));
+  m_syncingSerialSelection = true;
+  // 任务已删除/隐藏：移除 tab 并释放页面
+  for (int i = m_serialTabs->count() - 1; i >= 0; --i) {
+    const QString key = m_serialTabs->tabBar()->tabData(i).toString();
+    if (!keep.contains(key)) {
+      QWidget *page = m_serialTabs->widget(i);
+      m_serialTabs->removeTab(i);
+      m_serialTabsMap.remove(key);
+      if (page) page->deleteLater();
+    }
   }
+  // 保留原先选中的 tab，重排后恢复
+  const QString prevKey =
+      m_serialTabs->currentIndex() >= 0
+          ? m_serialTabs->tabBar()->tabData(m_serialTabs->currentIndex())
+                .toString()
+          : QString();
+  // 先摘掉全部现有 tab（QTabWidget 会保留 widget 及其内容），再按任务顺序插回
+  while (m_serialTabs->count() > 0) m_serialTabs->removeTab(0);
+  m_serialTabOrder.clear();
+  for (int idx = 0; idx < keep.size(); ++idx) {
+    const QString taskId = keep.at(idx);
+    const QJsonObject task = tasks.value(taskId);
+    const QString status = task.value(QStringLiteral("status")).toString();
+    const QString name =
+        task.value(QStringLiteral("name")).toString().isEmpty()
+            ? QStringLiteral("工位%1")
+                  .arg(task.value(QStringLiteral("station_no"))
+                           .toVariant()
+                           .toString())
+            : task.value(QStringLiteral("name")).toString();
+    const QString session =
+        task.value(QStringLiteral("serial_session")).toString();
+    const QString serialPort =
+        task.value(QStringLiteral("serial_port")).toString();
+    const QString serialError =
+        task.value(QStringLiteral("serial_error")).toString();
+    const QString serialBound =
+        task.value(QStringLiteral("serial_bound")).toString();
+    const QString serialTail =
+        task.value(QStringLiteral("serial_tail")).toString();
+    const QString lastResult =
+        task.value(QStringLiteral("last_result")).toString();
+    const bool ended = session.isEmpty() &&
+                       (status == QStringLiteral("stopped") ||
+                        status == QStringLiteral("completed"));
+    QString title = QStringLiteral("%1 · %2")
+                        .arg(name, loopStatusLabel(status, lastResult));
+    if (ended) title += QStringLiteral("（已结束）");
+    if (session.isEmpty() && serialTail.isEmpty()) {
+      title += serialPort.isEmpty() && serialBound.isEmpty()
+                   ? QStringLiteral(" · 未绑定串口")
+                   : QStringLiteral(" · 串口未开启");
+    }
+
+    if (!m_serialTabsMap.contains(taskId)) {
+      SerialTabState state;
+      state.taskId = taskId;
+      state.page = new QWidget(m_serialTabs);
+      auto *pageLayout = new QVBoxLayout(state.page);
+      pageLayout->setContentsMargins(0, 0, 0, 0);
+      pageLayout->setSpacing(4);
+      auto *bar = new QHBoxLayout();
+      bar->setContentsMargins(4, 2, 4, 0);
+      state.follow = new QCheckBox(QStringLiteral("跟随最新"), state.page);
+      state.follow->setChecked(true);
+      bar->addStretch(1);
+      bar->addWidget(state.follow);
+      pageLayout->addLayout(bar);
+      state.log = new QPlainTextEdit(state.page);
+      state.log->setReadOnly(true);
+      state.log->setMaximumBlockCount(3000);
+      state.log->setMinimumHeight(80);
+      state.log->setStyleSheet(
+          QStringLiteral("QPlainTextEdit{background:#0f172a;color:#dbe7f5;"
+                         "font-family:'DejaVu Sans Mono',monospace;"
+                         "font-size:12px;}"));
+      pageLayout->addWidget(state.log, 1);
+      m_serialTabsMap.insert(taskId, state);
+    }
+    SerialTabState &tab = m_serialTabsMap[taskId];
+    m_serialTabs->addTab(tab.page, title);
+    m_serialTabs->tabBar()->setTabData(idx, taskId);
+    m_serialTabs->setTabToolTip(
+        idx, session.isEmpty()
+                 ? (serialPort.isEmpty() && serialBound.isEmpty()
+                        ? QStringLiteral("未绑定串口")
+                        : QStringLiteral("已绑定串口：%1")
+                              .arg(serialPort.isEmpty() ? serialBound
+                                                        : serialPort))
+                 : QStringLiteral("串口实时 log（会话 %1）").arg(session));
+    m_serialTabs->tabBar()->setTabTextColor(
+        idx, QColor(QString::fromLatin1(loopTabColor(status))));
+    m_serialTabOrder << taskId;
+    if (!tab.log) continue;
+    if (session.isEmpty()) {
+      tab.session.clear();
+      // 任务停止/暂停时会话已释放，库里留了最后一段 log，供失败复盘
+      if (!serialTail.isEmpty()) {
+        if (tab.tailShown != serialTail) {
+          tab.tailShown = serialTail;
+          tab.log->setPlainText(
+              QStringLiteral("—— 任务结束前最后一段串口 log ——\n") + serialTail);
+        }
+        tab.ended = true;
+        tab.log->setPlaceholderText(
+            QStringLiteral("任务已结束（最后一段串口 log）"));
+      } else {
+        // 会话已释放且没有 tail：保留已有 log 内容，不再清空
+        tab.ended = true;
+        tab.tailShown.clear();
+        if (tab.log->toPlainText().isEmpty()) {
+          // 保留占位提示，避免空白
+        }
+        QString hint = QStringLiteral("未绑定串口（配置 → 工位/平台绑定 ttyUSB）");
+        if (!serialPort.isEmpty()) {
+          hint = serialError.isEmpty()
+                     ? QStringLiteral("串口未开启")
+                     : QStringLiteral("串口未开启：%1").arg(serialError.left(60));
+        } else if (!serialBound.isEmpty()) {
+          hint = QStringLiteral("已绑定串口（任务未运行）");
+        }
+        tab.log->setPlaceholderText(hint);
+      }
+    } else if (tab.session != session) {
+      // 新会话：从头展开当前缓冲
+      tab.session = session;
+      tab.ended = false;
+      tab.tailShown.clear();
+      tab.log->clear();
+      tab.log->setPlaceholderText(QStringLiteral("等待串口输出…"));
+      m_serialOffsets.remove(session);
+    }
+  }
+  // 选中行与 tab 联动：表格选中的工位优先，否则延续上次选中的 tab，
+  // 再否则选第一个有串口的工位（log 立刻有内容）
+  QString want = selectedLoopId();
+  if (want.isEmpty() || !m_serialTabOrder.contains(want))
+    want = m_serialTabOrder.contains(prevKey) ? prevKey : QString();
+  if (want.isEmpty()) {
+    for (const QString &taskId : m_serialTabOrder) {
+      const int row = loopRowById(taskId);
+      if (row >= 0 && row < 10 && !m_rowSerial[row].isEmpty()) {
+        want = taskId;
+        break;
+      }
+    }
+  }
+  if (want.isEmpty()) want = m_serialTabOrder.value(0);
+  const int index = m_serialTabOrder.indexOf(want);
+  if (index >= 0) m_serialTabs->setCurrentIndex(index);
+  m_syncingSerialSelection = false;
 }
 
 void InterfacePage::pollSerial() {
@@ -671,18 +921,13 @@ void InterfacePage::pollSerial() {
   const int rows = qMin(m_loopTable->rowCount(), 10);
   for (int row = 0; row < rows; ++row) {
     const QString session = m_rowSerial[row];
-    QProgressBar *boot = m_bootBars[row];
-    QProgressBar *cs = m_caseBars[row];
-    if (session.isEmpty() || !boot || !cs) continue;
+    if (session.isEmpty()) continue;
     const qint64 offset = m_serialOffsets.value(session, 0);
-    // 表格每 3s 重建一次，回调里必须确认进度条还活着且仍属于这个工位
-    QPointer<QProgressBar> bootPtr(boot);
-    QPointer<QProgressBar> casePtr(cs);
     const QString path = QStringLiteral("serial/tail?session=%1&offset=%2")
                              .arg(session)
                              .arg(offset);
-    api()->get(path, [this, session, bootPtr, casePtr](
-                         const QJsonDocument &doc, bool ok, const QString &) {
+    api()->get(path, [this, session](const QJsonDocument &doc, bool ok,
+                                     const QString &) {
       if (!ok) return;
       const QJsonObject data =
           doc.object().value(QStringLiteral("data")).toObject();
@@ -695,26 +940,26 @@ void InterfacePage::pollSerial() {
           break;
         }
       }
-      if (row < 0 || !bootPtr || !casePtr) return;
-      if (m_bootBars[row] != bootPtr.data() ||
-          m_caseBars[row] != casePtr.data())
-        return;  // 这一行已经被重建，旧指针作废
       const QJsonObject progress =
           data.value(QStringLiteral("progress")).toObject();
       if (!progress.isEmpty()) {
         m_serialProgress[session] = progress;
-        applyProgressWidgets(bootPtr, casePtr, progress);
+        if (row >= 0) updateLoopRowProgress(row);
       }
-      if (m_serialTaskId.isEmpty() || !m_serialLog) return;
-      const int sel = loopRowById(m_serialTaskId);
-      if (sel != row) return;
+      // 每个工位独立 tab：非当前 tab 也持续追加 log，不丢内容
       const QString text = data.value(QStringLiteral("data")).toString();
       if (text.isEmpty()) return;
-      m_serialLog->moveCursor(QTextCursor::End);
-      m_serialLog->insertPlainText(text);
-      if (m_serialFollow && m_serialFollow->isChecked()) {
-        auto *bar = m_serialLog->verticalScrollBar();
-        bar->setValue(bar->maximum());
+      for (auto it = m_serialTabsMap.begin(); it != m_serialTabsMap.end();
+           ++it) {
+        SerialTabState &tab = it.value();
+        if (tab.session != session || !tab.log || tab.ended) continue;
+        tab.log->moveCursor(QTextCursor::End);
+        tab.log->insertPlainText(text);
+        if (tab.follow && tab.follow->isChecked()) {
+          auto *bar = tab.log->verticalScrollBar();
+          bar->setValue(bar->maximum());
+        }
+        break;
       }
     });
   }
@@ -778,33 +1023,20 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
         m_loopTable->setUpdatesEnabled(false);
         m_loopTable->setRowCountSafe(items.size());
         for (int row = 0; row < 10; ++row) {
-          m_bootBars[row] = nullptr;
-          m_caseBars[row] = nullptr;
+          m_rowProgressLabels[row] = nullptr;
           m_rowSerial[row].clear();
         }
         for (int row = 0; row < items.size(); ++row) {
           const QJsonObject task = items.at(row).toObject();
           const QString status =
               task.value(QStringLiteral("status")).toString();
-          QString statusText = status;
-          if (status == QStringLiteral("running"))
-            statusText = QStringLiteral("运行中");
-          else if (status == QStringLiteral("pausing"))
-            statusText = QStringLiteral("暂停中");
-          else if (status == QStringLiteral("paused"))
-            statusText = QStringLiteral("已暂停");
-          else if (status == QStringLiteral("stopped"))
-            statusText = QStringLiteral("已停止");
-          else if (status == QStringLiteral("error"))
-            statusText = QStringLiteral("错误");
-          else if (status == QStringLiteral("completed"))
-            statusText = QStringLiteral("完成");
           const QString message =
               task.value(QStringLiteral("message")).toString();
           const QString lastError =
               task.value(QStringLiteral("last_error")).toString();
           const QString lastResult =
               task.value(QStringLiteral("last_result")).toString();
+          const QString statusText = loopStatusLabel(status, lastResult);
           // 暂停/错误时优先显示中文原因（如 Device SN 未更换），而不是上一轮 pass/fail
           const QString result =
               (status == QStringLiteral("paused") ||
@@ -821,7 +1053,34 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
                                     .toVariant()
                                     .toString())
                      : task.value(QStringLiteral("name")).toString()));
-          m_loopTable->setItem(row, 1, mk(statusText));
+          {
+            const QString serialSession =
+                task.value(QStringLiteral("serial_session")).toString();
+            if (row < 10) m_rowSerial[row] = serialSession;
+            auto *statusHost = new QWidget(m_loopTable);
+            auto *statusLayout = new QVBoxLayout(statusHost);
+            statusLayout->setContentsMargins(4, 2, 4, 2);
+            statusLayout->setSpacing(1);
+            auto *tagRow = new QHBoxLayout();
+            tagRow->setContentsMargins(0, 0, 0, 0);
+            tagRow->addWidget(new StatusTag(
+                loopStatusKind(status, lastResult), statusText, statusHost));
+            tagRow->addStretch(1);
+            statusLayout->addLayout(tagRow);
+            auto *progress = new ElidedLabel(statusHost);
+            progress->setObjectName(QStringLiteral("loopProgressLabel"));
+            progress->setStyleSheet(QStringLiteral("color:%1; font-size:12px;")
+                                        .arg(QString::fromLatin1(
+                                            Theme::TextSecondary)));
+            statusLayout->addWidget(progress);
+            m_loopTable->setCellWidget(row, 1, statusHost);
+            auto *statusItem = new QTableWidgetItem();
+            statusItem->setData(Qt::UserRole, statusText);
+            statusItem->setFlags(statusItem->flags() & ~Qt::ItemIsEditable);
+            m_loopTable->setItem(row, 1, statusItem);
+            if (row < 10) m_rowProgressLabels[row] = progress;
+            updateLoopRowProgress(row);
+          }
           // 当前 SN：领到即在 IDH 标记为「使用中」（reserved），停止/取消才释放
           {
             const QString curSn =
@@ -899,77 +1158,21 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
               task.value(QStringLiteral("id")).toString();
           m_loopTable->setItem(row, 9, mk(taskId));
 
-          // 工位串口：有会话才显示两条进度条，未绑定给明确文案
-          const QString serialSession =
-              task.value(QStringLiteral("serial_session")).toString();
-          const QString serialPort =
-              task.value(QStringLiteral("serial_port")).toString();
-          const QString serialError =
-              task.value(QStringLiteral("serial_error")).toString();
-          const QString serialBound =
-              task.value(QStringLiteral("serial_bound")).toString();
-          if (row < 10) m_rowSerial[row] = serialSession;
-          if (serialSession.isEmpty()) {
-            // 三种情况必须分开：没绑 / 绑了但任务还没打开 / 打开了
-            QString text = QStringLiteral("未绑定串口");
-            if (!serialPort.isEmpty()) {
-              text = serialError.isEmpty()
-                         ? QStringLiteral("串口未开启")
-                         : QStringLiteral("串口未开启：%1").arg(serialError.left(60));
-            } else if (!serialBound.isEmpty()) {
-              text = QStringLiteral("已绑定串口（任务未运行）");
-            }
-            auto *none = mk(text);
-            none->setToolTip(
-                serialPort.isEmpty()
-                    ? (serialBound.isEmpty()
-                           ? QStringLiteral("到「配置 → 工位/平台」给该工位绑定串口（按 by-id）后重跑任务")
-                           : QStringLiteral("已绑定：%1\n任务启动后自动打开；"
-                                            "运行中任务会在下一块板前自动重试").arg(serialBound))
-                    : QStringLiteral("绑定：%1\n%2").arg(serialPort, serialError));
-            if (!serialPort.isEmpty() || !serialBound.isEmpty())
-              none->setForeground(QColor(QString::fromLatin1(Theme::Warning)));
-            m_loopTable->setItem(row, 10, none);
-            m_loopTable->setItem(row, 11, mk(QStringLiteral("—")));
-            if (row < 10) {
-              m_bootBars[row] = nullptr;
-              m_caseBars[row] = nullptr;
-            }
-          } else {
-            auto *boot = new QProgressBar(m_loopTable);
-            boot->setRange(0, 100);
-            boot->setValue(0);
-            boot->setTextVisible(true);
-            boot->setFormat(QStringLiteral("等待上电 %p%"));
-            auto *cs = new QProgressBar(m_loopTable);
-            cs->setRange(0, 100);
-            cs->setValue(0);
-            cs->setTextVisible(true);
-            cs->setFormat(QStringLiteral("用例 0/0"));
-            m_loopTable->setCellWidget(row, 10, boot);
-            m_loopTable->setCellWidget(row, 11, cs);
-            // 表格每 3s 重建，用缓存立刻回填，避免进度条闪回「等待上电 0%」
-            applyProgressWidgets(boot, cs, m_serialProgress.value(serialSession));
-            if (row < 10) {
-              m_bootBars[row] = boot;
-              m_caseBars[row] = cs;
-            }
-          }
-
           // 操作列：与 Web 接口测试页一致，操作按钮放在表格最后一列，
           // 不再放在卡片标题栏（标题栏只保留刷新）。
           // 按钮最多 6 个，单行会在 1920 下互相压字，改成 3×2 网格。
           auto *ops = new QWidget(m_loopTable);
           auto *opsLayout = new QGridLayout(ops);
-          opsLayout->setContentsMargins(2, 2, 2, 2);
-          opsLayout->setHorizontalSpacing(6);
-          opsLayout->setVerticalSpacing(2);
+          opsLayout->setContentsMargins(2, 1, 2, 1);
+          opsLayout->setHorizontalSpacing(3);
+          opsLayout->setVerticalSpacing(1);
           int opIndex = 0;
           auto addOp = [&](const QString &text, const QString &color,
                            const std::function<void(QPushButton *)> &fn) {
             auto *button = new QPushButton(text, ops);
             button->setObjectName(QStringLiteral("linkButton"));
-            button->setMinimumWidth(64);
+            button->setMinimumWidth(0);
+            button->setMaximumHeight(24);
             if (!color.isEmpty())
               button->setStyleSheet(
                   QStringLiteral("color:%1;").arg(color));
@@ -1039,9 +1242,10 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
                     if (selectOrToast()) loopDelete();
                   });
           }
-          m_loopTable->setCellWidget(row, 12, ops);
+          m_loopTable->setCellWidget(row, 10, ops);
         }
         m_loopTable->setUpdatesEnabled(true);
+        syncSerialTabs(items);
         if (!m_pendingLoopSelect.isEmpty() && selectLoopTask(m_pendingLoopSelect)) {
           m_pendingLoopSelect.clear();
         } else if (selected >= 0 && selected < items.size()) {
@@ -1056,6 +1260,8 @@ void InterfacePage::loadLoopTasks(QPushButton *button) {
             }
           }
         }
+        const QString selectedIdNow = selectedLoopId();
+        if (!selectedIdNow.isEmpty()) selectSerialTabForTask(selectedIdNow);
         maybePromptRelabel(items);
         m_loopHint->setText(
             items.isEmpty()

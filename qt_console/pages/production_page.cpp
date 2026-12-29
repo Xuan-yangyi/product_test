@@ -76,6 +76,58 @@ QString stepText(const QString &step) {
   return step.isEmpty() ? QStringLiteral("-") : step;
 }
 
+// 状态列第二行：启动/测试进度（工位循环任务字段 + 当前步骤推导）
+QString stationProgressText(const QJsonObject &task) {
+  const QString status = jstr(task, "status");
+  const QString step = jstr(task, "current_step");
+  const QString message = jstr(task, "message");
+  const int tftpTotal = jint(task, "tftp_total");
+  if (tftpTotal > 0 && status == QStringLiteral("running")) {
+    return QStringLiteral("TFTP 升级 %1/%2 个文件")
+        .arg(jint(task, "tftp_done"))
+        .arg(tftpTotal);
+  }
+  if (status == QStringLiteral("paused") || status == QStringLiteral("pausing")) {
+    return message.isEmpty() ? QStringLiteral("已暂停") : message.left(46);
+  }
+  if (step == QStringLiteral("waiting_flash"))
+    return QStringLiteral("等待重启刷机");
+  if (step == QStringLiteral("waiting_power_off")) {
+    if (jint(task, "prefetched_pending") > 0)
+      return QStringLiteral("等待断电/换板");
+    return message.isEmpty() ? QStringLiteral("等待上电") : message.left(46);
+  }
+  if (step == QStringLiteral("booting"))
+    return QStringLiteral("启动中，等待 sophon login");
+  if (step == QStringLiteral("testing")) {
+    const QString testStep = jstr(task, "test_step");
+    return testStep.isEmpty()
+               ? QStringLiteral("接口测试中")
+               : QStringLiteral("接口测试：%1").arg(testStep.left(24));
+  }
+  if (step == QStringLiteral("upgrading"))
+    return message.isEmpty() ? QStringLiteral("TFTP 升级固件")
+                             : message.left(46);
+  if (step == QStringLiteral("preparing") || step == QStringLiteral("prepare"))
+    return QStringLiteral("准备固件与 OEM");
+  if (step == QStringLiteral("uboot"))
+    return QStringLiteral("u-boot 烧录 OEM");
+  if (step == QStringLiteral("restore_dts"))
+    return QStringLiteral("恢复正式 DTS");
+  if (step == QStringLiteral("done")) return QStringLiteral("已完成");
+  if (status == QStringLiteral("failed")) {
+    const QString err = jstr(task, "last_error");
+    return err.isEmpty() ? message.left(46) : err.left(46);
+  }
+  if (status == QStringLiteral("stopped")) {
+    return message.isEmpty() ? QStringLiteral("已停止") : message.left(46);
+  }
+  const QString testStep = jstr(task, "test_step");
+  if (!testStep.isEmpty())
+    return QStringLiteral("接口测试：%1").arg(testStep.left(24));
+  return message.isEmpty() ? QStringLiteral("—") : message.left(46);
+}
+
 QString html(const QString &text) { return text.toHtmlEscaped(); }
 
 QString colored(const QString &text, const char *color) {
@@ -139,6 +191,11 @@ QString taskStatusText(const QString &status) {
   if (status == QStringLiteral("pausing")) return QStringLiteral("暂停中");
   if (status == QStringLiteral("stopping")) return QStringLiteral("取消中");
   if (status == QStringLiteral("interrupted")) return QStringLiteral("已中断");
+  if (status == QStringLiteral("running")) return QStringLiteral("运行中");
+  if (status == QStringLiteral("paused")) return QStringLiteral("已暂停");
+  if (status == QStringLiteral("stopped")) return QStringLiteral("已停止");
+  if (status == QStringLiteral("failed")) return QStringLiteral("失败");
+  if (status == QStringLiteral("completed")) return QStringLiteral("完成");
   return status;
 }
 
@@ -770,12 +827,14 @@ QWidget *ProductionPage::buildTasksCard() {
   m_tasksCard->addWidget(head);
 
   m_taskTable = new DataTable(m_tasksCard);
+  // 状态列两行（第一行状态、第二行启动/测试进度），去掉单独的「测试进度」列；
+  // 列宽按 1920×1080 收口，操作列完整可见、不出现横向滚动。
   m_taskTable->setHeaders(
       {QStringLiteral("工位"), QStringLiteral("工单/任务号"),
        QStringLiteral("状态"), QStringLiteral("轮次"),
        QStringLiteral("当前 SN"), QStringLiteral("当前 MAC"),
-       QStringLiteral("测试进度"), QStringLiteral("当前步骤"),
-       QStringLiteral("成功/失败"), QStringLiteral("操作")});
+       QStringLiteral("当前步骤"), QStringLiteral("成功/失败"),
+       QStringLiteral("操作")});
   m_taskTable->setMinimumHeight(260);
   m_taskTable->setMaximumHeight(360);
   auto *header = m_taskTable->horizontalHeader();
@@ -783,15 +842,16 @@ QWidget *ProductionPage::buildTasksCard() {
   header->setSectionResizeMode(QHeaderView::Interactive);
   header->setSectionResizeMode(6, QHeaderView::Stretch);
   m_taskTable->verticalHeader()->setDefaultSectionSize(58);
-  m_taskTable->setColumnWidth(0, 160);
-  m_taskTable->setColumnWidth(1, 140);
-  m_taskTable->setColumnWidth(2, 78);
-  m_taskTable->setColumnWidth(3, 46);
-  m_taskTable->setColumnWidth(4, 120);
-  m_taskTable->setColumnWidth(5, 120);
-  m_taskTable->setColumnWidth(7, 140);
-  m_taskTable->setColumnWidth(8, 70);
-  m_taskTable->setColumnWidth(9, 236);
+  m_taskTable->setWordWrap(false);
+  m_taskTable->setTextElideMode(Qt::ElideRight);
+  m_taskTable->setColumnWidth(0, 120);
+  m_taskTable->setColumnWidth(1, 110);
+  m_taskTable->setColumnWidth(2, 190);
+  m_taskTable->setColumnWidth(3, 40);
+  m_taskTable->setColumnWidth(4, 105);
+  m_taskTable->setColumnWidth(5, 105);
+  m_taskTable->setColumnWidth(7, 60);
+  m_taskTable->setColumnWidth(8, 170);
   m_tasksCard->addWidget(m_taskTable);
 
   m_tasksState = mutedLabel(QStringLiteral("加载中…"), m_tasksCard);
@@ -1762,14 +1822,25 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
         jstr(task, "last_result") == QStringLiteral("fail");
     const QString statusText =
         failed ? QStringLiteral("FAIL") : taskStatusText(status);
+    // 状态列两行：第一行状态标签（保留颜色），第二行启动/测试进度
     auto *tagHost = new QWidget(m_taskTable);
-    auto *tagLayout = new QHBoxLayout(tagHost);
-    tagLayout->setContentsMargins(4, 3, 4, 3);
+    auto *tagLayout = new QVBoxLayout(tagHost);
+    tagLayout->setContentsMargins(4, 2, 4, 2);
+    tagLayout->setSpacing(1);
+    auto *tagRow = new QHBoxLayout();
+    tagRow->setContentsMargins(0, 0, 0, 0);
     auto *tag = new StatusTag(failed ? StatusTag::Danger
                                      : taskStatusKind(status),
                               statusText, tagHost);
-    tagLayout->addWidget(tag);
-    tagLayout->addStretch(1);
+    tagRow->addWidget(tag);
+    tagRow->addStretch(1);
+    tagLayout->addLayout(tagRow);
+    auto *progress = new ElidedLabel(tagHost);
+    progress->setObjectName(QStringLiteral("taskProgressLabel"));
+    progress->setFullText(stationProgressText(task));
+    progress->setStyleSheet(QStringLiteral("color:%1; font-size:12px;")
+                                .arg(QString::fromLatin1(Theme::TextSecondary)));
+    tagLayout->addWidget(progress);
     m_taskTable->setCellWidget(row, 2, tagHost);
 
     m_taskTable->setItem(
@@ -1779,32 +1850,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
     m_taskTable->setItem(
         row, 5, textItem(jstr(task, "current_mac", QStringLiteral("-"))));
 
-    auto *progressHost = new QWidget(m_taskTable);
-    auto *progressLayout = new QVBoxLayout(progressHost);
-    progressLayout->setContentsMargins(4, 2, 4, 2);
-    progressLayout->setSpacing(0);
-    QString message = jstr(task, "message");
-    if (status == QStringLiteral("paused")) {
-      message = jstr(task, "message", QStringLiteral("已暂停"));
-    } else {
-      const QString testStep = jstr(task, "test_step");
-      if (!testStep.isEmpty()) message = testStep;
-    }
-    if (message.isEmpty()) message = QStringLiteral("-");
-    auto *messageLabel = new QLabel(message, progressHost);
-    messageLabel->setTextFormat(Qt::PlainText);
-    auto *counts = new QLabel(progressHost);
-    counts->setTextFormat(Qt::RichText);
-    counts->setText(
-        QStringLiteral("PASS %1  %2")
-            .arg(jint(task, "test_passed"))
-            .arg(colored(QStringLiteral("FAIL %1").arg(jint(task, "test_failed")),
-                         Theme::Danger)));
-    progressLayout->addWidget(messageLabel);
-    progressLayout->addWidget(counts);
-    m_taskTable->setCellWidget(row, 6, progressHost);
-
-    // 当前步骤 + TFTP 文件进度
+    // 当前步骤 + TFTP 文件进度（Stretch 列）
     auto *stepHost = new QWidget(m_taskTable);
     auto *stepLayout = new QVBoxLayout(stepHost);
     stepLayout->setContentsMargins(4, 2, 4, 2);
@@ -1831,13 +1877,13 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
       num->setStyleSheet(QStringLiteral("font-size:11px;"));
       stepLayout->addWidget(num);
     }
-    m_taskTable->setCellWidget(row, 7, stepHost);
+    m_taskTable->setCellWidget(row, 6, stepHost);
     auto *stepItem = new QTableWidgetItem();
     stepItem->setData(Qt::UserRole, id);
-    m_taskTable->setItem(row, 7, stepItem);
+    m_taskTable->setItem(row, 6, stepItem);
 
     m_taskTable->setItem(
-        row, 8,
+        row, 7,
         textItem(QStringLiteral("%1 / %2")
                      .arg(jint(task, "total_pass"))
                      .arg(jint(task, "total_fail"))));
@@ -1845,9 +1891,9 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
     // 最多 6 个按钮，单行在 1920 下会互相压字；用 3×2 网格
     auto *ops = new QWidget(m_taskTable);
     auto *opsLayout = new QGridLayout(ops);
-    opsLayout->setContentsMargins(2, 2, 2, 2);
-    opsLayout->setHorizontalSpacing(6);
-    opsLayout->setVerticalSpacing(2);
+    opsLayout->setContentsMargins(2, 1, 2, 1);
+    opsLayout->setHorizontalSpacing(3);
+    opsLayout->setVerticalSpacing(1);
     int opIndex = 0;
     auto placeOp = [&opsLayout, &opIndex](QWidget *button) {
       opsLayout->addWidget(button, opIndex / 3, opIndex % 3);
@@ -1855,7 +1901,8 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
     };
     auto *detail = new QPushButton(QStringLiteral("详情"), ops);
     detail->setObjectName(QStringLiteral("linkButton"));
-    detail->setMinimumWidth(64);
+    detail->setMinimumWidth(0);
+    detail->setMaximumHeight(24);
     connect(detail, &QPushButton::clicked, this,
             [this, id]() { openTaskDetail(id); });
     placeOp(detail);
@@ -1907,7 +1954,7 @@ void ProductionPage::renderTasks(const QJsonArray &items) {
               [this, id]() { deleteTask(id); });
       placeOp(del);
     }
-    m_taskTable->setCellWidget(row, 9, ops);
+    m_taskTable->setCellWidget(row, 8, ops);
   }
 }
 

@@ -164,3 +164,20 @@ target_link_libraries(test_firmware_delete PRIVATE Qt5::Widgets Qt5::Network Qt5
 add_test(NAME test_firmware_delete COMMAND test_firmware_delete)
 set_tests_properties(test_firmware_delete PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_loop_layout
+    test_loop_layout.cpp
+    ../api_client.cpp
+    ../pages/interface_page.cpp
+    ../pages/production_page.cpp
+    ../pages/page_widget.cpp
+    ../ui/dialogs.cpp
+    ../ui/theme.cpp
+    ../ui/widgets.cpp
+    ../ui/product_line.cpp
+)
+target_include_directories(test_loop_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_loop_layout PRIVATE Qt5::Widgets Qt5::Network Qt5::Test)
+add_test(NAME test_loop_layout COMMAND test_loop_layout)
+set_tests_properties(test_loop_layout PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
