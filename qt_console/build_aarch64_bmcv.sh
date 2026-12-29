@@ -34,7 +34,8 @@ mkdir -p "$OUT_DIR"
     set -euo pipefail
     apt-get update
     apt-get install -y --no-install-recommends \
-      g++ cmake make pkg-config qtbase5-dev libdrm-dev
+      g++ cmake make pkg-config qtbase5-dev libdrm-dev \
+      libqtermwidget5-0-dev qtermwidget5-data libutf8proc-dev
 
     rm -rf /work
     cp -a /src /work

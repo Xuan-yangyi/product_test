@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
@@ -21,7 +22,10 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QHash>
 #include <QLabel>
+#include <QLineEdit>
+#include <QRegularExpression>
 #include <QMouseEvent>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -35,6 +39,7 @@
 #include <QShortcut>
 #include <QSlider>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -431,6 +436,7 @@ struct CameraPage::Impl {
   void openFullscreen(int index, const QString &title);
   void closeFullscreens();
   void showHelp();
+  void openDeviceIpDialog();
 
   void requestDrmPreview();
   void startDrmPreview(const QString &rtspUrl);
@@ -468,6 +474,7 @@ struct CameraPage::Impl {
   StatusTag *boardTag = nullptr;
   QPushButton *reconnectButton = nullptr;
   QPushButton *helpButton = nullptr;
+  QPushButton *deviceIpButton = nullptr;
 
   VideoWidget *screenView = nullptr;
   StatusTag *screenTag = nullptr;
@@ -553,8 +560,12 @@ void CameraPage::Impl::buildUi() {
   reconnectButton->setObjectName(QStringLiteral("warning"));
   helpButton = new QPushButton(QStringLiteral("调节帮助"), header);
   helpButton->setObjectName(QStringLiteral("success"));
+  deviceIpButton = new QPushButton(QStringLiteral("相机 IP"), header);
+  deviceIpButton->setToolTip(
+      QStringLiteral("设置正面/背面/屏幕三台相机的 IP（三路必须不同）"));
   header->addAction(boardTag);
   header->addAction(reconnectButton);
+  header->addAction(deviceIpButton);
   header->addAction(helpButton);
   root->addWidget(header);
 
@@ -788,6 +799,8 @@ void CameraPage::Impl::buildUi() {
   connect(reconnectButton, &QPushButton::clicked, owner,
           [this]() { reconnect(); });
   connect(helpButton, &QPushButton::clicked, owner, [this]() { showHelp(); });
+  connect(deviceIpButton, &QPushButton::clicked, owner,
+          [this]() { openDeviceIpDialog(); });
   connect(drmButton, &QPushButton::clicked, owner,
           [this]() { requestDrmPreview(); });
 
@@ -2129,6 +2142,191 @@ void CameraPage::Impl::closeFullscreens() {
       dialog->close();
     }
   }
+}
+
+// 三路相机 IP：正面拍 SN 码、背面留证、屏幕拍 HDMI。
+// 多工位并排时同一网段会有多组相机，三路 IP 撞车会让预览和识别串台，
+// 所以本地先校验一遍（即时反馈），后端保存时再校验一遍（防绕过页面直接调接口）。
+void CameraPage::Impl::openDeviceIpDialog() {
+  api->get(QStringLiteral("camera/devices"),
+           [this](const QJsonDocument &doc, bool ok, const QString &error) {
+             if (!ok) {
+               Toast::show(owner,
+                           QStringLiteral("读取相机地址失败：%1").arg(error), true);
+               return;
+             }
+             const QJsonArray list =
+                 doc.object().value(QStringLiteral("devices")).toArray();
+             if (list.isEmpty()) {
+               Toast::show(owner, QStringLiteral("后端没有返回相机配置"), true);
+               return;
+             }
+
+             QDialog dialog(owner);
+             dialog.setWindowTitle(QStringLiteral("相机 IP 设置"));
+             auto *layout = new QVBoxLayout(&dialog);
+             auto *tip = new QLabel(
+                 QStringLiteral("正面拍 SN 码 · 背面留证 · 屏幕拍 HDMI\n"
+                                "多工位并排时三路 IP 必须互不相同，否则预览和识别会串台。"),
+                 &dialog);
+             tip->setWordWrap(true);
+             layout->addWidget(tip);
+
+             struct Row {
+               QString role;
+               QString label;
+               QString ip;
+               QLineEdit *edit = nullptr;
+             };
+             QVector<Row> rows;
+             for (const QJsonValue &value : list) {
+               const QJsonObject item = value.toObject();
+               Row row;
+               row.role = item.value(QStringLiteral("role")).toString();
+               row.label = item.value(QStringLiteral("label")).toString();
+               row.ip = item.value(QStringLiteral("ip")).toString();
+               auto *line = new QHBoxLayout;
+               auto *name = new QLabel(row.label, &dialog);
+               name->setFixedWidth(48);
+               row.edit = new QLineEdit(row.ip, &dialog);
+               row.edit->setMinimumWidth(160);
+               row.edit->setPlaceholderText(QStringLiteral("192.168.150.9"));
+               line->addWidget(name);
+               line->addWidget(row.edit);
+               line->addWidget(
+                   mutedLabel(item.value(QStringLiteral("rtsp")).toString(),
+                              &dialog),
+                   1);
+               layout->addLayout(line);
+               rows.append(row);
+             }
+
+             auto *errorLabel = new QLabel(&dialog);
+             errorLabel->setWordWrap(true);
+             errorLabel->setStyleSheet(QStringLiteral("color:#ff6b6b"));
+             layout->addWidget(errorLabel);
+
+             auto *buttons = new QDialogButtonBox(
+                 QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+             buttons->button(QDialogButtonBox::Ok)
+                 ->setText(QStringLiteral("保存"));
+             buttons->button(QDialogButtonBox::Cancel)
+                 ->setText(QStringLiteral("取消"));
+             layout->addWidget(buttons);
+             QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog,
+                              &QDialog::accept);
+             QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog,
+                              &QDialog::reject);
+
+             const auto validate = [&rows, errorLabel, buttons]() {
+               QStringList errors;
+               QHash<QString, QString> seen;
+               static const QRegularExpression ipv4(QStringLiteral(
+                   "^(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)"
+                   "(\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$"));
+               for (const Row &row : rows) {
+                 const QString ip = row.edit->text().trimmed();
+                 if (ip.isEmpty()) {
+                   errors << QStringLiteral("%1相机 IP 不能为空").arg(row.label);
+                   continue;
+                 }
+                 if (!ipv4.match(ip).hasMatch()) {
+                   errors << QStringLiteral("%1相机 IP 格式不对：%2")
+                                 .arg(row.label, ip);
+                   continue;
+                 }
+                 if (seen.contains(ip)) {
+                   errors << QStringLiteral("%1与%2相机 IP 相同（%3），三路必须不同")
+                                 .arg(seen.value(ip), row.label, ip);
+                 } else {
+                   seen.insert(ip, row.label);
+                 }
+               }
+               errorLabel->setText(errors.join(QLatin1Char('\n')));
+               buttons->button(QDialogButtonBox::Ok)
+                   ->setEnabled(errors.isEmpty());
+             };
+             for (const Row &row : rows)
+               QObject::connect(row.edit, &QLineEdit::textChanged, &dialog,
+                                validate);
+             validate();
+
+             if (dialog.exec() != QDialog::Accepted) return;
+
+             QJsonObject payload;
+             QStringList changedRoles;
+             for (const Row &row : rows) {
+               const QString ip = row.edit->text().trimmed();
+               if (ip != row.ip) {
+                 payload.insert(row.role, ip);
+                 changedRoles << row.role;
+               }
+             }
+             if (payload.isEmpty()) {
+               Toast::show(owner, QStringLiteral("IP 没有变化"));
+               return;
+             }
+
+             api->put(
+                 QStringLiteral("camera/devices"), payload,
+                 [this, changedRoles](const QJsonDocument &result, bool saved,
+                                      const QString &err) {
+                   if (!saved) {
+                     Toast::show(owner,
+                                 QStringLiteral("保存失败：%1").arg(err), true);
+                     return;
+                   }
+                   // 控制台自己持有的源也跟着换 —— 但只换主机名，且只换「本来就是
+                   // 直连这台相机」的源：
+                   //   * 背面面板用 env 的 stream2，配置里是 stream1，整条替换会把码流换掉；
+                   //   * 正面面板走本机 mediamtx(127.0.0.1)，由 supervisor/relay 负责换源，
+                   //     这里再直连相机会多占一路相机连接、和 supervisor 抢带宽。
+                   const auto replaceHostOnly = [](const QString &url,
+                                                   const QString &ip) {
+                     QUrl parsed(url);
+                     if (!parsed.isValid() || parsed.host().isEmpty()) return url;
+                     parsed.setHost(ip);
+                     return parsed.toString();
+                   };
+                   const auto isLocalRelay = [](const QString &url) {
+                     const QString host = QUrl(url).host();
+                     return host == QStringLiteral("127.0.0.1") ||
+                            host == QStringLiteral("localhost");
+                   };
+                   bool screenChanged = false;
+                   const QJsonArray devices = result.object()
+                                                  .value(QStringLiteral("devices"))
+                                                  .toArray();
+                   for (const QJsonValue &value : devices) {
+                     const QJsonObject item = value.toObject();
+                     const QString role =
+                         item.value(QStringLiteral("role")).toString();
+                     if (!changedRoles.contains(role)) continue;
+                     const QString ip = item.value(QStringLiteral("ip")).toString();
+                     if (ip.isEmpty()) continue;
+                     if (role == QStringLiteral("screen")) {
+                       if (isLocalRelay(screenRtsp)) continue;
+                       screenRtsp = replaceHostOnly(screenRtsp, ip);
+                       screenChanged = true;
+                     } else {
+                       const int index =
+                           (role == QStringLiteral("back")) ? Back : Front;
+                       if (isLocalRelay(cardRtsp[index])) continue;
+                       cardRtsp[index] = replaceHostOnly(cardRtsp[index], ip);
+                       cardRtspLoaded[index] = true;
+                       stopCardLive(index);
+                       startCardLive(index);
+                     }
+                   }
+                   if (screenChanged && screenLive) {
+                     screenLive->stop();
+                     screenLive.reset();
+                     startScreenLive();
+                   }
+                   Toast::show(owner,
+                               QStringLiteral("相机 IP 已保存；网页预览需重启中继服务后生效"));
+                 });
+           });
 }
 
 void CameraPage::Impl::showHelp() {

@@ -15,6 +15,7 @@
       <el-tag v-if="boardOffline" type="danger" effect="dark" style="margin-right:8px">板子未连接</el-tag>
       <el-button v-if="boardOffline" type="warning" size="small" @click="reconnectBoard">重连板子</el-button>
 
+      <el-button type="primary" plain @click="openDeviceDialog()">相机 IP</el-button>
       <el-button type="success" @click="finishDialog = true">调节帮助</el-button>
     </div>
 
@@ -147,6 +148,30 @@
       </div>
     </transition>
 
+    <!-- ④ 相机 IP 设置：一个工位三台相机，多工位并排时三路 IP 必须互不相同 -->
+    <el-dialog v-model="deviceDialog" title="相机 IP 设置" width="620px">
+      <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
+        <template #title>正面拍 SN 码 · 背面留证 · 屏幕拍 HDMI</template>
+        多工位并排时同一网段会有多组相机，三路 IP 相同会让预览和识别串台 —— 保存前会校验。
+      </el-alert>
+
+      <div v-for="d in devices" :key="d.role" class="dev-row">
+        <span class="dev-label">{{ d.label }}</span>
+        <el-input v-model="deviceDraft[d.role]" placeholder="192.168.150.9" style="width: 200px" />
+        <span class="dev-hint">{{ d.rtsp }}</span>
+      </div>
+
+      <el-alert v-if="deviceErrors.length" type="error" :closable="false" style="margin-top: 10px">
+        <div v-for="(e, i) in deviceErrors" :key="i">{{ e }}</div>
+      </el-alert>
+
+      <template #footer>
+        <el-button @click="deviceDialog = false">取消</el-button>
+        <el-button type="primary" :disabled="deviceErrors.length > 0" :loading="deviceSaving"
+                   @click="saveDevices">保存</el-button>
+      </template>
+    </el-dialog>
+
     <!-- ④ 调节帮助（V3.0：不再需要停预览/重启推流） -->
     <el-dialog v-model="finishDialog" title="调节帮助" width="620px">
       <el-alert type="success" :closable="false" show-icon style="margin-bottom: 14px">
@@ -188,7 +213,7 @@ import { ElMessage } from 'element-plus'
 import { QuestionFilled } from '@element-plus/icons-vue'
 import {
   cameraApi, streamUrl, latestCaptureImageUrl, RES_OPTIONS,
-  type CamStatus, type CamRes, type CamSide, type LatestCapture,
+  type CamStatus, type CamRes, type CamSide, type LatestCapture, type CameraDevice,
 } from '@/api/camera'
 
 const router = useRouter()
@@ -534,6 +559,61 @@ onBeforeUnmount(() => {
   if (screenTimer) window.clearInterval(screenTimer)
   if (snBannerTimer) window.clearTimeout(snBannerTimer)
 })
+// —— 相机 IP 设置 ——
+// 三路必须互不相同：多工位并排时同一网段会有多组相机，撞车会让预览和识别串台。
+// 前端先拦一遍（即时反馈），后端保存时再校验一次（防止绕过页面直接调接口）。
+const deviceDialog = ref(false)
+const deviceSaving = ref(false)
+const devices = ref<CameraDevice[]>([])
+const deviceDraft = ref<Record<string, string>>({})
+
+const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
+const deviceErrors = computed(() => {
+  const errs: string[] = []
+  const seen = new Map<string, string>()
+  for (const d of devices.value) {
+    const ip = (deviceDraft.value[d.role] || '').trim()
+    if (!ip) { errs.push(`${d.label}相机 IP 不能为空`); continue }
+    if (!IPV4_RE.test(ip)) { errs.push(`${d.label}相机 IP 格式不对：${ip}`); continue }
+    const prev = seen.get(ip)
+    if (prev) errs.push(`${prev}与${d.label}相机 IP 相同（${ip}），三路必须不同`)
+    else seen.set(ip, d.label)
+  }
+  return errs
+})
+
+async function openDeviceDialog() {
+  try {
+    const res = await cameraApi.devices()
+    devices.value = res.devices
+    deviceDraft.value = Object.fromEntries(res.devices.map((d) => [d.role, d.ip]))
+    deviceDialog.value = true
+  } catch {
+    // http 拦截器已经弹过错误提示
+  }
+}
+
+async function saveDevices() {
+  if (deviceErrors.value.length) return
+  const patch: Record<string, string> = {}
+  for (const d of devices.value) {
+    const ip = (deviceDraft.value[d.role] || '').trim()
+    if (ip !== d.ip) patch[d.role] = ip
+  }
+  if (!Object.keys(patch).length) {
+    ElMessage.info('IP 没有变化')
+    return
+  }
+  deviceSaving.value = true
+  try {
+    const res = await cameraApi.saveDevices(patch)
+    ElMessage.success(res.restart_required ? '已保存，重启预览服务后生效' : '已保存')
+    deviceDialog.value = false
+    tick.value++            // 让预览用新地址重连一次
+  } finally {
+    deviceSaving.value = false
+  }
+}
 </script>
 
 <style scoped>
@@ -779,6 +859,27 @@ onBeforeUnmount(() => {
 </style>
 
 <style scoped>
+.dev-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.dev-label {
+  width: 48px;
+  flex: none;
+  color: #e0e0e0;
+}
+.dev-hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: #9aa4b2;
+}
+
 /* V4.0.2: 暗蓝底卡片内文字统一亮色 */
 .toolbar .label, .toolbar .hint, .cap-label, .cap-sub, .meta,
 .card-head .title, .step-title, .cap-help, .placeholder
