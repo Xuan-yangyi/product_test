@@ -85,7 +85,7 @@
 
 ```
 POST /public/test/{test_code}/sn/reserve
-     {station_no, platform_id, task_id, test_type: interface|aging}
+     {station_no, platform_id, task_id}
   → {device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count}
 
 POST /public/test/{test_code}/sn/result
@@ -126,7 +126,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 | 测试结果 | 状态变化 | 说明 |
 |---|---|---|
 | pass | `reserved → passed` | 终态 |
-| fail（任务仍在本工位重测） | `reserved` 保持 | 同一块板在同一工位重测时不能放号，否则别的工位领走后板端 SN 对不上；任务停止/取消时再回 `pending` |
+| fail（**已确认默认**） | `reserved` 保持「使用中」 | 同一块板在本工位重测，不能放号；任务停止/取消时才回 `pending` |
 | fail（任务停止/取消） | `reserved → pending` | 可复用；`attempt_count` 已 +1 |
 | 无结果但心跳过期 | `reserved → pending` | 回收 |
 | 手动不良 | 任意 → `defective` | 需管理员 |
@@ -149,7 +149,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
    - 停止/取消：无结果则 `release`；已有结果则不动。
 4. **IDH 不可达**：任务暂停，提示「工单平台不可达，无法确认 SN 状态」；**禁止**回退旧快照领号。
 5. 返工单（reburn）：`new_device_sn` 作为新 SN 走同一状态机；旧号按策略置 `defective` 或 `replaced_by` 留痕，不与生产号混用。
-6. 老化（SE9 aging）：使用**同一 reserve 接口借号，但不消耗**——aging reserve 后按原状态 release（pending 仍 pending、passed 仍 passed），只写 aging 结果；避免老化把产测号标记成 used。
+6. **老化不在本方案范围内**（用户 2026-12-29 明确）：aging 不接这套池子、不做任何改动；本方案只覆盖产测（SM13/SE13）的 Device SN。
 7. **老客户端门禁**：平台请求带 `X-Client-Version` / `X-Platform-Id`；IDH 增加 `sn_pool_lease_required` 开关。开启后：
    - 旧 `/sn` 回填只允许作用于 `pending` 行；`reserved` 无 token → 409；`passed`/`defective` 拒绝覆写；
    - 无 `reserve` 能力的旧客户端不能创建新测试任务（提示升级），避免两台旧盒子同抢一个 SN；
@@ -206,7 +206,7 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 | P2 | 平台：改为走 IDH 领号；耗尽即停；心跳续租 | 3 个 SN 全 pass 后新建任务立即暂停并显示计数；不回绕 |
 | P3 | fail 回收 + defective（人工） | fail 的 SN 回到未测且被下一个任务领到；3 次后仅标红，不转不良 |
 | P4 | IDH 工单 UI + 平台任务 UI | 状态列/计数/筛选可见；使用中可强制释放（审计） |
-| P5 | 老化复用同一池 + 返工换号 | 老化与产测不抢号；reburn 新旧号状态正确 |
+| P5 | 返工换号 | reburn 旧号 defective + replaced_by，新号入池正确 |
 
 **必测场景**（product_test 已按此出用例）：
 1. 3 SN 全 pass → 第 4 次领号必须 `SN_EXHAUSTED`；
@@ -221,13 +221,13 @@ RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
 
 ## 9. 需要确认的口径（review 时定）
 
-1. ~~"SM9"是否指 SM13？~~ **已确认（2026-12-29）**：本文覆盖的产品线是 **SM13 + SE13**；SE9 只是承载产测的平台，不是被产测产品线，不单独建 SN 池。老化任务使用同一条产品线的池子（见 §4.6）。
+1. ~~"SM9"是否指 SM13？~~ **已确认（2026-12-29）**：本文覆盖的产品线是 **SM13 + SE13**；SE9 只是承载产测的平台，不是被产测产品线，不单独建 SN 池；老化与 SE9 均不在本方案范围内。
 2. ~~fail 回收的重试上限~~ **已确认（2026-12-29）：不限次数**；`attempt_count` 只用于排序与告警，不自动转 defective。
 3. ~~lease 时长~~ **已确认（2026-12-29）**：60 min（= 2× 最长单板测试时间），心跳 60s。
 4. ~~fail 回收的 SN 排序~~ **已确认（2026-12-29）**：按本文策略 `attempt_count` 升序 + `seq_no` 升序（先补没测过的）。
 5. ~~返工换号后旧号~~ **已确认（2026-12-29）**：旧号 A 退役，置 `defective` 并记 `replaced_by=B`；新号 B 正常进入池子。
-7. **fail 后立即回池还是保持占用**：默认保持 reserved 直到本工位任务恢复/停止（避免同板换号）；用户原话是 fail 即回 unused，两者需要拍板。
-8. **老化是否消耗号池**：默认不消耗（借号后按原状态释放）。
+7. ~~fail 后立即回池还是保持占用~~ **已确认（2026-12-29）**：fail 时保持 `reserved`（使用中），任务停止/取消才回 `pending`；本工位恢复继续测同一块板。
+8. ~~老化是否消耗号池~~ **已确认（2026-12-29）**：老化与 SE9 都与本方案无关，不纳入实现。
 6. ~~强制释放~~ **已确认（2026-12-29）**：二次确认后即可释放，不要求工位离线或租约超时；写审计。
 
 ---
