@@ -41,6 +41,10 @@ def _make_task(events, updates, line="SM13", current_sn_id=1, current_sn="SN0",
         task.cfg.update(kw)
     task._update = _update
     task._prefetched_pair = None
+    task._last_passed_identity = {}
+    task._round_board_identity = {}
+    task._board_swap_confirmed = False
+    task._read_board_identity = lambda ip: {}
     task._clean_marker = lambda ip: None
     task._release_claims = lambda force=False: None
     task._insert_run = lambda cur, result, err: None
@@ -110,10 +114,14 @@ def _patch_common(mocker, task, events, prefetch_return, poweroff_return=True,
         calls.append("pregenerate")
         events.append(("pregenerate",))
 
-    def fake_poweroff(ip, timeout):
+    def fake_poweroff(ip, timeout, old_identity=None):
         calls.append("power_off")
         events.append(("power_off",))
-        return poweroff_return
+        if isinstance(poweroff_return, tuple):
+            return poweroff_return
+        if poweroff_return:
+            return "new_board", {}
+        return "timeout", {}
 
     task._flow_params = lambda sn, mac: {"sn0": sn["sn0"], "line": task.cfg.get("line")}
     task._pick_retry = fake_retry

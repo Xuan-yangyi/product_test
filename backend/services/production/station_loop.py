@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -32,6 +33,15 @@ from .flow_manager import (
 from .tftp_server import get_tftp_server
 
 logger = logging.getLogger(__name__)
+
+
+def sn_natural_key(value) -> tuple:
+    """SN/MAC 自然序键：按尾部数字数值排序（SN2 < SN10），非数字回退字符串序。"""
+    text = str(value or "").strip()
+    m = re.match(r"^(.*?)(\d+)$", text)
+    if m:
+        return (m.group(1), int(m.group(2)), text)
+    return (text, -1, text)
 
 
 def _now() -> str:
@@ -254,6 +264,48 @@ def ensure_task_tables() -> None:
         con.close()
 
 
+def _release_unburned_used(con, row: dict) -> int:
+    """释放任务行上「预占 used 但未烧 OEM 且 last_result!=pass」的号回 unused。
+
+    已产生 oem_bindings(result=pass) 或本轮 last_result=pass 的号保持 used。
+    """
+    if str(row.get("last_result") or "").lower() == "pass":
+        return 0
+    sid = row.get("current_sn_id")
+    mid = row.get("current_mac_id")
+    released = 0
+    try:
+        if sid:
+            sn = con.execute("SELECT sn0, sn1 FROM oem_sn_pool WHERE id=?",
+                             (sid,)).fetchone()
+            if sn:
+                bound = con.execute(
+                    "SELECT 1 FROM oem_bindings WHERE (sn0=? OR sn1=?) "
+                    "AND result='pass' LIMIT 1",
+                    (sn["sn0"], sn["sn1"])).fetchone()
+                if not bound:
+                    cur = con.execute(
+                        "UPDATE oem_sn_pool SET status='unused', reserve_token=NULL, "
+                        "reserved_at=NULL WHERE id=? AND status='used'", (sid,))
+                    released += int(cur.rowcount or 0)
+        if mid:
+            mac = con.execute("SELECT mac0, mac1 FROM oem_mac_pool WHERE id=?",
+                              (mid,)).fetchone()
+            if mac:
+                bound = con.execute(
+                    "SELECT 1 FROM oem_bindings WHERE (mac0=? OR mac1=?) "
+                    "AND result='pass' LIMIT 1",
+                    (mac["mac0"], mac["mac1"])).fetchone()
+                if not bound:
+                    cur = con.execute(
+                        "UPDATE oem_mac_pool SET status='unused', reserve_token=NULL, "
+                        "reserved_at=NULL WHERE id=? AND status='used'", (mid,))
+                    released += int(cur.rowcount or 0)
+    except Exception:
+        pass
+    return released
+
+
 class StationTask:
     def __init__(self, manager: "StationTaskManager", task_id: str, cfg: dict):
         self.manager = manager
@@ -271,6 +323,11 @@ class StationTask:
         # PASS 后预取并已生成 OEM 的下一组 SN/MAC；下一轮直接沿用，避免
         # _pick_retry 因批次/状态差异跳过已预取号再 _pick_next 造成跳号
         self._prefetched_pair = None
+        # 上一轮 PASS 的板身份快照（换板判定用）与“人工确认已换板”兜底标志
+        self._last_passed_identity: dict = {}
+        self._round_board_identity: dict = {}
+        self._board_swap_confirmed = False
+        self._tcp_fail_count = 0
         self._consecutive = int(cfg.get("consecutive_failures") or 0)
         self._cycle = int(cfg.get("current_cycle") or 0)
         # 工位租约：暂停不释放；停止/结束/异常释放
@@ -425,6 +482,17 @@ class StationTask:
         else:
             status, msg = "paused", "已暂停"
         self._update(pause_requested=1, status=status, message=msg)
+        # pause 时释放「仅预占 used、未烧 OEM 且未 PASS」的号回 unused；
+        # 恢复后 _pick_retry 仍可沿用同一 id（已烧 OEM/last_result=pass 保持 used）
+        try:
+            con = _db()
+            try:
+                _release_unburned_used(con, dict(self.cfg))
+                con.commit()
+            finally:
+                con.close()
+        except Exception:
+            pass
         self._log("收到暂停请求" + (f"，{msg}" if status == "pausing" else ""))
         return self.manager.get(self.task_id)
 
@@ -443,6 +511,18 @@ class StationTask:
         else:
             self._update(**reset)
         self._log("任务已恢复")
+        return self.manager.get(self.task_id)
+
+    def confirm_board_swap(self) -> dict:
+        """人工兜底：确认已换板/继续下一台（仅放行一次，不默认跳过安全校验）。"""
+        self._board_swap_confirmed = True
+        self._pause.clear()
+        self._resume.set()
+        self._update(pause_requested=0, status="running",
+                     message="已人工确认换板，继续下一台（下一号已预取）")
+        self._log("人工确认已换板/继续下一台")
+        if not self._thread or not self._thread.is_alive():
+            self.start()
         return self.manager.get(self.task_id)
 
     def cancel(self, release_pool: bool = True) -> dict:
@@ -639,20 +719,227 @@ class StationTask:
         self._log("任务恢复")
         return True
 
-    def _wait_for_board_power_off(self, ip: str, timeout: float) -> bool:
-        """PASS 后等待操作员断电/换板，避免下一轮继续测旧板。"""
+    def _read_board_identity(self, ip: str) -> dict:
+        """读取当前板身份（OEM DEVICE_SN/MAC + 可选硬件 UID/boot_id）。
+
+        仅用于换板判定，不写入号池；读取失败返回空 dict。
+        """
+        out: dict = {}
         if not ip:
-            return True
+            return out
+        try:
+            from ..oem_service import get_oem_service
+            oem = get_oem_service().read_device_oem(ip, timeout=5)
+            out["device_sn"] = str(oem.get("sn1") or oem.get("sn0") or "").strip()
+            out["mac0"] = str(oem.get("mac0") or "").strip()
+            out["mac1"] = str(oem.get("mac1") or "").strip()
+            out["mac"] = out["mac0"]
+        except Exception:
+            pass
+        try:
+            from .flow_manager import get_flow_manager
+            fm = get_flow_manager()
+            cmd = ("cat /proc/sys/kernel/random/boot_id 2>/dev/null; "
+                   "echo '---'; "
+                   "(cat /sys/class/socinfo/soc_uid 2>/dev/null || "
+                   "cat /proc/device-tree/serial-number 2>/dev/null || "
+                   "cat /sys/block/mmcblk0/device/cid 2>/dev/null || "
+                   "cat /sys/block/mmcblk1/device/cid 2>/dev/null) | tr -d '\\0'")
+            text = fm._ssh_cmd(ip, cmd) or ""
+            if "[ssh 失败]" not in text:
+                parts = text.split("---", 1)
+                boot_id = (parts[0] or "").strip().splitlines()
+                if boot_id:
+                    out["boot_id"] = boot_id[0].strip()
+                if len(parts) > 1:
+                    uid_lines = [x.strip() for x in parts[1].splitlines() if x.strip()]
+                    if uid_lines:
+                        out["board_uid"] = uid_lines[0].strip()
+        except Exception:
+            pass
+        return out
+
+    def _board_identity_from_heartbeat(self, test_id: str) -> dict | None:
+        """从心跳 listener 取当前最关心 test_id 的最近一包身份。"""
+        try:
+            from .dut_heartbeat import get_heartbeat_listener
+            listener = get_heartbeat_listener(start=False)
+            rec = listener.store.get(test_id) if test_id else None
+            if not rec:
+                return None
+            return {
+                "device_sn": rec.get("device_sn") or "",
+                "boot_id": rec.get("boot_id") or "",
+                "board_uid": rec.get("board_uid") or "",
+                "mac": rec.get("mac") or "",
+                "online": bool(rec.get("online")),
+                "age": rec.get("age", 0.0),
+                "seq": rec.get("seq", 0),
+            }
+        except Exception:
+            return None
+
+    def _fast_tcp_probe(self, ip: str, port: int = 22,
+                        timeout: float = 1.0) -> bool:
+        """快速 TCP 22 探测（心跳缺失时回退）：1s 超时。"""
+        if not ip:
+            return False
+        import socket as _socket
+        try:
+            with _socket.create_connection((ip, port), timeout=timeout):
+                return True
+        except Exception:
+            return False
+
+    def _wait_for_board_power_off(self, ip: str, timeout: float,
+                                  old_identity: dict | None = None
+                                  ) -> tuple[str, dict]:
+        """PASS 后等待旧板离线/换板，避免下一轮继续测旧板。
+
+        返回 (outcome, new_identity)：
+        - "new_board"：确认新板/换板（允许开下一轮）；
+        - "same_board_reboot"/"same_board"/"unknown"：旧板未换/身份无法确认
+          （调用方暂停提示，不换号、不盲测）；
+        - "timeout"：等待超时（调用方暂停提示）；
+        - "stopped"：任务被停止。
+
+        心跳优先（200ms 一包、默认 600ms 判离线、不同 device_sn/board_uid/mac
+        立即判换板；同 device_sn+硬件 UID/MAC+boot_id 变化判同板重启）；
+        心跳缺失时回退快速 TCP 22 探测（1s 超时、1s 间隔、连续 2 次失败判离线），
+        并读取板端身份比对（DEVICE_SN 为主，boot_id 只判重启，硬件 UID/MAC 兜底）。
+        """
+        if not ip:
+            return "new_board", {}
+        old = old_identity or {}
+        hb_cfg: dict = {}
+        classify_board_change = None
+        get_heartbeat_listener = None
+        try:
+            from .dut_heartbeat import (
+                classify_board_change, heartbeat_config,
+                get_heartbeat_listener,
+            )
+            hb_cfg = heartbeat_config()
+        except Exception:
+            pass
+        grace = float(hb_cfg.get("grace_seconds") or 0.6)
+        test_id = str(self.cfg.get("current_test_id") or "")
+        listener = None
+        if get_heartbeat_listener and hb_cfg.get("enabled", True):
+            try:
+                listener = get_heartbeat_listener(start=False)
+            except Exception:
+                listener = None
         deadline = time.time() + max(1.0, float(timeout or 0))
+        paused_ev = getattr(self, "_pause", None)
+        poll_s = min(0.2, max(0.05, grace / 3.0))
+
+        def _hb_ident(rec: dict) -> dict:
+            return {
+                "device_sn": rec.get("device_sn") or "",
+                "boot_id": rec.get("boot_id") or "",
+                "board_uid": rec.get("board_uid") or "",
+                "mac": rec.get("mac") or "",
+            }
+
+        def _compare(ident: dict) -> str:
+            if classify_board_change is None:
+                return "unknown"
+            return classify_board_change(old, ident)
+
+        # 1) 旧板离线检测：心跳在线期间观察身份变化；心跳 > grace 无包判离线
+        offline = False
         while time.time() < deadline:
             if self._stop.is_set():
-                return False
-            if not self._ssh_ok(ip):
-                self._log("已检测到设备 SSH 断开，允许进入下一轮")
-                return True
-            time.sleep(3)
-        self._log(f"等待设备断电/换板超时（{int(timeout)}s）")
-        return False
+                return "stopped", {}
+            if paused_ev is not None and paused_ev.is_set() \
+                    and not self._wait_if_paused():
+                return "stopped", {}
+            hb = (listener.store.get(test_id, grace=grace)
+                  if listener is not None and test_id else None)
+            if hb is not None:
+                if float(hb.get("age") or 0.0) <= grace:
+                    ident = _hb_ident(hb)
+                    verdict = _compare(ident)
+                    if verdict == "new_board":
+                        self._log(
+                            f"心跳确认换板: {old.get('device_sn', '')} -> "
+                            f"{ident.get('device_sn', '')}")
+                        return "new_board", ident
+                    if verdict == "same_board_reboot":
+                        self._log("心跳检测到同一块板重启，请换板")
+                        return "same_board_reboot", ident
+                    # same_board / unknown：继续等断电
+                    time.sleep(poll_s)
+                    continue
+                # 心跳超时 -> 旧板离线（600ms 快速检测）
+                offline = True
+                self._log(f"心跳超过 {int(grace * 1000)}ms 无包，判旧板离线")
+                break
+            # 心跳缺失：快速 TCP 22 探测（1s 超时、1s 间隔、连续 2 次失败）
+            tcp_fail = getattr(self, "_tcp_fail_count", 0)
+            if self._fast_tcp_probe(ip):
+                self._tcp_fail_count = 0
+                # 仍在线：可读取板端身份确认是否同板重启/未换
+                cur = self._read_board_identity(ip)
+                verdict = _compare(cur)
+                if verdict == "new_board":
+                    self._log("TCP/SSH 身份确认换板")
+                    return "new_board", cur
+                if verdict == "same_board_reboot":
+                    self._log("检测到同一块板重启，请换板")
+                    return "same_board_reboot", cur
+                time.sleep(1.0)
+                continue
+            tcp_fail += 1
+            self._tcp_fail_count = tcp_fail
+            if tcp_fail >= 2:
+                offline = True
+                self._log("TCP 22 连续 2 次不可达，判旧板离线")
+                break
+            time.sleep(1.0)
+        if not offline:
+            self._log(f"等待设备断电/换板超时（{int(timeout)}s）")
+            return "timeout", {}
+
+        # 2) 等新板上线并确认身份（避免旧板重启被当成换板）
+        while time.time() < deadline:
+            if self._stop.is_set():
+                return "stopped", {}
+            if paused_ev is not None and paused_ev.is_set() \
+                    and not self._wait_if_paused():
+                return "stopped", {}
+            hb = (listener.store.get(test_id, grace=grace)
+                  if listener is not None and test_id else None)
+            if hb is not None and float(hb.get("age") or 0.0) <= grace:
+                ident = _hb_ident(hb)
+                verdict = _compare(ident)
+                if verdict == "new_board":
+                    self._log(
+                        f"心跳确认新板上线: {old.get('device_sn', '')} -> "
+                        f"{ident.get('device_sn', '')}")
+                    return "new_board", ident
+                if verdict == "same_board_reboot":
+                    self._log("检测到同一块板重启，请换板")
+                    return "same_board_reboot", ident
+                time.sleep(poll_s)
+                continue
+            if hb is None or float(hb.get("age") or 0.0) > grace:
+                # 心跳未恢复：用 TCP 探测新板是否上线
+                if self._fast_tcp_probe(ip):
+                    cur = self._read_board_identity(ip)
+                    verdict = _compare(cur)
+                    if verdict == "new_board":
+                        self._log("TCP/SSH 确认新板上线")
+                        return "new_board", cur
+                    if verdict in ("same_board_reboot", "same_board"):
+                        self._log("检测到同一块板重启，请换板")
+                        return verdict, cur
+                    # unknown：fail-safe 继续探测到超时
+                time.sleep(1.0)
+                continue
+        self._log(f"等待新板/换板超时（{int(timeout)}s）")
+        return "timeout", {}
 
     def _prefetch_next_pair(self, line: str):
         """PASS 后预取下一组 SN/MAC（标记 used），无号时暂停等号池。
@@ -750,13 +1037,13 @@ class StationTask:
         try:
             sn = con.execute(
                 "SELECT * FROM oem_sn_pool WHERE id=? "
-                "AND status IN ('reserved','burning','retry','used')",
+                "AND status IN ('reserved','burning','retry','used','unused')",
                 (sid,)).fetchone()
             mac = None
             if mid:
                 mac = con.execute(
                     "SELECT * FROM oem_mac_pool WHERE id=? "
-                    "AND status IN ('reserved','burning','retry','used')",
+                    "AND status IN ('reserved','burning','retry','used','unused')",
                     (mid,)).fetchone()
             if not sn or (not is_se13 and not mac):
                 return None, None
@@ -776,17 +1063,20 @@ class StationTask:
             if batch:
                 where += " AND batch=?"
                 args.append(batch)
-            sn = con.execute(
-                f"SELECT * FROM oem_sn_pool WHERE {where} ORDER BY id LIMIT 1",
-                args).fetchone()
+            rows = con.execute(
+                f"SELECT * FROM oem_sn_pool WHERE {where}", args).fetchall()
+            sn = min(rows, key=lambda r: sn_natural_key(r["sn0"])) if rows else None
             if not sn and batch:
                 # SN 可能早先由 CSV 导入在别的批次；本工单配对表里有的号仍可使用
+                # 按 SN 自然序（不按 idh_pairs.id，REPLACE 会刷新 id 导致错位）
                 try:
-                    sn = con.execute(
+                    rows = con.execute(
                         "SELECT p.* FROM oem_sn_pool p JOIN idh_pairs ip "
                         "ON ip.line=p.line AND ip.sn0=p.sn0 "
-                        "WHERE ip.batch=? AND p.line=? AND p.status='unused' "
-                        "ORDER BY ip.id LIMIT 1", (batch, line)).fetchone()
+                        "WHERE ip.batch=? AND p.line=? AND p.status='unused'",
+                        (batch, line)).fetchall()
+                    sn = (min(rows, key=lambda r: sn_natural_key(r["sn0"]))
+                          if rows else None)
                 except sqlite3.OperationalError:
                     sn = None
             if not sn:
@@ -809,18 +1099,22 @@ class StationTask:
             if pair:
                 # 配对表才是 SN↔MAC 的权威来源：MAC 可能早先由 CSV 导入在别的批次，
                 # 不能因为批次不同就判定无号可用。
-                mac = con.execute(
-                    "SELECT * FROM oem_mac_pool WHERE line=? AND mac0=? AND status='unused' "
-                    "ORDER BY id LIMIT 1", (line, pair["mac0"])).fetchone()
+                mrows = con.execute(
+                    "SELECT * FROM oem_mac_pool WHERE line=? AND mac0=? AND status='unused'",
+                    (line, pair["mac0"])).fetchall()
+                mac = (min(mrows, key=lambda r: sn_natural_key(r["mac0"]))
+                       if mrows else None)
             if not mac:
                 mac_where = "line=? AND status='unused'"
                 mac_args = [line]
                 if batch:
                     mac_where += " AND batch=?"
                     mac_args.append(batch)
-                mac = con.execute(
-                    f"SELECT * FROM oem_mac_pool WHERE {mac_where} "
-                    f"ORDER BY id LIMIT 1", mac_args).fetchone()
+                mrows = con.execute(
+                    f"SELECT * FROM oem_mac_pool WHERE {mac_where}",
+                    mac_args).fetchall()
+                mac = (min(mrows, key=lambda r: sn_natural_key(r["mac0"]))
+                       if mrows else None)
             if not mac:
                 return None, None
             return dict(sn), dict(mac)
@@ -922,7 +1216,7 @@ class StationTask:
         try:
             row = con.execute(
                 "SELECT * FROM oem_sn_pool WHERE id=? AND line=? "
-                "AND status IN ('reserved','burning','retry','used')",
+                "AND status IN ('reserved','burning','retry','used','unused')",
                 (sid, line)).fetchone()
             if not row:
                 return None
@@ -943,7 +1237,7 @@ class StationTask:
         try:
             row = con.execute(
                 "SELECT * FROM oem_mac_pool WHERE id=? AND line=? "
-                "AND status IN ('reserved','burning','retry','used')",
+                "AND status IN ('reserved','burning','retry','used','unused')",
                 (mid, line)).fetchone()
             return dict(row) if row else None
         finally:
@@ -1198,6 +1492,8 @@ class StationTask:
                 mac_desc = f" / MAC id={mac['id']} {mac['mac0']}" if mac else ""
                 self._log(f"第 {self._cycle} 轮取号 SN id={sn['id']} {sn['sn0']}{mac_desc}")
 
+                # 本轮上电前的板身份快照（PASS 后用于换板判断；读取失败不阻断）
+                self._round_board_identity = self._read_board_identity(ip)
                 # 3) 启动 flow；等 prepare 完成后再提示上电
                 flow = fm.start(self._flow_params(sn, mac))
                 fid = flow["flow_id"]
@@ -1340,6 +1636,10 @@ class StationTask:
                 elif result == "pass":
                     self._consecutive = 0
                     total_pass = int(self.cfg.get("total_pass") or 0) + 1
+                    # 记录本轮 PASS 板身份（旧板）：换板判定基准
+                    self._last_passed_identity = (
+                        self._read_board_identity(ip)
+                        or getattr(self, "_round_board_identity", {}) or {})
                     self._update(consecutive_failures=0, total_pass=total_pass,
                                  current_flow_id="", current_step="idle",
                                  last_result="pass",
@@ -1385,7 +1685,7 @@ class StationTask:
                     break
                 # 通过后先预取下一组 SN/MAC、更新当前显示并生成下一轮 OEM，
                 # 再等旧板断电/换板；期间不接触旧板（不测试/不重启）。
-                # 只有旧板 SSH 断开后才回到循环顶部启动下一轮 flow（uboot/testing）。
+                # 只有确认旧板离线/换板后才回到循环顶部启动下一轮 flow（uboot/testing）。
                 if result == "pass":
                     next_sn, next_mac = self._prefetch_next_pair(line)
                     if not next_sn or (not next_mac and str(line or "").upper() != "SE13"):
@@ -1418,19 +1718,46 @@ class StationTask:
                         message=(f"本轮通过，下一号 {next_sn['sn0']} OEM 已就绪，"
                                  "等待旧板断电/换板"))
                     wait_timeout = float(self.cfg.get("wait_down_timeout") or 600)
-                    if not self._wait_for_board_power_off(ip, wait_timeout):
+                    old_ident = dict(getattr(self, "_last_passed_identity", {}) or {})
+                    while True:
                         if self._stop.is_set():
                             break
+                        # 人工兜底“已换板/继续下一台”：仅放行一次
+                        if getattr(self, "_board_swap_confirmed", False):
+                            self._board_swap_confirmed = False
+                            outcome = "new_board"
+                        else:
+                            outcome, _new_ident = self._wait_for_board_power_off(
+                                ip, wait_timeout, old_identity=old_ident)
+                        if outcome in ("stopped", "new_board"):
+                            break
+                        if outcome == "timeout":
+                            msg = (f"等待断电/换板超时（{int(wait_timeout)}s），下一号 "
+                                   f"{next_sn['sn0']} OEM 已就绪，请断电后恢复任务")
+                            cur_step = "waiting_power_off"
+                        elif outcome == "same_board_reboot":
+                            msg = (f"检测到同一块板重启，请换板（未换号）；下一号 "
+                                   f"{next_sn['sn0']} OEM 已就绪")
+                            cur_step = "waiting_board_swap"
+                        else:
+                            msg = (f"未能确认已换板，请断电换板或点「已换板/继续下一台」"
+                                   f"（下一号 {next_sn['sn0']} OEM 已就绪）")
+                            cur_step = "waiting_board_swap"
                         self._pause.set()
                         self._resume.clear()
-                        self._update(
-                            status="paused", pause_requested=1,
-                            current_step="waiting_power_off",
-                            message=f"等待断电/换板超时（{int(wait_timeout)}s），下一号 "
-                                    f"{next_sn['sn0']} OEM 已就绪，请断电后恢复任务")
-                        self._log("等待断电/换板超时，任务暂停；请断电/换板后点恢复")
+                        self._update(status="paused", pause_requested=1,
+                                     current_step=cur_step, message=msg)
+                        self._log(msg)
                         if not self._wait_if_paused():
                             break
+                        # 恢复后重新检测换板；若人工已确认则下一圈直接放行
+                        if self._stop.is_set():
+                            break
+                    if self._stop.is_set():
+                        break
+                    if outcome != "new_board":
+                        break
+                    self._log("已确认换板/旧板离线，进入下一轮测试")
                 if self._consecutive >= max_consecutive:
                     raise RuntimeError(f"连续失败 {self._consecutive} 轮，任务停机")
             if self._stop.is_set():
@@ -1453,6 +1780,11 @@ class StationTask:
                          finished_at=_now(), current_step="failed", current_flow_id="")
         finally:
             self._current_flow_id = ""
+            try:
+                from .dut_heartbeat import stop_agent_on_dut
+                stop_agent_on_dut(lambda cmd: get_flow_manager()._ssh_cmd(ip, cmd))
+            except Exception:
+                pass
             self._lease_stop_heartbeat()
             self._lease_release()
 
@@ -1789,6 +2121,11 @@ class StationTaskManager:
             task.pregenerate_oem()
             task.start()
         except Exception:
+            try:
+                task._release_claims(force=True)
+                task._prefetched_pair = None
+            except Exception:
+                pass
             station_lease.release(lease_resources, LEASE_KIND,
                                   f"production:{task_id}")
             if lease_shared:
@@ -1828,6 +2165,12 @@ class StationTaskManager:
             return None
         return t.resume()
 
+    def confirm_board_swap(self, task_id: str) -> dict | None:
+        t = self._task(task_id)
+        if not t:
+            return None
+        return t.confirm_board_swap()
+
     def cancel(self, task_id: str) -> dict | None:
         t = self._task(task_id)
         if not t:
@@ -1855,7 +2198,7 @@ class StationTaskManager:
         try:
             rows = con.execute(
                 "SELECT * FROM station_tasks WHERE status IN "
-                "('running','pausing','waiting_sn','interrupted') "
+                "('running','pausing','waiting_sn','interrupted','paused') "
                 "AND COALESCE(hidden,0)=0").fetchall()
         finally:
             con.close()
@@ -1884,7 +2227,10 @@ class StationTaskManager:
             logger.warning("服务启动补登记工位租约失败（忽略）: %s", e)
         for row in rows:
             d = dict(row)
-            # 释放上次进程遗留的 reserved/burning 号
+            # paused 任务：只释放未烧的 used 预占号，不自动恢复运行（等人工恢复）
+            # 释放上次进程遗留的 reserved/burning 号；
+            # 预占 used 但未产生 oem_bindings 且 last_result!=pass 的号也释放回 unused，
+            # 已烧 OEM 的 used 保持（不能再给别的板使用）。
             sid, mid = d.get("current_sn_id"), d.get("current_mac_id")
             con = _db()
             try:
@@ -1894,9 +2240,12 @@ class StationTaskManager:
                             f"UPDATE {table} SET status='unused', reserve_token=NULL, "
                             f"reserved_at=NULL WHERE id=? AND status IN ('reserved','burning','retry')",
                             (rid,))
+                _release_unburned_used(con, d)
                 con.commit()
             finally:
                 con.close()
+            if str(d.get("status") or "") == "paused":
+                continue
             con = _db()
             try:
                 con.execute(

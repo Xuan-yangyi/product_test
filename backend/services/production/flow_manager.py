@@ -79,6 +79,10 @@ DEFAULT_CONFIG = {
                "uboot_md5_regex": "", "post_boot_cmd": "bm_version",
                "post_boot_expect": ""},
     "test": {"test_type": "sm13_interface_test", "profile": ""},
+    # DUT 心跳（UDP）：agent 200ms 一包；600ms 无包判离线；测试机选网卡由
+    # source_ip 记录，不强制 bind 产测网卡；token 可防串包（可选配置）。
+    "heartbeat": {"enabled": True, "port": 18090, "bind": "0.0.0.0",
+                  "grace_seconds": 0.6, "interval_ms": 200, "token": ""},
 }
 TEST_TYPE_TO_LINE = {
     "se13_interface_test": "SE13", "se13_aging_test": "SE13",
@@ -599,6 +603,7 @@ class FlowManager:
                 shutil.rmtree(session, ignore_errors=True)
             except Exception:
                 pass
+        self._stop_dut_heartbeat(flow)
         if flow["status"] != "done":
             self._commit_claims(flow, ok=False)
         with self._lock:
@@ -1581,6 +1586,47 @@ class FlowManager:
         self._step_done(flow, detail=detail)
         return True
 
+    def _start_dut_heartbeat(self, flow: dict, cfg: dict) -> None:
+        """测试开始后在 DUT 启动心跳 agent（nohup/setsid，SSH 断开不退出）。
+
+        失败不阻断测试：记录日志，调用方（station_loop）回退 TCP 22 快速探测。
+        """
+        p = flow["params"]
+        ip = str(p.get("device_ip") or "")
+        test_id = str(flow.get("test_id") or "")
+        if not ip or not test_id:
+            return
+        try:
+            from .dut_heartbeat import heartbeat_config, start_agent_on_dut
+            hb = heartbeat_config(cfg)
+            if not hb.get("enabled"):
+                return
+            res = start_agent_on_dut(
+                lambda cmd: self._ssh_cmd(ip, cmd),
+                str(p.get("line") or "SM13"), test_id,
+                task_id=str(p.get("station_id") or ""),
+                device_sn=str(p.get("sn1") or p.get("sn0") or ""),
+                cfg=cfg)
+            if res.get("ok"):
+                flow["heartbeat"] = {"ok": True, "port": res.get("port")}
+                self._log(flow, f"DUT 心跳 agent 已启动（UDP {res.get('port')}）")
+            else:
+                flow["heartbeat"] = {"ok": False, "error": res.get("error")}
+                self._log(flow, f"DUT 心跳 agent 启动失败（回退 TCP 探测）: {res.get('error')}")
+        except Exception as e:
+            flow["heartbeat"] = {"ok": False, "error": str(e)[:160]}
+            self._log(flow, f"DUT 心跳 agent 启动异常（回退 TCP 探测）: {e}")
+
+    def _stop_dut_heartbeat(self, flow: dict) -> None:
+        ip = str((flow.get("params") or {}).get("device_ip") or "")
+        if not ip:
+            return
+        try:
+            from .dut_heartbeat import stop_agent_on_dut
+            stop_agent_on_dut(lambda cmd: self._ssh_cmd(ip, cmd))
+        except Exception:
+            pass
+
     def _testing(self, flow: dict, cfg: dict) -> bool:
         self._step(flow, "testing")
         params = flow["params"]
@@ -1634,6 +1680,8 @@ class FlowManager:
                 r = client.post(f"{API_BASE}/tests/{test_id}/start")
                 if r.status_code != 200:
                     raise RuntimeError(f"启动接口测试失败 HTTP {r.status_code}: {r.text[:300]}")
+                # 接口测试已启动：在 DUT 启动心跳 agent（PASS 后继续发，随断电消失）
+                self._start_dut_heartbeat(flow, cfg)
 
                 deadline = time.time() + float(params.get("test_timeout", 3600))
                 status = "running"

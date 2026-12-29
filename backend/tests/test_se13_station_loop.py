@@ -578,14 +578,23 @@ def test_pick_retry_skips_passed_pair(tmp_path, mocker):
     assert task._pick_retry() == (None, None)
 
 
-def test_wait_for_board_power_off_detects_ssh_down(mocker):
+def test_wait_for_board_power_off_detects_tcp_down_fallback(mocker):
+    """心跳缺失时回退快速 TCP 探测：连续 2 次失败判旧板离线。"""
     task = object.__new__(station_loop.StationTask)
     task.cfg = {}
     task._stop = mocker.Mock()
     task._stop.is_set.return_value = False
     task._ssh_ok = mocker.Mock(return_value=False)
     task._log = lambda msg: None
-    assert task._wait_for_board_power_off("10.0.0.1", 10) is True
+    task._fast_tcp_probe = mocker.Mock(side_effect=[False, False, True, True])
+    task._read_board_identity = mocker.Mock(return_value={"device_sn": "NEW1"})
+    task._pause = mocker.Mock()
+    task._pause.is_set.return_value = False
+    mocker.patch("backend.services.production.station_loop.time.sleep")
+    outcome, ident = task._wait_for_board_power_off(
+        "10.0.0.1", 10, old_identity={"device_sn": "OLD1"})
+    assert outcome == "new_board"
+    assert ident.get("device_sn") == "NEW1"
 
 
 def _seed_pool(tmp_path, mocker, line="SE13", n=6):

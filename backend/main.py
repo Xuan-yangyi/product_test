@@ -146,6 +146,14 @@ async def startup_event():
     except Exception as e:
         _logging.getLogger("uvicorn").warning(f"生产运行时初始化失败: {e}")
 
+    # DUT 心跳 UDP listener（station_loop 换板/离线判定；失败回退 TCP 探测）
+    try:
+        from .services.production import dut_heartbeat as _dut_hb
+        _hb_info = _dut_hb.start_listener_if_enabled()
+        _logging.getLogger("uvicorn").info(f"dut heartbeat listener: {_hb_info}")
+    except Exception as e:
+        _logging.getLogger("uvicorn").warning(f"DUT 心跳 listener 启动失败（忽略）: {e}")
+
     # 软件 OTA：后台定期检查版本清单
     try:
         update_service.start_scheduler()
@@ -174,6 +182,11 @@ async def shutdown_event():
     try:
         from .services import ptm_client as _ptm
         _ptm.stop()
+    except Exception:
+        pass
+    try:
+        from .services.production import dut_heartbeat as _dut_hb
+        _dut_hb.reset_heartbeat_listener()
     except Exception:
         pass
     global _outbox_task
