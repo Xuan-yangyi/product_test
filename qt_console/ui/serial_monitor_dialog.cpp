@@ -112,13 +112,19 @@ void SerialMonitorDialog::loadPorts() {
                      p.value(QStringLiteral("description")).toString();
                  const QString byId = p.value(QStringLiteral("by_id")).toString();
                  const bool busy = p.value(QStringLiteral("busy")).toBool();
+                 const QString external =
+                     p.value(QStringLiteral("external")).toString();
                  QString label = QStringLiteral("%1  %2").arg(tty, desc);
                  if (busy)
                    label += QStringLiteral("  （占用中：%1）")
                                 .arg(p.value(QStringLiteral("holder"))
                                          .toString());
+                 // 被 minicom 等外部程序读走时，平台这边会读到空——直接写在下拉里
+                 if (!external.isEmpty())
+                   label += QStringLiteral("  （被 %1 占用）").arg(external);
                  m_port->addItem(label, byId.isEmpty() ? p.value(QStringLiteral("device")).toString() : byId);
-                 if (busy) m_port->setItemData(m_port->count() - 1, false, Qt::UserRole - 1);
+                 if (busy)
+                   m_port->setItemData(m_port->count() - 1, false, Qt::UserRole - 1);
                }
                if (ports.isEmpty()) {
                  m_status->setText(QStringLiteral(

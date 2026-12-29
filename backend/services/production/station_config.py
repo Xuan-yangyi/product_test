@@ -1,11 +1,15 @@
-"""工位号 ↔ 固定 IP 配置（cfg/station_config.json）。
+"""工位号 ↔ 固定 IP / 串口配置（cfg/station_config.json）。
 
-最多 10 个工位；每个工位固定 no/name/ip/enabled。
+最多 10 个工位；每个工位固定 no/name/ip/enabled，可选 serial 绑定：
+    "serial": {"port_id": "/dev/serial/by-id/usb-...", "baudrate": 115200, "enabled": true}
+
+port_id 存 by-id 路径（ttyUSBn 会随插拔/枚举顺序变化，见 docs/uart0-serial-monitor）。
 批量创建生产任务时按工位号解析 IP。
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from pathlib import Path
@@ -14,6 +18,8 @@ from ...config import Config
 
 CONFIG_PATH = Config.CFG_DIR / "station_config.json"
 MAX_STATIONS = 10
+BY_ID_PREFIX = "/dev/serial/by-id/"
+DEFAULT_BAUDRATE = 115200
 _IP_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
 _lock = threading.Lock()
 
@@ -25,6 +31,26 @@ def _default() -> dict:
 def _valid_ip(ip: str) -> bool:
     m = _IP_RE.match(ip or "")
     return bool(m) and all(0 <= int(x) <= 255 for x in m.groups())
+
+
+def _normalize_serial(x) -> dict:
+    """宽松规整（读盘用）：非法字段回落到未绑定/默认波特率，不报错。"""
+    if not isinstance(x, dict):
+        return {"port_id": "", "baudrate": DEFAULT_BAUDRATE, "enabled": True}
+    port_id = str(x.get("port_id") or "").strip()
+    if port_id and not port_id.startswith(BY_ID_PREFIX):
+        port_id = ""
+    try:
+        baudrate = int(x.get("baudrate") or DEFAULT_BAUDRATE)
+    except (TypeError, ValueError):
+        baudrate = DEFAULT_BAUDRATE
+    if not 1200 <= baudrate <= 4_000_000:
+        baudrate = DEFAULT_BAUDRATE
+    return {
+        "port_id": port_id,
+        "baudrate": baudrate,
+        "enabled": bool(x.get("enabled", True)),
+    }
 
 
 def _normalize(items: list) -> list[dict]:
@@ -50,6 +76,7 @@ def _normalize(items: list) -> list[dict]:
             "name": str(x.get("name") or f"工位{no}").strip() or f"工位{no}",
             "ip": ip,
             "enabled": bool(x.get("enabled", True)),
+            "serial": _normalize_serial(x.get("serial")),
         })
     return sorted(out, key=lambda s: s["no"])
 
@@ -76,6 +103,7 @@ def save(payload: dict | list) -> dict:
     out: list[dict] = []
     seen_no: set[int] = set()
     seen_ip: set[str] = set()
+    seen_port: dict[str, int] = {}
     for i, x in enumerate(items):
         if not isinstance(x, dict):
             raise ValueError(f"第 {i + 1} 行格式非法")
@@ -96,10 +124,23 @@ def save(payload: dict | list) -> dict:
             raise ValueError(f"工位 {no} 的 IP 非法: {ip!r}")
         if ip in seen_ip:
             raise ValueError(f"IP {ip} 重复")
+        serial = _normalize_serial(x.get("serial"))
+        raw_port = ""
+        if isinstance(x.get("serial"), dict):
+            raw_port = str(x["serial"].get("port_id") or "").strip()
+        if raw_port and not raw_port.startswith(BY_ID_PREFIX):
+            raise ValueError(
+                f"工位 {no} 的串口必须按 /dev/serial/by-id 绑定，收到: {raw_port!r}")
+        if serial["port_id"]:
+            other = seen_port.get(serial["port_id"])
+            if other is not None:
+                raise ValueError(
+                    f"串口 {os.path.basename(serial['port_id'])} 同时被工位 {other} 和工位 {no} 绑定")
+            seen_port[serial["port_id"]] = no
         seen_no.add(no)
         seen_ip.add(ip)
         out.append({"no": no, "name": name or f"工位{no}", "ip": ip,
-                    "enabled": bool(x.get("enabled", True))})
+                    "enabled": bool(x.get("enabled", True)), "serial": serial})
     if len(out) > MAX_STATIONS:
         raise ValueError(f"最多配置 {MAX_STATIONS} 个工位")
     data = {"stations": sorted(out, key=lambda s: s["no"])}

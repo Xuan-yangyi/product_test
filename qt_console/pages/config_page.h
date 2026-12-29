@@ -132,6 +132,7 @@ class ConfigPage : public PageWidget {
   FirmwarePage *m_firmwareTab = nullptr;
   QWidget *m_otaWidget = nullptr;
   DataTable *m_stationTable = nullptr;
+  QJsonArray m_serialPorts;  // /serial/ports 缓存，添加工位行时填下拉
   QLineEdit *m_idhBaseUrl = nullptr;
   QCheckBox *m_idhEnabled = nullptr;
   QCheckBox *m_idhAutoFill = nullptr;

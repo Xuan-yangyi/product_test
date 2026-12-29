@@ -19,8 +19,12 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QHeaderView>
+#include <QHash>
 #include <QHBoxLayout>
+#include <QIntValidator>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -874,22 +878,77 @@ void ConfigPage::refresh() {
   loadAiConfig();
 }
 
+namespace {
+
+// 串口下拉：落盘存 by-id，界面显示 ttyUSBn（插拔后 tty 编号会变，by-id 不变）。
+void fillSerialPortCombo(QComboBox *combo, const QJsonArray &ports,
+                         const QString &current) {
+  combo->clear();
+  combo->setToolTip(QString());
+  combo->addItem(QStringLiteral("未绑定"), QString());
+  bool found = current.isEmpty();
+  for (const QJsonValue &value : ports) {
+    const QJsonObject port = value.toObject();
+    const QString byId = port.value(QStringLiteral("by_id")).toString();
+    if (byId.isEmpty()) continue;  // 没有 by-id 的端口无法稳定绑定
+    const QString tty = port.value(QStringLiteral("tty")).toString();
+    const QString desc = port.value(QStringLiteral("description")).toString();
+    const QString external = port.value(QStringLiteral("external")).toString();
+    QString label = tty;
+    const QString shortDesc = desc.section(QStringLiteral(" - "), 0, 0);
+    if (!shortDesc.isEmpty() && shortDesc != tty)
+      label += QStringLiteral(" (%1)").arg(shortDesc);
+    if (!external.isEmpty())
+      label += QStringLiteral(" · 被占用: %1").arg(external);
+    combo->addItem(label, byId);
+    combo->setItemData(combo->count() - 1,
+                       QStringLiteral("%1\n%2").arg(byId, desc), Qt::ToolTipRole);
+    if (byId == current) found = true;
+  }
+  if (!found) {
+    combo->addItem(QStringLiteral("%1 (未检测到)")
+                       .arg(current.section(QLatin1Char('/'), -1)),
+                   current);
+    combo->setItemData(combo->count() - 1,
+                       QStringLiteral("该 by-id 当前不在 /dev/serial/by-id 中，"
+                                      "请确认转换器已插好，或重新选择"),
+                       Qt::ToolTipRole);
+  }
+  const int idx = combo->findData(current);
+  combo->setCurrentIndex(idx >= 0 ? idx : 0);
+}
+
+QComboBox *makeBaudCombo(QWidget *parent, int baud) {
+  auto *combo = new QComboBox(parent);
+  combo->setEditable(true);
+  combo->addItems({QStringLiteral("115200"), QStringLiteral("1500000"),
+                   QStringLiteral("921600"), QStringLiteral("460800")});
+  combo->setCurrentText(QString::number(baud > 0 ? baud : 115200));
+  if (combo->lineEdit())
+    combo->lineEdit()->setValidator(new QIntValidator(1200, 4000000, combo));
+  return combo;
+}
+
+}  // namespace
+
 QWidget *ConfigPage::buildStationTab() {
   auto *page = new QWidget(this);
   auto *layout = new QVBoxLayout(page);
   layout->setContentsMargins(16, 16, 16, 16);
   layout->setSpacing(12);
 
-  layout->addWidget(new SectionTitle(QStringLiteral("工位 IP 配置"), page));
+  layout->addWidget(new SectionTitle(QStringLiteral("工位 IP / 串口配置"), page));
   auto *hint = mutedLabel(
-      QStringLiteral("最多 10 个工位，IP 固定；批量创建生产任务时按工位号下发。"),
+      QStringLiteral("最多 10 个工位。IP 固定，批量创建任务时按工位号下发；"
+                     "串口按设备唯一 ID（by-id）绑定，插拔后不会错位，同一串口只能绑一个工位。"),
       page);
   hint->setWordWrap(true);
   layout->addWidget(hint);
 
   m_stationTable = new DataTable(page);
   m_stationTable->setHeaders({QStringLiteral("工位号"), QStringLiteral("名称"),
-                              QStringLiteral("固定 IP"), QStringLiteral("启用")});
+                              QStringLiteral("固定 IP"), QStringLiteral("串口"),
+                              QStringLiteral("波特率"), QStringLiteral("启用")});
   m_stationTable->setEditTriggers(QAbstractItemView::DoubleClicked |
                                   QAbstractItemView::SelectedClicked |
                                   QAbstractItemView::EditKeyPressed);
@@ -897,9 +956,11 @@ QWidget *ConfigPage::buildStationTab() {
       0, QHeaderView::ResizeToContents);
   m_stationTable->horizontalHeader()->setSectionResizeMode(1,
                                                            QHeaderView::Stretch);
-  m_stationTable->setColumnWidth(2, 180);
+  m_stationTable->setColumnWidth(2, 150);
+  m_stationTable->setColumnWidth(3, 240);
+  m_stationTable->setColumnWidth(4, 100);
   m_stationTable->horizontalHeader()->setSectionResizeMode(
-      3, QHeaderView::ResizeToContents);
+      5, QHeaderView::ResizeToContents);
   m_stationTable->setMinimumHeight(180);
   layout->addWidget(m_stationTable, 1);
 
@@ -954,40 +1015,61 @@ QWidget *ConfigPage::buildStationTab() {
 
 void ConfigPage::loadStations() {
   if (!m_stationTable) return;
-  api()->get(QStringLiteral("production/stations"),
-             [this](const QJsonDocument &doc, bool ok, const QString &error) {
-               if (!ok) {
-                 showStatus(QStringLiteral("工位配置加载失败：%1").arg(error),
-                            true);
-                 return;
-               }
-               const QJsonArray stations =
-                   doc.object().value(QStringLiteral("stations")).toArray();
-               m_stationTable->setUpdatesEnabled(false);
-               m_stationTable->setRowCountSafe(stations.size());
-               for (int row = 0; row < stations.size(); ++row) {
-                 const QJsonObject station = stations.at(row).toObject();
-                 auto *no = new QTableWidgetItem(
-                     QString::number(station.value(QStringLiteral("no")).toInt()));
-                 auto *name = new QTableWidgetItem(
-                     station.value(QStringLiteral("name")).toString());
-                 auto *ip = new QTableWidgetItem(
-                     station.value(QStringLiteral("ip")).toString());
-                 auto *enabled = new QTableWidgetItem();
-                 enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable |
-                                   Qt::ItemIsUserCheckable);
-                 enabled->setCheckState(
-                     station.value(QStringLiteral("enabled")).toBool(true)
-                         ? Qt::Checked
-                         : Qt::Unchecked);
-                 for (QTableWidgetItem *item : {no, name, ip})
-                   item->setFlags(item->flags() | Qt::ItemIsEditable);
-                 m_stationTable->setItem(row, 0, no);
-                 m_stationTable->setItem(row, 1, name);
-                 m_stationTable->setItem(row, 2, ip);
-                 m_stationTable->setItem(row, 3, enabled);
-               }
-               m_stationTable->setUpdatesEnabled(true);
+  // 先取端口列表再渲染，保证下拉里是当前实际插着的转换器
+  api()->get(QStringLiteral("serial/ports"),
+             [this](const QJsonDocument &portsDoc, bool portsOk, const QString &) {
+               const QJsonArray ports =
+                   portsOk ? portsDoc.object().value(QStringLiteral("ports")).toArray()
+                           : QJsonArray();
+               m_serialPorts = ports;
+               api()->get(
+                   QStringLiteral("production/stations"),
+                   [this, ports](const QJsonDocument &doc, bool ok,
+                                 const QString &error) {
+                     if (!ok) {
+                       showStatus(
+                           QStringLiteral("工位配置加载失败：%1").arg(error), true);
+                       return;
+                     }
+                     const QJsonArray stations =
+                         doc.object().value(QStringLiteral("stations")).toArray();
+                     m_stationTable->setUpdatesEnabled(false);
+                     m_stationTable->setRowCountSafe(stations.size());
+                     for (int row = 0; row < stations.size(); ++row) {
+                       const QJsonObject station = stations.at(row).toObject();
+                       const QJsonObject serial =
+                           station.value(QStringLiteral("serial")).toObject();
+                       auto *no = new QTableWidgetItem(QString::number(
+                           station.value(QStringLiteral("no")).toInt()));
+                       auto *name = new QTableWidgetItem(
+                           station.value(QStringLiteral("name")).toString());
+                       auto *ip = new QTableWidgetItem(
+                           station.value(QStringLiteral("ip")).toString());
+                       auto *portCombo = new QComboBox(m_stationTable);
+                       fillSerialPortCombo(
+                           portCombo, ports,
+                           serial.value(QStringLiteral("port_id")).toString());
+                       auto *baudCombo = makeBaudCombo(
+                           m_stationTable,
+                           serial.value(QStringLiteral("baudrate")).toInt(115200));
+                       auto *enabled = new QTableWidgetItem();
+                       enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable |
+                                         Qt::ItemIsUserCheckable);
+                       enabled->setCheckState(
+                           station.value(QStringLiteral("enabled")).toBool(true)
+                               ? Qt::Checked
+                               : Qt::Unchecked);
+                       for (QTableWidgetItem *item : {no, name, ip})
+                         item->setFlags(item->flags() | Qt::ItemIsEditable);
+                       m_stationTable->setItem(row, 0, no);
+                       m_stationTable->setItem(row, 1, name);
+                       m_stationTable->setItem(row, 2, ip);
+                       m_stationTable->setCellWidget(row, 3, portCombo);
+                       m_stationTable->setCellWidget(row, 4, baudCombo);
+                       m_stationTable->setItem(row, 5, enabled);
+                     }
+                     m_stationTable->setUpdatesEnabled(true);
+                   });
              });
 }
 
@@ -1019,7 +1101,11 @@ void ConfigPage::addStationRow() {
   m_stationTable->setItem(row, 0, noItem);
   m_stationTable->setItem(row, 1, nameItem);
   m_stationTable->setItem(row, 2, ipItem);
-  m_stationTable->setItem(row, 3, enabled);
+  m_stationTable->setCellWidget(row, 3, new QComboBox(m_stationTable));
+  m_stationTable->setCellWidget(row, 4, makeBaudCombo(m_stationTable, 115200));
+  m_stationTable->setItem(row, 5, enabled);
+  if (auto *combo = qobject_cast<QComboBox *>(m_stationTable->cellWidget(row, 3)))
+    fillSerialPortCombo(combo, m_serialPorts, QString());
   m_stationTable->setCurrentCell(row, 0);
   m_stationTable->editItem(noItem);
 }
@@ -1034,6 +1120,7 @@ void ConfigPage::removeStationRow() {
 void ConfigPage::saveStations() {
   if (!m_stationTable) return;
   QJsonArray stations;
+  QHash<QString, int> portOwner;  // by_id -> 工位号，保存前先查冲突
   for (int row = 0; row < m_stationTable->rowCount(); ++row) {
     const QString no = m_stationTable->item(row, 0)
                            ? m_stationTable->item(row, 0)->text().trimmed()
@@ -1045,16 +1132,42 @@ void ConfigPage::saveStations() {
                            ? m_stationTable->item(row, 2)->text().trimmed()
                            : QString();
     if (no.isEmpty() && name.isEmpty() && ip.isEmpty()) continue;
+    auto *portCombo =
+        qobject_cast<QComboBox *>(m_stationTable->cellWidget(row, 3));
+    auto *baudCombo =
+        qobject_cast<QComboBox *>(m_stationTable->cellWidget(row, 4));
+    const QString portId =
+        portCombo ? portCombo->currentData().toString() : QString();
+    int baud = baudCombo ? baudCombo->currentText().toInt() : 115200;
+    if (baud < 1200 || baud > 4000000) baud = 115200;
+    if (!portId.isEmpty()) {
+      const int stationNo = no.toInt();
+      if (portOwner.contains(portId)) {
+        QMessageBox::warning(
+            this, QStringLiteral("串口冲突"),
+            QStringLiteral("工位 %1 和工位 %2 绑定了同一个串口，"
+                           "一个串口只能给一个工位用。")
+                .arg(portOwner.value(portId))
+                .arg(stationNo));
+        m_stationTable->setCurrentCell(row, 3);
+        return;
+      }
+      portOwner.insert(portId, stationNo);
+    }
     stations.append(QJsonObject{
         {QStringLiteral("no"), no.toInt()},
         {QStringLiteral("name"), name},
         {QStringLiteral("ip"), ip},
+        {QStringLiteral("serial"),
+         QJsonObject{{QStringLiteral("port_id"), portId},
+                     {QStringLiteral("baudrate"), baud},
+                     {QStringLiteral("enabled"), true}}},
         {QStringLiteral("enabled"),
-         m_stationTable->item(row, 3) &&
-             m_stationTable->item(row, 3)->checkState() == Qt::Checked}});
+         m_stationTable->item(row, 5) &&
+             m_stationTable->item(row, 5)->checkState() == Qt::Checked}});
   }
   runAction(qobject_cast<QPushButton *>(sender()), QStringLiteral("保存中…"),
-            QStringLiteral("工位 IP 配置已保存"), this,
+            QStringLiteral("工位配置已保存"), this,
             [this, stations](ActionDone done) {
               api()->put(QStringLiteral("production/stations"),
                          QJsonObject{{QStringLiteral("stations"), stations}},
@@ -1064,7 +1177,7 @@ void ConfigPage::saveStations() {
                              done(false, error);
                              return;
                            }
-                           showStatus(QStringLiteral("工位 IP 配置已保存"), false);
+                           showStatus(QStringLiteral("工位配置已保存"), false);
                            loadStations();
                            done(true, QString());
                          });
