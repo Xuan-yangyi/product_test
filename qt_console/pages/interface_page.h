@@ -145,8 +145,11 @@ class InterfacePage : public PageWidget {
   QPlainTextEdit *m_serialLog = nullptr;
   QCheckBox *m_serialFollow = nullptr;
   QHash<QString, qint64> m_serialOffsets;
+  QHash<QString, QJsonObject> m_serialProgress;  // 表格重建后立刻回填，避免闪回 0%
   QString m_serialTaskId;
   void pollSerial();
+  static void applyProgressWidgets(QProgressBar *boot, QProgressBar *cases,
+                                   const QJsonObject &progress);
   QString m_pendingLoopSelect;
   QSet<QString> m_relabelPrompted;
 

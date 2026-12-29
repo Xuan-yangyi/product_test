@@ -244,6 +244,10 @@ def ensure_tables() -> None:
         if "serial_error" not in cols:
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN serial_error TEXT DEFAULT ''")
+        if "serial_tail" not in cols:
+            # 任务结束时会话被释放；留最后一段 log 供失败后复盘（尤其 boot_stuck）
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN serial_tail TEXT DEFAULT ''")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -480,6 +484,14 @@ class InterfaceLoopTask:
                   self.cfg.get("serial_session") or "")
         if not sid:
             return
+        # 先抓最后一段 log 落库：任务因 boot/OEM 失败停止时，这一段就是复盘依据
+        tail_text = ""
+        try:
+            from .serial_monitor import tail as serial_tail
+            data = serial_tail(sid, 0)
+            tail_text = str(data.get("data") or "")[-8000:]
+        except Exception:
+            pass
         try:
             from .serial_monitor import close_session
             close_session(sid)
@@ -487,7 +499,7 @@ class InterfaceLoopTask:
             pass
         self._serial_session = ""
         try:
-            self._update(serial_session="")
+            self._update(serial_session="", serial_tail=tail_text)
         except Exception:
             pass
 
@@ -691,7 +703,8 @@ class InterfaceLoopTask:
         except Exception as e:
             logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
         self._update(status="running", message=message,
-                     finished_at=None, last_error="", consecutive_failures=0)
+                     finished_at=None, last_error="", consecutive_failures=0,
+                     serial_tail="")  # 新的一轮不复用上一轮的最后 log
         self._ensure_station_serial()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f"if-loop-{self.task_id}")
@@ -2520,9 +2533,36 @@ class InterfaceLoopManager:
             rows = con.execute(
                 "SELECT * FROM interface_loop_tasks WHERE COALESCE(hidden,0)=0 "
                 "ORDER BY created_at DESC").fetchall()
-            return [dict(r) for r in rows]
+            out = [dict(r) for r in rows]
         finally:
             con.close()
+        self._attach_serial_binding(out)
+        return out
+
+    @staticmethod
+    def _attach_serial_binding(items: list[dict]) -> None:
+        """列表里补 serial_bound：区分「工位没绑」和「绑了但任务还没打开」。
+
+        任务未启动（或从没撑到每轮检查）时 serial_port 为空，前端直接显示
+        "未绑定串口"会误导现场——配置里其实已经绑好了。
+        """
+        try:
+            from .production import station_config
+            stations = station_config.load().get("stations") or []
+        except Exception:
+            return
+        by_no = {str(s.get("no")): s for s in stations}
+        by_ip = {str(s.get("ip")): s for s in stations}
+        for d in items:
+            if str(d.get("serial_port") or "").strip():
+                continue
+            st = (by_no.get(str(d.get("station_no") or ""))
+                  or by_ip.get(str(d.get("station_ip") or "")))
+            ser = (st or {}).get("serial") or {}
+            if ser.get("enabled", True) and ser.get("port_id"):
+                d["serial_bound"] = str(ser["port_id"])
+            else:
+                d["serial_bound"] = ""
 
     def get(self, task_id: str) -> Optional[dict]:
         con = _db()
@@ -2536,10 +2576,10 @@ class InterfaceLoopManager:
                 "SELECT * FROM interface_loop_runs WHERE task_id=? ORDER BY id DESC LIMIT 30",
                 (task_id,)).fetchall()
             d["runs"] = [dict(r) for r in runs]
+            self._attach_serial_binding([d])
             return d
         finally:
             con.close()
-
     def _replace_station_tasks(self, station_ip: str) -> int:
         """停止并隐藏该工位已有任务，保证一个工位只有一个循环任务。"""
         con = _db()
