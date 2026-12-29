@@ -24,7 +24,7 @@ set -o pipefail
 VERBOSE=0
 # eth0 固定 IP：设置后 eth0 不再走 DHCP/默认网关，直接配这个地址并 ping 对端
 ETH0_STATIC_IP=""
-# ping 目标（留空时 eth0 用默认网关、eth1 用 192.168.150.223，保持原行为）
+# ping 目标（留空时 eth0 用默认网关、eth1 用 192.168.150.224，保持原行为）
 PING_PEER=""
 # 平台配置下发的 eth1 回环 IP；仅当 SD config.txt 未配置 eth1ip 时兜底
 PLATFORM_ETH1_IP=""
@@ -32,6 +32,8 @@ PLATFORM_ETH1_IP=""
 #   ETH0_TARGET 来自 SD config.txt 的 ipaddr（--eth0-static-ip 仅调试覆盖）
 #   ETH1_IP 来自 SD config.txt 的 eth1ip（PLATFORM_ETH1_IP 仅兜底）
 ETH0_TARGET=""
+ETH0_PEER=""
+ETH1_PEER=""
 TEST_START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 log_info()  { echo -e "${CYAN}[INFO]${NC}  $(date '+%H:%M:%S') $*"; }
@@ -104,7 +106,7 @@ usage() {
     echo "选项:"
     echo "  --help, -h             显示帮助"
     echo "  --verbose, -v          详细输出"
-    echo "  --eth0-static-ip IP    调试覆盖 eth0 目标地址（默认用 SD config.txt 的 ipaddr）"
+    echo "  --eth0-static-ip IP    调试兜底 eth0 目标地址（仅 SD config.txt ipaddr 为空时使用）"
     echo "                         例: --eth0-static-ip 192.168.150.3（仅调试用）"
     echo "  --eth1-ip IP           平台兜底 eth1 回环 IP（仅当 SD config.txt 无 eth1ip 时使用）"
     echo "  --peer IP              ping 的目标（默认 eth1 用 192.168.150.224）"
@@ -155,7 +157,14 @@ apply_eth1_runtime() {
     }
     ETH1_SAVED_ADDRS=$(ip -4 -o addr show dev eth1 scope global 2>/dev/null | \
                        awk '{print $4}' | tr '\n' ' ')
-    run_sudo ip addr flush dev eth1 scope global 2>/dev/null
+    if ! run_sudo ip addr flush dev eth1 scope global 2>/dev/null; then
+        log_fail "eth1: 清空旧地址失败"
+        add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1 清空旧地址失败"
+        print_summary
+        return 1
+    fi
+    # flush 成功后立刻置位：后续 add/up 失败时 trap 仍可用 ETH1_SAVED_ADDRS 恢复原地址
+    ETH1_IP_APPLIED=1
     if ! run_sudo ip addr add "${ETH1_IP}/24" dev eth1 2>/dev/null; then
         log_fail "eth1: 设置 IP ${ETH1_IP}/24 失败"
         add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1 IP ${ETH1_IP} 设置失败"
@@ -168,7 +177,6 @@ apply_eth1_runtime() {
         print_summary
         return 1
     fi
-    ETH1_IP_APPLIED=1
     if ! wait_addr eth1 "$ETH1_IP" 10; then
         log_fail "eth1 等待 10s 仍未设置到 ${ETH1_IP}"
         add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1 IP ${ETH1_IP} 设置超时(10s)"
@@ -189,9 +197,12 @@ restore_eth1_runtime() {
     log_info "已恢复 eth1 原始地址"
 }
 
-# 校验 IPv4 地址格式（a.b.c.d，每段 0-255）
+# 校验 IPv4 地址格式（a.b.c.d，每段 0-255；拒绝空段、前导零、首尾点/连续点）
 is_valid_ipv4() {
     local ip="$1" o
+    case "$ip" in
+        ''|.*|*.|*..*) return 1 ;;
+    esac
     oldIFS="$IFS"; IFS='.'; set -- $ip; IFS="$oldIFS"
     [ $# -eq 4 ] || return 1
     for o in "$@"; do
@@ -199,9 +210,28 @@ is_valid_ipv4() {
             ''|*[!0-9]*) return 1 ;;
         esac
         [ "${#o}" -le 3 ] || return 1
-        [ "$o" -le 255 ] || return 1
+        # 拒绝前导零（允许单个 "0"）
+        if [ "${#o}" -gt 1 ] && [ "${o#0}" != "$o" ]; then return 1; fi
+        [ "$((10#$o))" -le 255 ] || return 1
     done
     return 0
+}
+
+# 两个已校验 IPv4 是否同 /24 网段
+same_subnet24() {
+    local a="$1" b="$2"
+    [ "${a%.*}" = "${b%.*}" ]
+}
+
+# 解析实际 ping 目标（与 test_eth_basic 保持一致）
+resolve_eth0_target() {
+    local gw
+    gw=$(ip route 2>/dev/null | grep default | awk '{print $3}' | head -1)
+    echo "${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-$gw}}}"
+}
+
+resolve_eth1_target() {
+    echo "${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
 }
 
 # eth0 按 SD config.txt 的 ipaddr 运行时配置/校验（不 flush 原地址，保 SSH）。
@@ -215,7 +245,7 @@ configure_eth0_runtime() {
         add_result "网口 IP 配置" "FAIL" "配置未就绪: eth0 不存在"
         print_summary
     fi
-    ip link set eth0 up 2>/dev/null
+    run_sudo ip link set eth0 up 2>/dev/null
     if ip_has_addr eth0 "$ETH0_TARGET"; then
         log_pass "eth0: 已有 ipaddr ${ETH0_TARGET}（SD config.txt，运行时地址已就绪）"
         return 0
@@ -293,7 +323,7 @@ cfg_value() {
 
 load_sd_config() {
     if ! find_sd_config; then
-        log_info "未找到 SD config.txt，使用默认 ping 目标"
+        log_info "未找到 SD config.txt"
         return
     fi
     ROUTE_IP="$(cfg_value routeip)"
@@ -317,7 +347,7 @@ test_eth_basic() {
         add_result "网口 IP 配置" "FAIL" "配置未就绪: eth0 不存在"
         eth_fail=$((eth_fail+1))
     else
-        ip link set eth0 up 2>/dev/null
+        run_sudo ip link set eth0 up 2>/dev/null
         sleep 0.5
         if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ]; then
             log_fail "eth0: NO-CARRIER"
@@ -326,7 +356,7 @@ test_eth_basic() {
         else
             # eth0 的 ipaddr 已在 main() 中按 SD config.txt 配置/校验完成；
             # 这里只做 carrier + ping/速率（任一 IP 未就绪 main 已直接 FAIL 退出）。
-            local target0="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-$gateway}}}"
+            local target0="$ETH0_PEER"
             local src0="$ETH0_TARGET"
             log_info "eth0: src=${src0:-自动} target=${target0:-无} addr=[$(ip -4 -o addr show dev eth0 | awk '{print $4}' | tr '\n' ' ')]"
             if ping_with_retry eth0 "$target0" 8 "$src0"; then
@@ -354,7 +384,7 @@ test_eth_basic() {
         add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1 不存在"
         eth_fail=$((eth_fail+1))
     else
-        ip link set eth1 up 2>/dev/null
+        run_sudo ip link set eth1 up 2>/dev/null
         sleep 0.5
         if [ "$(cat /sys/class/net/eth1/carrier 2>/dev/null)" != "1" ]; then
             log_fail "eth1: NO-CARRIER"
@@ -362,7 +392,7 @@ test_eth_basic() {
             eth_fail=$((eth_fail+1))
         else
             # eth1 的 IP 已在 main() 中按 SD eth1ip（平台兜底）配置/校验成功
-            local target1="${PING_PEER:-${ROUTE_IP:-${SSH_PEER:-192.168.150.224}}}"
+            local target1="$ETH1_PEER"
             log_info "eth1: src=$ETH1_IP target=$target1"
             if ping_with_retry eth1 "$target1" 8 "$ETH1_IP"; then
                 eth1_pass=1
@@ -472,6 +502,21 @@ main() {
         add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1 目标地址非法: $ETH1_IP"
         print_summary
     fi
+
+    # 2.5) ping 目标网段预检（fail-closed）：目标与源不同 /24 视为配置错误，不进入 ping
+    ETH0_PEER="$(resolve_eth0_target)"
+    ETH1_PEER="$(resolve_eth1_target)"
+    if [ -n "$ETH1_PEER" ] && is_valid_ipv4 "$ETH1_PEER" && ! same_subnet24 "$ETH1_IP" "$ETH1_PEER"; then
+        log_fail "eth1ip ${ETH1_IP} 与 eth1 ping 目标 ${ETH1_PEER} 不同网段（/24）"
+        add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1ip ${ETH1_IP} 与 ping 目标 ${ETH1_PEER} 不同网段"
+        print_summary
+    fi
+    if [ -n "$ETH0_PEER" ] && is_valid_ipv4 "$ETH0_PEER" && ! same_subnet24 "$ETH0_TARGET" "$ETH0_PEER"; then
+        log_fail "eth0 ipaddr ${ETH0_TARGET} 与 eth0 ping 目标 ${ETH0_PEER} 不同网段（/24）"
+        add_result "网口 IP 配置" "FAIL" "配置未就绪: eth0 ipaddr ${ETH0_TARGET} 与 ping 目标 ${ETH0_PEER} 不同网段"
+        print_summary
+    fi
+    log_info "ping 目标: eth0=${ETH0_PEER:-无} eth1=${ETH1_PEER:-无}（同网段预检通过）"
 
     # 3) 先配置/校验 eth0，再配置/校验 eth1；任一 IP 未就绪直接 FAIL，不进入 ping
     configure_eth0_runtime

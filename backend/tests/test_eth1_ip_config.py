@@ -173,6 +173,118 @@ def test_network_scripts_eth0_eth1_ip_precheck_before_ping():
         assert 'add_result "以太网连通性" "FAIL" "连通性失败: eth1 ping $target1 失败"' in text
 
 
+def test_network_scripts_r1_restore_after_flush_add_fail(tmp_path):
+    """R1：eth1 flush 后 add/up 失败，trap 仍能用 ETH1_SAVED_ADDRS 恢复原地址。"""
+    se, _ = _scripts()
+    start = se.index('ETH1_SAVED_ADDRS=""')
+    end = se.index("# 校验 IPv4 地址格式")
+    rt_start = se.index("restore_eth1_runtime() {")
+    rt_end = se.index("# 校验 IPv4 地址格式")
+    fn = se[start:end] + "\n" + se[rt_start:rt_end]
+    log = tmp_path / "calls.log"
+    bash = f"""
+log={log}
+ip() {{
+  case "$*" in
+    "link show eth1") return 0 ;;
+    "-4 -o addr show dev eth1 scope global")
+      echo "2: eth1    inet 10.0.0.2/24 brd 10.0.0.255 scope global eth1"
+      return 0 ;;
+  esac
+  echo "ip $*" >> "$log"
+  return 0
+}}
+run_sudo() {{
+  echo "run_sudo $*" >> "$log"
+  case "$*" in
+    *"ip addr add 10.0.0.1/24 dev eth1"*) return 1 ;;
+  esac
+  return 0
+}}
+log_fail() {{ echo "FAIL:$*" >> "$log"; }}
+log_info() {{ :; }}
+log_pass() {{ :; }}
+print_summary() {{ echo "SUMMARY" >> "$log"; exit 1; }}
+add_result() {{ echo "RESULT:$*" >> "$log"; }}
+wait_addr() {{ return 0; }}
+{fn}
+trap 'restore_eth1_runtime' EXIT
+ETH1_IP=10.0.0.1
+apply_eth1_runtime
+"""
+    r = subprocess.run(["bash", "-c", bash], capture_output=True, text=True)
+    assert r.returncode == 1, r.stderr
+    calls = log.read_text(encoding="utf-8")
+    # flush 已执行且 ETH1_IP_APPLIED 已置位
+    assert "run_sudo ip addr flush dev eth1 scope global" in calls
+    # add 失败后 trap 恢复原地址 10.0.0.2
+    assert "run_sudo ip addr add 10.0.0.2/24 dev eth1" in calls
+    assert "RESULT:网口 IP 配置 FAIL 配置未就绪: eth1 IP 10.0.0.1 设置失败" in calls
+
+
+def test_network_scripts_r1_applied_flag_set_after_flush():
+    """R1 源码断言：ETH1_IP_APPLIED=1 紧跟 flush 之后、在 add/up 之前。"""
+    se, sm = _scripts()
+    for text in (se, sm):
+        fn = text[text.index("apply_eth1_runtime()"):text.index("restore_eth1_runtime()")]
+        i_flush = fn.index("ip addr flush dev eth1")
+        i_applied = fn.index("ETH1_IP_APPLIED=1")
+        i_add = fn.index('ip addr add "${ETH1_IP}/24" dev eth1')
+        i_up = fn.index("ip link set eth1 up")
+        assert i_flush < i_applied < i_add < i_up
+
+
+def test_network_scripts_r2_ipv4_validator_strict():
+    se, _ = _scripts()
+    fn = se[se.index("is_valid_ipv4()"):se.index("same_subnet24()")]
+    for ip, ok in (("192.168.150.3", 0), ("10.0.0.1", 0), ("0.0.0.0", 0),
+                   ("192.168.1.999", 1), ("192.168.1", 1), ("abc", 1), ("", 1),
+                   ("192.168.01.5", 1), ("000.0.0.0", 1), ("1.2.3.4.", 1),
+                   (".1.2.3.4", 1), ("1..2.3", 1)):
+        r = subprocess.run(["bash", "-c", fn + f'\nis_valid_ipv4 "{ip}"'],
+                           capture_output=True)
+        assert r.returncode == ok, (ip, r.returncode)
+
+
+def test_network_scripts_r3_subnet_precheck():
+    """R3：eth0/eth1 源与 ping 目标不同 /24 时在配置阶段 FAIL（fail-closed）。"""
+    se, sm = _scripts()
+    assert se == sm
+    for text in (se, sm):
+        assert "same_subnet24()" in text
+        assert "resolve_eth0_target()" in text
+        assert "resolve_eth1_target()" in text
+        main = text[text.index("main() {"):]
+        assert "ETH0_PEER=\"$(resolve_eth0_target)\"" in main
+        assert "ETH1_PEER=\"$(resolve_eth1_target)\"" in main
+        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: eth1ip ${ETH1_IP} 与 ping 目标 ${ETH1_PEER} 不同网段"' in main
+        assert 'add_result "网口 IP 配置" "FAIL" "配置未就绪: eth0 ipaddr ${ETH0_TARGET} 与 ping 目标 ${ETH0_PEER} 不同网段"' in main
+        # 预检在 configure_eth0_runtime 之前、test_eth_basic 之前
+        i_peer = main.index("ETH1_PEER=\"$(resolve_eth1_target)\"")
+        i_eth0 = main.index("configure_eth0_runtime")
+        i_basic = main.index("test_eth_basic")
+        assert i_peer < i_eth0 < i_basic
+        # test_eth_basic 用预检解析的 ETH0_PEER/ETH1_PEER
+        basic = text[text.index("test_eth_basic()"):text.index("test_eth_dhcp_static()")]
+        assert "ETH0_PEER" in basic and "ETH1_PEER" in basic
+
+
+def test_network_scripts_r4_r5_r6_cleanup():
+    se, sm = _scripts()
+    for text in (se, sm):
+        # R4: usage --eth0-static-ip 说明为 SD ipaddr 为空时兜底
+        assert "仅 SD config.txt ipaddr 为空时使用" in text
+        # R4/R6: 无 SD config.txt 不打「使用默认 ping 目标」
+        assert "使用默认 ping 目标" not in text
+        # R4/R6: configure_eth0_runtime 的 ip link set eth0 up 用 run_sudo
+        e0 = text[text.index("configure_eth0_runtime()"):text.index("ping_with_retry()")]
+        assert "run_sudo ip link set eth0 up" in e0
+        assert "\n    ip link set eth0 up" not in e0
+        # R5: usage/注释 eth1 默认 .224（与代码一致）
+        assert "192.168.150.223" not in text
+        assert "192.168.150.224" in text
+
+
 def test_network_scripts_runtime_ip_only_no_netplan():
     """最终口径：runtime ip 配置，不用 netplan/networkctl；净死代码清理。"""
     se, sm = _scripts()
