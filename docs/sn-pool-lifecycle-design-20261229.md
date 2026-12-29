@@ -1,0 +1,219 @@
+# Device SN 使用与回收方案（SM13 / SE13，含 SE9 平台）
+
+- 日期：2026-12-29
+- 状态：**待 review，未实现**
+- 关联：IDH `backend/app/routers/public_test.py`、平台 `backend/services/idh_service.py`、`backend/services/interface_loop.py`
+- 目标：一个工单内的 Device SN 有明确、可审计的生命周期；已 used 的 SN 绝不被再次领用；领用即占用；pass 固化、fail 回收；耗尽即停不回绕。
+
+---
+
+## 1. 问题与现状
+
+### 1.1 用户口径（必须满足）
+
+1. 工单中 SN 明确区分 **unused / used**；
+2. **used 绝对不能被重新使用**；
+3. 新一轮开始取到 SN 的**瞬间就变为 used**，其他工位不能再拿；
+4. 测试 **pass → 保持 used**；
+5. 测试 **fail → 退回 unused**，可被后续任务继续使用；
+6. 100 个 SN 测到第 101 个**不许回绕到第 1 个**，应报「SN 已用完」；
+7. 100 个里有漏测（仍 unused），超过 100 时先补漏测；
+8. 追加 50 个 SN 并重拉产测码，新 SN 以 pending 进入 unused 池，下一轮可直接领。
+
+### 1.2 现状（2026-12-29 代码事实）
+
+| 层 | 现状 | 问题 |
+|---|---|---|
+| IDH 下发 | `_build_production_info` 只下发 `WoSn.status == 'pending'`，按 `seq_no` 升序；回填 `pending → passed/failed` | 语义基本正确，但**没有"占用中(reserved)"态**，无法表达"已被某个工位拿走" |
+| IDH 领号 | **没有原子领号接口**，平台自己领 | 多平台/多工位并发时无法互斥 |
+| 平台领号 | `idh_service._work_order_claim_items()` 优先读本地缓存快照 `idh_work_orders.payload_json`；`claim_next_work_order_sn()` 只信快照 + 本地 claim 表 | ①快照可能过期且含已 passed 的 SN；②本地 claim 表被当成"是否 unused"的判据；③claim 行被清理后可再次领到已测 SN → 表现为回绕 |
+| 平台回收 | `release_work_order_sn_claim()` 停止任务时删除非 passed/burned 的 claim；`delete()` 保留 passed/burned | 语义散落在多处，failed 的回收时机不统一 |
+| 工位并发 | station lease 只锁"工位+IP"，不锁 "SN ↔ 工位" | 两个任务/两个平台可同时拿到同一个 SN |
+
+---
+
+## 2. 状态机（唯一权威）
+
+状态放在 **IDH 工单 SN 行**（`wo_sn.status`），平台只做执行与回填，不自行判定状态。
+
+```
+                    reserve (原子)
+   pending ─────────────────────▶ reserved ──pass──▶ passed (终态, used)
+   (unused)                          │  │
+      ▲                              │  └─fail──▶ pending (回收, unused)
+      │                              │                ▲
+      └──────── release ─────────────┘                │
+                            （任务停止/超时/服务崩溃后无结果）
+
+   pending/passed/reserved ──手动──▶ defective (终态：不良/报废，永不领用)
+```
+
+| 状态 | 对领号可见 | 对用户文案 | 说明 |
+|---|---|---|---|
+| `pending` | ✅ 可领 | 未测（unused） | 初始态；新增 SN 默认此态 |
+| `reserved` | ❌ 不可领 | **使用中（used）** | 领用即占，等价 used；带 lease |
+| `passed` | ❌ 不可领 | 已通过（used） | 终态，永不复用 |
+| `defective` | ❌ 不可领 | 不良/报废 | 终态，需人工处理 |
+| `pending`（回收后） | ✅ 可领 | 未测（回收） | 由 fail/release 转回；带 `attempt_count` |
+
+> 对用户展示时 `reserved` 与 `passed` 都算 **used**，但内部必须分开：
+> - `reserved` 可以被回收；
+> - `passed` **永远不能**被回收。
+
+### 2.1 lease（占用租约）
+
+`reserved` 必须带：
+
+| 字段 | 含义 |
+|---|---|
+| `reserved_by` | 领取方：`{platform_id}/{task_id}/{station_no}` |
+| `reserved_at` | 领取时间 |
+| `reserve_token` | 随机 token，回填/释放必须带，防串号 |
+| `lease_until` | 到期时间（默认 30 min，可配） |
+| `attempt_count` | 已领次数（跨任务累计） |
+
+- 领取方必须**心跳续租**（平台每 60s 续一次，续租接口幂等）；
+- 心跳超时 → 可被回收为 `pending`（`attempt_count` +1）；
+- **只有 `reserved` 会被回收，`passed`/`defective` 永不回收**；
+- 回收动作写审计：时间、原因（fail/timeout/cancel）、上一次归属。
+
+---
+
+## 3. 原子领号（IDH 侧唯一入口）
+
+### 3.1 接口
+
+```
+POST /public/test/{test_code}/sn/reserve
+     {station_no, platform_id, task_id, test_type: interface|aging}
+  → {device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count}
+
+POST /public/test/{test_code}/sn/result
+     {device_sn, reserve_token, passed: bool, test_type, data?}
+  → 成功：status = passed | pending（回收）
+
+POST /public/test/{test_code}/sn/release
+     {device_sn, reserve_token, reason: cancel|timeout|crashed}
+  → status = pending
+
+GET  /public/test/{test_code}/sn/summary
+  → {total, pending, reserved, passed, defective}
+```
+
+### 3.2 领号的原子性（SQL 级）
+
+```sql
+UPDATE wo_sn
+   SET status='reserved', reserved_by=:who, reserved_at=now(),
+       reserve_token=:tok, lease_until=now()+interval '30 min',
+       attempt_count=attempt_count+1
+ WHERE id = (
+   SELECT id FROM wo_sn
+    WHERE wo_id=:wo_id AND status='pending'
+    ORDER BY attempt_count ASC, seq_no ASC
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+ )
+RETURNING device_sn, sn, mac0, mac1, reserve_token, lease_until, attempt_count;
+```
+
+- 无返回行 → `204 / code=SN_EXHAUSTED`，**绝不回绕**；
+- `ORDER BY attempt_count ASC, seq_no ASC`：先补漏测/回收的，再取新号；fail 回收的 SN 不会永远插队；
+- `FOR UPDATE SKIP LOCKED` 保证多工位/多平台并发不抢同一行。
+
+### 3.3 回填规则
+
+| 测试结果 | 状态变化 | 说明 |
+|---|---|---|
+| pass | `reserved → passed` | 终态 |
+| fail | `reserved → pending` | 可复用；`attempt_count` 已 +1 |
+| 无结果但心跳过期 | `reserved → pending` | 回收 |
+| 手动不良 | 任意 → `defective` | 需管理员 |
+
+**重试上限**：`attempt_count >= max_attempts`（默认 3）时，fail 不再回 `pending`，改为 `defective` 并告警，避免死循环反复测同一块坏板。max_attempts 可按产品线配置。
+
+---
+
+## 4. 平台侧改造
+
+1. **删除"本地快照当判据"**：`_work_order_claim_items()` 不再决定可领性，只用于展示；领号一律走 IDH `reserve`。
+2. 本地 `interface_loop_sn_claims` 降级为**执行镜像**（记录 reserve_token、最近一次结果），可随时由 IDH 重建。
+3. 每个工位任务：
+   - 启动/每轮开始前调用 `summary`，无 pending 立即暂停并提示「SN 已用完（total=X, used=Y）」；
+   - 领到后立即把 SN 写进任务行（UI 立刻显示"使用中"）；
+   - 每 60s `reserve` 续租（心跳），暂停时不续租但保留租约至 `lease_until`；
+   - 停止/取消：无结果则 `release`；已有结果则不动。
+4. **IDH 不可达**：任务暂停，提示「工单平台不可达，无法确认 SN 状态」；**禁止**回退旧快照领号。
+5. 返工单（reburn）：`new_device_sn` 作为新 SN 走同一状态机；旧号按策略置 `defective` 或 `replaced_by` 留痕，不与生产号混用。
+6. 老化（SE9 aging）：使用**同一 reserve/result API**，`test_type=aging`，避免老化与产测抢同一个 SN。
+
+---
+
+## 5. 回收（recycle）策略汇总
+
+| 场景 | 动作 | 结果 |
+|---|---|---|
+| 测试 fail | 平台 result(passed=false) | `pending`，可再次被领 |
+| 测试 pass | result(passed=true) | `passed`，永不回收 |
+| 任务取消/停止（未出结果） | release | `pending` |
+| 平台崩溃/断电 | 心跳停止 → lease 到期 | 后台回收 `pending` |
+| 连续 fail 达上限 | result 判定 | `defective` + 告警 |
+| 人工判不良/报废 | API/页面 | `defective` |
+| 返工换号（reburn） | result/换号流程 | 新号走全流程；旧号 `defective`/`replaced_by` |
+
+回收是后台任务：IDH 每分钟扫描 `status='reserved' AND lease_until < now()`，置回 `pending` 并写审计（原因 `lease_expired`）。
+
+---
+
+## 6. UI
+
+### 6.1 IDH 工单详情
+- SN 列表增加「状态」列：未测 / 使用中（工位N，剩余租约） / 已通过 / 不良；
+- 顶部计数：`总数 / 未测 / 使用中 / 已通过 / 不良`；
+- 支持按状态筛选；「使用中」可查看归属并可强制释放（管理员，写审计）。
+
+### 6.2 平台任务页
+- 当前 Device SN 旁显示 `使用中`（reserved）或 `已通过`；
+- SN 用完时任务卡直接显示：`SN 已用完：total=100, passed=99, reserved=1, pending=0`；
+- 操作的「释放SN」改为调用 `release`（带 token），不再本地删 claim。
+
+---
+
+## 7. 数据迁移
+
+1. IDH `wo_sn` 增加列：`reserved_by, reserved_at, reserve_token, lease_until, attempt_count, result_at`；
+2. 存量 `passed/failed` 映射：`passed → passed`，`failed → pending`（`attempt_count=1`）；
+3. 平台本地 claims：有结果且 passed 的保留为只读镜像，其余在首次领号时按 IDH 重建；
+4. 迁移脚本幂等，先备份 DB。
+
+---
+
+## 8. 分期与验收
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| P1 | IDH：状态机 + reserve/result/release/summary + 后台租约回收 | 并发 10 工位领 100 个 SN 无重复；第 101 次返回 SN_EXHAUSTED |
+| P2 | 平台：改为走 IDH 领号；耗尽即停；心跳续租 | 3 个 SN 全 pass 后新建任务立即暂停并显示计数；不回绕 |
+| P3 | fail 回收 + 重试上限 + defective | fail 的 SN 回到未测且被下一个任务领到；3 次后转不良 |
+| P4 | IDH 工单 UI + 平台任务 UI | 状态列/计数/筛选可见；使用中可强制释放（审计） |
+| P5 | 老化复用同一池 + 返工换号 | 老化与产测不抢号；reburn 新旧号状态正确 |
+
+**必测场景**（product_test 已按此出用例）：
+1. 3 SN 全 pass → 第 4 次领号必须 `SN_EXHAUSTED`；
+2. 测 1、3，留 2 → 第 4 次领到 2；
+3. 追加 2 个重拉码 → 领到新增，不重领 1/3；
+4. fail 回收后可被重新领到，attempt_count 递增；
+5. IDH 不可达 → 任务暂停，不领号；
+6. 并发：两工位同时领号不重复；
+7. 返工单回归。
+
+---
+
+## 9. 需要确认的口径（review 时定）
+
+1. **"SM9"是否指 SM13？** 本文按 SM13 / SE13 两条线设计；若 SE9 也是被产测的产品线，加一行配置即可。
+2. **fail 回收的重试上限**默认 3 次，是否合适？
+3. **lease 时长**默认 30 min（烧机/慢测场景是否够）？
+4. **fail 回收的 SN 排序**：先补漏测（seq 小）还是按失败时间排队（本文：`attempt_count` 升序 + seq 升序）。
+5. **返工换号后旧号**：置 `defective` 还是保留 `replaced_by` 关系（本文：两者都写，状态 defective）。
+6. 管理员在 IDH 强制释放"使用中"的 SN，是否需要二次确认 + 只允许离线工位？
