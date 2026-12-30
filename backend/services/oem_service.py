@@ -1099,7 +1099,8 @@ class OemService:
                 pass
 
     def read_device_oem(self, device_ip: str, timeout: int = 10,
-                        require_fields: bool = False) -> dict:
+                        require_fields: bool = False,
+                        exec_timeout: float = 0) -> dict:
         """读取设备当前 OEM 信息（用于烧录前防重复校验）。
 
         timeout 只控制 SSH 建连超时；接口循环用 5 秒做探测。
@@ -1110,10 +1111,21 @@ class OemService:
         if not device_ip:
             raise ValueError("device_ip 不能为空")
         ssh = SSHClient()
+        budget_started = False
+        t_budget = time.monotonic()
         try:
             if not ssh.connect(device_ip, user="linaro", password="linaro",
                                timeout=max(1, int(timeout or 10))):
                 raise OemReadError(f"SSH 连接 {device_ip} 失败")
+            if exec_timeout:
+                remaining = float(exec_timeout) - (time.monotonic() - t_budget)
+                if remaining <= 0.1:
+                    raise OemReadError(
+                        f"读取 {device_ip} OEM 超时（总预算 {exec_timeout}s）")
+                if hasattr(ssh, "begin_step_budget"):
+                    # 停止/恢复后台校验用：SSH 建连 + 读 OEM 命令总预算收紧
+                    ssh.begin_step_budget(remaining)
+                    budget_started = True
             f, read_ok = self._read_oem_fields_ex(ssh)
             if require_fields and not read_ok:
                 raise OemReadError(
@@ -1128,6 +1140,11 @@ class OemService:
                 "dts_type": f.get("DTS_TYPE", ""),
             }
         finally:
+            if budget_started and hasattr(ssh, "end_step_budget"):
+                try:
+                    ssh.end_step_budget()
+                except Exception:
+                    pass
             try:
                 ssh.close()
             except Exception:

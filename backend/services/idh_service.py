@@ -197,6 +197,58 @@ def _quote(v: str) -> str:
     return quote(str(v or ""), safe="")
 
 
+class _RequestBudget:
+    """线程内临时覆盖 IDH HTTP 超时/本地限流等待（停止/恢复后台清理用）。
+
+    不改全局 cfg，也不改变各接口函数签名，避免破坏已有调用方和测试 mock。
+    """
+
+    def __init__(self, timeout: Optional[float] = None,
+                 max_wait: Optional[float] = None):
+        self.timeout = timeout
+        self.max_wait = max_wait
+        self._old_timeout = None
+        self._old_timeout_set = False
+        self._old_max_wait = None
+        self._old_max_wait_set = False
+
+    def __enter__(self):
+        if self.timeout is not None:
+            self._old_timeout = getattr(_rate_local, "timeout", None)
+            self._old_timeout_set = hasattr(_rate_local, "timeout")
+            _rate_local.timeout = float(self.timeout)
+        if self.max_wait is not None:
+            self._old_max_wait = getattr(_rate_local, "max_wait", None)
+            self._old_max_wait_set = hasattr(_rate_local, "max_wait")
+            _rate_local.max_wait = max(0.0, float(self.max_wait))
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.timeout is not None:
+            if self._old_timeout_set:
+                _rate_local.timeout = self._old_timeout
+            else:
+                try:
+                    del _rate_local.timeout
+                except AttributeError:
+                    pass
+        if self.max_wait is not None:
+            if self._old_max_wait_set:
+                _rate_local.max_wait = self._old_max_wait
+            else:
+                try:
+                    del _rate_local.max_wait
+                except AttributeError:
+                    pass
+        return False
+
+
+def request_budget(timeout: Optional[float] = None,
+                   max_wait: Optional[float] = None) -> _RequestBudget:
+    """后台清理/恢复路径的 IDH 请求预算：HTTP 超时上限 + 可选限流等待上限。"""
+    return _RequestBudget(timeout=timeout, max_wait=max_wait)
+
+
 def _load() -> dict:
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -473,7 +525,9 @@ def _request(cfg: dict, method: str, path: str, body: Optional[dict] = None) -> 
         headers["Content-Type"] = "application/json"
     _apply_throttle(cfg)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    timeout = float(cfg.get("timeout") or 15)
+    override = getattr(_rate_local, "timeout", None)
+    timeout = float(override if override is not None
+                    else (cfg.get("timeout") or 15))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")

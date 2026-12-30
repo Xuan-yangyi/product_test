@@ -52,7 +52,7 @@ def test_resume_allowed_with_higher_max_cycles(monkeypatch):
     monkeypatch.setattr(t, "start",
                         lambda message="": started.__setitem__("n", started["n"] + 1))
     t.manager = type("M", (), {"get": lambda self, tid: None})()
-    t.resume(max_cycles=3)
+    t.resume_sync(max_cycles=3)
     assert t.cfg["max_cycles"] == 3
     assert started["n"] == 1
 

@@ -246,6 +246,7 @@ def test_resume_after_failure_resets_records(mocker):
 
 def test_resume_failed_task_clears_then_starts(mocker):
     task = _bare_task()
+    task._update = lambda **kw: None
     task.cfg.update(last_result="fail", current_step="failed")
     task._thread = None
     task.manager = mocker.Mock()
@@ -255,7 +256,7 @@ def test_resume_failed_task_clears_then_starts(mocker):
     started = []
     task.start = lambda **kw: started.append(kw)
 
-    task.resume()
+    task.resume_sync()
 
     reset.assert_called_once_with()
     assert started and started[0].get("message") == "已恢复，重新开始"
@@ -263,6 +264,7 @@ def test_resume_failed_task_clears_then_starts(mocker):
 
 def test_resume_paused_task_keeps_records(mocker):
     task = _bare_task()
+    task._update = lambda **kw: None
     task.cfg.update(last_result="pass", current_step="paused")
     task._thread = None
     task.manager = mocker.Mock()
@@ -271,7 +273,7 @@ def test_resume_paused_task_keeps_records(mocker):
     reset = mocker.patch.object(task, "_reset_failed_run")
     task.start = lambda **kw: None
 
-    task.resume()
+    task.resume_sync()
 
     reset.assert_not_called()
 
@@ -720,7 +722,7 @@ def test_stop_releases_only_when_confirmed_not_burned(mocker):
     task._is_sn_burned = mocker.Mock(return_value=False)
     release = mocker.patch(
         "backend.services.idh_service.release_work_order_sn_claim")
-    task.stop()
+    task.stop_sync()
     release.assert_called_once_with("TEST1234", "DEV1", "t1")
 
     task = _burn_probe_task()
@@ -731,7 +733,7 @@ def test_stop_releases_only_when_confirmed_not_burned(mocker):
     task._is_sn_burned = mocker.Mock(return_value=True)
     release = mocker.patch(
         "backend.services.idh_service.release_work_order_sn_claim")
-    task.stop()
+    task.stop_sync()
     release.assert_not_called()
 
 
@@ -1028,7 +1030,7 @@ def test_resume_after_fail_regenerates_oem_with_same_sn(mocker):
                         return_value=[{"device_sn": "DEV1", "sn": "SN1",
                                        "mac0": "M0", "mac1": "M1"}])
 
-    task.resume()
+    task.resume_sync()
 
     assert wrote == [{"device_sn": "DEV1", "sn": "SN1",
                       "mac0": "M0", "mac1": "M1"}]
@@ -1052,7 +1054,7 @@ def test_resume_after_stop_regenerates_oem(mocker):
                         return_value=[{"device_sn": "DEV1", "sn": "SN1",
                                        "mac0": "", "mac1": ""}])
 
-    task.resume()
+    task.resume_sync()
 
     assert len(wrote) == 1
     assert wrote[0]["device_sn"] == "DEV1"
@@ -1060,6 +1062,7 @@ def test_resume_after_stop_regenerates_oem(mocker):
 
 def test_resume_paused_does_not_regenerate_oem(mocker):
     task = _bare_task()
+    task._update = lambda **kw: None
     task.cfg.update(status="paused", last_result="pass",
                     current_step="paused", current_device_sn="DEV1",
                     test_code="ABCD1234", wo_no="WO1")
@@ -1071,7 +1074,7 @@ def test_resume_paused_does_not_regenerate_oem(mocker):
     task._write_oem_item = lambda item: wrote.append(item)
     task.start = lambda **kw: None
 
-    task.resume()
+    task.resume_sync()
 
     assert wrote == []
 
@@ -1096,7 +1099,7 @@ def test_resume_after_fail_clears_stop_flag_before_start(mocker):
     seen = []
     task.start = lambda **kw: seen.append(task._stop.is_set())
 
-    task.resume()
+    task.resume_sync()
 
     assert seen == [False]
 
@@ -1142,7 +1145,7 @@ def test_resume_after_stop_regenerates_oem_with_new_station_ip(mocker):
                         return_value=[{"device_sn": "DEV1", "sn": "SN1",
                                        "mac0": "", "mac1": ""}])
 
-    task.resume()
+    task.resume_sync()
 
     assert task.cfg["station_ip"] == "10.80.40.55"
     assert len(wrote) == 1
@@ -1295,7 +1298,7 @@ def test_stop_releases_only_unburned_prefetched_claim(mocker):
     task.manager = mocker.Mock()
     task.manager.get.return_value = {}
 
-    task.stop()
+    task.stop_sync()
 
     release.assert_called_once_with("TEST1234", "DEV2", "t1")
     assert task._prefetched_item is None
@@ -1315,7 +1318,7 @@ def test_stop_releases_only_unburned_prefetched_claim(mocker):
     mocker.patch(
         "backend.services.idh_service.get_work_order_sn_claim_status",
         return_value="burned")
-    task2.stop()
+    task2.stop_sync()
     release.assert_not_called()
 
 

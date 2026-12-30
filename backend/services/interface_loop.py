@@ -38,6 +38,15 @@ SSH_PROBE_TIMEOUT = 5
 SSH_PROBE_INTERVAL = 5
 SSH_PROBE_TOTAL = 300
 
+# stop/resume 接口快速返回：网络/SSH 清理进后台线程，每次调用单独收紧超时。
+# SN 是否已烧录的 SSH 回读总预算 <= 2s；读不到/超时一律按“已烧录保留”。
+STOP_TEST_HTTP_TIMEOUT = 1.5
+STOP_SN_CHECK_TIMEOUT = 1.0
+STOP_IDH_TIMEOUT = 1.5
+STOP_HEARTBEAT_SSH_TIMEOUT = 1.5
+RESUME_IDH_TIMEOUT = 1.5
+BG_JOIN_TIMEOUT = 5.0
+
 # 循环任务无人值守，人工确认项会一直等 interaction（900s）导致整轮卡死；
 # 这些用例只保留给单次接口测试，循环里直接跳过。
 MANUAL_CASES = {"led_check", "hdmi_check", "power_key_check",
@@ -253,6 +262,10 @@ def ensure_tables() -> None:
             # 任务结束时会话被释放；留最后一段 log 供失败后复盘（尤其 boot_stuck）
             con.execute("ALTER TABLE interface_loop_tasks "
                         "ADD COLUMN serial_tail TEXT DEFAULT ''")
+        if "stop_cleanup_state" not in cols:
+            # stop 后台清理状态（'' | pending:1/0 | done:1/0）；重复点停止按它幂等
+            con.execute("ALTER TABLE interface_loop_tasks "
+                        "ADD COLUMN stop_cleanup_state TEXT DEFAULT ''")
         con.execute("""
             CREATE TABLE IF NOT EXISTS interface_loop_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -269,9 +282,125 @@ def ensure_tables() -> None:
         """)
         con.execute("CREATE INDEX IF NOT EXISTS idx_if_loop_runs_task "
                     "ON interface_loop_runs(task_id, id)")
+        # stop 后台清理动作落 outbox：进程退出/重启不丢 SN claim/SN 占用释放
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS interface_loop_cleanup_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                op TEXT NOT NULL,
+                payload_json TEXT DEFAULT '{}',
+                status TEXT DEFAULT 'pending',
+                attempts INTEGER DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                created_at TEXT,
+                updated_at TEXT
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_if_loop_outbox_status "
+                    "ON interface_loop_cleanup_outbox(status, id)")
         con.commit()
     finally:
         con.close()
+
+
+def _outbox_add(task_id: str, op: str, payload: dict) -> Optional[int]:
+    """把后台清理动作落库（停止请求线程只做本地 SQLite 写入，几十 ms）。"""
+    now = _now()
+    con = _db()
+    try:
+        cur = con.execute(
+            "INSERT INTO interface_loop_cleanup_outbox"
+            "(task_id, op, payload_json, status, attempts, last_error, "
+            "created_at, updated_at) VALUES(?,?,?, 'pending', 0, '', ?, ?)",
+            (task_id, op, json.dumps(payload or {}, ensure_ascii=False),
+             now, now))
+        con.commit()
+        return int(cur.lastrowid)
+    finally:
+        con.close()
+
+
+def _outbox_pending_for_task(task_id: str, op: str = "stop_cleanup") -> list[dict]:
+    con = _db()
+    try:
+        rows = con.execute(
+            "SELECT * FROM interface_loop_cleanup_outbox "
+            "WHERE task_id=? AND op=? AND status='pending' ORDER BY id",
+            (task_id, op)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _outbox_pending_all() -> list[dict]:
+    con = _db()
+    try:
+        rows = con.execute(
+            "SELECT * FROM interface_loop_cleanup_outbox "
+            "WHERE status='pending' ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _outbox_update(row_id: int, status: str, error: str = "",
+                   bump_attempts: bool = False) -> None:
+    now = _now()
+    con = _db()
+    try:
+        if bump_attempts:
+            con.execute(
+                "UPDATE interface_loop_cleanup_outbox SET status=?, "
+                "attempts=COALESCE(attempts,0)+1, last_error=?, updated_at=? "
+                "WHERE id=?", (status, str(error or "")[:500], now, int(row_id)))
+        else:
+            con.execute(
+                "UPDATE interface_loop_cleanup_outbox SET status=?, "
+                "last_error=?, updated_at=? WHERE id=?",
+                (status, str(error or "")[:500], now, int(row_id)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _outbox_payload(row: dict) -> dict:
+    try:
+        data = json.loads(str(row.get("payload_json") or "{}"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _ssh_cmd_bounded(ip: str, cmd: str, timeout: float) -> str:
+    """后台清理用 SSH：建连+执行共享同一个总预算，超时立即放弃。"""
+    t0 = time.monotonic()
+    budget = max(0.5, float(timeout))
+    try:
+        from ..engine.ssh_client import SSHClient
+        ssh = SSHClient()
+        conn_timeout = max(1.0, min(budget, 1.5))
+        if not ssh.connect(ip, user="linaro", password="linaro",
+                           timeout=conn_timeout):
+            return "[ssh 失败] connect timeout"
+        try:
+            remaining = budget - (time.monotonic() - t0)
+            if remaining <= 0.1:
+                return "[ssh 失败] 总预算耗尽"
+            try:
+                ssh.begin_step_budget(remaining)
+            except Exception:
+                pass
+            out, err, _ = ssh.exec_cmd(cmd, timeout=remaining, sudo=True,
+                                       sudo_password="linaro")
+            return (out or "") + (err or "")
+        finally:
+            try:
+                ssh.end_step_budget()
+            except Exception:
+                pass
+            ssh.close()
+    except Exception as e:
+        return f"[ssh 失败] {e}"
 
 
 def decide_device_sn(last_passed_sn: str, observations: list[str]) -> tuple[str, str]:
@@ -371,6 +500,9 @@ class InterfaceLoopTask:
         self._tftp_listener_added = False
         # 当前 SN 是否已确认烧录；以及本轮是否看到过该 OEM 文件被 TFTP 拉取
         self._burned_sn = ""
+        # 服务重启后内存 token 会丢：从 DB 行恢复，暂停/继续期间续租与停止释放
+        # 都依赖它（否则 reserved 无人续租且无法释放）
+        self._reserve_token = str(row.get("reserve_token") or "")
         self._oem_transfer_seen = bool(row.get("oem_transfer_seen") or 0)
         self._oem_transfer_active = False
         # stop 后 worker 不能再把状态改回 running/paused，也不能重新打开 TFTP
@@ -387,6 +519,16 @@ class InterfaceLoopTask:
         self._lease_held = False
         self._leased_resources: list[str] = []
         self._shared_lease = ""
+        # stop/resume 请求线程只落状态+后台线程执行清理/恢复；同任务并发点击只跑一次
+        self._state_lock = threading.RLock()
+        self._bg_lock = threading.RLock()
+        self._op_generation = 0
+        self._bg_stop_thread: Optional[threading.Thread] = None
+        self._bg_resume_thread: Optional[threading.Thread] = None
+        self._resume_again = False
+        self._resume_requested_gen = 0
+        self._resume_was_stopped = False
+        self._sn_heartbeat_stop = False
 
     # ---------------------------------------------------------------- 状态
     def _update(self, **kw) -> None:
@@ -408,6 +550,24 @@ class InterfaceLoopTask:
     def _log(self, msg: str) -> None:
         logger.info("[%s] %s", self.task_id, msg)
 
+    def _state_guard(self) -> threading.RLock:
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._state_lock = lock
+        return lock
+
+    def _bg_guard(self) -> threading.RLock:
+        lock = getattr(self, "_bg_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._bg_lock = lock
+        return lock
+
+    def _bump_op_generation(self) -> int:
+        self._op_generation = int(getattr(self, "_op_generation", 0) or 0) + 1
+        return self._op_generation
+
     # ------------------------------------------------------------ SN 占用
     def _start_sn_heartbeat(self) -> None:
         """每 60s 向 IDH 续租一次，避免测试期间被别的工位/租约回收抢走。"""
@@ -417,11 +577,15 @@ class InterfaceLoopTask:
         if th is not None and th.is_alive():
             return
 
+        self._sn_heartbeat_stop = False
+
         def _loop():
             from . import idh_service
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not getattr(
+                    self, "_sn_heartbeat_stop", False):
                 for _ in range(60):
-                    if self._stop.is_set():
+                    if self._stop.is_set() or getattr(
+                            self, "_sn_heartbeat_stop", False):
                         return
                     time.sleep(1)
                 tok = str(getattr(self, "_reserve_token", "") or "")
@@ -440,23 +604,28 @@ class InterfaceLoopTask:
 
     def _release_sn_token(self, reason: str = "cancel") -> None:
         """任务结束/取消：把未出结果的占用还给池子；已 passed 的会被 IDH 拒绝，忽略。"""
-        tok = str(getattr(self, "_reserve_token", "") or
-                  self.cfg.get("reserve_token") or "")
-        if not tok:
-            return
-        ds = str(self.cfg.get("current_device_sn") or "")
+        with self._state_guard():
+            tok = str(getattr(self, "_reserve_token", "") or
+                      self.cfg.get("reserve_token") or "")
+            if not tok:
+                return
+            ds = str(self.cfg.get("current_device_sn") or "")
+            # 先清 token，避免后台清理与 worker finally 并发重复释放
+            self._reserve_token = ""
+            try:
+                self._update(reserve_token="")
+            except Exception:
+                pass
+        t0 = time.monotonic()
         try:
             from . import idh_service
             idh_service.sn_pool_release(
                 str(self.cfg.get("test_code") or ""), ds, tok, reason=reason)
-            self._log(f"SN 占用已释放：{ds}（{reason}）")
+            self._log(f"SN 占用已释放：{ds}（{reason}）"
+                      f"（{(time.monotonic() - t0) * 1000:.0f}ms）")
         except Exception as e:
-            logger.debug("[%s] 释放 SN 占用失败（忽略）: %s", self.task_id, e)
-        self._reserve_token = ""
-        try:
-            self._update(reserve_token="")
-        except Exception:
-            pass
+            logger.debug("[%s] 释放 SN 占用失败（忽略，%0.0fms）: %s",
+                         self.task_id, (time.monotonic() - t0) * 1000, e)
 
     # ------------------------------------------------------------ 工位串口
     def _station_serial(self) -> dict:
@@ -751,7 +920,13 @@ class InterfaceLoopTask:
         self._pause.clear()
         self._resume.clear()
         self._stop_requested = False
+        self._sn_heartbeat_stop = False
         self._tftp_allow_ident = None
+        # 服务重启/暂停恢复后内存 token 从 DB 还原：重新拉起 60s 续租心跳
+        try:
+            self._start_sn_heartbeat()
+        except Exception:
+            pass
         # 返工 no_flash：启动 worker / 打开 TFTP 前先隔离当前工位旧 oem_<IP>.bin
         try:
             self._quarantine_station_oem()
@@ -781,11 +956,26 @@ class InterfaceLoopTask:
                      message="已恢复，重新开始")
 
     def pause(self) -> dict:
-        self._resume.clear()
-        self._pause.set()
-        status = "pausing" if self._thread and self._thread.is_alive() else "paused"
-        self._update(pause_requested=1, status=status,
-                     message="当前测试完成后暂停" if status == "pausing" else "已暂停")
+        t0 = time.monotonic()
+        with self._state_guard():
+            # stop/resume 后台进行中不允许把状态改回 pausing/paused
+            if str(self.cfg.get("status") or "") == "starting":
+                return self.manager.get(self.task_id) or {}
+            self._resume.clear()
+            self._pause.set()
+            st = str(self.cfg.get("status") or "")
+            cleanup = str(getattr(self, "_stop_cleanup_state", "")
+                          or self.cfg.get("stop_cleanup_state") or "")
+            if st == "stopped" and cleanup.startswith("pending:"):
+                self._log(f"pause 幂等命中（stop 清理中 {cleanup}），直接返回")
+                return self.manager.get(self.task_id) or {}
+            status = "pausing" if self._thread and self._thread.is_alive() else "paused"
+            self._update(pause_requested=1,
+                         status="paused" if st == "paused" else status,
+                         message=("当前测试完成后暂停"
+                                  if st != "paused" and status == "pausing"
+                                  else "已暂停"))
+        self._log(f"pause 响应耗时 {(time.monotonic() - t0) * 1000:.1f}ms")
         return self.manager.get(self.task_id) or {}
 
     def refresh_work_order(self) -> None:
@@ -858,6 +1048,61 @@ class InterfaceLoopTask:
                 logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
         return changed
 
+    def _restore_inflight_item_on_resume(self) -> None:
+        """服务重启后内存 _retry_item/_prefetched_item 丢失：按 DB 当前 SN 还原。
+
+        - 失败暂停（last_result=fail / waiting_retry）：恢复时继续用 current_device_sn；
+        - PASS 后预取等待换板（waiting_unplug/waiting_plug）：还原预取的下一号；
+        - 仅生产单（IDH reserve token 语义）；返工单保持原有 claim 流程。
+        不发起网络请求，只读本地工单快照；找不到条目则保持原行为由 _claim_item 领取。
+        """
+        if self._is_rework():
+            return
+        if getattr(self, "_retry_item", None) or getattr(self, "_prefetched_item", None):
+            return
+        ds = str(self.cfg.get("current_device_sn") or "").strip()
+        if not ds:
+            return
+        if ds == str(self.cfg.get("last_passed_sn") or "").strip():
+            return
+        step = str(self.cfg.get("current_step") or "")
+        last = str(self.cfg.get("last_result") or "").lower()
+        status = str(self.cfg.get("status") or "")
+        is_prefetch = step in ("waiting_unplug", "waiting_plug")
+        is_retry = (last == "fail" or step == "waiting_retry"
+                    or (not is_prefetch and status in ("paused", "pausing")
+                        and step != "waiting_sn"))
+        if not (is_retry or is_prefetch):
+            return
+        try:
+            from . import idh_service
+            snap = idh_service.get_work_order_snapshot(
+                str(self.cfg.get("test_code") or "").strip(),
+                str(self.cfg.get("wo_no") or "").strip())
+        except Exception:
+            snap = {}
+        item = None
+        for it in snap.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            cand = str(it.get("device_sn") or it.get("sn") or "").strip()
+            if cand == ds:
+                item = {
+                    "device_sn": ds,
+                    "sn": str(it.get("sn") or ds).strip(),
+                    "mac0": str(it.get("mac0") or "").strip(),
+                    "mac1": str(it.get("mac1") or "").strip(),
+                }
+                break
+        if item is None:
+            item = {"device_sn": ds, "sn": ds, "mac0": "", "mac1": ""}
+        if is_prefetch:
+            self._prefetched_item = item
+            self._log(f"服务重启恢复：还原预取 Device SN={ds}")
+        else:
+            self._retry_item = item
+            self._log(f"服务重启恢复：还原失败重试 Device SN={ds}")
+
     def _regenerate_oem_on_resume(self) -> None:
         """失败停止/手动停止后恢复：按最新工单与产品配置重新生成 oem_<IP>.bin。
 
@@ -878,6 +1123,10 @@ class InterfaceLoopTask:
                 except Exception as e:
                     self._log(f"恢复时读取工单条目失败（回退重新领取）: {e}")
                     item = None
+            if item is None:
+                # 重启后内存还原的当前/预取 SN 优先，绝不因快照缺失就重新领新号
+                item = (getattr(self, "_retry_item", None)
+                        or getattr(self, "_prefetched_item", None))
             if item is None:
                 item = self._claim_item()
             if not item:
@@ -919,11 +1168,14 @@ class InterfaceLoopTask:
         except Exception as e:
             self._log(f"标记 SN {ds} 已烧录失败（停止时将按保守策略保留）: {e}")
 
-    def _is_sn_burned(self, device_sn: str) -> bool:
+    def _is_sn_burned(self, device_sn: str, *,
+                      read_timeout: Optional[float] = None,
+                      exec_timeout: Optional[float] = None) -> bool:
         """确认当前 SN 是否可能已经烧进设备。
 
         只有能明确证明“这块板当前的 DEVICE_SN 不是该 SN，且本轮没有看到
         OEM 被 TFTP 拉取”时才返回 False；其余情况一律按已烧录/不确定保留。
+        后台停止清理传入收紧后的 SSH 预算（建连+读 OEM 总计 <= 2s）。
         """
         ds = str(device_sn or "").strip()
         if not ds:
@@ -950,14 +1202,52 @@ class InterfaceLoopTask:
             self._log("本轮已真实发出 OEM DATA，无法确认未烧录，保留 SN claim")
             return True
 
-        # 最后的确认手段：读设备当前 DEVICE_SN
+        # 最后的确认手段：读设备当前 DEVICE_SN（停止清理收紧 SSH 总预算）
         ip = str(self.cfg.get("station_ip") or "").strip()
+        ssh_timeout = float(read_timeout or SSH_PROBE_TIMEOUT)
+        t0 = time.monotonic()
         try:
-            oem = get_oem_service().read_device_oem(
-                ip, timeout=SSH_PROBE_TIMEOUT, require_fields=False)
+            svc = get_oem_service()
+
+            def _read():
+                try:
+                    return svc.read_device_oem(
+                        ip, timeout=max(1, int(ssh_timeout)),
+                        require_fields=False,
+                        exec_timeout=exec_timeout or ssh_timeout)
+                except TypeError:
+                    # 兼容只接受 timeout/require_fields 的旧实现/单测替身
+                    return svc.read_device_oem(
+                        ip, timeout=max(1, int(ssh_timeout)),
+                        require_fields=False)
+
+            if exec_timeout:
+                # 后台停止清理路径：总预算硬上限 2s，超时/读不到按“已烧录保留”
+                box = {}
+
+                def _worker():
+                    try:
+                        box["oem"] = _read()
+                    except Exception as exc:      # noqa: BLE001
+                        box["err"] = exc
+
+                th = threading.Thread(target=_worker, daemon=True,
+                                      name=f"if-sn-probe-{self.task_id}")
+                th.start()
+                th.join(timeout=2.0)
+                if th.is_alive():
+                    self._log("回读设备 DEVICE_SN 超时（>2s，按已烧录保留 claim）")
+                    return True
+                if "err" in box:
+                    raise box["err"]
+                oem = box.get("oem") or {}
+            else:
+                oem = _read()
         except Exception as e:
-            self._log(f"确认 SN 是否已烧录失败（按已烧录保留 claim）: {e}")
+            self._log(f"确认 SN 是否已烧录失败（{(time.monotonic() - t0) * 1000:.0f}ms，"
+                      f"按已烧录保留 claim）: {e}")
             return True
+        self._log(f"回读设备 DEVICE_SN 耗时 {(time.monotonic() - t0) * 1000:.0f}ms")
         actual = str(oem.get("sn1") or "").strip()
         read_ok = bool(oem.get("read_ok"))
         if read_ok and actual and actual == ds:
@@ -972,6 +1262,262 @@ class InterfaceLoopTask:
             return False
         self._log("OEM 读取失败或为空，无法确认未烧录，按已烧录保留 claim")
         return True
+
+    def _spawn_stop_cleanup(self, payload: dict, gen: int,
+                            outbox_id: Optional[int] = None) -> None:
+        """请求线程调用：outbox 落库 + 起后台线程（同任务并发点击只跑一次）。"""
+        with self._bg_guard():
+            th = getattr(self, "_bg_stop_thread", None)
+            if th is not None and th.is_alive():
+                return
+            row_id = outbox_id
+            if row_id is None:
+                try:
+                    row_id = _outbox_add(self.task_id, "stop_cleanup", payload)
+                except Exception as e:
+                    self._log(f"stop 清理写入 outbox 失败（仍执行后台清理）: {e}")
+            th = threading.Thread(
+                target=self._stop_cleanup_worker,
+                args=(payload, gen, row_id),
+                daemon=True, name=f"if-stop-bg-{self.task_id}")
+            self._bg_stop_thread = th
+            th.start()
+
+    def _stop_cleanup_worker(self, payload: dict, gen: int,
+                             outbox_id: Optional[int]) -> None:
+        try:
+            # 依次消费 outbox 里该任务所有 pending 行（顺序执行，幂等）
+            while True:
+                row_gen = int(payload.get("generation") or gen or 0)
+                try:
+                    self._run_stop_cleanup_steps(payload, row_gen)
+                    if outbox_id:
+                        try:
+                            _outbox_update(outbox_id, "done")
+                        except Exception:
+                            pass
+                except Exception as e:
+                    self._log(f"stop 后台清理异常: {e}")
+                    if outbox_id:
+                        try:
+                            _outbox_update(outbox_id, "failed", str(e),
+                                           bump_attempts=True)
+                        except Exception:
+                            pass
+                try:
+                    rows = _outbox_pending_for_task(self.task_id, "stop_cleanup")
+                except Exception:
+                    rows = []
+                if not rows:
+                    return
+                row = rows[0]
+                payload = _outbox_payload(row)
+                outbox_id = int(row["id"])
+                gen = row_gen
+        finally:
+            with self._bg_guard():
+                if getattr(self, "_bg_stop_thread", None) is threading.current_thread():
+                    self._bg_stop_thread = None
+
+    def _run_stop_cleanup_steps(self, payload: dict, gen: int) -> None:
+        """后台顺序执行停止清理（不阻塞 stop API 请求线程）。"""
+        with self._bg_guard():
+            t_all = time.monotonic()
+            steps: list[str] = []
+
+            def _step_t(name: str, t0: float) -> float:
+                now = time.monotonic()
+                steps.append(f"{name}={(now - t0) * 1000.0:.0f}ms")
+                return now
+
+            def _superseded() -> bool:
+                # 新操作（resume/再次 stop）已接管：放弃剩余破坏性清理，避免
+                # 在恢复过程中释放刚重新占用的 claim/SN。
+                return int(getattr(self, "_op_generation", 0) or 0) != gen
+
+            if _superseded():
+                self._log("stop 后台清理被新操作接管，跳过")
+                return
+            # 1) 中止正在运行的接口测试（短超时）
+            tid = str(payload.get("test_id") or "")
+            if tid:
+                t0 = time.monotonic()
+                try:
+                    httpx.post(f"{API_BASE}/tests/{tid}/stop",
+                               params={"reason": "aborted"},
+                               timeout=STOP_TEST_HTTP_TIMEOUT)
+                except Exception:
+                    pass
+                _step_t("abort_test", t0)
+
+            release_claim = bool(payload.get("release_claim", True))
+            ds = str(payload.get("device_sn") or "").strip()
+            code = str(payload.get("test_code") or "").strip()
+            key = str(payload.get("claim_key") or "").strip() or ds
+            last_passed = str(payload.get("last_passed_sn") or "").strip()
+            # keep=True：已烧录/不确定（读不到也按已烧录）→ claim 与 IDH pool 占用都保留
+            keep: Optional[bool] = None
+
+            if _superseded():
+                self._log("stop 后台清理被新操作接管，停止剩余步骤")
+                return
+            # 2) DEVICE_SN 读取 + 当前 claim 释放（不确认未烧录就保留）
+            if release_claim and ds:
+                t0 = time.monotonic()
+                try:
+                    keep = self._is_sn_burned(
+                        ds, read_timeout=STOP_SN_CHECK_TIMEOUT,
+                        exec_timeout=STOP_SN_CHECK_TIMEOUT)
+                except Exception as e:
+                    self._log(f"确认 SN 是否已烧录异常（按已烧录保留 claim）: {e}")
+                    keep = True
+                _step_t("burn_check", t0)
+                t0 = time.monotonic()
+                if keep:
+                    self._log(f"停止时保留 SN {ds} 的 claim（已烧录或无法确认未烧录）")
+                elif _superseded():
+                    self._log("stop 后台清理被新操作接管，不释放当前 SN claim")
+                else:
+                    self._log(f"停止时确认 SN {ds} 未烧录，释放 claim")
+                    try:
+                        from . import idh_service
+                        idh_service.release_work_order_sn_claim(code, key, self.task_id)
+                    except Exception as e:
+                        self._log(f"释放当前 SN claim 失败: {e}")
+                _step_t("claim_release", t0)
+
+            if _superseded():
+                self._log("stop 后台清理被新操作接管，停止剩余步骤")
+                return
+            # 3) 预取未烧录的下一号：任务停止时直接释放；已 PASS/burned 保留
+            if release_claim:
+                t0 = time.monotonic()
+                prefetched = payload.get("prefetched")
+                if isinstance(prefetched, dict) and prefetched:
+                    next_ds = str(prefetched.get("device_sn") or "").strip()
+                    if next_ds and next_ds != last_passed:
+                        next_key = (str(prefetched.get("claim_key") or "").strip()
+                                    or next_ds)
+                        try:
+                            from . import idh_service
+                            st = idh_service.get_work_order_sn_claim_status(
+                                code, next_key, self.task_id)
+                            if st not in ("passed", "burned"):
+                                self._log(
+                                    f"停止时释放未烧录的预取 SN {next_ds} 的 claim")
+                                idh_service.release_work_order_sn_claim(
+                                    code, next_key, self.task_id)
+                        except Exception as e:
+                            self._log(f"释放预取 SN claim 失败: {e}")
+                try:
+                    self._prefetched_item = None
+                except Exception:
+                    pass
+                _step_t("release_prefetched", t0)
+
+            if _superseded():
+                self._log("stop 后台清理被新操作接管，停止剩余步骤")
+                return
+            # 4) IDH SN 占用释放（收紧 HTTP/限流预算）
+            #    与 claim 同一原则：已烧录/不确定时不得释放 pool 占用（保持
+            #    reserved，由 IDH 租约到期回收或人工处置），避免 SN 被重复领用。
+            if release_claim:
+                t0 = time.monotonic()
+                tok = str(payload.get("reserve_token") or "")
+                if tok and not str(getattr(self, "_reserve_token", "")
+                                   or self.cfg.get("reserve_token") or ""):
+                    self._reserve_token = tok
+                if keep is True:
+                    self._log(f"停止时保留 SN {ds} 的 IDH pool 占用"
+                              "（已烧录或无法确认未烧录，不调用 sn_pool_release）")
+                elif _superseded():
+                    self._log("stop 后台清理被新操作接管，跳过 SN 占用释放")
+                else:
+                    try:
+                        from . import idh_service
+                        with idh_service.request_budget(
+                                timeout=STOP_IDH_TIMEOUT, max_wait=0.5):
+                            self._release_sn_token("cancel")
+                    except Exception as e:
+                        self._log(f"释放 SN 占用异常（忽略）: {e}")
+                _step_t("release_sn_token", t0)
+
+            if _superseded():
+                self._log("stop 后台清理被新操作接管，停止剩余步骤")
+                return
+            # 5) 停 DUT 心跳 agent（SSH 收紧）
+            t0 = time.monotonic()
+            try:
+                try:
+                    self._stop_dut_heartbeat(ssh_timeout=STOP_HEARTBEAT_SSH_TIMEOUT)
+                except TypeError:
+                    self._stop_dut_heartbeat()
+            except Exception as e:
+                self._log(f"停 DUT 心跳异常（忽略）: {e}")
+            _step_t("stop_heartbeat", t0)
+
+            if _superseded():
+                self._log("stop 后台清理被新操作接管，停止剩余步骤")
+                return
+            # 6) TFTP 释放（本地文件/服务操作，同样放后台）
+            t0 = time.monotonic()
+            try:
+                self._release_tftp()
+            except Exception as e:
+                self._log(f"释放 TFTP 异常（忽略）: {e}")
+            _step_t("release_tftp", t0)
+
+            # 7) 后台完成：更新最终状态（若期间被 resume 新请求接管则不覆盖）
+            cleanup_state = "done:1" if release_claim else "done:0"
+            try:
+                if int(getattr(self, "_op_generation", 0) or 0) == gen:
+                    with self._state_guard():
+                        self._stop_cleanup_state = cleanup_state
+                        self._update(
+                            status="stopped", message="已停止",
+                            current_step="stopped", current_test_id="",
+                            stop_cleanup_state=cleanup_state)
+                else:
+                    self._stop_cleanup_state = cleanup_state
+                    self._update(stop_cleanup_state=cleanup_state)
+            except Exception:
+                pass
+            total_ms = (time.monotonic() - t_all) * 1000.0
+            self._log("stop 后台清理完成（gen=%s total=%.0fms: %s）"
+                      % (gen, total_ms, " ".join(steps)))
+
+    def resume_sync(self, max_cycles: Optional[int] = None,
+                    timeout: float = BG_JOIN_TIMEOUT) -> dict:
+        """测试/内部兼容：恢复并等待后台步骤完成。"""
+        out = self.resume(max_cycles=max_cycles)
+        self._wait_background(timeout=timeout)
+        return out
+
+    def stop_sync(self, release_claim: bool = True,
+                  timeout: float = BG_JOIN_TIMEOUT) -> dict:
+        """测试/内部兼容：停止并等待后台清理完成。"""
+        out = self.stop(release_claim=release_claim)
+        self._wait_background(timeout=timeout)
+        return out
+
+    def _wait_background(self, timeout: float = BG_JOIN_TIMEOUT) -> None:
+        """等待 stop 清理 / resume 恢复后台线程结束（测试与删除前收口用）。"""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        ths = []
+        th = getattr(self, "_bg_stop_thread", None)
+        if th is not None and th is not threading.current_thread():
+            ths.append(th)
+        rth = getattr(self, "_bg_resume_thread", None)
+        if rth is not None and rth is not threading.current_thread():
+            ths.append(rth)
+        for th in ths:
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                break
+            try:
+                th.join(timeout=remain)
+            except Exception:
+                pass
 
     def resume(self, max_cycles: Optional[int] = None) -> dict:
         # 准入：已完成计划轮次的任务默认拒绝恢复（409），避免「领号→烧板→立即停」。
@@ -989,118 +1535,258 @@ class InterfaceLoopTask:
             self._log(f"恢复前提高计划轮次：max_cycles={new_max}（已完成 {cyc}）")
         elif self._budget_done():
             raise ValueError(self._budget_error("恢复"))
-        # 恢复时重新拉工单和工位配置：平台改过的测试项/OEM 配置、工位 IP 立即生效
-        self.refresh_work_order()
-        ip_changed = self.refresh_station_config()
-        # 上一轮失败后恢复：视为重新开始，先清空失败状态和历史记录
-        failed = (str(self.cfg.get("last_result") or "").lower() == "fail"
-                  or str(self.cfg.get("current_step") or "") == "failed")
-        if failed:
-            self._reset_failed_run()
-        # 恢复动作由 API 线程执行：允许本线程在 stop 标记仍存在时打开 TFTP/生成 OEM，
-        # 但旧 worker 线程仍然被 _stop_requested 拦住，不能重新打开。
-        no_flash_rework = self._is_rework() and self._flash_policy() == "no_flash"
-        self._tftp_allow_ident = threading.get_ident()
-        try:
-            if no_flash_rework:
+
+        t_req = time.monotonic()
+        with self._state_guard():
+            status = str(self.cfg.get("status") or "")
+            rth = getattr(self, "_bg_resume_thread", None)
+            # 幂等：正在恢复（starting 且后台恢复线程存活）或恢复中重复点击，
+            # 直接返回当前状态，不重复刷新/不重复 claim。
+            if status == "starting" and rth is not None and rth.is_alive():
+                self._log("resume 幂等命中（后台恢复中），直接返回")
+                return self.manager.get(self.task_id) or {}
+            was_stopped = bool(status == "stopped" or self._stop.is_set())
+            gen = self._bump_op_generation()
+            self._resume_requested_gen = gen
+            self._resume_was_stopped = was_stopped
+            self._stop_cleanup_state = ""
+            self._log("resume 请求受理：状态先落 starting，后台刷新工单/OEM")
+            self._update(status="starting", current_step="starting",
+                         message="正在恢复（后台刷新工单/OEM…）",
+                         pause_requested=0, stop_cleanup_state="")
+            if rth is not None and rth.is_alive():
+                self._resume_again = True
+                snap = self.manager.get(self.task_id) or {}
+                self._log(f"resume 请求受理耗时 {(time.monotonic() - t_req) * 1000:.1f}ms")
+                return snap
+            self._resume_again = False
+            snap = self.manager.get(self.task_id) or {}
+            th = threading.Thread(
+                target=self._resume_bg_worker, args=(gen, was_stopped),
+                daemon=True, name=f"if-resume-bg-{self.task_id}")
+            self._bg_resume_thread = th
+            th.start()
+        self._log(f"resume 请求受理耗时 {(time.monotonic() - t_req) * 1000:.1f}ms")
+        return snap
+
+    def _resume_bg_worker(self, gen: int, was_stopped: bool) -> None:
+        while True:
+            try:
+                self._run_resume_bg_steps(gen, was_stopped)
+            except Exception as e:
+                self._log(f"resume 后台恢复异常: {e}")
                 try:
-                    self._quarantine_station_oem()
-                except Exception as e:
-                    logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
-            # 恢复时先把本产品的 TFTP 端口打开（端口被其它产品占用会记录错误）
-            if not no_flash_rework:
+                    if int(getattr(self, "_op_generation", 0) or 0) == gen:
+                        with self._state_guard():
+                            self._update(
+                                status="paused" if not was_stopped else "stopped",
+                                current_step="error",
+                                message=f"恢复失败：{e}", last_error=str(e))
+                except Exception:
+                    pass
+            with self._bg_guard():
+                if not getattr(self, "_resume_again", False):
+                    rth = getattr(self, "_bg_resume_thread", None)
+                    if rth is threading.current_thread():
+                        self._bg_resume_thread = None
+                    return
+                self._resume_again = False
+                gen = int(getattr(self, "_resume_requested_gen", gen) or gen)
+                was_stopped = bool(getattr(self, "_resume_was_stopped", was_stopped))
+
+    def _run_resume_bg_steps(self, gen: int, was_stopped: bool) -> None:
+        with self._bg_guard():
+            t_all = time.monotonic()
+            steps: list[str] = []
+
+            def _step_t(name: str, t0: float) -> float:
+                now = time.monotonic()
+                steps.append(f"{name}={(now - t0) * 1000.0:.0f}ms")
+                return now
+
+            def _cancelled() -> bool:
+                return int(getattr(self, "_op_generation", 0) or 0) != gen
+
+            # 恢复时重新拉工单和工位配置（IDH 请求收紧到后台预算）
+            t0 = time.monotonic()
+            try:
+                from . import idh_service
+                with idh_service.request_budget(
+                        timeout=RESUME_IDH_TIMEOUT, max_wait=0.5):
+                    self.refresh_work_order()
+            except Exception as e:
+                self._log(f"恢复时刷新工单异常（沿用本地配置）: {e}")
+            _step_t("refresh_work_order", t0)
+            if _cancelled():
+                return
+
+            t0 = time.monotonic()
+            ip_changed = False
+            try:
+                ip_changed = bool(self.refresh_station_config())
+            except Exception as e:
+                self._log(f"恢复时刷新工位配置异常（忽略）: {e}")
+            _step_t("refresh_station_config", t0)
+
+            # 重启后内存 _retry_item/_prefetched_item 丢失：按 DB 当前 SN 还原，
+            # 必须在 _reset_failed_run 清空 last_result/current_step 之前执行。
+            t0 = time.monotonic()
+            try:
+                self._restore_inflight_item_on_resume()
+            except Exception as e:
+                self._log(f"恢复时还原在途 SN 失败（忽略）: {e}")
+            _step_t("restore_inflight", t0)
+
+            # 暂停/重启期间租约没有续租：恢复时 best-effort 续一次（仍有效则延
+            # 长 lease_until，已过期则记录告警，不在此处换号）
+            tok_now = str(getattr(self, "_reserve_token", "")
+                          or self.cfg.get("reserve_token") or "").strip()
+            ds_now = str(self.cfg.get("current_device_sn") or "").strip()
+            if tok_now and ds_now:
+                t0 = time.monotonic()
                 try:
-                    self._ensure_tftp()
+                    from . import idh_service
+                    with idh_service.request_budget(
+                            timeout=RESUME_IDH_TIMEOUT, max_wait=0.5):
+                        idh_service.sn_pool_renew(
+                            str(self.cfg.get("test_code") or ""),
+                            ds_now, tok_now)
+                    self._log(f"恢复时续租 SN 占用成功：{ds_now}")
                 except Exception as e:
-                    self._log(f"恢复时打开 TFTP 失败: {e}")
-            # 失败停止、人工停止或工位 IP 变更后恢复：重新生成 oem_<IP>.bin
-            stopped = (str(self.cfg.get("status") or "") == "stopped"
-                       or self._stop.is_set())
-            if (failed or stopped or ip_changed) and not no_flash_rework:
-                self._regenerate_oem_on_resume()
-        finally:
-            self._tftp_allow_ident = None
-        self._pause.clear()
-        self._resume.set()
-        # 旧线程可能正在退出（stop 后还没走到 finally）：先等它结束再清 _stop
-        # 重新起线程，否则线程看到 _stop 直接退出，任务会卡在 running 且不写 OEM。
-        old = self._thread
-        if self._stop.is_set() and old and old.is_alive() and \
-                old is not threading.current_thread():
-            old.join(timeout=5)
-        if self._stop.is_set() or not self._thread or not self._thread.is_alive():
-            self._stop.clear()
-            self.start(message="已恢复，重新开始")
-        else:
-            self._update(status="running", pause_requested=0, message="已恢复")
-        return self.manager.get(self.task_id) or {}
+                    self._log(f"[WARN] 恢复时续租 SN 占用失败（{ds_now}）：{e}；"
+                              "若租约已过期需人工确认该 SN 状态")
+                _step_t("renew_sn_token", t0)
+
+            # 上一轮失败后恢复：视为重新开始，先清空失败状态和历史记录
+            failed = (str(self.cfg.get("last_result") or "").lower() == "fail"
+                      or str(self.cfg.get("current_step") or "") == "failed")
+            t0 = time.monotonic()
+            if failed:
+                self._reset_failed_run()
+            _step_t("reset_failed_run", t0)
+
+            no_flash_rework = self._is_rework() and self._flash_policy() == "no_flash"
+            self._tftp_allow_ident = threading.get_ident()
+            t0 = time.monotonic()
+            try:
+                if no_flash_rework:
+                    try:
+                        self._quarantine_station_oem()
+                    except Exception as e:
+                        logger.debug("[%s] OEM 隔离异常（忽略）: %s", self.task_id, e)
+                else:
+                    try:
+                        self._ensure_tftp()
+                    except Exception as e:
+                        self._log(f"恢复时打开 TFTP 失败: {e}")
+                _step_t("tftp_prepare", t0)
+                t0 = time.monotonic()
+                # 失败停止、人工停止或工位 IP 变更后恢复：重新生成 oem_<IP>.bin
+                if (failed or was_stopped or ip_changed) and not no_flash_rework:
+                    try:
+                        from . import idh_service
+                        with idh_service.request_budget(
+                                timeout=RESUME_IDH_TIMEOUT, max_wait=0.5):
+                            self._regenerate_oem_on_resume()
+                    except Exception as e:
+                        self._log(f"恢复时重新生成 OEM 异常（忽略）: {e}")
+                _step_t("regenerate_oem", t0)
+            finally:
+                self._tftp_allow_ident = None
+            if _cancelled():
+                return
+
+            self._pause.clear()
+            self._resume.set()
+            # 旧线程可能正在退出（stop 后还没走到 finally）：先等它结束再清 _stop
+            # 重新起线程，否则线程看到 _stop 直接退出，任务会卡在 running 且不写 OEM。
+            old = self._thread
+            if self._stop.is_set() and old and old.is_alive() and                     old is not threading.current_thread():
+                t0 = time.monotonic()
+                old.join(timeout=5)
+                _step_t("join_old_worker", t0)
+            if _cancelled():
+                return
+            t0 = time.monotonic()
+            if self._stop.is_set() or not self._thread or not self._thread.is_alive():
+                self._stop.clear()
+                self.start(message="已恢复，重新开始")
+            else:
+                self._stop_requested = False
+                self._update(status="running", pause_requested=0, message="已恢复")
+            _step_t("start_worker", t0)
+            total_ms = (time.monotonic() - t_all) * 1000.0
+            self._log("resume 后台恢复完成（gen=%s total=%.0fms: %s）"
+                      % (gen, total_ms, " ".join(steps)))
 
     def stop(self, release_claim: bool = True) -> dict:
         # 先标记“人工停止”，worker 后续任何 paused/running 写入都会被忽略
-        self._stop_requested = True
-        self._stop.set()
-        self._resume.set()
-        tid = self._current_test_id
-        if tid:
+        with self._state_guard():
+            self._stop_requested = True
+            self._stop.set()
+            self._resume.set()
+            self._sn_heartbeat_stop = True
+            cur_status = str(self.cfg.get("status") or "")
+            cleanup_state = str(getattr(self, "_stop_cleanup_state", "")
+                                or self.cfg.get("stop_cleanup_state") or "")
+            # 重复点击/已由 stop 清理完成：幂等直接返回，不再重复释放
+            if cur_status == "stopped" and cleanup_state.startswith(("pending:", "done:")):
+                try:
+                    self._lease_release()
+                except Exception:
+                    pass
+                self._log(f"stop 幂等命中（{cleanup_state}），直接返回")
+                return self.manager.get(self.task_id) or {}
+
+            tid = str(getattr(self, "_current_test_id", "")
+                      or self.cfg.get("current_test_id") or "")
+            prefetched = getattr(self, "_prefetched_item", None)
+            prefetched_snap = dict(prefetched) if isinstance(prefetched, dict) else None
+            tok = str(getattr(self, "_reserve_token", "")
+                      or self.cfg.get("reserve_token") or "")
+            payload = {
+                "release_claim": bool(release_claim),
+                "test_id": tid,
+                "device_sn": str(self.cfg.get("current_device_sn") or "").strip(),
+                "claim_key": str(self.cfg.get("claim_key") or "").strip(),
+                "test_code": str(self.cfg.get("test_code") or "").strip(),
+                "station_ip": str(self.cfg.get("station_ip") or "").strip(),
+                "last_passed_sn": str(self.cfg.get("last_passed_sn") or "").strip(),
+                "reserve_token": tok,
+                "prefetched": prefetched_snap,
+                "cfg": {str(k): v for k, v in dict(self.cfg).items()},
+            }
+            gen = self._bump_op_generation()
+            payload["generation"] = gen
+            state = f"pending:{1 if release_claim else 0}"
+            self._stop_cleanup_state = state
+            t_req = time.monotonic()
+            # 注意：reserve_token 留给后台按“未烧录确认”结果决定是否释放，
+            # 已烧录/不确定时保留 pool 占用，不提前清空。
+            self._update(status="stopped", message="已停止（后台清理中）",
+                         finished_at=_now(), current_step="stopped",
+                         current_test_id="",
+                         stop_cleanup_state=state)
+            # 人工停止立即释放工位，避免工位被占用到 worker 退出
             try:
-                httpx.post(f"{API_BASE}/tests/{tid}/stop",
-                           params={"reason": "aborted"}, timeout=10)
+                self._lease_release()
             except Exception:
                 pass
-        if release_claim:
-            ds = str(self.cfg.get("current_device_sn") or "").strip()
-            if ds:
-                # 只有能明确确认“未烧录”才释放；已烧录/不确定一律保留。
-                keep = self._is_sn_burned(ds)
-                key = self._claim_key_for(ds)
-                if keep:
-                    self._log(f"停止时保留 SN {ds} 的 claim（已烧录或无法确认未烧录）")
-                else:
-                    self._log(f"停止时确认 SN {ds} 未烧录，释放 claim")
-                    try:
-                        from . import idh_service
-                        idh_service.release_work_order_sn_claim(
-                            str(self.cfg.get("test_code") or ""), key, self.task_id)
-                    except Exception:
-                        pass
-        if release_claim:
-            # 预取未烧录的下一号：任务停止时直接释放；已 PASS/burned 保留
-            prefetched = getattr(self, "_prefetched_item", None)
-            if prefetched:
-                next_ds = str(prefetched.get("device_sn") or "").strip()
-                if next_ds and next_ds != str(
-                        self.cfg.get("last_passed_sn") or "").strip():
-                    next_key = str(prefetched.get("claim_key") or "").strip() or next_ds
-                    try:
-                        from . import idh_service
-                        st = idh_service.get_work_order_sn_claim_status(
-                            str(self.cfg.get("test_code") or ""), next_key,
-                            self.task_id)
-                        if st not in ("passed", "burned"):
-                            self._log(
-                                f"停止时释放未烧录的预取 SN {next_ds} 的 claim")
-                            idh_service.release_work_order_sn_claim(
-                                str(self.cfg.get("test_code") or ""), next_key,
-                                self.task_id)
-                    except Exception:
-                        pass
-                self._prefetched_item = None
-        if release_claim:
-            self._release_sn_token("cancel")
-        self._stop_dut_heartbeat()
-        self._update(status="stopped", message="已停止", finished_at=_now(),
-                     current_step="stopped", current_test_id="")
-        # 人工停止立即释放工位，避免工位被占用到 worker 退出
-        self._lease_release()
-        try:
-            self._release_tftp()
-        except Exception:
-            pass
-        return self.manager.get(self.task_id) or {}
+            snap = self.manager.get(self.task_id) or {}
+            self._spawn_stop_cleanup(payload, gen)
+            elapsed_ms = (time.monotonic() - t_req) * 1000.0
+            self._log(f"stop 请求受理：status=stopped 耗时 {elapsed_ms:.1f}ms（后台清理）")
+        return snap
 
     def delete(self) -> None:
         """删除任务并清空本任务的运行数据（不可恢复）。"""
         self.stop()
+        # 先等停止后台清理（claim 判定/释放、SN 占用、TFTP）完成再删行，
+        # 否则删除会早于「确认未烧录」导致误删已烧录 claim。
+        try:
+            self._wait_background()
+        except Exception:
+            pass
         con = _db()
         try:
             con.execute("DELETE FROM interface_loop_runs WHERE task_id=?",
@@ -2174,7 +2860,7 @@ class InterfaceLoopTask:
         except Exception as e:
             self._log(f"DUT 心跳 agent 启动异常（回退 TCP 探测）: {e}")
 
-    def _stop_dut_heartbeat(self) -> None:
+    def _stop_dut_heartbeat(self, ssh_timeout: Optional[float] = None) -> None:
         if not getattr(self, "_heartbeat_agent_started", False):
             return
         self._heartbeat_agent_started = False
@@ -2182,7 +2868,15 @@ class InterfaceLoopTask:
             from .production.dut_heartbeat import stop_agent_on_dut
             from .production.flow_manager import get_flow_manager
             ip = str(self.cfg.get("station_ip") or "").strip()
-            if ip and self._tcp_port_open(timeout=0.3):
+            if not ip:
+                return
+            tcp_timeout = min(0.3, float(ssh_timeout)) if ssh_timeout else 0.3
+            if not self._tcp_port_open(timeout=tcp_timeout):
+                return
+            if ssh_timeout:
+                stop_agent_on_dut(
+                    lambda cmd: _ssh_cmd_bounded(ip, cmd, float(ssh_timeout)))
+            else:
                 stop_agent_on_dut(
                     lambda cmd: get_flow_manager()._ssh_cmd(ip, cmd))
         except Exception:
@@ -2628,7 +3322,9 @@ class InterfaceLoopTask:
             if str(self.cfg.get("status") or "") not in ("paused", "pausing"):
                 self._lease_release()
                 self._close_station_serial()
-                self._release_sn_token("stopped")
+                # 人工 stop 的 SN 释放由后台清理按 outbox 顺序处理，避免并发重复释放
+                if not getattr(self, "_stop_requested", False):
+                    self._release_sn_token("stopped")
 
 
 class InterfaceLoopManager:
@@ -2643,8 +3339,17 @@ class InterfaceLoopManager:
         con = _db()
         try:
             rows = con.execute(
-                "SELECT * FROM interface_loop_tasks WHERE status IN ('running','pausing') "
+                "SELECT * FROM interface_loop_tasks "
+                "WHERE status IN ('running','pausing','starting') "
                 "AND COALESCE(hidden,0)=0").fetchall()
+            # 上次进程退出时 stop 清理未完成的：启动后按 outbox / 状态补跑
+            pending_cleanup = [dict(r) for r in con.execute(
+                "SELECT * FROM interface_loop_tasks "
+                "WHERE COALESCE(stop_cleanup_state,'') LIKE 'pending:%' "
+                "AND COALESCE(hidden,0)=0").fetchall()]
+            outbox_rows = [dict(r) for r in con.execute(
+                "SELECT * FROM interface_loop_cleanup_outbox "
+                "WHERE status='pending' ORDER BY id").fetchall()]
         finally:
             con.close()
         # 服务启动补登记：已在跑的 interface_loop 任务先登记 lease（公共 helper），
@@ -2659,6 +3364,60 @@ class InterfaceLoopManager:
                 t._lease_held = True
                 t._leased_resources = [f"station:{ip}"]
             t.start()
+
+        # outbox 是按任务顺序落库的清理动作来源；按任务起一个后台线程依次消费
+        # 全部 pending 行（含点击时完整 payload 快照）。
+        outbox_by_task: dict[str, dict] = {}
+        for orow in outbox_rows:
+            tid = str(orow.get("task_id") or "")
+            if tid not in outbox_by_task:
+                outbox_by_task[tid] = orow
+        handled: set[str] = set()
+        for tid, orow in outbox_by_task.items():
+            payload = _outbox_payload(orow)
+            t = self._task(tid)
+            if not t:
+                cfg = dict(payload.get("cfg") or {})
+                cfg["id"] = tid
+                t = InterfaceLoopTask(self, cfg)
+                t._prefetched_item = payload.get("prefetched")
+                t._reserve_token = str(payload.get("reserve_token") or "")
+            if not payload:
+                payload = None
+            handled.add(tid)
+            self._recover_stop_cleanup(t, payload, int(orow["id"]))
+        for data in pending_cleanup:
+            tid = str(data.get("id") or "")
+            if tid in handled:
+                continue
+            t = self._task(tid)
+            if not t:
+                continue
+            self._recover_stop_cleanup(t, None)
+            handled.add(tid)
+
+    def _recover_stop_cleanup(self, t: "InterfaceLoopTask",
+                              payload: Optional[dict],
+                              outbox_id: Optional[int] = None) -> None:
+        if payload is None:
+            data = dict(t.cfg)
+            release = str(data.get("stop_cleanup_state") or "")
+            payload = {
+                "release_claim": not release.endswith(":0"),
+                "test_id": str(data.get("current_test_id") or ""),
+                "device_sn": str(data.get("current_device_sn") or "").strip(),
+                "claim_key": str(data.get("claim_key") or "").strip(),
+                "test_code": str(data.get("test_code") or "").strip(),
+                "station_ip": str(data.get("station_ip") or "").strip(),
+                "last_passed_sn": str(data.get("last_passed_sn") or "").strip(),
+                "reserve_token": str(data.get("reserve_token") or ""),
+                "prefetched": None,
+                "cfg": {str(k): v for k, v in data.items()},
+            }
+        gen = t._bump_op_generation()
+        payload["generation"] = gen
+        t._log("服务启动：补跑未完成的 stop 后台清理")
+        t._spawn_stop_cleanup(payload, gen, outbox_id=outbox_id)
 
     def list(self) -> list[dict]:
         con = _db()
@@ -2872,6 +3631,10 @@ class InterfaceLoopManager:
         if not t:
             return None
         t.delete()
+        try:
+            t._wait_background(timeout=BG_JOIN_TIMEOUT)
+        except Exception:
+            pass
         with self._lock:
             self._tasks.pop(task_id, None)
         return {"id": task_id, "status": "deleted"}

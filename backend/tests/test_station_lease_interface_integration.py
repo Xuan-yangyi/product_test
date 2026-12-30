@@ -66,7 +66,7 @@ def test_pause_keeps_lease_stop_releases(tmp_path):
     rows = _station_rows()
     assert rows and rows[0]["owner_id"] == "interface_loop:a"
 
-    a.stop()
+    a.stop_sync()
     assert _station_rows() == []
 
 
