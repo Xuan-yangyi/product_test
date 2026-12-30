@@ -136,8 +136,12 @@ def _parse_ip(role: str, value: Any) -> str:
     return str(parsed)
 
 
-def update(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """改 IP 并落盘。返回新的三路配置 + 实际改写的字段。"""
+def update(payload: Dict[str, Any], client: str = "") -> Dict[str, Any]:
+    """改 IP 并落盘。返回新的三路配置 + 实际改写的字段。
+
+    client="qt" 表示修改来自 HDMI 控制台自己：它保存后会就地切源，
+    不需要（也不能）重启控制台，否则整屏黑一下，看起来像崩溃。
+    """
     if not isinstance(payload, dict) or not payload:
         raise ValueError("请求体必须是包含相机角色的 JSON 对象")
 
@@ -178,12 +182,12 @@ def update(payload: Dict[str, Any]) -> Dict[str, Any]:
     result["changed"] = changed
     result["restart_required"] = bool(changed)
     if changed:
-        result["apply"] = _apply(CONFIG_PATH)
+        result["apply"] = _apply(CONFIG_PATH, set(changes), client)
     return result
 
 
 # ---------------------------------------------------------------- 下发（尽力而为）
-def _apply(config_path: Path) -> Dict[str, Any]:
+def _apply(config_path: Path, roles: set, client: str = "") -> Dict[str, Any]:
     """把手改的配置同步到 mediamtx / systemd drop-in。
 
     .57 开发机上通常既没有 /data/product_test/mediamtx.yml 也没有写 /etc 的权限，
@@ -201,7 +205,7 @@ def _apply(config_path: Path) -> Dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "reason": "调用下发脚本失败：%s" % exc}
     out = (proc.stdout or "").strip()
-    restarted = _restart_relays()
+    restarted = _restart_services(roles, client)
     return {
         "ok": proc.returncode == 0,
         "output": out.splitlines()[-6:],
@@ -212,16 +216,32 @@ def _apply(config_path: Path) -> Dict[str, Any]:
 
 # 写完 drop-in / mediamtx.yml 只是「配置生效」的一半：服务不重启仍跑旧地址。
 # 盒子上后端以 root 运行，可以顺手重启；.57 这类非 root 环境跳过并如实回报。
-# 改相机地址后必须重启的消费者：网页中继、屏幕转码、SN 识别、HDMI 控制台。
-_RELAY_UNITS = ("pt-preview-relay", "pt-preview-supervisor",
-                "product-test-mediamtx", "product-test-sn-monitor",
-                "product-test-console")
+#
+# 按「改了哪一路」只重启真正需要的那几个，减少无关中断：
+#   front/back：网页中继(relay/supervisor，推 cam_front/cam_back) + SN 识别(--rtsp/--rtsp2)
+#   screen    ：mediamtx 的 cam_screen_raw.source
+#   console   ：只在**网页**改 IP 时重启（控制台自己感知不到配置变化）；
+#               从控制台发起时它自己会就地切源，重启会让整屏黑一下、像崩溃。
+_RESTART_BY_ROLE = {
+    "front": ("pt-preview-relay", "pt-preview-supervisor", "product-test-sn-monitor"),
+    "back": ("pt-preview-relay", "pt-preview-supervisor", "product-test-sn-monitor"),
+    "screen": ("product-test-mediamtx",),
+}
 
 
-def _restart_relays() -> List[str]:
+def _restart_services(roles: set, client: str = "") -> List[str]:
     if os.geteuid() != 0:
         return []
-    units = [u for u in _RELAY_UNITS
+    wanted: List[str] = []
+    for role in ("front", "back", "screen"):
+        if role not in roles:
+            continue
+        for unit in _RESTART_BY_ROLE.get(role, ()):
+            if unit not in wanted:
+                wanted.append(unit)
+    if wanted and client != "qt":
+        wanted.append("product-test-console")
+    units = [u for u in wanted
              if Path("/etc/systemd/system/%s.service" % u).exists()
              or Path("/lib/systemd/system/%s.service" % u).exists()
              or Path("/usr/lib/systemd/system/%s.service" % u).exists()]

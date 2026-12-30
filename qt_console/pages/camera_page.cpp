@@ -2267,8 +2267,11 @@ void CameraPage::Impl::openDeviceIpDialog() {
                return;
              }
 
+             // client=qt：告诉后端这次修改来自控制台自己，它会就地切源，
+             // 不需要重启控制台（重启会让整屏黑一下，看起来像崩溃）。
+             Toast::show(owner, QStringLiteral("正在切换相机地址（画面会短暂中断）"));
              api->put(
-                 QStringLiteral("camera/devices"), payload,
+                 QStringLiteral("camera/devices?client=qt"), payload,
                  [this, changedRoles](const QJsonDocument &result, bool saved,
                                       const QString &err) {
                    if (!saved) {
@@ -2323,8 +2326,7 @@ void CameraPage::Impl::openDeviceIpDialog() {
                      screenLive.reset();
                      startScreenLive();
                    }
-                   Toast::show(owner,
-                               QStringLiteral("相机 IP 已保存；网页预览需重启中继服务后生效"));
+                   Toast::show(owner, QStringLiteral("相机 IP 已保存，预览已切换"));
                  });
            });
 }

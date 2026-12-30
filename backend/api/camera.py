@@ -408,8 +408,9 @@ def camera_devices():
 
 
 @router.put("/devices")
-def camera_devices_put(payload: dict):
+def camera_devices_put(payload: dict, client: str = Query("")):
+    # client=qt：HDMI 控制台自己发起的修改，保存后它就地切源，不要重启它
     try:
-        return _devices.update(payload or {})
+        return _devices.update(payload or {}, client=client)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
