@@ -23,6 +23,7 @@
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QInputDialog>
+#include <QApplication>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -1236,6 +1237,10 @@ void InterfacePage::rebuildLoopRowOps(int row, const QJsonObject &task) {
           .arg(showRelease ? 1 : 0)
           .arg(showDelete ? 1 : 0);
 
+  // 按钮集合没变就复用现有控件：重复重建会 delete 旧按钮，而调用栈里
+  // （模态确认框内）可能还握着它的指针。
+  if (ui.opsHost && ui.opsKey == opsKey) return;
+
   auto *ops = new QWidget(m_loopTable);
   auto *opsLayout = new QGridLayout(ops);
   opsLayout->setContentsMargins(2, 1, 2, 1);
@@ -1499,6 +1504,9 @@ void InterfacePage::setParams(const QJsonObject &params) {
 
 void InterfacePage::loadLoopTasks(QPushButton *button) {
   if (!m_active || !m_loopTable) return;
+  // 模态框（确认停止 / 提高计划轮次）打开期间不刷新表格：刷新可能重建表格行，
+  // 把弹框调用栈里持有的按钮删掉。
+  if (QApplication::activeModalWidget()) return;
   auto request = [this](ActionDone done) {
     api()->get(
         QStringLiteral("interface/loop/tasks"),
@@ -1611,6 +1619,10 @@ void InterfacePage::maybePromptRelabel(const QJsonArray &items) {
 
 void InterfacePage::loopAction(const QString &action, QPushButton *button,
                                const QString &taskId) {
+  // 确认框/输入框是模态嵌套事件循环：期间任务列表可能刷新并重建行内按钮，
+  // 手里这个「停止/恢复」按钮会被 delete；确认后再用裸指针就是 use-after-free。
+  // 从这里开始只持有 QPointer，按钮被删也不会解引用野指针。
+  QPointer<QPushButton> btn(button);
   const QString id = taskId.isEmpty() ? selectedLoopId() : taskId;
   if (id.isEmpty()) {
     Toast::show(this, QStringLiteral("请先选择一个循环任务"), true);
@@ -1647,7 +1659,7 @@ void InterfacePage::loopAction(const QString &action, QPushButton *button,
           QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
           QMessageBox::Yes)
     return;
-  runAction(button, QStringLiteral("%1中…").arg(label),
+  runAction(btn, QStringLiteral("%1中…").arg(label),
             QStringLiteral("循环任务已%1").arg(label), this,
             [this, action, id, body](ActionDone done) {
               api()->post(
