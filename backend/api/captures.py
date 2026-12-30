@@ -1,13 +1,18 @@
 """SN 抓拍 API — 接收 SE9 上传的 SN+图片，入库并提供查询。"""
+import logging
 import os
 import re
+import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 from fastapi import APIRouter, UploadFile, File, Form, Query, HTTPException
 from ..config import Config
 from ..services import storage_service
 from ..services.sn_capture_service import SnCaptureService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["captures"])
 
@@ -115,8 +120,10 @@ async def upload_capture(
     abs_path.write_bytes(data)
 
     svc = get_service()
-    return svc.add(sn=sn, image_path=str(rel), score=score,
-                   captured_at=captured_at, source="SE9", side=side)   # v2.1 落 side
+    saved = svc.add(sn=sn, image_path=str(rel), score=score,
+                    captured_at=captured_at, source="SE9", side=side)   # v2.1 落 side
+    _announce_stored(sn, side)          # 入库成功 → 语音提示换下一台
+    return saved
 
 
 # ── 缩略图 ────────────────────────────────────────────────────────────────
@@ -127,6 +134,36 @@ async def upload_capture(
 _THUMB_QUALITY = 80
 _THUMB_MIN_W, _THUMB_MAX_W = 64, 1280
 _THUMB_DEFAULT_W = 360
+
+
+# ── 入库语音提示 ──────────────────────────────────────────────────────────
+# 相机识别到设备（SN）并入库后，播报「该设备已入库，请换下一个设备」。
+# 同一台设备会成对上传正/背面两张，还可能被连续识别，所以：
+#   1) 只在正面图入库时播（背面是配套留证图）；
+#   2) 同一 SN 冷却 5 分钟，避免语音连播刷屏。
+_STORED_ANNOUNCE_COOLDOWN = 300.0
+_stored_seen: Dict[str, float] = {}
+_stored_lock = threading.Lock()
+
+
+def _announce_stored(sn: str, side: str) -> None:
+    if side != "front":
+        return
+    now = time.time()
+    with _stored_lock:
+        last = _stored_seen.get(sn, 0.0)
+        if now - last < _STORED_ANNOUNCE_COOLDOWN:
+            return
+        _stored_seen[sn] = now
+        if len(_stored_seen) > 512:
+            for key in [k for k, v in _stored_seen.items()
+                        if now - v > _STORED_ANNOUNCE_COOLDOWN]:
+                _stored_seen.pop(key, None)
+    try:
+        from ..services.production import audio_prompt
+        audio_prompt.play_named("stored")     # data/audio/stored.wav
+    except Exception as e:
+        logger.warning("入库语音提示失败（忽略）: %s", e)
 
 
 def _thumb_dir() -> Path:

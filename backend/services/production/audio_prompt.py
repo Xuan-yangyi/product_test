@@ -36,7 +36,7 @@ def _audit(msg: str) -> None:
     except Exception:
         pass
 
-_queue: "queue.Queue[tuple[bool, str, str]]" = queue.Queue(maxsize=32)
+_queue: "queue.Queue[tuple[bool, str, str, str]]" = queue.Queue(maxsize=32)
 _worker: threading.Thread | None = None
 _worker_lock = threading.Lock()
 _mixer_ready = False
@@ -404,7 +404,7 @@ def _play(path: Path, devices: list[str], cfg: dict | None = None,
 
 def _worker_loop() -> None:
     while True:
-        ok, station_no, item = _queue.get()
+        ok, station_no, item, named = _queue.get()
         tmp: Path | None = None
         try:
             cfg = _cfg()
@@ -412,7 +412,12 @@ def _worker_loop() -> None:
                 continue
             devices, usb_card = _resolve_devices(cfg)
             audio_dir = _audio_dir_for(cfg, usb_card)
-            parts = _pick_files(cfg, ok, station_no, item, audio_dir)
+            if named:
+                # 具名提示（如入库成功）：优先 stNN_<name>.wav，其次 <name>.wav
+                parts = [p for p in (_file(audio_dir, f"st{station_no}_{named}.wav"),
+                                     _file(audio_dir, f"{named}.wav")) if p]
+            else:
+                parts = _pick_files(cfg, ok, station_no, item, audio_dir)
             if not parts:
                 logger.warning(f"语音文件不存在（dir={audio_dir}, station={station_no}, "
                                f"ok={ok}, item={item}）")
@@ -461,7 +466,26 @@ def play_result(flow: dict, ok: bool) -> None:
         item = ",".join(items)
         _ensure_worker()
         try:
-            _queue.put_nowait((ok, station_no, item))
+            _queue.put_nowait((ok, station_no, item, ""))
+        except queue.Full:
+            logger.warning("语音提示队列已满，丢弃本次提示")
+    except Exception as e:
+        logger.warning(f"语音提示入队失败: {e}")
+
+
+def play_named(name: str, station_no: str = "") -> None:
+    """播报一句固定提示，例如入库成功。
+
+    素材：`data/audio/<name>.wav`，或按工位分开的 `data/audio/stNN_<name>.wav`。
+    文件不存在时只记一条日志（现场补录音放进去即可生效），绝不影响业务流程。
+    """
+    try:
+        cfg = _cfg()
+        if not cfg.get("enabled", True) or not str(name or "").strip():
+            return
+        _ensure_worker()
+        try:
+            _queue.put_nowait((True, str(station_no or ""), "", str(name).strip()))
         except queue.Full:
             logger.warning("语音提示队列已满，丢弃本次提示")
     except Exception as e:
