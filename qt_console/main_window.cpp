@@ -15,6 +15,7 @@
 #include "pages/result_detail_page.h"
 #include "pages/results_page.h"
 #include "pages/sn_capture_page.h"
+#include "ui/crash_guard.h"
 #include "ui/nav_menu.h"
 #include "ui/platform_shell_dialog.h"
 #include "ui/serial_monitor_dialog.h"
@@ -177,6 +178,7 @@ void MainWindow::goTo(Route route, const QJsonObject &params) {
   }
 
   m_current = route;
+  CrashGuard::setPage(routeKey(route));
   page->setParams(effective);
   m_stack->setCurrentWidget(page);
   m_nav->setCurrent(navRoute);

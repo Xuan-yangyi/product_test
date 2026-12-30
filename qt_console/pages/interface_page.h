@@ -1,11 +1,16 @@
 #pragma once
 
+#include <QCheckBox>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPlainTextEdit>
+#include <QPointer>
 #include <QSet>
 #include <QStringList>
 #include <QVector>
+
+#include "ui/widgets.h"
 
 #include <functional>
 
@@ -13,14 +18,11 @@
 
 class Card;
 class DataTable;
-class ElidedLabel;
 class EmptyState;
-class QCheckBox;
 class QComboBox;
 class QGridLayout;
 class QLabel;
 class QLineEdit;
-class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QResizeEvent;
@@ -52,8 +54,15 @@ class InterfacePage : public PageWidget {
   void attachActions();
   void buildLoopCard(QVBoxLayout *layout);
   void loadLoopTasks(QPushButton *button = nullptr);
+  void applyLoopTasks(const QJsonArray &items);
+  void rebuildLoopTable(const QJsonArray &items);
+  void updateLoopRow(int row, const QJsonObject &task);
+  void ensureLoopRowWidgets(int row);
+  void rebuildLoopRowOps(int row, const QJsonObject &task);
+  void applyLoopTaskUpdate(const QJsonObject &task);
   void loadTftpProgress();
-  void loopAction(const QString &action, QPushButton *button = nullptr);
+  void loopAction(const QString &action, QPushButton *button = nullptr,
+                  const QString &taskId = QString());
   void loopDelete();
   void loopDefective();
   void loopForceRelease();
@@ -140,28 +149,43 @@ class InterfacePage : public PageWidget {
   QVector<QJsonObject> m_loopTasks;
 
   // 工位串口：状态列第二行显示启动/测试进度 + 下方按工位分 tab 的 log 面板（P3）
+  struct LoopRowUi {
+    QString taskId;
+    QString serial;
+    QPointer<QWidget> statusHost;
+    QPointer<StatusTag> statusTag;
+    QPointer<ElidedLabel> progressLabel;
+    QPointer<QWidget> opsHost;
+    QString opsKey;
+  };
   struct SerialTabState {
     QString taskId;
     QString session;
     QString tailShown;
     bool ended = false;
-    QWidget *page = nullptr;
-    QPlainTextEdit *log = nullptr;
-    QCheckBox *follow = nullptr;
+    QPointer<QWidget> page;
+    QPointer<QPlainTextEdit> log;
+    QPointer<QCheckBox> follow;
+    QString lastColor;
   };
-  ElidedLabel *m_rowProgressLabels[10] = {};
-  QString m_rowSerial[10];
+  QVector<LoopRowUi> m_loopRows;
+  QStringList m_loopRowIds;
   QTimer *m_serialTimer = nullptr;
+  QTimer *m_serialFlushTimer = nullptr;
   QTabWidget *m_serialTabs = nullptr;
   QHash<QString, SerialTabState> m_serialTabsMap;
   QStringList m_serialTabOrder;
   bool m_syncingSerialSelection = false;
+  QSet<QString> m_serialInFlight;
   QHash<QString, qint64> m_serialOffsets;
   QHash<QString, QJsonObject> m_serialProgress;  // 表格重建后立刻回填，避免闪回 0%
+  QHash<QString, QString> m_serialPending;       // 合并追加：按 session 暂存，限频写入
   void pollSerial();
+  void flushSerialPending();
   void syncSerialTabs(const QJsonArray &items);
   void selectSerialTabForTask(const QString &taskId);
   void updateLoopRowProgress(int row);
+  int loopRowForSession(const QString &session) const;
   QString m_pendingLoopSelect;
   QSet<QString> m_relabelPrompted;
 

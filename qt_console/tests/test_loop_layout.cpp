@@ -8,6 +8,8 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QPlainTextEdit>
+#include <QPointer>
+#include <QSignalSpy>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
@@ -46,7 +48,11 @@ class LoopMockBackend : public QObject {
   QJsonArray productionTasks;
   QHash<QString, QString> serialText;
   QHash<QString, QJsonObject> serialProgress;
+  QHash<QString, QJsonObject> postResponses;  // path -> {"code":0,"data":...}
+  QStringList postPaths;
   int tasksCalls = 0;
+  int serialCalls = 0;
+  int serialDelayMs = 0;
 
  private:
   void onNewConnection() {
@@ -88,10 +94,13 @@ class LoopMockBackend : public QObject {
     const QString p = QString::fromUtf8(path);
     const QHash<QString, QString> q = parseQuery(queryStr);
     QJsonObject reply;
+    int delayMs = 0;
     if (p == QStringLiteral("interface/loop/tasks")) {
       ++tasksCalls;
       reply = QJsonObject{{QStringLiteral("items"), loopTasks}};
     } else if (p == QStringLiteral("serial/tail")) {
+      ++serialCalls;
+      delayMs = serialDelayMs;
       const QString session = q.value(QStringLiteral("session"));
       const qint64 offset = q.value(QStringLiteral("offset")).toLongLong();
       const QString full = serialText.value(session);
@@ -119,10 +128,37 @@ class LoopMockBackend : public QObject {
       reply = QJsonObject{{QStringLiteral("serial"),
                            QJsonObject{{QStringLiteral("soc"), ""},
                                        {QStringLiteral("mcu"), ""}}}};
+    } else if (method == "POST") {
+      postPaths << p;
+      reply = postResponses.value(p, QJsonObject{{QStringLiteral("code"), 0}});
+      // 若某路径有默认响应，按 data.id 或 data.status 更新内存任务列表，
+      // 方便验证“请求返回后 UI 立即原地更新”而不用等 3s 轮询。
+      const QJsonObject data = reply.value(QStringLiteral("data")).toObject();
+      if (!data.isEmpty() && !data.value(QStringLiteral("id")).toString().isEmpty()) {
+        for (int i = 0; i < loopTasks.size(); ++i) {
+          if (loopTasks.at(i).toObject().value(QStringLiteral("id")).toString() ==
+              data.value(QStringLiteral("id")).toString()) {
+            loopTasks.replace(i, data);
+          }
+        }
+        for (int i = 0; i < productionTasks.size(); ++i) {
+          if (productionTasks.at(i).toObject().value(QStringLiteral("id")).toString() ==
+              data.value(QStringLiteral("id")).toString()) {
+            productionTasks.replace(i, data);
+          }
+        }
+      }
     } else {
       reply = QJsonObject{{QStringLiteral("code"), 0}};
     }
-    respond(socket, reply);
+    if (delayMs > 0) {
+      QPointer<QTcpSocket> guard(socket);
+      QTimer::singleShot(delayMs, this, [this, guard, reply]() {
+        if (guard) respond(guard.data(), reply);
+      });
+    } else {
+      respond(socket, reply);
+    }
   }
   static QHash<QString, QString> parseQuery(const QByteArray &queryStr) {
     QHash<QString, QString> out;
@@ -493,7 +529,7 @@ class TestLoopLayout : public QObject {
     };
     QCOMPARE(cellProgress(0), QStringLiteral("TFTP 升级 3/10 个文件"));
     QCOMPARE(cellProgress(1), QStringLiteral("接口测试：上传测试文件"));
-    QCOMPARE(cellProgress(2), QStringLiteral("已暂停"));
+    QCOMPARE(cellProgress(2), QStringLiteral("—"));
 
     verifyNoHorizontalScrollAt1920(table, 8);
 
@@ -502,6 +538,354 @@ class TestLoopLayout : public QObject {
       QDir().mkpath(shotDir);
       page.grab().save(shotDir + QStringLiteral("/production-loop-1920.png"));
     }
+  }
+
+  void interfaceStatusSecondLineNoDuplicate() {
+    LoopMockBackend backend;
+    auto with = [](QJsonObject t, const QString &status, const QString &step,
+                   const QString &msg, const QString &session = QString(),
+                   const QString &bound = QString()) {
+      t.insert(QStringLiteral("status"), status);
+      t.insert(QStringLiteral("current_step"), step);
+      t.insert(QStringLiteral("message"), msg);
+      if (!session.isEmpty())
+        t.insert(QStringLiteral("serial_session"), session);
+      if (!bound.isEmpty())
+        t.insert(QStringLiteral("serial_bound"), bound);
+      return t;
+    };
+    QJsonObject t1 = with(makeLoopTask(QStringLiteral("t1"), QStringLiteral("工位1"),
+                                       QStringLiteral("running")),
+                          QStringLiteral("running"), QStringLiteral("waiting_plug"),
+                          QStringLiteral("等待新板 SSH · 等待新设备上电/SSH 连接..."),
+                          QString(), QStringLiteral("ttyUSB0"));
+    QJsonObject t2 = with(makeLoopTask(QStringLiteral("t2"), QStringLiteral("工位2"),
+                                       QStringLiteral("running")),
+                          QStringLiteral("running"), QStringLiteral("waiting_plug"),
+                          QStringLiteral("等待新板 SSH"));
+    QJsonObject t3 = with(makeLoopTask(QStringLiteral("t3"), QStringLiteral("工位3"),
+                                       QStringLiteral("paused")),
+                          QStringLiteral("paused"), QStringLiteral("paused"),
+                          QStringLiteral("设备不可用 (VTSN261223000...)"));
+    t3.insert(QStringLiteral("last_result"), QStringLiteral("fail"));
+    QJsonObject t4 = with(makeLoopTask(QStringLiteral("t4"), QStringLiteral("工位4"),
+                                       QStringLiteral("paused")),
+                          QStringLiteral("paused"), QStringLiteral("waiting_retry"),
+                          QStringLiteral("等待重试（当前 SN）"));
+    t4.insert(QStringLiteral("last_result"), QStringLiteral("fail"));
+    QJsonObject t5 = with(makeLoopTask(QStringLiteral("t5"), QStringLiteral("工位5"),
+                                       QStringLiteral("running")),
+                          QStringLiteral("running"), QStringLiteral("waiting_plug"),
+                          QString(), QStringLiteral("s5"));
+    QJsonObject t6 = with(makeLoopTask(QStringLiteral("t6"), QStringLiteral("工位6"),
+                                       QStringLiteral("running")),
+                          QStringLiteral("running"), QStringLiteral("waiting_plug"),
+                          QString(), QStringLiteral("s6"));
+    QJsonObject t7 = with(makeLoopTask(QStringLiteral("t7"), QStringLiteral("工位7"),
+                                       QStringLiteral("running")),
+                          QStringLiteral("running"), QStringLiteral("waiting_plug"),
+                          QString(), QStringLiteral("s7"));
+    QJsonObject t8 = with(makeLoopTask(QStringLiteral("t8"), QStringLiteral("工位8"),
+                                       QStringLiteral("running")),
+                          QStringLiteral("running"), QStringLiteral("waiting_plug"),
+                          QString(), QStringLiteral("s8"));
+    QJsonObject t9 = with(makeLoopTask(QStringLiteral("t9"), QStringLiteral("工位9"),
+                                       QStringLiteral("running")),
+                          QStringLiteral("running"), QStringLiteral("testing"),
+                          QString(), QStringLiteral("s9"));
+    QJsonObject t10 = with(makeLoopTask(QStringLiteral("t10"), QStringLiteral("工位10"),
+                                        QStringLiteral("running")),
+                           QStringLiteral("running"),
+                           QStringLiteral("上传测试文件（12/19）"), QString());
+    backend.loopTasks = QJsonArray{t1, t2, t3, t4, t5, t6, t7, t8, t9, t10};
+    backend.serialProgress.insert(
+        QStringLiteral("s5"),
+        makeProgress(QStringLiteral("waiting"), QStringLiteral("等待上电"), 5, false));
+    backend.serialProgress.insert(
+        QStringLiteral("s6"),
+        makeProgress(QStringLiteral("uboot"), QStringLiteral("U-Boot"), 25, false));
+    backend.serialProgress.insert(
+        QStringLiteral("s7"),
+        makeProgress(QStringLiteral("kernel"), QStringLiteral("内核"), 55, false));
+    backend.serialProgress.insert(
+        QStringLiteral("s8"),
+        makeProgress(QStringLiteral("booted"), QStringLiteral("启动完成"), 100, true));
+    backend.serialProgress.insert(
+        QStringLiteral("s9"),
+        makeProgress(QStringLiteral("test"), QStringLiteral("测试"), 100, true, 3, 12));
+
+    ApiClient api(backend.baseUrl());
+    InterfacePage page(&api);
+    page.resize(1920, 1080);
+    page.show();
+    page.activate();
+    QTableWidget *table = findTable(&page, 11);
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->rowCount() == 10, 5000);
+    auto progressText = [&](int row) -> QString {
+      QWidget *host = table->cellWidget(row, 1);
+      if (!host) return QString();
+      for (ElidedLabel *l : host->findChildren<ElidedLabel *>()) {
+        if (l->objectName() == QStringLiteral("loopProgressLabel"))
+          return l->fullText();
+      }
+      return QString();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(progressText(4) == QStringLiteral("启动中，等待上电"),
+                             5000);
+    QCOMPARE(progressText(0), QStringLiteral("串口未开启"));
+    QVERIFY(!progressText(0).contains(QStringLiteral("等待新板 SSH")));
+    QCOMPARE(progressText(1), QStringLiteral("—"));
+    QVERIFY(!progressText(1).contains(QStringLiteral("等待新板 SSH")));
+    QCOMPARE(progressText(2), QStringLiteral("—"));
+    QVERIFY(!progressText(2).contains(QStringLiteral("设备不可用")));
+    QCOMPARE(progressText(3), QStringLiteral("等待重试（当前 SN）"));
+    QTRY_VERIFY_WITH_TIMEOUT(progressText(5) == QStringLiteral("启动中，U-Boot 25%"),
+                             5000);
+    QTRY_VERIFY_WITH_TIMEOUT(progressText(6) == QStringLiteral("启动中，内核 55%"),
+                             5000);
+    QTRY_VERIFY_WITH_TIMEOUT(progressText(7) == QStringLiteral("启动完成"), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(progressText(8) == QStringLiteral("接口测试 3/12"),
+                             5000);
+    QCOMPARE(progressText(9), QStringLiteral("接口测试 12/19"));
+  }
+
+  void interfaceInPlaceUpdateAndTabStable() {
+    LoopMockBackend backend;
+    QJsonObject t1 = makeLoopTask(QStringLiteral("t1"), QStringLiteral("工位1-SM13"),
+                                  QStringLiteral("running"));
+    t1.insert(QStringLiteral("serial_session"), QStringLiteral("ser-1"));
+    QJsonObject t2 = makeLoopTask(QStringLiteral("t2"), QStringLiteral("工位2-SM13"),
+                                  QStringLiteral("running"));
+    t2.insert(QStringLiteral("serial_session"), QStringLiteral("ser-2"));
+    backend.loopTasks = QJsonArray{t1, t2};
+    backend.serialText.insert(QStringLiteral("ser-1"), QStringLiteral("LOG-A\n"));
+    backend.serialText.insert(QStringLiteral("ser-2"), QStringLiteral("LOG-B\n"));
+    backend.serialProgress.insert(
+        QStringLiteral("ser-1"),
+        makeProgress(QStringLiteral("uboot"), QStringLiteral("U-Boot"), 25, false));
+
+    ApiClient api(backend.baseUrl());
+    InterfacePage page(&api);
+    page.resize(1920, 1080);
+    page.show();
+    page.activate();
+    QTableWidget *table = findTable(&page, 11);
+    QTabWidget *tabs = page.findChild<QTabWidget *>(QStringLiteral("serialTabs"));
+    QVERIFY(table && tabs);
+    QTRY_VERIFY_WITH_TIMEOUT(table->rowCount() == 2 && tabs->count() == 2, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        tabs->widget(0)->findChild<QPlainTextEdit *>()->toPlainText().contains(
+            QStringLiteral("LOG-A")),
+        5000);
+    QWidget *statusHost0 = table->cellWidget(0, 1);
+    QWidget *ops0 = table->cellWidget(0, 10);
+    QWidget *tabPage0 = tabs->widget(0);
+    QPlainTextEdit *log0 = tabs->widget(0)->findChild<QPlainTextEdit *>();
+    QVERIFY(statusHost0 && ops0 && tabPage0 && log0);
+    QSignalSpy tabSpy(tabs, &QTabWidget::currentChanged);
+
+    // 3s 刷新：同 id/同顺序，仅任务字段/串口进度变化，应原地更新，不重排行/重建 tab。
+    t1.insert(QStringLiteral("message"), QStringLiteral("更新后的说明"));
+    t1.insert(QStringLiteral("current_cycle"), 7);
+    backend.loopTasks = QJsonArray{t1, t2};
+    backend.serialProgress.insert(
+        QStringLiteral("ser-1"),
+        makeProgress(QStringLiteral("kernel"), QStringLiteral("内核"), 55, false));
+    backend.serialText.insert(QStringLiteral("ser-1"),
+                              QStringLiteral("LOG-A\nLOG-A2\n"));
+    QPushButton *refresh = nullptr;
+    for (QPushButton *b : page.findChildren<QPushButton *>()) {
+      if (b->text() == QStringLiteral("刷新")) {
+        refresh = b;
+        break;
+      }
+    }
+    QVERIFY(refresh);
+    refresh->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        [&]() {
+          QWidget *host = table->cellWidget(0, 1);
+          if (!host) return false;
+          for (ElidedLabel *l : host->findChildren<ElidedLabel *>()) {
+            if (l->objectName() == QStringLiteral("loopProgressLabel") &&
+                l->fullText() == QStringLiteral("启动中，内核 55%"))
+              return true;
+          }
+          return false;
+        }(),
+        5000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        log0->toPlainText().contains(QStringLiteral("LOG-A2")), 5000);
+    QCOMPARE(table->cellWidget(0, 1), statusHost0);
+    QCOMPARE(table->cellWidget(0, 10), ops0);
+    QCOMPARE(tabs->widget(0), tabPage0);
+    QCOMPARE(tabs->widget(0)->findChild<QPlainTextEdit *>(), log0);
+    QCOMPARE(tabSpy.count(), 0);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        table->item(0, 5)->text().contains(QStringLiteral("更新后的说明")), 3000);
+    QCOMPARE(table->item(0, 4)->text(), QStringLiteral("7"));
+
+    // 删除任务：移除对应 tab，保留剩余 tab 页面控件不重建。
+    backend.loopTasks = QJsonArray{t1};
+    refresh->click();
+    QTRY_VERIFY_WITH_TIMEOUT(tabs->count() == 1 && table->rowCount() == 1, 5000);
+    QCOMPARE(tabs->widget(0), tabPage0);
+  }
+
+  void interfaceClickImmediateFeedback() {
+    LoopMockBackend backend;
+    QJsonObject t1 = makeLoopTask(QStringLiteral("t1"), QStringLiteral("工位1-SM13"),
+                                  QStringLiteral("running"));
+    backend.loopTasks = QJsonArray{t1};
+    QJsonObject paused = t1;
+    paused.insert(QStringLiteral("status"), QStringLiteral("paused"));
+    paused.insert(QStringLiteral("current_step"), QStringLiteral("paused"));
+    paused.insert(QStringLiteral("message"), QStringLiteral("已暂停"));
+    backend.postResponses.insert(
+        QStringLiteral("interface/loop/tasks/t1/pause"),
+        QJsonObject{{QStringLiteral("code"), 0},
+                    {QStringLiteral("data"), paused}});
+    QJsonObject resumed = t1;
+    resumed.insert(QStringLiteral("status"), QStringLiteral("running"));
+    resumed.insert(QStringLiteral("current_step"), QStringLiteral("waiting_plug"));
+    resumed.insert(QStringLiteral("message"), QStringLiteral("已恢复"));
+    backend.postResponses.insert(
+        QStringLiteral("interface/loop/tasks/t1/resume"),
+        QJsonObject{{QStringLiteral("code"), 0},
+                    {QStringLiteral("data"), resumed}});
+
+    ApiClient api(backend.baseUrl());
+    InterfacePage page(&api);
+    page.resize(1920, 1080);
+    page.show();
+    page.activate();
+    QTableWidget *table = findTable(&page, 11);
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->rowCount() == 1, 5000);
+    const int tasksCallsBefore = backend.tasksCalls;
+    QWidget *statusHost = table->cellWidget(0, 1);
+    QVERIFY(statusHost);
+
+    auto button = [&](const QString &text) -> QPushButton * {
+      QWidget *ops = table->cellWidget(0, 10);
+      if (!ops) return nullptr;
+      for (QPushButton *b : ops->findChildren<QPushButton *>())
+        if (b->text() == text) return b;
+      return nullptr;
+    };
+    auto tagText = [&]() -> QString {
+      QWidget *host = table->cellWidget(0, 1);
+      if (!host) return QString();
+      StatusTag *tag = host->findChild<StatusTag *>();
+      return tag ? tag->text() : QString();
+    };
+    QPushButton *pause = button(QStringLiteral("暂停"));
+    QVERIFY(pause);
+    pause->click();
+    // 请求尚未返回时，按钮应立刻禁用并显示“暂停中…”。
+    QCOMPARE(pause->text(), QStringLiteral("暂停中…"));
+    QCOMPARE(pause->isEnabled(), false);
+    // 请求返回 data 后立即原地更新状态/按钮，不等 3s 轮询。
+    QTRY_VERIFY_WITH_TIMEOUT(tagText() == QStringLiteral("已暂停"), 1500);
+    QCOMPARE(table->cellWidget(0, 1), statusHost);
+    QCOMPARE(backend.tasksCalls, tasksCallsBefore);
+    QPushButton *resume = button(QStringLiteral("恢复"));
+    QVERIFY(resume);
+    resume->click();
+    QCOMPARE(resume->text(), QStringLiteral("恢复中…"));
+    QCOMPARE(resume->isEnabled(), false);
+    QTRY_VERIFY_WITH_TIMEOUT(tagText() == QStringLiteral("运行中"), 1500);
+    QCOMPARE(table->cellWidget(0, 1), statusHost);
+    QVERIFY(button(QStringLiteral("暂停")));
+  }
+
+  void productionClickImmediateFeedback() {
+    LoopMockBackend backend;
+    backend.productionTasks = QJsonArray{QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("p1")},
+        {QStringLiteral("name"), QStringLiteral("工位1")},
+        {QStringLiteral("station_ip"), QStringLiteral("192.168.66.11")},
+        {QStringLiteral("status"), QStringLiteral("running")},
+        {QStringLiteral("current_step"), QStringLiteral("upgrading")},
+        {QStringLiteral("current_cycle"), 2},
+        {QStringLiteral("current_sn"), QStringLiteral("SN1")},
+        {QStringLiteral("current_mac"), QStringLiteral("AA:BB:CC:DD:EE:FF")},
+        {QStringLiteral("total_pass"), 0},
+        {QStringLiteral("total_fail"), 0}}};
+    QJsonObject paused = backend.productionTasks.at(0).toObject();
+    paused.insert(QStringLiteral("status"), QStringLiteral("pausing"));
+    paused.insert(QStringLiteral("message"), QStringLiteral("正在暂停接口测试…"));
+    backend.postResponses.insert(
+        QStringLiteral("production/loop/tasks/p1/pause"),
+        QJsonObject{{QStringLiteral("code"), 0},
+                    {QStringLiteral("data"), paused}});
+    QJsonObject resumed = backend.productionTasks.at(0).toObject();
+    resumed.insert(QStringLiteral("status"), QStringLiteral("running"));
+    resumed.insert(QStringLiteral("message"), QStringLiteral("已恢复"));
+    backend.postResponses.insert(
+        QStringLiteral("production/loop/tasks/p1/resume"),
+        QJsonObject{{QStringLiteral("code"), 0},
+                    {QStringLiteral("data"), resumed}});
+
+    ApiClient api(backend.baseUrl());
+    ProductionPage page(&api);
+    page.resize(1920, 1080);
+    page.show();
+    page.activate();
+    QTableWidget *table = findTable(&page, 9);
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->rowCount() == 1, 5000);
+    QWidget *statusHost = table->cellWidget(0, 2);
+    QVERIFY(statusHost);
+    auto opsButton = [&](const QString &text) -> QPushButton * {
+      QWidget *ops = table->cellWidget(0, 8);
+      if (!ops) return nullptr;
+      for (QPushButton *b : ops->findChildren<QPushButton *>())
+        if (b->text() == text) return b;
+      return nullptr;
+    };
+    auto tagText = [&]() -> QString {
+      StatusTag *tag = statusHost->findChild<StatusTag *>();
+      return tag ? tag->text() : QString();
+    };
+    QPushButton *pause = opsButton(QStringLiteral("暂停"));
+    QVERIFY(pause);
+    pause->click();
+    QCOMPARE(pause->text(), QStringLiteral("暂停中…"));
+    QCOMPARE(pause->isEnabled(), false);
+    QTRY_VERIFY_WITH_TIMEOUT(tagText() == QStringLiteral("暂停中"), 1500);
+    QCOMPARE(table->cellWidget(0, 2), statusHost);
+    QPushButton *resume = opsButton(QStringLiteral("恢复"));
+    QVERIFY(resume);
+    resume->click();
+    QCOMPARE(resume->text(), QStringLiteral("恢复中…"));
+    QCOMPARE(resume->isEnabled(), false);
+    QTRY_VERIFY_WITH_TIMEOUT(tagText() == QStringLiteral("运行中"), 1500);
+    QCOMPARE(table->cellWidget(0, 2), statusHost);
+  }
+
+  void pageDestroyWithPendingSerialResponse() {
+    LoopMockBackend backend;
+    QJsonObject t1 = makeLoopTask(QStringLiteral("t1"), QStringLiteral("工位1-SM13"),
+                                  QStringLiteral("running"));
+    t1.insert(QStringLiteral("serial_session"), QStringLiteral("ser-1"));
+    backend.loopTasks = QJsonArray{t1};
+    backend.serialText.insert(QStringLiteral("ser-1"), QStringLiteral("X\n"));
+    backend.serialDelayMs = 800;
+    ApiClient api(backend.baseUrl());
+    auto *page = new InterfacePage(&api);
+    page->resize(1500, 900);
+    page->show();
+    page->activate();
+    QTableWidget *table = findTable(page, 11);
+    QVERIFY(table);
+    QTRY_VERIFY_WITH_TIMEOUT(table->rowCount() == 1, 5000);
+    // 等 1s 定时器发出 serial/tail 请求，并在 800ms 延迟响应返回前销毁页面。
+    QTRY_VERIFY_WITH_TIMEOUT(backend.serialCalls >= 1, 5000);
+    delete page;
+    // 延迟响应此时返回；回调上下文为已销毁页面，应被 Qt 自动断开，不得访问悬空对象。
+    QTest::qWait(1200);
   }
 };
 

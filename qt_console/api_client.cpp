@@ -55,44 +55,53 @@ QUrl ApiClient::resolve(const QString &path) const {
   return m_base.resolved(QUrl(p));
 }
 
-void ApiClient::get(const QString &path, Callback cb) {
+void ApiClient::get(const QString &path, Callback cb, QObject *context) {
   getWithStatus(
-      path, [cb = std::move(cb)](const QJsonDocument &doc, bool ok,
-                                 const QString &error, int) {
+      path,
+      [cb = std::move(cb)](const QJsonDocument &doc, bool ok,
+                           const QString &error, int) {
         if (cb) cb(doc, ok, error);
-      });
+      },
+      context);
 }
 
-void ApiClient::getWithStatus(const QString &path, StatusCallback cb) {
-  send("GET", path, QJsonDocument(), std::move(cb));
+void ApiClient::getWithStatus(const QString &path, StatusCallback cb,
+                              QObject *context) {
+  send("GET", path, QJsonDocument(), std::move(cb), context);
 }
 
-void ApiClient::post(const QString &path, const QJsonObject &body, Callback cb) {
+void ApiClient::post(const QString &path, const QJsonObject &body, Callback cb,
+                     QObject *context) {
   send("POST", path, QJsonDocument(body),
        [cb = std::move(cb)](const QJsonDocument &doc, bool ok,
                             const QString &error, int) {
          if (cb) cb(doc, ok, error);
-       });
+       },
+       context);
 }
 
-void ApiClient::put(const QString &path, const QJsonObject &body, Callback cb) {
+void ApiClient::put(const QString &path, const QJsonObject &body, Callback cb,
+                    QObject *context) {
   send("PUT", path, QJsonDocument(body),
        [cb = std::move(cb)](const QJsonDocument &doc, bool ok,
                             const QString &error, int) {
          if (cb) cb(doc, ok, error);
-       });
+       },
+       context);
 }
 
-void ApiClient::del(const QString &path, Callback cb) {
+void ApiClient::del(const QString &path, Callback cb, QObject *context) {
   send("DELETE", path, QJsonDocument(),
        [cb = std::move(cb)](const QJsonDocument &doc, bool ok,
                             const QString &error, int) {
          if (cb) cb(doc, ok, error);
-       });
+       },
+       context);
 }
 
 void ApiClient::send(const QByteArray &method, const QString &path,
-                     const QJsonDocument &body, StatusCallback cb) {
+                     const QJsonDocument &body, StatusCallback cb,
+                     QObject *context) {
   QNetworkRequest req(resolve(path));
   req.setHeader(QNetworkRequest::ContentTypeHeader,
                 QStringLiteral("application/json"));
@@ -108,7 +117,10 @@ void ApiClient::send(const QByteArray &method, const QString &path,
     reply = m_nam->post(req, body.toJson(QJsonDocument::Compact));
   }
 
-  connect(reply, &QNetworkReply::finished, this,
+  if (!context) context = this;
+  // reply 自身负责清理；业务回调绑定到 context，页面销毁后自动断开。
+  connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+  connect(reply, &QNetworkReply::finished, context,
           [reply, cb = std::move(cb)]() {
             QByteArray raw;
             QJsonDocument doc;
@@ -116,28 +128,32 @@ void ApiClient::send(const QByteArray &method, const QString &path,
             int http = 0;
             const bool ok = parseReply(reply, &raw, &doc, &err, &http);
             if (cb) cb(doc, ok, err, http);
-            reply->deleteLater();
           });
 }
 
 void ApiClient::postMultipart(const QString &path,
                               const QMap<QString, QString> &fields,
                               const QString &fileField,
-                              const QString &filePath, Callback cb) {
-  sendMultipart("POST", path, fields, fileField, filePath, std::move(cb));
+                              const QString &filePath, Callback cb,
+                              QObject *context) {
+  sendMultipart("POST", path, fields, fileField, filePath, std::move(cb),
+                context);
 }
 
 void ApiClient::putMultipart(const QString &path,
                              const QMap<QString, QString> &fields,
                              const QString &fileField,
-                             const QString &filePath, Callback cb) {
-  sendMultipart("PUT", path, fields, fileField, filePath, std::move(cb));
+                             const QString &filePath, Callback cb,
+                             QObject *context) {
+  sendMultipart("PUT", path, fields, fileField, filePath, std::move(cb),
+                context);
 }
 
 void ApiClient::sendMultipart(const QByteArray &method, const QString &path,
                               const QMap<QString, QString> &fields,
                               const QString &fileField,
-                              const QString &filePath, Callback cb) {
+                              const QString &filePath, Callback cb,
+                              QObject *context) {
   auto fail = [cb](const QString &message) {
     if (cb) cb(QJsonDocument(), false, message);
   };
@@ -182,14 +198,15 @@ void ApiClient::sendMultipart(const QByteArray &method, const QString &path,
   }
   multi->setParent(reply);
 
-  connect(reply, &QNetworkReply::finished, this, [reply, cb]() {
+  if (!context) context = this;
+  connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+  connect(reply, &QNetworkReply::finished, context, [reply, cb]() {
     QByteArray raw;
     QJsonDocument doc;
     QString err;
     int http = 0;
     const bool ok = parseReply(reply, &raw, &doc, &err, &http);
     if (cb) cb(doc, ok, err);
-    reply->deleteLater();
   });
 }
 

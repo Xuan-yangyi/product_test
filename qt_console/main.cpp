@@ -8,6 +8,7 @@
 #include <QTimer>
 
 #include "main_window.h"
+#include "ui/crash_guard.h"
 #include "ui/theme.h"
 
 int main(int argc, char *argv[]) {
@@ -20,6 +21,11 @@ int main(int argc, char *argv[]) {
   QCoreApplication::setApplicationName(QStringLiteral("product-test-console"));
   QCoreApplication::setApplicationVersion(QStringLiteral("0.2"));
   QCoreApplication::setOrganizationName(QStringLiteral("product-test"));
+
+  // 崩溃兜底：捕获 SIGSEGV/SIGBUS 等，先写崩溃日志再重新 raise 触发 core。
+  CrashGuard::install();
+  CrashGuard::recordAction(QStringLiteral("console start v%1")
+                               .arg(QCoreApplication::applicationVersion()));
 
   Theme::apply(app);
 

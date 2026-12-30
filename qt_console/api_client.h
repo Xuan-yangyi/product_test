@@ -26,21 +26,27 @@ class ApiClient : public QObject {
 
   explicit ApiClient(const QString &baseUrl, QObject *parent = nullptr);
 
-  void get(const QString &path, Callback cb);
+  // context: 回调所属的 QObject（通常是发起请求的页面）。context 销毁后
+  // 挂起的 reply 仍会被清理，但回调不会再触发，避免捕获的 this 悬空。
+  // 传 nullptr 时沿用旧行为（以 ApiClient 自身为上下文）。
+  void get(const QString &path, Callback cb, QObject *context = nullptr);
   // Same as get(), but also reports the HTTP status code so callers can treat
   // a missing resource (404) differently from a transport failure.
-  void getWithStatus(const QString &path, StatusCallback cb);
-  void post(const QString &path, const QJsonObject &body, Callback cb);
-  void put(const QString &path, const QJsonObject &body, Callback cb);
-  void del(const QString &path, Callback cb);
+  void getWithStatus(const QString &path, StatusCallback cb,
+                     QObject *context = nullptr);
+  void post(const QString &path, const QJsonObject &body, Callback cb,
+            QObject *context = nullptr);
+  void put(const QString &path, const QJsonObject &body, Callback cb,
+           QObject *context = nullptr);
+  void del(const QString &path, Callback cb, QObject *context = nullptr);
 
   // multipart/form-data uploads (OEM CSV import, profile OEM file, ...).
   void postMultipart(const QString &path, const QMap<QString, QString> &fields,
                      const QString &fileField, const QString &filePath,
-                     Callback cb);
+                     Callback cb, QObject *context = nullptr);
   void putMultipart(const QString &path, const QMap<QString, QString> &fields,
                     const QString &fileField, const QString &filePath,
-                    Callback cb);
+                    Callback cb, QObject *context = nullptr);
 
   // Streams the response body into localPath (CSV export, capture image...).
   void download(const QString &path, const QString &localPath,
@@ -51,11 +57,12 @@ class ApiClient : public QObject {
 
  private:
   void send(const QByteArray &method, const QString &path,
-            const QJsonDocument &body, StatusCallback cb);
+            const QJsonDocument &body, StatusCallback cb,
+            QObject *context = nullptr);
   void sendMultipart(const QByteArray &method, const QString &path,
                      const QMap<QString, QString> &fields,
                      const QString &fileField, const QString &filePath,
-                     Callback cb);
+                     Callback cb, QObject *context = nullptr);
 
   QNetworkAccessManager *m_nam = nullptr;
   QUrl m_base;
